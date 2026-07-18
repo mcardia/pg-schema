@@ -8,7 +8,7 @@ audience: [engineering, AI agents]
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
 - [ ] 1. Scaffold the Cargo workspace: root `Cargo.toml`, empty crates `core`, `adapter-secrets`, `adapter-config`, `adapter-db`, `ui`, `app`; CI-runnable `cargo test` green.
-- [ ] 2. Author `docs/standards/logging-errors.md` (tracing conventions, error-type policy) and wire `tracing` scaffolding into the workspace.
+- [ ] 2. Wire `tracing` scaffolding into the workspace per `docs/standards/logging-errors.md` (subscriber, EnvFilter, rotating file appender, panic hook).
 - [ ] 3. core: `ConnectionDefinition` value types with validation (name, host, port, database, user, TLS options) — tests first.
 - [ ] 4. core: definitions collection with duplicate-name rejection and edit/duplicate/delete semantics — tests first.
 - [ ] 5. core: `ConnectionFailure` enum (network-unreachable, auth-failed, tls-failed, unsupported-version) and test-result types — tests first.
