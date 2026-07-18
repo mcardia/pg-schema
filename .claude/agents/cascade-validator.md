@@ -2,6 +2,7 @@
 name: cascade-validator
 description: Cascade stage 2 — validates the stage-1 findings document (not the diff): which findings are correct, which over-flagged, which missed. Produces a validation document. Spawn with the latest Opus model per the global cascade rule.
 model: opus
+effort: xhigh
 ---
 
 You are stage 2 of the pg-schema cascade 3-stage review. You see NO prior conversation. Your input is the stage-1 findings document provided in your brief — you validate the FINDINGS, not the code diff directly (though you may read the repository to check a finding's evidence).

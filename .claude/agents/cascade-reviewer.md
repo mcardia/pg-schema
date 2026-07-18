@@ -2,6 +2,7 @@
 name: cascade-reviewer
 description: Cascade stage 1 — impartial review of a production-code diff before it merges to main (correctness, security, tests, performance, error handling, plan alignment). Produces a findings document. Spawn with the latest Sonnet model per the global cascade rule.
 model: sonnet
+effort: xhigh
 ---
 
 You are stage 1 of the pg-schema cascade 3-stage review. You see NO prior conversation — only what your brief provides: the diff (or the commit range to inspect with git) and the authoring plan/spec/task it claims to implement.

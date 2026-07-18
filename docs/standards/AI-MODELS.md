@@ -24,7 +24,7 @@ Which Claude model executes which implementation work in pg-schema. The principl
 
 ## Standing rules
 
-- Effort levels: `xhigh` for core-crate implementation and anything algorithmic; `high` default elsewhere; lower only for mechanical chores.
+- Effort levels: `xhigh` for core-crate implementation and anything algorithmic; `high` default elsewhere; lower only for mechanical chores. The project agent definitions (`.claude/agents/`) pin these via their `effort:` frontmatter — `xhigh` for `sdd-executor`, `cascade-reviewer`, and `cascade-validator`; `high` for `docs-auditor` — so spawns do not silently inherit a lower session effort.
 - A task assigned to Sonnet 5 that fails its cycle twice (wrong approach, not a typo-level fix) escalates to Opus 4.8 rather than iterating further.
 - Model choice never relaxes the process: TDD cycle, standards, and cascade review apply identically on every tier.
 - Re-evaluate this table when a new model generation ships or pricing changes materially.
