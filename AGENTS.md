@@ -51,7 +51,18 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 
 ## Implementation phase (only after the corpus is 100% complete and the operator orders it)
 
-- Execute `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
+- Feature execution order (operator-defined; dependency-driven):
+  1. `connection-management` — bootstraps the workspace, tracing scaffolding, app-config adapter, session port
+  2. `i18n` — translation infrastructure before the UI surface grows; every subsequent surface uses catalog keys from day one
+  3. `reverse-engineering` — domain model, introspection, workspace shell
+  4. `project-save-load` — durable projects; completes `docs/reference/model-files.md` that later features cite
+  5. `diagram-layout` — canvas, placement, routing over the imported model
+  6. `model-editing`
+  7. `ddl-generation`
+  8. `live-sync`
+  9. `data-browsing`
+  10. `theming` — final styling pass over all existing surfaces
+- Execute each feature's `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
 - Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
 - Workspace layout planned by the specs: `crates/core` (pure domain), `crates/adapter-*` (driven adapters), `crates/ui` (cxx-qt + QML), `crates/app` (binary).
 - Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
