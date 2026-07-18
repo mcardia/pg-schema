@@ -53,7 +53,7 @@ Non-goals
 ## Functional requirements
 
 ### Generation scopes and entry points
-DDL generation is invoked from the main menu (whole model), a schema tab or tree section (per schema), or a selection in the tree/diagram (chosen entities). The scope determines exactly which entities are emitted.
+DDL generation is invoked from the workspace shell's Database menu (whole model; entry registered per the reverse-engineering spec's shell section), a schema tab or tree section (per schema), or a selection in the tree/diagram (chosen entities). The scope determines exactly which entities are emitted.
 
 **Exceptions**
 - An empty model or empty selection produces a message, not an empty script.

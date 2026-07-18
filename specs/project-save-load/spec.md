@@ -93,7 +93,7 @@ Dirty state derives from comparing the current model+layout version against the 
 - Undo back to the exact last-saved version clears the dirty state.
 
 ### Recent projects
-The app maintains a recent-projects list (paths only) in the app-level config area, shown at startup and in the menu.
+The app maintains a recent-projects list (paths only) in the app-level config area, shown on the pre-import empty state and in the workspace shell's Project menu (entries registered per the reverse-engineering spec's shell section).
 
 **Exceptions**
 - Missing/moved directories are flagged in the list with a remove option; a corrupt recent-list file resets to empty with a warning, never a crash.

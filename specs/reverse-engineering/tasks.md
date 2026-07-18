@@ -24,7 +24,8 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 15. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
 - [ ] 16. Background import job on the runtime: progress event stream, cancellation token, atomic commit/rollback + async tests
 - [ ] 17. Performance test: generated ~200-table database, import < 30 s
-- [ ] 18. `ui`: import wizard — schema selection, progress, cancel, warnings report
-- [ ] 19. `ui`: schema tabs + single collapsible entity tree (view-model, QML, bridge tests)
-- [ ] 20. `app`: wiring + end-to-end smoke — import reference DB → tabs and tree populated
-- [ ] 21. `README.md` feature summary update
+- [ ] 18. `ui`: workspace shell — main window, menu bar (Project / Edit / Database), standard shortcuts, pre-import empty state; connection manager re-hosted as the Connections dialog; undo-history's Edit-menu component mounted — QML tests
+- [ ] 19. `ui`: import wizard — schema selection, progress, cancel, warnings report
+- [ ] 20. `ui`: schema tabs + single collapsible entity tree (view-model, QML, bridge tests)
+- [ ] 21. `app`: wiring + end-to-end smoke — import reference DB → tabs and tree populated
+- [ ] 22. `README.md` feature summary update

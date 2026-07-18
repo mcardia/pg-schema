@@ -25,6 +25,7 @@ In scope
 - Degraded paths: privilege-denied objects, connection loss
 - Identity-preserving merge on re-import
 - Handoff of the per-schema-organized model to auto-layout and to the workspace (one tab per schema; single entity tree on the left, collapsible per schema)
+- The workspace shell: main window, menu bar structure, standard shortcuts, and the pre-import empty state (this spec owns the shell; sibling features register their entries into it)
 
 Non-goals
 - Diagram rendering, layout algorithms, and tab/tree visual behavior (owned by the FR-003 spec)
@@ -47,10 +48,18 @@ Non-goals
 - Given the same reference database on PG 14, 15, 16, 17, then import results are equivalent (ADR-008 version layer).
 - Given a completed import, then the model is a valid ADR-007 model (saveable). (Cross-feature: the hand-off to the auto-layout engine is verified once diagram-layout (FR-003) lands.)
 - Given a completed import, then the workspace shows one diagram tab per imported schema, with a single entity tree on the left listing the imported objects, collapsible per schema. (Visual rendering of tabs, tree, and diagrams is specced in FR-003.)
+- Given app start with no model loaded, then the main window shows the menu bar and a pre-import empty state offering the three entry actions: manage connections, import a database, open a project.
+- Given the shell, then the menu bar carries the Project, Edit, and Database menus with the standard shortcuts active for the features present (Ctrl+S save, Ctrl+O open, Ctrl+Q quit; Ctrl+Z / Ctrl+Shift+Z bound by undo-history); entries whose feature has not landed yet are absent, not disabled.
 
 ---
 
 ## Functional requirements
+
+### Workspace shell
+This spec owns the application shell: one main window with a menu bar — **Project** (open, recent projects, save, save as, close project, quit), **Edit** (undo/redo, registered by undo-history), **Database** (connections…, import/reverse engineer, and the entries later features register: generate DDL, sync, drift check) — plus the standard shortcuts (Ctrl+S, Ctrl+O, Ctrl+Q; Ctrl+Z / Ctrl+Shift+Z from undo-history) and the pre-import empty state (guidance plus the three entry actions: manage connections, import, open project). Sibling features register their menu entries and content into this structure; none defines its own shell. Until this feature lands, the connection-management surface (position 1 in the execution order) is the main window's only content; this feature re-hosts it as the Connections dialog behind the Database menu.
+
+**Exceptions**
+- A menu entry whose owning feature has not been executed yet simply does not exist — the shell never shows dead entries.
 
 ### Schema discovery and selection
 On import start, list all non-system schemas of the connected database, all pre-selected; the user can deselect before running.
@@ -99,7 +108,7 @@ The result is a valid ADR-007 model organized per schema, saveable, handed to th
 ## Backing decisions and standards
 
 - ADRs: ADR-008 — pg_catalog-only introspection (central authority); ADR-003 — tactical DDD + hexagonal architecture; ADR-006 — tokio-postgres background runtime; ADR-007 — model file format; ADR-010 — in-house layout engine (handoff target); ADR-009 — in-house diff/DDL engine (identity/compare concepts reused by merge; related, not owner).
-- Sibling spec: specs/connection-management/ — the import consumes its session/DbGateway port.
+- Sibling specs: specs/connection-management/ — the import consumes its session/DbGateway port; its UI is re-hosted behind the shell's Database menu. specs/undo-history/ — registers the Edit-menu undo/redo entries and shortcuts. specs/project-save-load/ — registers the Project-menu entries and recents. specs/ddl-generation/ and specs/live-sync/ — register their Database-menu entries.
 - Standards: docs/standards/logging-errors.md (honored once authored by connection-management task 2).
 
 ---

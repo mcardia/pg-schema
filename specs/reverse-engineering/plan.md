@@ -16,7 +16,7 @@ The import is a domain service in a new `reverse-engineering` bounded context (h
 Bounded contexts / modules / files to touch
 - `crates/core/` — new `model/` domain (ADR-007 entities for all coverage types), `reverse_engineering/` domain service (import orchestration, merge service, identity rules), new `Introspector` port
 - `crates/adapter-pg/` — `Introspector` implementation: pg_catalog queries, PG 14–17 version layer, progress/cancellation on the existing runtime
-- `crates/ui/` — import wizard (schema selection, progress, warnings report), schema tabs, entity tree (cxx-qt bridge + QML)
+- `crates/ui/` — workspace shell (main window, menu bar, standard shortcuts, pre-import empty state; connection manager re-hosted as a dialog), import wizard (schema selection, progress, warnings report), schema tabs, entity tree (cxx-qt bridge + QML)
 - `crates/app/` — wiring of the new port/adapter
 - `docs/reference/model-files.md` — new reference doc: the ADR-007 model shape, defined there (authored as a task of this feature), referenced by the future save/load spec
 - `README.md` — feature summary update
