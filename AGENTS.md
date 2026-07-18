@@ -34,6 +34,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions), `TESTING.md` (TDD stack and rules), `logging-errors.md` (tracing conventions, error-type policy) | Honored by all code |
 | `docs/c4/` | C4 structural diagrams (PlantUML): `platform/` holds the canonical C1+C2 and the naming registry; feature C3/C4 files per spec | Naming registry is the canonical element-name authority; feature diagrams reuse its aliases verbatim |
 | `docs/mermaid/` | Mermaid behavior/relationship diagrams, one file per feature spec | Regenerated from spec.md+plan.md when a spec changes |
+| `fixtures/` | Reference test schemas (PRD acceptance harness), starting with `acme.sql` — 4 schemas exercising the full FR-002 entity coverage | Apply to a fresh database (local: `acme` in the `db` container, read-only MCP `postgres-acme`); never edit a live copy in place, edit the fixture |
 | `plans/` | Global-methodology plan files (if any) | Superseded by `specs/` for feature work |
 | `tmp/` | Session-local scratch (gitignored) | Never commit |
 
