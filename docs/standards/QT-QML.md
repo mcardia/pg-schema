@@ -29,6 +29,7 @@ How QML is written in this project. Applies to all `.qml` files (planned home: `
 - **Qt Quick Shapes** for vector geometry (relationship edges in the diagram, FR-003/FR-004).
 - Styling/theming goes through the Controls style and palette mechanism (FR-009), never per-component hard-coded colors.
 - No hard-coded user-visible text: every user-facing string renders from an i18n catalog key through the translation bridge (ADR-012); literal UI strings in QML are a defect. Non-user-visible strings (log messages, object names, keys themselves) are exempt.
+- **Interim policy before the enabling features land** (execution order in AGENTS.md): connection-management (position 1) may ship English literal strings, migrated to catalog keys by the i18n migration task at position 2; every surface uses the default Qt Quick Controls style and palette — no custom colors anywhere — until theming lands last and migrates surfaces to theme roles. These are the only two sanctioned exceptions to the rules above.
 
 ## Performance
 

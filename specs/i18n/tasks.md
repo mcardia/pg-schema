@@ -16,4 +16,5 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 7. Config adapter: language-override persistence (own value, corrupt → "system")
 - [ ] 8. UI: error-code → message-key mapper for core errors; unmapped-code generic path; gate coverage
 - [ ] 9. UI: settings language picker — "system" + self-declared catalog names, immediate apply, persistence
-- [ ] 10. Resources: English baseline catalog + complete pt-BR reference catalog; QML smoke tests (live switch, picker, no-literal-strings lint) + README feature-summary update
+- [ ] 10. UI: migrate pre-existing surfaces (the connection-management dialogs, forms, and messages from position 1) to catalog keys; completeness gate green over the whole codebase
+- [ ] 11. Resources: English baseline catalog + complete pt-BR reference catalog; QML smoke tests (live switch, picker, no-literal-strings lint) + README feature-summary update
