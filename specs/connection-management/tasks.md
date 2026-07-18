@@ -13,7 +13,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 4. core: definitions collection with duplicate-name rejection and edit/duplicate/delete semantics — tests first.
 - [x] 5. core: `ConnectionFailure` enum (network-unreachable, auth-failed, tls-failed, unsupported-version) and test-result types — tests first.
 - [x] 6. core: ports as traits — `SecretStore`, `DefinitionStore`, `DbGateway` (incl. cancellation handle contract) — with fake implementations for tests.
-- [ ] 7. core: credential lifecycle rules over fake `SecretStore` (save/edit/duplicate/delete propagation; degradation state when store absent) — tests first.
+- [x] 7. core: credential lifecycle rules over fake `SecretStore` (save/edit/duplicate/delete propagation; degradation state when store absent) — tests first.
 - [ ] 8. core: session registry (open sessions keyed by definition; connect/disconnect state transitions) — tests first. Includes surfacing unsolicited mid-session disconnects: extend the `DbGateway`/`DbSession` contract additively as needed.
 - [ ] 9. Author `docs/reference/app-config.md` + JSON Schema for the definitions file (`formatVersion`, metadata-only invariant) — the reference doc for the whole app-level config area; later features register their sections there (theme override by theming, language override by i18n, recent projects by project-save-load).
 - [ ] 10. adapter-config: `DefinitionStore` on canonical JSON in XDG config dir — atomic temp-file-plus-rename writes, schema validation on load — tests with tempdir. Includes the collection restore path: reconstruct entries with persisted `DefinitionId`s and seed the id mint past the highest restored id.

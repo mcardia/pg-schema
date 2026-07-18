@@ -23,7 +23,7 @@ A live session opened here is registered in an app-level session registry (core)
 
 Bounded contexts / modules / files to touch
 - `Cargo.toml` — workspace root (new)
-- `crates/core/` — domain: `connection/` (definition, validation, failure enum), `ports/` (SecretStore, DefinitionStore, DbGateway), session registry (new)
+- `crates/core/` — domain: `connection/` (definition, validation, failure enum), `ports/` (SecretStore, DefinitionStore, DbGateway), `credentials/` (lifecycle service mediating definitions collection and secret store), session registry (new)
 - `crates/adapter-secrets/` — oo7-based SecretStore (new)
 - `crates/adapter-config/` — JSON DefinitionStore, atomic writes, validation (new)
 - `crates/adapter-pg/` — tokio-postgres DbGateway, runtime, cancellation, TLS (new)

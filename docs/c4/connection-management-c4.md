@@ -23,7 +23,11 @@ adapter and onward to the external system:
 
 - `ConnectionDefinition` — the aggregate of newtype-validated fields.
 - `DefinitionsCollection` — name-unique set driving create / edit / duplicate /
-  delete; the primary target of UI invokables.
+  delete.
+- `CredentialLifecycle` — domain service that mediates credential-bearing CRUD:
+  the target of the UI's save / edit / duplicate / delete invokables. It mutates
+  the collection first, then propagates the secret through the `SecretStore`
+  port; `DefinitionsCollection` itself has no knowledge of the port.
 - `ConnectionFailure` — the categorized failure type (network-unreachable,
   auth-failed, tls-failed, unsupported-version).
 - `SessionRegistry` — the app-level live-session registry whose first version
@@ -65,13 +69,31 @@ Realized shapes (`core::connection`):
   naming). Collection-level failures are `DefinitionsError` — `DuplicateName`
   and `NotFound`.
 
+Realized shapes (`core::credentials`):
+
+- `CredentialLifecycle` holds the `SecretStore` port as its one constructor
+  dependency (ADR-003 injection); the `DefinitionsCollection` is passed `&mut`
+  per call. Each of `save` / `edit` / `duplicate` / `delete` delegates the
+  definition mutation to the collection first, then attempts the matching
+  secret-store side effect — so a rejected mutation (duplicate name, unknown
+  id) never touches the store. A store failure never rolls back the mutation:
+  the metadata saves regardless, reported through `CredentialOutcome` rather
+  than as an error the caller must special-case.
+- `CredentialOutcome` distinguishes `NoPassword` (nothing to propagate) from
+  `Applied` (the side effect completed) from `Degraded(SecretStoreError)` (it
+  did not, and the mutation still stands). The wrapped `SecretStoreError`
+  (`Unavailable` vs `AccessDenied`) is kept intact so the two ADR-004
+  degradation exceptions read as different UI messages.
+- `store_availability()` returns `StoreAvailability` — `Persistent` or
+  `SessionOnly` — derived from `SecretStore::is_available()`, queryable at any
+  time, independent of any one operation's outcome.
+
 Planned shapes (kept as design targets from spec + plan, not yet implemented):
 `ConnectionFailure` (categorized test/connect failure), `TestOutcome`
 (server version), `SessionRegistry` / `LiveSession` keyed by `DefinitionId`,
 and the three port traits with their signatures (`SecretStore` keyed by
 definition id, `DefinitionStore.load/save`,
-`DbGateway.test_connection/open_session/cancel`). `StoreAvailability` carries
-the ADR-004 degradation state (Persistent vs SessionOnly). Field-level details
+`DbGateway.test_connection/open_session/cancel`). Field-level details
 of the on-disk file are owned by the reference doc
 `docs/reference/app-config.md` (authored as a feature task), not by this
 diagram.

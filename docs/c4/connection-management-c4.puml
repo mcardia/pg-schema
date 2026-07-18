@@ -95,12 +95,37 @@ package "core::session" {
   }
 }
 
+package "core::credentials" {
+  class CredentialLifecycle {
+    -secrets: &dyn SecretStore
+    +new(&dyn SecretStore): CredentialLifecycle
+    +save(&mut DefinitionsCollection, ConnectionDefinition, Option<Secret>): Result<(DefinitionId, CredentialOutcome), DefinitionsError>
+    +edit(&mut DefinitionsCollection, DefinitionId, ConnectionDefinition, Option<Secret>): Result<CredentialOutcome, DefinitionsError>
+    +duplicate(&mut DefinitionsCollection, DefinitionId, ConnectionName): Result<(DefinitionId, CredentialOutcome), DefinitionsError>
+    +delete(&mut DefinitionsCollection, DefinitionId): Result<(ConnectionDefinition, CredentialOutcome), DefinitionsError>
+    +store_availability(): StoreAvailability
+  }
+  enum CredentialOutcome {
+    NoPassword
+    Applied
+    Degraded(SecretStoreError)
+  }
+  enum StoreAvailability {
+    Persistent
+    SessionOnly
+  }
+}
+
 package "core::ports" {
   interface SecretStore <<planned trait>> {
-    +store(DefinitionId, Secret): Result<(), SecretError>
-    +retrieve(DefinitionId): Result<Option<Secret>, SecretError>
-    +delete(DefinitionId): Result<(), SecretError>
-    +availability(): StoreAvailability
+    +is_available(): bool
+    +store(DefinitionId, Secret): Result<(), SecretStoreError>
+    +retrieve(DefinitionId): Result<Option<Secret>, SecretStoreError>
+    +delete(DefinitionId): Result<(), SecretStoreError>
+  }
+  enum SecretStoreError {
+    Unavailable
+    AccessDenied
   }
   interface DefinitionStore <<planned trait>> {
     +load(): Result<DefinitionsCollection, StoreError>
@@ -110,10 +135,6 @@ package "core::ports" {
     +test_connection(&ConnectionDefinition, Secret): Result<TestOutcome, ConnectionFailure>
     +open_session(&ConnectionDefinition, Secret): Result<LiveSession, ConnectionFailure>
     +cancel(&CancelHandle)
-  }
-  enum StoreAvailability <<planned>> {
-    Persistent
-    SessionOnly
   }
 }
 
@@ -139,12 +160,19 @@ SessionRegistry ..> DefinitionId : keyed by
 LiveSession ..> DefinitionId : references
 
 SecretStore ..> DefinitionId : keyed by
-SecretStore ..> StoreAvailability : reports
+SecretStore ..> SecretStoreError : returns
 DefinitionStore ..> DefinitionsCollection : loads / saves
 DbGateway ..> ConnectionDefinition : reads
 DbGateway ..> ConnectionFailure : returns
 DbGateway ..> TestOutcome : returns
 DbGateway ..> LiveSession : produces
+
+CredentialLifecycle ..> SecretStore : holds &dyn
+CredentialLifecycle ..> DefinitionsCollection : mutates (&mut per call)
+CredentialLifecycle ..> CredentialOutcome : returns
+CredentialLifecycle ..> StoreAvailability : derives
+CredentialLifecycle ..> DefinitionsError : propagates
+CredentialOutcome ..> SecretStoreError : Degraded carries
 
 note bottom of DefinitionsCollection
   • Ids minted monotonically from 1, never reused after delete
@@ -156,6 +184,13 @@ note bottom of ConnectionDefinition
   • Pure value aggregate: no identity field, no password
   • Every field pre-validated by its own newtype at construction
   • TlsMode is a closed 3-variant set: no separate verify flag to desync
+end note
+
+note bottom of CredentialLifecycle
+  • Holds the SecretStore port; the collection is passed &mut per call
+  • Collection mutation first; a rejected mutation never reaches the store
+  • A store failure never rolls back the mutation — reported as Degraded, not an error
+  • store_availability derives Persistent / SessionOnly from SecretStore::is_available
 end note
 
 @enduml
