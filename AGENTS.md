@@ -6,7 +6,7 @@ This file is the project constitution for AI agents and contributors. Read it in
 
 **pg-schema** is a native Linux desktop application (Rust + Qt/QML via cxx-qt) for visualizing and editing PostgreSQL 14–17 databases: reverse engineering into a diagrammed model, model editing, DDL generation, live sync, and read-only data browsing.
 
-The app is **Wayland-only**: no X11-specific code, workarounds, or fallbacks are written or maintained.
+The app is **Wayland-only**: no X11-specific code, workarounds, or fallbacks are written or maintained. The Qt baseline is **Qt 6.5+ only**: no compatibility code for older Qt versions.
 
 The project follows **Spec-Driven Development (SDD)**: every feature is fully documented before any code exists.
 
@@ -30,8 +30,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `connections-file.md`, `model-files.md`). Plans register changes against them, never redefine shapes elsewhere |
-| `docs/standards/` | Project standards docs — authored by spec tasks; may not exist yet | Honored by all code once authored (e.g., `logging-errors.md`) |
-| `STANDARDS.md` | Rust code style standard (from the official Rust Style Guide) | All Rust code written in this project follows it |
+| `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions); more authored by spec tasks (e.g., `logging-errors.md`) | Honored by all code once authored |
 | `plans/` | Global-methodology plan files (if any) | Superseded by `specs/` for feature work |
 | `tmp/` | Session-local scratch (gitignored) | Never commit |
 
@@ -51,12 +50,13 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 ## Implementation phase (only after the corpus is 100% complete and the operator orders it)
 
 - Execute `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
-- Rust code follows `STANDARDS.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
+- Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
 - Workspace layout planned by the specs: `crates/core` (pure domain), `crates/adapter-*` (driven adapters), `crates/ui` (cxx-qt + QML), `crates/app` (binary).
 - Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
 
 ## Session workflow
 
 - Start: read `AGENTS.md` → `RESUME.md` → `tmp/handoff.md`; verify load-bearing claims read-only before acting.
+- `AGENTS.md` must always be kept up to date: whenever a change makes it stale (moved files, new standards, new rules), update it in the same work unit. Keeping it current is standing-approved by the operator.
 - End: the `/break` skill writes the handoff (`tmp/handoff.md` + `RESUME.md` update) — with approval, like any edit.
 - PostgreSQL for tests/inspection runs in the local Docker container `db`; there is no host psql. Always `docker exec -u postgres db psql -d <dbname>`.
