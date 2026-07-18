@@ -16,7 +16,8 @@ mod secret_store;
 pub(crate) mod fakes;
 
 pub use db_gateway::{
-    CancellationHandle, DbGateway, DbSession, SessionOutcomeCallback, TestOutcomeCallback,
+    CancellationHandle, DbGateway, DbSession, DisconnectNotice, SessionOutcomeCallback,
+    TestOutcomeCallback,
 };
 pub use definition_store::{DefinitionStore, DefinitionStoreError};
 pub use secret::Secret;

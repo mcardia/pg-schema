@@ -89,6 +89,22 @@
 //! credential lifecycle rules, or task 17's UI bridge acting on a
 //! just-typed password) resolves the secret — from a freshly typed value
 //! or via `SecretStore::retrieve` — and passes it in explicitly.
+//!
+//! ## Unsolicited disconnects (task 8)
+//!
+//! The spec's connect/disconnect exception: "A connection dropped
+//! mid-session changes state to disconnected with a notice." A session,
+//! once open, may live indefinitely, and this notice is unrelated to any
+//! one `open_session` call's own outcome (already fully delivered by the
+//! time such a drop could happen) — so it needs its own, separately-timed,
+//! one-shot channel, attached to the thing whose lifetime spans exactly the
+//! period during which such a drop is meaningful: the [`DbSession`] itself.
+//! `DbSession::on_unsolicited_disconnect` is that channel — an additive
+//! extension of the trait (it previously declared no methods at all, so
+//! this widens the contract without breaking any already-committed
+//! signature) registered by task 8's session registry
+//! (`crate::session::SessionRegistry`) right after a session is handed to
+//! it, and invoked by whichever adapter thread first notices the drop.
 
 use super::secret::Secret;
 use crate::connection::{ConnectionDefinition, ConnectionFailure, TestOutcome};
@@ -102,6 +118,11 @@ pub type TestOutcomeCallback = Box<dyn FnOnce(Result<TestOutcome, ConnectionFail
 /// cancellation suppressed it (see the module's cancellation contract).
 pub type SessionOutcomeCallback =
     Box<dyn FnOnce(Result<Box<dyn DbSession>, ConnectionFailure>) + Send>;
+
+/// The one-shot notice a [`DbSession`] invokes, at most once, if its
+/// underlying connection drops unexpectedly — see the module's "Unsolicited
+/// disconnects" section.
+pub type DisconnectNotice = Box<dyn FnOnce() + Send>;
 
 /// A handle to one in-flight, cancellable `DbGateway` operation. See the
 /// module's "cancellation contract" section for exactly what `cancel`
@@ -128,13 +149,43 @@ pub trait CancellationHandle: Send {
 }
 
 /// An opaque handle to one live session opened via
-/// [`DbGateway::open_session`]. Carries no behavior at this feature's
-/// scope: it is a marker only `disconnect` needs back, to close the
-/// specific underlying connection. Later features that actually run
-/// queries over a live session (reverse-engineering, data-browsing) extend
-/// this port with the operations they need; this connection-management
-/// feature only owns opening, holding, and closing it.
-pub trait DbSession: Send {}
+/// [`DbGateway::open_session`]. Beyond the one method below, it carries no
+/// behavior at this feature's scope: it is otherwise a marker only
+/// `disconnect` needs back, to close the specific underlying connection.
+/// Later features that actually run queries over a live session
+/// (reverse-engineering, data-browsing) extend this port with the
+/// operations they need; this connection-management feature only owns
+/// opening, holding, and closing it — plus surfacing an unsolicited drop.
+pub trait DbSession: Send {
+    /// Registers `listener` to be invoked at most once if this session's
+    /// underlying connection drops unexpectedly, without an explicit
+    /// `DbGateway::disconnect` call closing it first (spec: "A connection
+    /// dropped mid-session changes state to disconnected with a notice";
+    /// see the module's "Unsolicited disconnects" section).
+    ///
+    /// Implementations must treat this purely as storage: registering a
+    /// listener must never block, never perform I/O, and never invoke it
+    /// synchronously from within this call — only later, from wherever the
+    /// implementation detects a genuine unsolicited disconnect, on whatever
+    /// thread that happens to be. Calling this again on the same session
+    /// replaces whatever listener was previously registered; at most one
+    /// caller (task 8's session registry) ever owns a given session, so at
+    /// most one listener is ever meaningfully in play.
+    ///
+    /// An implementation must never invoke this listener when the session
+    /// is closed via an explicit `DbGateway::disconnect` call — it exists
+    /// solely to surface *unsolicited* drops, i.e. the server or network
+    /// closing the connection out from under an otherwise-idle session.
+    ///
+    /// Firing this listener is the implementation's guarantee that it has
+    /// already fully released this session's own resources — symmetric with
+    /// the cancellation contract's post-cancel self-close rule above, except
+    /// the cleanup happens *before* the notice here rather than racing after
+    /// it. The caller (the session registry) will never call
+    /// `DbGateway::disconnect` on this session afterward: there is nothing
+    /// left for a second close to do, and none is coming.
+    fn on_unsolicited_disconnect(&self, listener: DisconnectNotice);
+}
 
 /// Tests, opens, and closes PostgreSQL connections (ADR-006:
 /// `tokio-postgres` + rustls on a background runtime, behind this port).

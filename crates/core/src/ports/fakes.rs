@@ -6,7 +6,8 @@
 //! `FakeSecretStore`), task 8 (session registry over `FakeDbGateway`).
 
 use super::db_gateway::{
-    CancellationHandle, DbGateway, DbSession, SessionOutcomeCallback, TestOutcomeCallback,
+    CancellationHandle, DbGateway, DbSession, DisconnectNotice, SessionOutcomeCallback,
+    TestOutcomeCallback,
 };
 use super::definition_store::{DefinitionStore, DefinitionStoreError};
 use super::secret::Secret;
@@ -253,11 +254,44 @@ impl CancellationHandle for FakeCancellationHandle {
     }
 }
 
-/// A fake `DbSession`: a behaviorless marker, matching the port's own
-/// `DbSession` contract at this feature's scope (see `ports::db_gateway`).
-struct FakeDbSession;
+/// The shared storage slot behind one fake session's
+/// `on_unsolicited_disconnect` listener. Cloning shares the same slot (an
+/// `Arc` internally), which is exactly how `FakeDbGateway` reaches into a
+/// session it already handed away to a caller (task 8's session registry):
+/// the gateway keeps its own clone, keyed by definition name, so a test can
+/// fire the listener via `FakeDbGateway::simulate_unsolicited_disconnect`
+/// without needing the caller to hand the session itself back.
+#[derive(Clone, Default)]
+struct DisconnectTrigger(Arc<Mutex<Option<DisconnectNotice>>>);
 
-impl DbSession for FakeDbSession {}
+impl DisconnectTrigger {
+    fn register(&self, listener: DisconnectNotice) {
+        *self.0.lock().unwrap() = Some(listener);
+    }
+
+    /// Invokes the registered listener, if any, consuming it so a second
+    /// `fire` is a no-op. Mirrors `on_unsolicited_disconnect`'s own
+    /// "at most once" contract.
+    fn fire(&self) {
+        if let Some(listener) = self.0.lock().unwrap().take() {
+            listener();
+        }
+    }
+}
+
+/// A fake `DbSession`: behaviorless beyond storing whatever listener
+/// `on_unsolicited_disconnect` registers, via a [`DisconnectTrigger`] shared
+/// with the `FakeDbGateway` that created it — matching the port's own
+/// `DbSession` contract at this feature's scope (see `ports::db_gateway`).
+struct FakeDbSession {
+    trigger: DisconnectTrigger,
+}
+
+impl DbSession for FakeDbSession {
+    fn on_unsolicited_disconnect(&self, listener: DisconnectNotice) {
+        self.trigger.register(listener);
+    }
+}
 
 /// In-memory `DbGateway`: pre-programmed per-definition-name outcomes for
 /// `test_connection` and `open_session`, each independently scriptable as
@@ -270,6 +304,19 @@ impl DbSession for FakeDbSession {}
 pub(crate) struct FakeDbGateway {
     test_connection: Scriptable<Result<TestOutcome, ConnectionFailure>>,
     open_session: Scriptable<Result<(), ConnectionFailure>>,
+    /// The `DisconnectTrigger` behind the most recently opened session for
+    /// each definition name, so `simulate_unsolicited_disconnect` can reach
+    /// it after the session itself has been handed away to a caller. Only
+    /// ever grows/overwrites per name — a fake's test-support bookkeeping,
+    /// not a model of real connection lifetime. `Arc`-wrapped (not a bare
+    /// `Mutex` field) so `open_session`'s `'static` completion closure can
+    /// hold its own clone rather than borrowing `self` — the closure may
+    /// outlive this method call by a wide margin under `Delivery::Deferred`.
+    live_sessions: Arc<Mutex<HashMap<String, DisconnectTrigger>>>,
+    /// How many times `disconnect` has been called — lets a test assert
+    /// that a session was actually routed through the gateway to close it,
+    /// rather than merely dropped.
+    disconnect_calls: Mutex<u32>,
 }
 
 impl FakeDbGateway {
@@ -277,6 +324,8 @@ impl FakeDbGateway {
         Self {
             test_connection: Scriptable::default(),
             open_session: Scriptable::default(),
+            live_sessions: Arc::new(Mutex::new(HashMap::new())),
+            disconnect_calls: Mutex::new(0),
         }
     }
 
@@ -309,6 +358,30 @@ impl FakeDbGateway {
         self.test_connection.drain();
         self.open_session.drain();
     }
+
+    /// Simulates the most recently opened fake session for the definition
+    /// named `name` dropping unexpectedly (spec: "a connection dropped
+    /// mid-session"), firing whatever `on_unsolicited_disconnect` listener
+    /// its holder (task 8's `SessionRegistry`) registered on it — a no-op if
+    /// none was registered, or if it already fired once. Panics if no
+    /// session was ever successfully opened for `name`: mirrors
+    /// `Scriptable::dispatch`'s "unscripted call is a test-authoring
+    /// mistake" stance.
+    pub(crate) fn simulate_unsolicited_disconnect(&self, name: &str) {
+        let trigger = self
+            .live_sessions
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no session ever opened for definition name {name:?}"));
+        trigger.fire();
+    }
+
+    /// How many times `disconnect` has been called.
+    pub(crate) fn disconnect_call_count(&self) -> u32 {
+        *self.disconnect_calls.lock().unwrap()
+    }
 }
 
 impl Default for FakeDbGateway {
@@ -336,9 +409,15 @@ impl DbGateway for FakeDbGateway {
         _credential: Option<Secret>,
         on_complete: SessionOutcomeCallback,
     ) -> Box<dyn CancellationHandle> {
+        let name = definition.name().as_str().to_string();
+        let live_sessions = Arc::clone(&self.live_sessions);
         let wrapped: Box<dyn FnOnce(Result<(), ConnectionFailure>) + Send> =
             Box::new(move |result| {
-                on_complete(result.map(|()| Box::new(FakeDbSession) as Box<dyn DbSession>))
+                on_complete(result.map(|()| {
+                    let trigger = DisconnectTrigger::default();
+                    live_sessions.lock().unwrap().insert(name, trigger.clone());
+                    Box::new(FakeDbSession { trigger }) as Box<dyn DbSession>
+                }))
             });
         let cancelled = self
             .open_session
@@ -347,9 +426,11 @@ impl DbGateway for FakeDbGateway {
     }
 
     fn disconnect(&self, _session: Box<dyn DbSession>) {
-        // The fake holds no real connection to release; disconnect is a
-        // deliberate no-op that still proves the port's shape is usable
-        // end-to-end (test_connection/open_session/disconnect).
+        // The fake holds no real connection to release; disconnect only
+        // records that it was called, so a caller (task 8's registry) can
+        // be tested for actually routing a removed session through the
+        // gateway rather than merely dropping it.
+        *self.disconnect_calls.lock().unwrap() += 1;
     }
 }
 
