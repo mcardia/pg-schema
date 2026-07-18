@@ -36,16 +36,45 @@ Registry aliases reused verbatim: `user`, `ui`, `core`, `pgadapter`,
 
 ## C4 — Code (domain types and port traits)
 
-The C4 view details the code-level shapes the plan makes explicit: the
-`ConnectionDefinition` aggregate over value-object newtypes, `TlsOptions`, the
-`DefinitionsCollection` operations with duplicate-name rejection, the
-`ConnectionFailure` variants, `SessionRegistry` / `LiveSession`, and the three
-port traits with their method signatures (`SecretStore.store/retrieve/delete`,
-`DefinitionStore.load/save`, `DbGateway.test_connection/open_session/cancel`).
-`StoreAvailability` carries the ADR-004 degradation state (Persistent vs
-SessionOnly). Field-level details of the on-disk file are owned by the
-reference doc `docs/reference/app-config.md` (authored as a feature task),
-not by this diagram.
+The C4 view separates the domain types already realized in `crates/core` from
+the ports and session types the plan still sketches (marked `<<planned>>`).
+
+Realized shapes (`core::connection`):
+
+- `ConnectionDefinition` is a pure six-field value aggregate — `name`, `host`,
+  `port`, `database`, `user`, `tls_mode`. It carries no identity field and no
+  password: identity belongs to the collection, credentials to the keyring
+  (ADR-004). Its `new()` takes pre-validated newtypes and cannot fail.
+- The field newtypes `ConnectionName`, `Host`, `Port`, `DatabaseName`, and
+  `Username` each expose a fallible `new()` that rejects an empty (or, for
+  `Port`, zero) value, returning `ConnectionDefinitionError`; validity is thus
+  guaranteed at construction, so a malformed definition is unrepresentable.
+- `TlsMode` is a single closed enum with three variants — `Disable`, `Require`,
+  `VerifyFull`. There is no `TlsOptions` wrapper and no separate verify flag:
+  folding certificate verification into the variant set makes an
+  enabled-but-unverified/disabled-yet-verifying combination unrepresentable.
+- Identity lives on the collection. `DefinitionId` is a `u64` newtype minted
+  monotonically from 1 by `DefinitionsCollection` (backing store
+  `Vec<(DefinitionId, ConnectionDefinition)>`); ids are never reused after a
+  delete, so external state later keyed on them (secrets, live sessions) cannot
+  be inherited by an unrelated entry.
+- `DefinitionsCollection` exposes `add` / `edit` / `duplicate` / `delete` /
+  `get` / `list`, enforcing name-uniqueness across entries. `edit` keeps the
+  same id (rename-via-edit is stable); `duplicate(id, new_name)` copies every
+  field except the name, which the caller supplies (core mints no "copy"
+  naming). Collection-level failures are `DefinitionsError` — `DuplicateName`
+  and `NotFound`.
+
+Planned shapes (kept as design targets from spec + plan, not yet implemented):
+`ConnectionFailure` (categorized test/connect failure), `TestOutcome`
+(server version), `SessionRegistry` / `LiveSession` keyed by `DefinitionId`,
+and the three port traits with their signatures (`SecretStore` keyed by
+definition id, `DefinitionStore.load/save`,
+`DbGateway.test_connection/open_session/cancel`). `StoreAvailability` carries
+the ADR-004 degradation state (Persistent vs SessionOnly). Field-level details
+of the on-disk file are owned by the reference doc
+`docs/reference/app-config.md` (authored as a feature task), not by this
+diagram.
 
 ## Registry alignment
 
