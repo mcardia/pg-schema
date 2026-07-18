@@ -27,6 +27,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `RESUME.md` | Canonical session handoff | Read at session start; where we stopped + next step |
 | `tmp/handoff.md` | Detailed handoff (gitignored) | Meticulous state: exact resume point, pending lists, open decisions, lessons |
 | `docs/prd.md` | Product Requirements Document | Owns product intent: goals and FR-001…FR-010. Cite it; never restate it |
+| `docs/traceability.md` | Traceability matrix | FR/criterion/target → owning spec/task; update in the same stage whenever a mapping moves (amendment protocol) |
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `specs/.template/` | House templates for spec/plan/tasks | Start every new feature spec from these; they encode the format rules (cross-feature markers, exception blocks, one-cycle tasks) |
