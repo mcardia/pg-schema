@@ -41,7 +41,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 ## SDD authority model
 
 - **PRD** owns product intent (problem, goals, functional requirements).
-- **ADRs** own architectural decisions. Current set: ADR-001…012 (Rust; Qt via cxx-qt; tactical DDD + hexagonal; Secret Service; QML; tokio-postgres runtime; JSON model-file format; pg_catalog-only introspection; in-house diff/DDL engine; in-house layout engine; snapshot undo; Fluent i18n catalogs). Deferred, author only when blocking: packaging/CI toolchain; Qt version baseline.
+- **ADRs** own architectural decisions. Current set: ADR-001…013 (Rust; Qt via cxx-qt; tactical DDD + hexagonal; Secret Service; QML; tokio-postgres runtime; JSON model-file format; pg_catalog-only introspection; in-house diff/DDL engine; in-house layout engine; snapshot undo; Fluent i18n catalogs; Wayland-only Qt 6.5+ baseline). Deferred, author only when blocking: packaging/CI toolchain.
 - **Specs** own per-feature behavior, plan, and tasks. They cite ADRs/PRD and reference reference-docs; they never invent architecture or redefine shapes.
 - **Reference docs** own file/data shapes. **Standards** own cross-cutting conventions.
 

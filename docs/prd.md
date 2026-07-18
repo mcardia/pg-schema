@@ -287,7 +287,7 @@ Reliability and data integrity
 
 Compatibility
 - PostgreSQL 14 and later
-- KDE and GNOME desktops, on both X11 and Wayland
+- KDE and GNOME desktops, Wayland sessions only
 
 ---
 
@@ -348,7 +348,7 @@ Flathub's submission and review process must approve the application for the Fla
 - Sync preview shows the exact DDL before execution; destructive changes require an extra confirmation; a failed sync leaves the database unchanged
 - Drift between model and database is detected and listed on open and on demand
 - Table data can be browsed read-only with paging, sorting, and filtering
-- The app follows the system dark/light theme on both KDE and GNOME (X11 and Wayland) and can be overridden manually
+- The app follows the system dark/light theme on both KDE and GNOME (Wayland) and can be overridden manually
 - Every user-visible text renders from a language catalog key; the language follows the system locale by default, is switchable by the user live, and falls back to English on missing keys
 - Installable packages exist for .deb, .rpm, and Flatpak, each launching successfully on a clean system
 
@@ -360,7 +360,7 @@ Mandatory test types
 - Unit tests for model, diff, and DDL-generation logic
 - Integration tests against real containerized PostgreSQL instances (all supported major versions, 14–17) covering reverse engineering, sync, and drift detection, including round-trip tests (model → DDL → database → re-import)
 - Layout regression tests: reference schemas with snapshot comparison of routing and crossing metrics
-- Manual UI validation on KDE and GNOME, X11 and Wayland, dark and light themes
+- Manual UI validation on KDE and GNOME, Wayland sessions, dark and light themes
 - Packaging smoke tests: install and launch each artifact (.deb, .rpm, Flatpak) on a clean VM or image
 
 Validation strategy

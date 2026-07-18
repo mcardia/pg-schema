@@ -69,7 +69,7 @@ One theme definition (palette + derived roles) drives Qt Quick Controls styling,
 
 ## Backing decisions and standards
 
-- ADRs: ADR-005 — Qt Quick/QML UI (Controls styling and palette mechanism; the Qt 6.5+ baseline provides color-scheme detection and change notification); ADR-002 — Qt via cxx-qt (settings persistence bridged to Rust); ADR-003 — hexagonal architecture (theme choice is app-level state; persistence through a driven adapter).
+- ADRs: ADR-005 — Qt Quick/QML UI (Controls styling and palette mechanism); ADR-013 — Wayland-only, Qt 6.5+ baseline (provides color-scheme detection and change notification); ADR-002 — Qt via cxx-qt (settings persistence bridged to Rust); ADR-003 — hexagonal architecture (theme choice is app-level state; persistence through a driven adapter).
 - Sibling specs: specs/connection-management/ — shares the app-level config area for persistence (same mechanism, different file); specs/diagram-layout/ — canvas rendering consumes theme roles.
 - Standards: docs/standards/QT-QML.md (theming through the Controls style and palette; no per-component hard-coded colors — central rule for this feature); docs/standards/RUST.md; docs/standards/CXX-QT.md.
 

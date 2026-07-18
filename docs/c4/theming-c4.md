@@ -30,7 +30,8 @@ The override persists through an **app-level config adapter** (`crates/adapter-c
 
 ## Backing decisions
 
-- ADR-005 — Qt Quick/QML UI: the Controls styling and palette mechanism; the Qt 6.5+ baseline provides color-scheme detection and change notification.
+- ADR-005 — Qt Quick/QML UI: the Controls styling and palette mechanism.
+- ADR-013 — Wayland-only, Qt 6.5+ baseline: provides color-scheme detection and change notification.
 - ADR-002 — Qt via cxx-qt: settings persistence bridged to Rust; the FFI boundary lives in the `ui` container.
 - ADR-003 — hexagonal architecture: theme choice is app-level state persisted through a driven adapter behind a port; the `ui` components hold no literal-color state beyond the singleton.
 
