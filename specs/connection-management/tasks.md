@@ -1,0 +1,30 @@
+---
+title: Connection management — Tasks
+audience: [engineering, AI agents]
+---
+
+# Tasks: Connection management
+
+Execute in order. Each task is one commit / one red-green-refactor cycle.
+
+- [ ] 1. Scaffold the Cargo workspace: root `Cargo.toml`, empty crates `core`, `adapter-secrets`, `adapter-config`, `adapter-db`, `ui`, `app`; CI-runnable `cargo test` green.
+- [ ] 2. Author `docs/standards/logging-errors.md` (tracing conventions, error-type policy) and wire `tracing` scaffolding into the workspace.
+- [ ] 3. core: `ConnectionDefinition` value types with validation (name, host, port, database, user, TLS options) — tests first.
+- [ ] 4. core: definitions collection with duplicate-name rejection and edit/duplicate/delete semantics — tests first.
+- [ ] 5. core: `ConnectionFailure` enum (network-unreachable, auth-failed, tls-failed, unsupported-version) and test-result types — tests first.
+- [ ] 6. core: ports as traits — `SecretStore`, `DefinitionStore`, `DbGateway` (incl. cancellation handle contract) — with fake implementations for tests.
+- [ ] 7. core: credential lifecycle rules over fake `SecretStore` (save/edit/duplicate/delete propagation; degradation state when store absent) — tests first.
+- [ ] 8. core: session registry (open sessions keyed by definition; connect/disconnect state transitions) — tests first.
+- [ ] 9. Author `docs/reference/connections-file.md` + JSON Schema for the definitions file (`formatVersion`, metadata-only invariant).
+- [ ] 10. adapter-config: `DefinitionStore` on canonical JSON in XDG config dir — atomic temp-file-plus-rename writes, schema validation on load — tests with tempdir.
+- [ ] 11. adapter-config: corrupt-file handling — backup, empty-list start, warning surfaced — tests first.
+- [ ] 12. adapter-secrets: `SecretStore` via `oo7` (Secret Service + Flatpak portal), absence detection mapped to the degradation state; integration test against a session D-Bus test keyring (CI-optional feature flag).
+- [ ] 13. adapter-db: background tokio runtime bootstrap and channel bridge skeleton (ADR-006 two-event-loop rule) — unit tests for lifecycle.
+- [ ] 14. adapter-db: `DbGateway::test_connection` with `tokio-postgres` + rustls — success with server version, each failure category mapped — integration tests against containerized PG (14 and 17 at minimum).
+- [ ] 15. adapter-db: version gate (<14 blocked) and TLS failure categorization — integration tests.
+- [ ] 16. adapter-db: `open_session`/`disconnect` + cancellation of in-flight attempts — integration tests including mid-attempt cancel.
+- [ ] 17. ui: cxx-qt bridge — definitions list model, CRUD invokables, async result signals; wire to core through the ports.
+- [ ] 18. ui: QML connection manager — list + editor form with validation feedback and duplicate-name error.
+- [ ] 19. ui: QML test-connection flow — progress, cancel, categorized error display; connect/disconnect state; keyring-degradation notice; password prompt when no stored secret.
+- [ ] 20. app: binary wiring (adapters into ports, runtime startup, tracing init); manual validation pass on KDE and GNOME (X11 + Wayland) against the acceptance criteria, including the no-plain-text file inspection.
+- [ ] 21. Update `README.md` with the feature summary and current project state.
