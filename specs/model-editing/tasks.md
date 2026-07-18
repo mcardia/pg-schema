@@ -24,8 +24,10 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 15. Core: commit pipeline — validate → apply → commit as one ADR-011 snapshot; undo/redo restore tests; cancel is not a history step
 - [ ] 16. Core: property tests — arbitrary valid edit sequences always yield a valid, saveable ADR-007 model
 - [ ] 17. UI: shared field components (identifier field, type picker, column picker, SQL body editor) + edit-session bridge QObject base
-- [ ] 18. UI: table-scoped editors (table, column, constraint, index) + delete-impact dialog
-- [ ] 19. UI: remaining editors (views, materialized views, functions, procedures, triggers, sequences, enums, domains, composites, extensions, partitions, RLS policies) + schema editor
-- [ ] 20. UI: context menus on entity tree and diagram; create flows; new-node handoff to FR-003 placement per layout mode
-- [ ] 21. App/UI: propagation wiring (model-change notification → tree/tabs/diagram refresh); editing locked during import; editor closes on entity removal
-- [ ] 22. QML smoke tests (schema → tab + tree section; no-DB assertion during edits) + README feature-summary update
+- [ ] 18. UI: table and column editors + delete-impact dialog
+- [ ] 19. UI: constraint and index editors
+- [ ] 20. UI: view, materialized-view, function, procedure, and trigger editors
+- [ ] 21. UI: sequence, enum, domain, composite, extension, partition, and RLS-policy editors + schema editor
+- [ ] 22. UI: context menus on entity tree and diagram; create flows; new-node handoff to FR-003 placement per layout mode
+- [ ] 23. App/UI: propagation wiring (model-change notification → tree/tabs/diagram refresh); editing locked during import; editor closes on entity removal
+- [ ] 24. QML smoke tests (schema → tab + tree section; no-DB assertion during edits) + README feature-summary update

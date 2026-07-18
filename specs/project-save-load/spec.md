@@ -48,7 +48,7 @@ Non-goals
 - Given unsaved changes, then the workspace indicates it visibly, and closing the project or app prompts save / discard / cancel.
 - Given previously opened projects, then a recent-projects list opens any of them directly; a missing or moved directory produces a clear message with the option to remove the entry.
 - Given any project directory, then no connection host details or credentials appear in any file — a project references a connection by name only (verifiable by inspection).
-- Given a 200-table model, then save and load complete fast with the UI responsive throughout (background I/O, ADR-006 runtime).
+- Given a 200-table model on local storage, then save completes in under 1 s and load in under 2 s, with the UI responsive throughout (background I/O, ADR-006 runtime).
 
 ---
 
