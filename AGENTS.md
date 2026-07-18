@@ -30,6 +30,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `connections-file.md`, `model-files.md`). Plans register changes against them, never redefine shapes elsewhere |
+| `docs/development-environment.md` | Toolchain, packages, dev tools, and container images required to develop and test | Satisfy every checklist row before executing any `tasks.md` |
 | `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions), `TESTING.md` (TDD stack and rules), `logging-errors.md` (tracing conventions, error-type policy) | Honored by all code |
 | `docs/c4/` | C4 structural diagrams (PlantUML): `platform/` holds the canonical C1+C2 and the naming registry; feature C3/C4 files per spec | Naming registry is the canonical element-name authority; feature diagrams reuse its aliases verbatim |
 | `docs/mermaid/` | Mermaid behavior/relationship diagrams, one file per feature spec | Regenerated from spec.md+plan.md when a spec changes |
