@@ -44,7 +44,7 @@ Schema changes needed, registered against the reference docs (defined there, not
 |---|---|---|
 | `core` placement engine | Unit + property tests: layering, crossing minimization, no node overlap, component packing, incremental placement near neighbors | Criteria 6 (preserve mode), 7 (automatic mode) |
 | `core` routing engine | Unit tests: right-angles only, obstacle avoidance, parallel-run nudging, local invalidation on change, unroutable fallback | Criteria 1 (orthogonal rendering), 5 (re-route around user positions) |
-| `core` regression harness | Metric assertions (crossing count, bend count, path length) over the PRD reference schemas, thresholds as regression gates | Criterion 2 (layout quality) |
+| `core` regression harness | Metric assertions (crossing count, bend count, path length) over the `fixtures/` reference-schema suite (small/medium/large/RLS-heavy, built by this feature's tasks), thresholds fixed by the calibration task and gating regressions | Criterion 2 (layout quality) |
 | `core` performance | Benchmarks: local re-route during simulated drag at 100+ tables; full placement time | Criterion 3 (engine side of fluidity) |
 | `core` `LayoutStore` | Unit tests: save/restore round-trip, user-owned markers, mode flag, corrupt-data fallback path | Criteria 8 (persistence), 10 (fallback) |
 | `core` snapshot integration | Unit tests: move and reset produce snapshots; undo restores the arrangement | Criteria 9 (reset undoable), 11 (undo) |
