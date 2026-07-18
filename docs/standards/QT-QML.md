@@ -28,6 +28,7 @@ How QML is written in this project. Applies to all `.qml` files (planned home: `
 - **Qt Quick Layouts** (`RowLayout`, `ColumnLayout`, `GridLayout`) for arrangement; anchors for simple pinning; never fixed pixel positioning of dialog content.
 - **Qt Quick Shapes** for vector geometry (relationship edges in the diagram, FR-003/FR-004).
 - Styling/theming goes through the Controls style and palette mechanism (FR-009), never per-component hard-coded colors.
+- No hard-coded user-visible text: every user-facing string renders from an i18n catalog key through the translation bridge (ADR-012); literal UI strings in QML are a defect. Non-user-visible strings (log messages, object names, keys themselves) are exempt.
 
 ## Performance
 
