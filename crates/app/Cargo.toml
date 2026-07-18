@@ -8,3 +8,10 @@ publish.workspace = true
 description = "Process entry and composition root; wires UI, core and adapters; owns the background tokio runtime"
 
 [dependencies]
+anyhow = "1.0.104"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

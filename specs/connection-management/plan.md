@@ -62,3 +62,4 @@ Schema changes needed, registered against the reference docs (defined there, not
 | adapter-pg | Integration (containerized PG 14–17) | Test/connect/version-gate/TLS success and each failure category; cancellation mid-attempt — criteria 1, 6, 7, 8 |
 | adapter-secrets | Integration (D-Bus session with test keyring; CI-optional) | Real Secret Service round-trip — criterion 2 |
 | ui | Manual validation (KDE + GNOME, Wayland) | Dialogs, state changes, degradation notice — criteria 3, 5, 7 (the Flatpak portal path is validated end-to-end when packaging lands) |
+| app | Unit (tempdir injection + thread-local subscriber; the real `try_init()` exercised by exactly one test) | `tracing` scaffolding wiring (task 2): `EnvFilter` defaults/override, rotating file appender creates and writes its directory, panic hook logs and delegates — the PRD observability target via `docs/standards/logging-errors.md`, not a spec-specific acceptance criterion |

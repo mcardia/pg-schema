@@ -8,6 +8,7 @@ How tests are written and run in this project. Development is TDD-first (PRD): e
 |---|---|---|
 | Unit + integration harness | built-in `cargo test` (libtest) | The TDD loop; no framework dependency |
 | Test runner | `cargo-nextest` | Faster parallel runs, per-test isolation, better CI output; `cargo test` remains valid locally |
+| Temporary-directory fixtures | `tempfile` | Isolated, auto-cleaned tempdirs for tests that touch the filesystem (log files, config files, project directories) |
 | Property-based tests | `proptest` | Invariants over generated inputs (edit sequences, layout, ordering); shrinking on failure |
 | Golden-file / snapshot tests | `insta` | DDL emitter output and other exact-text assertions; review with `cargo insta review` |
 | Containerized PostgreSQL | `testcontainers-rs` + community `postgres` module | Programmatic PG 14/15/16/17 containers for integration families; never test against a developer's live database |
