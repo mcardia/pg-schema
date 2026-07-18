@@ -2,27 +2,30 @@
 
 ## Cardinal rule
 
-**Code only after 100% of the documentation is concluded.** Any "continue" during SDD authoring means: author the next document. Implementation starts only on an explicit operator order once all docs are done. SDD outputs are Markdown only (no JSON exports).
+**Code only after 100% of the documentation is concluded.** Every successfully completed work stage auto-commits (one commit per stage, never batched); anything partial needs explicit approval; no push/tags without order. Full rules: `AGENTS.md` (read first, every session).
 
 ## Project
 
-pg-schema: native Linux desktop app (Rust + Qt/QML) for visualizing and editing PostgreSQL 14+ databases. No code exists yet — by design; we are in the documentation phase of Spec-Driven Development.
+pg-schema: native Linux desktop app (Rust + Qt/QML via cxx-qt, **Wayland-only, Qt 6.5+**) for visualizing and editing PostgreSQL 14–17 databases. Zero code exists — by design; documentation phase of Spec-Driven Development.
 
-## State of the corpus (all committed in `145df71`)
+## State of the corpus
 
-- `docs/prd.md` — PRD, 9 functional requirements (FR-001…FR-009).
-- `docs/adr/adr-001…011` — all Accepted: Rust; Qt open-source via cxx-qt; tactical DDD + hexagonal; Secret Service + Flatpak portal; Qt Quick/QML; tokio-postgres background runtime; JSON project-file format (AI/MCP-friendly); pg_catalog-only introspection; in-house diff/DDL engine; in-house layout/orthogonal-routing engine (user layout-mode flag); snapshot undo with reset-on-sync.
-- `specs/connection-management/` — spec + plan + tasks complete (FR-001); all 21 tasks unexecuted `[ ]`.
-- Deferred ADRs (author only when blocking): packaging/CI toolchain; Qt version baseline.
+- PRD FR-001…FR-010; ADR-001…012 (all Accepted; ADR-012 = Fluent i18n, operator-delegated choice).
+- 10 spec sets under `specs/` (connection-management, reverse-engineering, diagram-layout, model-editing, ddl-generation, live-sync, data-browsing, theming, i18n, project-save-load) — all tasks unexecuted.
+- Standards: `docs/standards/{RUST,CXX-QT,QT-QML,TESTING,logging-errors,AI-MODELS}.md`.
+- Diagrams: `docs/c4/` (platform C1/C2 + naming registry + per-feature C3/C4), `docs/mermaid/` (per-feature).
+- `docs/development-environment.md` — machine passes its own checklist (Rust, Qt 6.11 devel, cargo-nextest/insta/llvm-cov, postgres:14–17 images pulled).
+- `fixtures/acme.sql` — small reference schema, applied to local `acme` DB (`db` container); MCP `postgres-acme` registered (active after session restart).
+- Execution order + model strategy: AGENTS.md implementation section + `docs/standards/AI-MODELS.md` (Sonnet 5 default executor, Opus 4.8 for high-risk surfaces, Fable 5 orchestration).
 
 ## Where we stopped
 
-Mid-interview in `/sdd-generators:spec` for **FR-002 — Reverse engineering**: WHAT and context map done; **9 draft acceptance criteria are awaiting operator approval** (full draft preserved in `tmp/handoff.md`; if `tmp/` is absent, re-derive from `docs/prd.md` FR-002 + ADR-008 and re-present).
+Two impartial Fable 5 audit agents reviewed the whole corpus (consistency + completeness). Both returned **NOT READY**; the session cross-verified their claims at source and accepted the verdict. The validated findings and the ordered fix plan are in **`plans/plan-readiness-fixes.md`** (3 blockers: crate-name incoherence, X11 contradiction, unowned ADR-011 snapshot service; 8 majors; minors; 11 execution steps).
 
-## Remaining documentation queue
+## Single next step
 
-FR-002 (in progress) → FR-003 diagram/layout → FR-004 layout persistence → FR-005 model editing → FR-006 DDL generation → FR-007 live sync → FR-008 data browsing → FR-009 theming → project save/load spec (carved out of FR-002's boundary).
+Execute `plans/plan-readiness-fixes.md` step 1 (crate-name unification), on operator order. Steps are documentation-only, one commit each. After step 10, re-verify with a fresh agent before declaring the corpus READY. Implementation of feature code starts only after that and on explicit operator order.
 
 ## Detail
 
-Full session detail, exact resume point, episode log (including the reverted implementation commits recoverable via reflog), and open decisions: `tmp/handoff.md` (local, gitignored).
+Meticulous session detail: `tmp/handoff.md` (local, gitignored).
