@@ -38,6 +38,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `docs/c4/` | C4 structural diagrams (PlantUML): `platform/` holds the canonical C1+C2 and the naming registry; feature C3/C4 files per spec | Naming registry is the canonical element-name authority; feature diagrams reuse its aliases verbatim |
 | `docs/mermaid/` | Mermaid behavior/relationship diagrams, one file per feature spec | Regenerated from spec.md+plan.md when a spec changes |
 | `fixtures/` | Reference test schemas (PRD acceptance harness): `acme.sql` (small; 4 schemas, full FR-002 entity coverage), plus the suite owned by tasks — medium, large (~200 tables, from the reverse-engineering generator), RLS-heavy | Conventions: one self-contained `.sql` per fixture; generated fixtures commit both generator and output, regenerated deterministically. Apply to a fresh database (local: `acme` in the `db` container, read-only MCP `postgres-acme`); never edit a live copy in place, edit the fixture |
+| `scripts/` | Repo tooling, starting with `check-docs.sh` (docs lint) | Run `scripts/check-docs.sh` before committing any documentation change (CI.md gate 5a; amendment protocol) |
 | `plans/` | Global-methodology plan files (if any) | Superseded by `specs/` for feature work |
 | `tmp/` | Session-local scratch (gitignored) | Never commit |
 
