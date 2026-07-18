@@ -39,6 +39,7 @@ Bounded contexts / modules / files to touch
 Schema changes needed, registered against the reference docs (defined there, not here)
 - None to any database.
 - `docs/reference/model-files.md` gains the complete format reference (manifest, per-schema model files, layout file, versioning policy) and its JSON Schemas — authored there by this feature's tasks.
+- The recent-projects list (paths only) registers its section in `docs/reference/app-config.md` (authored by connection-management).
 
 ---
 

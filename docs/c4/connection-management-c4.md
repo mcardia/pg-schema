@@ -44,7 +44,7 @@ port traits with their method signatures (`SecretStore.store/retrieve/delete`,
 `DefinitionStore.load/save`, `DbGateway.test_connection/open_session/cancel`).
 `StoreAvailability` carries the ADR-004 degradation state (Persistent vs
 SessionOnly). Field-level details of the on-disk file are owned by the
-reference doc `docs/reference/connections-file.md` (authored as a feature task),
+reference doc `docs/reference/app-config.md` (authored as a feature task),
 not by this diagram.
 
 ## Registry gap (follow-up for a platform run)

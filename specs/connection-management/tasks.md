@@ -15,7 +15,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 6. core: ports as traits — `SecretStore`, `DefinitionStore`, `DbGateway` (incl. cancellation handle contract) — with fake implementations for tests.
 - [ ] 7. core: credential lifecycle rules over fake `SecretStore` (save/edit/duplicate/delete propagation; degradation state when store absent) — tests first.
 - [ ] 8. core: session registry (open sessions keyed by definition; connect/disconnect state transitions) — tests first.
-- [ ] 9. Author `docs/reference/connections-file.md` + JSON Schema for the definitions file (`formatVersion`, metadata-only invariant).
+- [ ] 9. Author `docs/reference/app-config.md` + JSON Schema for the definitions file (`formatVersion`, metadata-only invariant) — the reference doc for the whole app-level config area; later features register their sections there (theme override by theming, language override by i18n, recent projects by project-save-load).
 - [ ] 10. adapter-config: `DefinitionStore` on canonical JSON in XDG config dir — atomic temp-file-plus-rename writes, schema validation on load — tests with tempdir.
 - [ ] 11. adapter-config: corrupt-file handling — backup, empty-list start, warning surfaced — tests first.
 - [ ] 12. adapter-secrets: `SecretStore` via `oo7` (Secret Service + Flatpak portal), absence detection mapped to the degradation state; integration test against a session D-Bus test keyring (CI-optional feature flag).

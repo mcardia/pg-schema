@@ -34,7 +34,7 @@ Bounded contexts / modules / files to touch
 ## Data changes
 
 Schema changes needed, registered against the reference docs (defined there, not here)
-- None to any database or model file. The override value lives in the app-level config area; its file shape is registered in the config reference doc authored by the connection-management plan.
+- None to any database or model file. The override value lives in the app-level config area; this feature registers the theme-override section in `docs/reference/app-config.md` (authored by connection-management).
 
 ---
 

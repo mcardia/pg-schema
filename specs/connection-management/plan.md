@@ -29,7 +29,7 @@ Bounded contexts / modules / files to touch
 - `crates/adapter-pg/` — tokio-postgres DbGateway, runtime, cancellation, TLS (new)
 - `crates/ui/` — cxx-qt bridge + QML (`ConnectionManager.qml`, editor form) (new)
 - `crates/app/` — binary: wiring, runtime startup (new)
-- `docs/reference/connections-file.md` + JSON Schema — definitions-file shape (new)
+- `docs/reference/app-config.md` + JSON Schema — the app-level config area reference; this feature defines the connection-definitions section, later features register theirs (new)
 - `docs/standards/logging-errors.md` — first standards doc: `tracing` conventions, error-type policy (new)
 - `README.md` — feature summary update
 
@@ -38,7 +38,7 @@ Bounded contexts / modules / files to touch
 ## Contracts to honor
 
 - API contract: none — desktop feature, no wire API.
-- Reference docs (schema): `docs/reference/connections-file.md` — the definitions-file shape and its JSON Schema are **defined there** (authored as a task of this feature), referenced here.
+- Reference docs (schema): `docs/reference/app-config.md` — the definitions-file shape and its JSON Schema are **defined there** (authored as a task of this feature), referenced here; the same doc later receives the theme-override, language-override, and recent-projects sections from their owning features.
 - Other contracts: PostgreSQL server compatibility 14–17 (PRD); Secret Service / Secret portal semantics (ADR-004); ADR-007 canonical-JSON rules applied to the definitions file.
 
 ---
@@ -46,7 +46,7 @@ Bounded contexts / modules / files to touch
 ## Data changes
 
 Schema changes needed, registered against the reference docs (defined there, not here)
-- New reference doc `docs/reference/connections-file.md`: definitions-file format (`formatVersion`, definitions array — metadata only, no secrets) with JSON Schema.
+- New reference doc `docs/reference/app-config.md`: definitions-file format (`formatVersion`, definitions array — metadata only, no secrets) with JSON Schema; structured so later features append their app-level config sections.
 - No project-file changes: ADR-007 boundary — connections never appear in project directories.
 - No database schema changes: the feature only reads `SELECT version()`.
 

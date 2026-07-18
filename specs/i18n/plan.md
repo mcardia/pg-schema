@@ -37,7 +37,7 @@ Bounded contexts / modules / files to touch
 
 Schema changes needed, registered against the reference docs (defined there, not here)
 - None to any database or model file.
-- New reference doc `docs/reference/translations.md` authored by this feature's tasks; the language-override value registers in the app-config reference alongside the theming override.
+- New reference doc `docs/reference/translations.md` authored by this feature's tasks; the language-override section registers in `docs/reference/app-config.md` (authored by connection-management) alongside the theming override.
 
 ---
 
