@@ -99,7 +99,7 @@ Table moves and resets are captured as ADR-011 snapshots; undo restores the prev
 
 - ADRs: ADR-010 — in-house layout and orthogonal-routing engine (central authority: algorithms, dual-mode policy, quality-metric regression harness); ADR-005 — Qt Quick/QML scene-graph canvas, 60 fps target; ADR-003 — tactical DDD + hexagonal architecture (engines in the pure Rust core; layout output is plain data); ADR-007 — model file format (layout data persists with the model); ADR-011 — snapshot undo.
 - Sibling specs: specs/reverse-engineering/ — supplies the model and the workspace shell (tabs, entity tree); this spec fills the tab content. `docs/reference/model-files.md` (authored by reverse-engineering task 1) — layout-data shape registered there.
-- Standards: docs/standards/logging-errors.md (honored once authored by connection-management task 2).
+- Standards: docs/standards/logging-errors.md.
 
 ---
 

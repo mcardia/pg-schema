@@ -62,6 +62,6 @@ pg-schema **builds its own diff/DDL engine in-house, as pure Rust in the domain 
 
 ## Links
 
-- **Research:** None — the tool survey lives in this ADR (option C's table of candidates: migra, pg-schema-diff, psqldef, apgdiff, Atlas).
+- **Research:** None — the tool survey lives in this ADR (option B's table of candidates: migra, pg-schema-diff, sqldef, apgdiff, Atlas).
 - **Related ADRs:** ADR-003 (pure-core placement), ADR-008 (introspection normalizes both diff sides into one model)
 - **Docs to sync:** None beyond the ADR references in `docs/prd.md`.

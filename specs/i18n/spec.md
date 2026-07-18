@@ -104,7 +104,7 @@ Settings offer "system" plus every registered catalog, shown by its self-declare
 
 - ADRs: ADR-012 — key-based Fluent catalogs resolved in Rust (central authority: mechanism, fallback, drop-in languages); ADR-005 / ADR-002 — QML consumes translations through a cxx-qt bridge singleton; ADR-003 — hexagonal architecture (translation resolution behind a port; core emits error codes, never text); ADR-007 — precedent for plain-text, documented, externally editable files.
 - Sibling specs: specs/theming/ — same settings dialog and app-level config persistence pattern (separate value); specs/connection-management/ — app-level config mechanism owner; all feature specs — their UI surfaces render text via this feature's keys (QT-QML.md rule).
-- Standards: docs/standards/QT-QML.md (no hard-coded user-visible text — central rule); docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/TESTING.md; docs/standards/logging-errors.md once authored (logs stay English).
+- Standards: docs/standards/QT-QML.md (no hard-coded user-visible text — central rule); docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/TESTING.md; docs/standards/logging-errors.md (logs stay English).
 
 ---
 

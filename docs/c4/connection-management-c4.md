@@ -47,14 +47,11 @@ SessionOnly). Field-level details of the on-disk file are owned by the
 reference doc `docs/reference/app-config.md` (authored as a feature task),
 not by this diagram.
 
-## Registry gap (follow-up for a platform run)
+## Registry alignment
 
 The plan introduces an app-level definitions store — `crates/adapter-config`
 persisting canonical JSON to `~/.config/pg-schema/connections.json` — and its
-XDG config directory. Neither is in the platform naming registry: the registry's
-`storageadapter` / `filesystem` denote the **project** directory, which ADR-007
-explicitly forbids connections and credentials from touching. To avoid a
-divergent or misleading label, the C3 view depicts these two elements as
-provisional (`configadapter`, `configdir`). A platform run should add canonical
-registry rows for the app-config adapter and the app-config directory, after
-which this feature's C3 should adopt those canonical aliases.
+XDG config directory. Both use their canonical rows in the platform naming
+registry (`configadapter`, `configdir`), which are deliberately distinct from
+`storageadapter` / `filesystem`: those denote the **project** directory, which
+ADR-007 explicitly forbids connections and credentials from touching.

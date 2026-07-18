@@ -22,11 +22,11 @@ Container_Boundary(core, "Domain Core") {
 
 Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-pg", "Implements DbGateway on the background tokio runtime; version-gate at 14, TLS via rustls, per-operation cancellation")
 Container(secretsadapter, "Secret Storage Adapter", "Rust, oo7 — crates/adapter-secrets", "Implements SecretStore over Secret Service or the Flatpak Secret portal; absence surfaces the degradation state")
-Container(configadapter, "App Config Adapter", "Rust, serde_json — crates/adapter-config", "Implements DefinitionStore as canonical JSON in the XDG config area; atomic write, schema validation, backup-on-corruption (provisional: not yet in platform registry)")
+Container(configadapter, "App Config Adapter", "Rust, serde_json — crates/adapter-config", "Implements DefinitionStore as canonical JSON in the XDG config area; atomic write, schema validation, backup-on-corruption")
 
 System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
 System_Ext(secretservice, "OS Secret Service", "GNOME Keyring / KWallet / Flatpak Secret portal")
-System_Ext(configdir, "App Config Directory", "~/.config/pg-schema/connections.json — metadata only, never secrets (provisional: not yet in platform registry)")
+System_Ext(configdir, "App Config Directory", "~/.config/pg-schema/connections.json — metadata only, never secrets")
 
 Rel(user, ui, "Manages connections", "Wayland")
 Rel(ui, collection, "Invokes CRUD, test, connect and cancel operations", "cxx-qt invokables")

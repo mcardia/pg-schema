@@ -75,4 +75,4 @@ A pg-schema project is a **directory of pretty-printed JSON files**: one model f
 
 - **Research:** None — the comparison lives in this ADR.
 - **Related ADRs:** ADR-003 (PostgreSQL vocabulary as the ubiquitous language), ADR-004 (credentials never appear in project files — they live in the keyring), ADR-006 (pure-Rust dependency preference)
-- **Docs to sync:** `docs/reference/` format specification and JSON Schemas (to be authored with the first persistence spec).
+- **Docs to sync:** `docs/reference/model-files.md` format specification and JSON Schemas (seeded by reverse-engineering, completed by project-save-load).

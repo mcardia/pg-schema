@@ -68,5 +68,5 @@ pg-schema is implemented in **Rust**.
 ## Links
 
 - **Research:** None — the comparison is small enough to live in this ADR.
-- **Related ADRs:** ADR-002 (GUI toolkit selection, to be authored)
+- **Related ADRs:** ADR-002 (GUI toolkit selection)
 - **Docs to sync:** `docs/prd.md` (candidate ADR list — this decision is now recorded)

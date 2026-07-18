@@ -7,7 +7,7 @@ LAYOUT_TOP_DOWN()
 title C3 • Component - Internationalization (i18n)
 
 Person(user, "User", "DBA or backend developer on a KDE or GNOME Wayland desktop")
-Person_Ext(contributors, "Translation Contributors", "Humans or AIs authoring or fixing .ftl catalog files (provisional: not yet in platform registry)")
+Person_Ext(contributors, "Translation Contributors", "Humans or AIs authoring or fixing .ftl catalog files")
 
 Container(app, "App", "Rust — crates/app", "Composition root; loads the persisted override and initializes the registry and selector before the first window")
 
@@ -24,7 +24,7 @@ Container_Boundary(ui, "UI") {
 Container_Ext(core, "Domain Core", "Rust — crates/core", "Emits typed error codes with parameters, never user-visible text (ADR-003)")
 Container_Ext(configadapter, "App Config Adapter", "Rust — crates/adapter-config", "Persists the language override in its own key/file in the app-level config area; corrupt value falls back to system")
 
-System_Ext(catalogdir, "User Catalog Directory", "XDG directory holding drop-in .ftl catalogs (provisional: not yet in platform registry)")
+System_Ext(catalogdir, "User Catalog Directory", "XDG directory holding drop-in .ftl catalogs")
 System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) for app-level state")
 
 Rel(user, langpicker, "Selects the interface language", "Wayland")

@@ -2483,3 +2483,14 @@ regex = "1"
 
 fn main() {}
 ```
+
+# Project addendum — pg-schema workspace toolchain conventions
+
+The verbatim style guide above ends here. This addendum is pg-schema's own and defines the toolchain conventions the workspace scaffold (connection-management task 1) applies:
+
+- **Edition:** Rust 2024 for every crate.
+- **Resolver:** workspace `resolver = "3"` in the root `Cargo.toml`.
+- **MSRV:** the latest stable at scaffold time, recorded as `rust-version` in the root `Cargo.toml` and bumped only per the global dependency-management policy.
+- **Formatting:** `cargo fmt` with the default profile (this guide is the rustfmt default); no `rustfmt.toml` overrides.
+- **Lints:** `cargo clippy` default lint set, warnings denied in CI (`-D warnings`, per `docs/standards/CI.md`); `#[allow]` requires a same-line justification comment.
+- **No nightly:** stable toolchain only; no nightly-gated features anywhere.

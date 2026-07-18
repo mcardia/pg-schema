@@ -96,7 +96,7 @@ Generation runs off the UI thread (ADR-006 runtime); the diff flow shows introsp
 
 - ADRs: ADR-009 — in-house diff/DDL engine in the pure domain core (central authority; mandates the round-trip and idempotence test families, expression normalization as first-class); ADR-008 — pg_catalog-only introspection (database-side model for diff scripts; `pg_get_*` normalization forms); ADR-003 — tactical DDD + hexagonal architecture (diff and emission as pure functions; DB access only through ports); ADR-006 — tokio-postgres background runtime (off-thread generation, cancellable diff introspection); ADR-005 / ADR-002 — QML script viewer via cxx-qt; ADR-007 — model file format (the loaded model is the engine's input).
 - Sibling specs: specs/reverse-engineering/ — introspection pipeline reused read-only for the diff flow; entity coverage list; specs/model-editing/ — validation keeps the model within expressible states, round-trip parity; specs/connection-management/ — session/DbGateway port for the diff flow.
-- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md (honored once authored).
+- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md.
 
 ---
 

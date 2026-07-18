@@ -94,7 +94,7 @@ Queries run on the background runtime with a busy indicator; fetches are cancell
 
 - ADRs: ADR-006 — tokio-postgres background runtime (read-only transactions, bound parameters, cancellation); ADR-003 — hexagonal architecture (fetching through the session port; grid state as plain data); ADR-005 / ADR-002 — QML grid via cxx-qt (model/view with a QAbstractItemModel bridge); ADR-008 — introspection vocabulary for column metadata (types drive sortability and filter validation).
 - Sibling specs: specs/connection-management/ — live session port; specs/reverse-engineering/ — model metadata (columns, types) driving the grid; specs/model-editing/ — none of its editors apply here (data is not model).
-- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md (model/view for large data mandated there); docs/standards/logging-errors.md (honored once authored).
+- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md (model/view for large data mandated there); docs/standards/logging-errors.md.
 
 ---
 

@@ -30,7 +30,7 @@ Bounded contexts / modules / files to touch
 - `crates/ui/` — cxx-qt bridge + QML (`ConnectionManager.qml`, editor form) (new)
 - `crates/app/` — binary: wiring, runtime startup (new)
 - `docs/reference/app-config.md` + JSON Schema — the app-level config area reference; this feature defines the connection-definitions section, later features register theirs (new)
-- `docs/standards/logging-errors.md` — first standards doc: `tracing` conventions, error-type policy (new)
+- `docs/standards/logging-errors.md` — already authored; task 2 wires the `tracing` scaffolding it defines
 - `README.md` — feature summary update
 
 ---

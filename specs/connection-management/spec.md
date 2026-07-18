@@ -86,7 +86,7 @@ Definitions (metadata only, never secrets) persist across app restarts in the ap
 ## Backing decisions and standards
 
 - ADRs: ADR-003 — tactical DDD and hexagonal architecture; ADR-004 — Secret Service with Flatpak Secret portal; ADR-005 — Qt Quick/QML UI; ADR-006 — tokio-postgres on a background runtime (TLS via rustls, cancellation); ADR-007 — project file format (boundary: connections and credentials never in project files)
-- Standards: logging/error-handling conventions — to be authored alongside this feature's plan (`docs/standards/`), flagged as the first standards document
+- Standards: docs/standards/logging-errors.md — `tracing` conventions and error-type policy; this feature's task 2 wires the scaffolding it defines
 
 ---
 

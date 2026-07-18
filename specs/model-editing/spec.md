@@ -29,7 +29,7 @@ In scope
 Non-goals
 - DDL generation (FR-006), sync/drift (FR-007) — edits never touch a database
 - Diagram rendering/layout mechanics (owned by the diagram-layout spec) and workspace shell (owned by the reverse-engineering spec)
-- Project save/load mechanics (future dedicated spec)
+- Project save/load mechanics (owned by specs/project-save-load/)
 - Data editing, SQL editor (PRD out of scope)
 
 ---
@@ -103,7 +103,7 @@ Schemas are created, renamed, and deleted like other entities; each schema's tab
 
 - ADRs: ADR-011 — snapshot undo/redo with reset-on-sync (central authority for undo); ADR-003 — tactical DDD + hexagonal architecture (edit operations and validation are pure functions in the domain core; UI is a driving adapter); ADR-005 — Qt Quick/QML (structured editors as QML dialogs/panels); ADR-002 — Qt via cxx-qt; ADR-007 — model file format (the model stays valid and saveable after every edit); ADR-009 — in-house diff/DDL engine (related, not owner: validation semantics stay consistent with the engine so edits round-trip).
 - Sibling specs: specs/reverse-engineering/ — entity coverage list, workspace shell, external-reference notion; specs/diagram-layout/ — incremental placement/routing that propagation relies on.
-- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md (QObject/threading rules for editors); docs/standards/QT-QML.md (QML is view-only — validation never in QML); docs/standards/logging-errors.md (honored once authored).
+- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md (QObject/threading rules for editors); docs/standards/QT-QML.md (QML is view-only — validation never in QML); docs/standards/logging-errors.md.
 
 ---
 

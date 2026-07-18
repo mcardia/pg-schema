@@ -110,7 +110,7 @@ The field-by-field format specification and the JSON Schemas live in `docs/refer
 
 - ADRs: ADR-007 — model/project file format (central authority: directory-of-JSON decision, canonical serialization, strict reader, versioning, atomicity approach); ADR-011 — snapshot versions (dirty-state derivation; undo history never persisted); ADR-003 — hexagonal architecture (serialization pure in the core; file I/O behind a driven adapter); ADR-006 — background runtime (save/load I/O off the UI thread); ADR-004 — credentials never in project files; ADR-005 / ADR-002 — dialogs and indicators in QML via cxx-qt.
 - Sibling specs: specs/reverse-engineering/ — produces the models being saved; its task 1 seeds `docs/reference/model-files.md`, which this feature completes with the full format reference and JSON Schemas; specs/diagram-layout/ — layout data saved per its registration in the reference doc; specs/connection-management/ — projects reference connections by name only; recent-projects list shares the app-level config mechanism.
-- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md (honored once authored).
+- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md.
 
 ---
 

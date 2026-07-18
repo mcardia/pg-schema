@@ -37,6 +37,8 @@ Declared here for orientation; exact versions live in `Cargo.toml` under the dep
 
 - `cxx-qt`, `cxx-qt-lib`, `cxx-qt-build` — Qt bridge (ADR-002, CXX-QT.md)
 - `tokio`, `tokio-postgres`, `rustls` — background runtime and database driver (ADR-006)
+- `oo7` — Secret Service / Flatpak Secret portal client (ADR-004)
+- `im` — persistent collections for undo snapshots, **only if** the undo-history measurement procedure adopts it over plain `Clone` (ADR-011, specs/undo-history/plan.md)
 - `serde`, `serde_json` — project files (ADR-007)
 - `fluent` (fluent-rs) — i18n catalogs (ADR-012)
 - `tracing`, `tracing-subscriber`, `tracing-appender`, `thiserror` — logging/errors (logging-errors.md)

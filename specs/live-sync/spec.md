@@ -104,7 +104,7 @@ Sync, drift runs, import (FR-002), and model editing are mutually exclusive; whi
 
 - ADRs: ADR-009 — in-house diff/DDL engine (the change set and rendered statements come from it; idempotence guarantees the post-sync no-drift criterion); ADR-011 — snapshot undo with reset-on-sync (central for the baseline rule); ADR-008 — pg_catalog-only introspection (drift's database side); ADR-006 — tokio-postgres background runtime (transactions, cancellation); ADR-003 — hexagonal architecture (apply goes through the session/DbGateway port; core stays pure); ADR-005 / ADR-002 — QML preview/confirm/report dialogs via cxx-qt; ADR-007 — model file format (the model is the sync source).
 - Sibling specs: specs/ddl-generation/ — change-set contract and statement rendering; specs/reverse-engineering/ — introspection and identity-preserving merge (drift import); specs/connection-management/ — live session port; specs/model-editing/ — editing locked during sync, drift import as an undoable model change.
-- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md (honored once authored).
+- Standards: docs/standards/RUST.md; docs/standards/CXX-QT.md; docs/standards/QT-QML.md; docs/standards/logging-errors.md.
 
 ---
 

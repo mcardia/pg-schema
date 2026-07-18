@@ -29,7 +29,7 @@ In scope
 
 Non-goals
 - Diagram rendering, layout algorithms, and tab/tree visual behavior (owned by the FR-003 spec)
-- Project save/load mechanics (future dedicated spec over ADR-007 model files)
+- Project save/load mechanics (owned by specs/project-save-load/ over ADR-007 model files)
 - Forward engineering / DDL generation (FR-006) and live sync / drift detection (FR-007)
 - Data browsing (FR-008)
 - Establishing or managing connections (owned by the connection-management spec)
@@ -109,10 +109,10 @@ The result is a valid ADR-007 model organized per schema, saveable, handed to th
 
 - ADRs: ADR-008 — pg_catalog-only introspection (central authority); ADR-003 — tactical DDD + hexagonal architecture; ADR-006 — tokio-postgres background runtime; ADR-007 — model file format; ADR-010 — in-house layout engine (handoff target); ADR-009 — in-house diff/DDL engine (identity/compare concepts reused by merge; related, not owner).
 - Sibling specs: specs/connection-management/ — the import consumes its session/DbGateway port; its UI is re-hosted behind the shell's Database menu. specs/undo-history/ — registers the Edit-menu undo/redo entries and shortcuts. specs/project-save-load/ — registers the Project-menu entries and recents. specs/ddl-generation/ and specs/live-sync/ — register their Database-menu entries.
-- Standards: docs/standards/logging-errors.md (honored once authored by connection-management task 2).
+- Standards: docs/standards/logging-errors.md.
 
 ---
 
 ## Open questions
 
-- Project save/load mechanics (ADR-007 model files) live in a future dedicated spec; this spec only guarantees the model is saveable.
+- None — project save/load mechanics live in specs/project-save-load/; this spec only guarantees the model is saveable.

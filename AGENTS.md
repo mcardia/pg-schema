@@ -26,7 +26,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `AGENTS.md` | This constitution | Read first, every session |
 | `RESUME.md` | Canonical session handoff | Read at session start; where we stopped + next step |
 | `tmp/handoff.md` | Detailed handoff (gitignored) | Meticulous state: exact resume point, pending lists, open decisions, lessons |
-| `docs/prd.md` | Product Requirements Document | Owns product intent: goals and FR-001…FR-009. Cite it; never restate it |
+| `docs/prd.md` | Product Requirements Document | Owns product intent: goals and FR-001…FR-010. Cite it; never restate it |
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `app-config.md`, `model-files.md`, `translations.md`). Plans register changes against them, never redefine shapes elsewhere |
@@ -67,7 +67,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
   10. `data-browsing`
   11. `theming` — final styling pass over all existing surfaces
 - Execute each feature's `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
-- Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
+- Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md`.
 - Workspace layout planned by the specs — canonical crate map: `crates/core` (pure domain), `crates/adapter-pg` (PostgreSQL: introspection, DDL apply, browsing), `crates/adapter-fs` (JSON project-directory storage), `crates/adapter-secrets` (Secret Service / portal), `crates/adapter-config` (app-level XDG config), `crates/ui` (cxx-qt + QML), `crates/app` (binary). These names are authoritative; specs and diagrams use them verbatim.
 - Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
 
