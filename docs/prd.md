@@ -55,6 +55,7 @@ Included
 - Live synchronization: apply model changes to the connected database, with drift detection
 - Read-only table data browsing (paged grid, sorting, filtering)
 - Dark/light theme, defaulting to the system preference (KDE/GNOME)
+- Multi-language interface (i18n): every UI text comes from per-language catalog files, defaulting to the KDE/GNOME system locale, overridable by the user
 - Distribution as .deb (Ubuntu family), .rpm (Fedora family), and Flathub
 
 Out of scope
@@ -243,6 +244,26 @@ The app follows the system dark/light preference on KDE and GNOME by default and
 
 ---
 
+### FR-010 Internationalization (i18n)
+Every user-visible interface text comes from a key defined in a per-language catalog file — never hard-coded; the interface language defaults to the KDE/GNOME system locale and can be overridden by the user in settings.
+
+**Main flow**
+- On start, the app detects the system locale and loads the matching language catalog
+- All UI surfaces render their text from catalog keys
+- The user overrides the language in settings; the interface switches live
+
+**Alternate flows and exceptions**
+- A new language is added by shipping or dropping in a new catalog file — no rebuild
+- Keys missing from the active language fall back down a defined chain ending at English
+
+**Expected errors**
+- Unsupported or undetectable system locale — fall back to English with the manual override available
+- Malformed catalog file — reported clearly; the app stays usable via the fallback chain
+
+**Priority:** medium
+
+---
+
 ## Non-functional targets
 
 Performance
@@ -328,6 +349,7 @@ Flathub's submission and review process must approve the application for the Fla
 - Drift between model and database is detected and listed on open and on demand
 - Table data can be browsed read-only with paging, sorting, and filtering
 - The app follows the system dark/light theme on both KDE and GNOME (X11 and Wayland) and can be overridden manually
+- Every user-visible text renders from a language catalog key; the language follows the system locale by default, is switchable by the user live, and falls back to English on missing keys
 - Installable packages exist for .deb, .rpm, and Flatpak, each launching successfully on a clean system
 
 ---
@@ -357,3 +379,4 @@ The PRD references them; it does not resolve them here.
 - GUI toolkit selection: Rust-native library vs Qt — [ADR-002](adr/adr-002-gui-toolkit-qt.md)
 - Adoption of DDD for domain modeling (where applicable) — [ADR-003](adr/adr-003-tactical-ddd-hexagonal.md)
 - Secret storage mechanism for connection credentials (OS secret service integration) — [ADR-004](adr/adr-004-secret-storage-secret-service.md)
+- UI internationalization mechanism (key-based catalog files) — [ADR-012](adr/adr-012-i18n-fluent-catalogs.md)
