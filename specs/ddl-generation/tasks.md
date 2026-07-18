@@ -1,0 +1,31 @@
+---
+title: Forward engineering (DDL generation) — Tasks
+audience: [engineering, AI agents]
+---
+
+# Tasks: Forward engineering (DDL generation)
+
+Execute in order. Each task is one commit / one red-green-refactor cycle.
+
+- [ ] 1. Core `ddl/`: change-set types — typed create/alter/drop operations per entity with identity carriage + diff API skeleton
+- [ ] 2. Core diff: schemas, tables, columns
+- [ ] 3. Core diff: constraints, indexes
+- [ ] 4. Core diff: views, materialized views, functions, procedures, triggers
+- [ ] 5. Core diff: sequences, enums, domains, composites, extensions, partitions, RLS policies
+- [ ] 6. Core diff: rename-vs-drop+add identity handling + explicit warning
+- [ ] 7. Core: normalization interplay — semantically equal (server-rewritten) states yield an empty change set
+- [ ] 8. Core ordering: topological sort over the cross-reference graph
+- [ ] 9. Core ordering: cycle-breaking (deferred closing statements) + unresolvable-conflict diagnostic
+- [ ] 10. Core emitters (CREATE): schemas, tables, columns
+- [ ] 11. Core emitters (CREATE): constraints, indexes
+- [ ] 12. Core emitters (CREATE): views, materialized views, functions, procedures, triggers
+- [ ] 13. Core emitters (CREATE): sequences, enums, domains, composites, extensions, partitions, RLS policies
+- [ ] 14. Core emitters: ALTER/DROP forms for diff scripts
+- [ ] 15. Core: selection filtering + assumed-to-exist notices + empty-selection handling
+- [ ] 16. Core: warnings channel — structured warnings, non-expressible states, saved-file comment-header format
+- [ ] 17. Integration: containerized PG 14–17 harness scaffolding + round-trip test family (ADR-009)
+- [ ] 18. Integration: idempotence test family + model-never-mutated / no-DB-write assertions
+- [ ] 19. App: generation service on the background runtime (full / per-schema / selection flows)
+- [ ] 20. App: diff flow — read-only introspection reuse, progress, cancel, connection-loss abort
+- [ ] 21. UI: script viewer QML (read-only, SQL highlighting) + warnings panel + bridge QObject
+- [ ] 22. UI: entry points (menu, tab/tree/diagram context), copy/save byte-identical + save-failure path + README feature-summary update
