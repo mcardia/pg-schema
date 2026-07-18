@@ -1,0 +1,62 @@
+# AGENTS.md — how to work in this project
+
+This file is the project constitution for AI agents and contributors. Read it in full at session start, before touching anything. It supersedes conflicting global instructions for the topics it covers.
+
+## What this project is
+
+**pg-schema** is a native Linux desktop application (Rust + Qt/QML via cxx-qt) for visualizing and editing PostgreSQL 14–17 databases: reverse engineering into a diagrammed model, model editing, DDL generation, live sync, and read-only data browsing.
+
+The app is **Wayland-only**: no X11-specific code, workarounds, or fallbacks are written or maintained.
+
+The project follows **Spec-Driven Development (SDD)**: every feature is fully documented before any code exists.
+
+## Cardinal rules (absolute, most-violated first)
+
+1. **Per-item approval.** Every file edit and every git commit requires explicit operator approval BEFORE applying. No batching. "continue" is never approval to apply or commit anything.
+2. **Code only after 100% of the documentation is concluded.** The full SDD corpus (PRD, all ADRs, spec/plan/tasks for every feature) must be complete and approved before any implementation. During the documentation phase, any "continue / vamos lá / seguindo" means: author the next document — never execute tasks, scaffold code, or install toolchains.
+3. **Markdown only.** SDD outputs are `.md` files. Never offer or produce JSON exports of documents.
+4. **English only** in all outputs: documents, code, comments, commit messages — even when the operator writes in Portuguese.
+5. **No push, no tags** unless explicitly ordered. Commits happen only on explicit operator approval.
+6. During interviews, ask only genuinely ambiguous questions; present drafts for approval instead of interrogating stage by stage.
+
+## Repository structure and how to use each part
+
+| Path | What it is | How to use it |
+|---|---|---|
+| `AGENTS.md` | This constitution | Read first, every session |
+| `RESUME.md` | Canonical session handoff | Read at session start; where we stopped + next step |
+| `tmp/handoff.md` | Detailed handoff (gitignored) | Meticulous state: exact resume point, pending lists, open decisions, lessons |
+| `docs/prd.md` | Product Requirements Document | Owns product intent: goals and FR-001…FR-009. Cite it; never restate it |
+| `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
+| `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
+| `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `connections-file.md`, `model-files.md`). Plans register changes against them, never redefine shapes elsewhere |
+| `docs/standards/` | Project standards docs — authored by spec tasks; may not exist yet | Honored by all code once authored (e.g., `logging-errors.md`) |
+| `STANDARDS.md` | Rust code style standard (from the official Rust Style Guide) | All Rust code written in this project follows it |
+| `plans/` | Global-methodology plan files (if any) | Superseded by `specs/` for feature work |
+| `tmp/` | Session-local scratch (gitignored) | Never commit |
+
+## SDD authority model
+
+- **PRD** owns product intent (problem, goals, functional requirements).
+- **ADRs** own architectural decisions. Current set: ADR-001…011 (Rust; Qt via cxx-qt; tactical DDD + hexagonal; Secret Service; QML; tokio-postgres runtime; JSON model-file format; pg_catalog-only introspection; in-house diff/DDL engine; in-house layout engine; snapshot undo). Deferred, author only when blocking: packaging/CI toolchain; Qt version baseline.
+- **Specs** own per-feature behavior, plan, and tasks. They cite ADRs/PRD and reference reference-docs; they never invent architecture or redefine shapes.
+- **Reference docs** own file/data shapes. **Standards** own cross-cutting conventions.
+
+## Documents lifecycle
+
+1. Feature specs are authored via the `/sdd-generators:spec` interview (user-invoked only): Phase 0 context map → WHAT → acceptance criteria → functional requirements → backing decisions → `spec.md` → approach → touchpoints/contracts/data → test strategy → `plan.md` → ordered tasks → `tasks.md`. Every stage is presented as a draft and approved by the operator before writing.
+2. PRD and ADRs are authored via `/sdd-generators:prd` and `/sdd-generators:adr`.
+3. Document bodies are atemporal: no dates, no change history, no "FIXED/PATCHED" traces.
+
+## Implementation phase (only after the corpus is 100% complete and the operator orders it)
+
+- Execute `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
+- Rust code follows `STANDARDS.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
+- Workspace layout planned by the specs: `crates/core` (pure domain), `crates/adapter-*` (driven adapters), `crates/ui` (cxx-qt + QML), `crates/app` (binary).
+- Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
+
+## Session workflow
+
+- Start: read `AGENTS.md` → `RESUME.md` → `tmp/handoff.md`; verify load-bearing claims read-only before acting.
+- End: the `/break` skill writes the handoff (`tmp/handoff.md` + `RESUME.md` update) — with approval, like any edit.
+- PostgreSQL for tests/inspection runs in the local Docker container `db`; there is no host psql. Always `docker exec -u postgres db psql -d <dbname>`.
