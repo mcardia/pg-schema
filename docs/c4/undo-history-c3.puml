@@ -1,0 +1,57 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Undo history
+
+Person(user, "User", "DBA or backend developer editing a model or diagram in the workspace")
+
+Container_Boundary(app, "App") {
+  Component(composition, "Workspace Composition", "Rust — crates/app", "Instantiates the generic History with the paired workspace-snapshot type and wires undo/redo into the workspace; a type argument, not new history code")
+}
+
+Container_Boundary(ui, "UI") {
+  Component(bridge, "Undo/Redo Bridge", "Rust bridge QObject (cxx-qt) — crates/ui", "Exposes canUndo / canRedo properties and undo / redo invokables; enablement tracks history state")
+  Component(editmenu, "Edit Menu & Shortcuts", "QML — crates/ui", "Undo / Redo entries and Ctrl+Z / Ctrl+Shift+Z in the workspace shell; enabled from the bridge, labels from i18n catalog keys; defers to a focused text-editing control")
+  Component(viewmodels, "Stamp-Diffing View-Models", "Rust, cxx-qt — crates/ui", "On restore, diff outgoing vs incoming version stamps and emit changes only for aggregates that differ; unchanged delegates untouched")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(history, "History (generic)", "Pure Rust — crates/core/history", "Capped stack plus cursor: push discards the redo branch and evicts the oldest at the cap; undo / redo move the cursor; can-undo / can-redo; cap is a named constant, default 100")
+  Component(snapshot, "Paired Snapshot", "Pure Rust — crates/core/history", "One entry pairs the model version with the layout version; a restore swaps both pointers atomically, never a mismatched pair")
+  Component(reset, "History Reset", "Pure Rust — crates/core/history", "Clears the history and establishes the current state as baseline; invoked on a successful sync only (ADR-011)")
+  Component(stamps, "Version Stamps", "Pure Rust — crates/core", "Per-aggregate monotonically increasing stamp bumped by the edit that produced the version; the diff basis for change detection")
+}
+
+Rel(user, editmenu, "Triggers undo / redo via menu or shortcut", "Wayland")
+
+Rel(editmenu, bridge, "Reads enablement, invokes undo / redo", "QML property / invokable")
+Rel(bridge, history, "Invokes undo / redo, reads can-undo / can-redo", "in-process")
+Rel(bridge, viewmodels, "Signals a restore for stamp diffing", "cxx-qt queued signals")
+
+Rel(composition, history, "Instantiates with the paired snapshot type and wires it in", "in-process")
+
+Rel(history, snapshot, "Stores and restores paired entries")
+Rel(history, reset, "Provides clear and baseline semantics")
+Rel(snapshot, stamps, "Carries per-aggregate version stamps")
+Rel(viewmodels, stamps, "Diffs outgoing vs incoming stamps on restore", "in-process")
+
+note right of history
+  Capped stack semantics
+  • Push discards any redo branch
+  • Push at the cap evicts the oldest
+  • Undo at bottom / redo at top is a no-op
+  • Stores whole values, not deltas
+end note
+
+note right of reset
+  Reset on successful sync
+  • Clears history, current state is baseline
+  • Undo and redo both unavailable after
+  • Failed or cancelled sync never touches it
+end note
+
+SHOW_LEGEND()
+@enduml

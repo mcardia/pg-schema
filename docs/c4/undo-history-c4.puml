@@ -1,0 +1,63 @@
+@startuml
+!pragma charset UTF-8
+
+skinparam packageStyle rectangle
+
+title C4 • Code - Undo history (core history module)
+
+package "crates/core :: history" {
+
+  class "MAX_HISTORY_DEPTH : usize = 100" as Cap << const >>
+
+  class "History<T: Clone>" as History {
+    - entries : Vec<T>
+    - cursor : usize
+    - cap : usize
+    + with_cap(cap : usize) : History<T>
+    + push(&mut self, value : T)
+    + undo(&mut self) : Option<&T>
+    + redo(&mut self) : Option<&T>
+    + clear(&mut self)
+    + reset(&mut self, baseline : T)
+    + can_undo(&self) : bool
+    + can_redo(&self) : bool
+    + depth(&self) : usize
+  }
+
+  class WorkspaceSnapshot {
+    ' the paired state; the type argument T the workspace supplies
+    ' once reverse engineering introduces the version types
+    + model : ModelVersion
+    + layout : LayoutVersion
+  }
+
+  class VersionStamp {
+    + value : u64
+    + bump(&mut self)
+  }
+
+  class ModelVersion {
+    ' introduced by reverse engineering; fields not fixed here
+    + stamps : StampsByAggregate
+  }
+
+  class LayoutVersion {
+    ' introduced by diagram layout; fields not fixed here
+    + stamps : StampsByAggregate
+  }
+
+  class StampsByAggregate {
+    + get(id : AggregateId) : VersionStamp
+    + diff(other : &StampsByAggregate) : Vec<AggregateId>
+  }
+}
+
+History o-- WorkspaceSnapshot : entries hold\n(T = WorkspaceSnapshot)
+History ..> Cap : default cap
+WorkspaceSnapshot *-- ModelVersion
+WorkspaceSnapshot *-- LayoutVersion
+ModelVersion *-- StampsByAggregate
+LayoutVersion *-- StampsByAggregate
+StampsByAggregate *-- VersionStamp
+
+@enduml

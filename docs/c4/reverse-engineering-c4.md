@@ -10,6 +10,12 @@ contract: no trait method signatures, struct fields, or type layouts are stated,
 model shape itself is deferred to a reference doc (`docs/reference/model-files.md`) that is
 authored as a task of this feature rather than settled in the plan.
 
+The workspace shell added by the spec (main window, Project/Edit/Database menu bar, standard
+shortcuts, pre-import empty state, re-hosted Connections dialog, mounted undo/redo entries) is
+likewise specified only at the surface/behavior level: menu structure, shortcut bindings, and
+entry-registration rules, with no widget classes, signal signatures, or view-model struct
+fields fixed. It raises the component count but adds no code-level contract.
+
 Emitting a code diagram now would require inventing signatures the corpus has not decided,
 which the no-fabrication rule forbids. The C3 component diagram (`reverse-engineering-c3.puml`)
 is the highest structural level the current sources support.

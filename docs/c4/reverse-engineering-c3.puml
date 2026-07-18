@@ -9,6 +9,11 @@ title C3 • Component - Reverse engineering
 Person(user, "User", "DBA or backend developer with a live connection session")
 
 Container_Boundary(ui, "UI") {
+  Component(workspaceshell, "Workspace Shell", "Rust, cxx-qt, QML", "Main window; hosts the menu bar and content area, owns the standard shortcuts (Ctrl+S/O/Q, Ctrl+Z / Ctrl+Shift+Z), and swaps the pre-import empty state for the schema workspace once a model loads")
+  Component(menubar, "Menu Bar", "Rust, cxx-qt, QML", "Project, Edit and Database menus; sibling features register their entries, and entries whose feature has not landed are absent, not disabled")
+  Component(emptystate, "Pre-Import Empty State", "Rust, cxx-qt, QML", "Guidance plus the three entry actions: manage connections, import a database, open a project")
+  Component(connectionsdialog, "Connections Dialog", "Rust, cxx-qt, QML", "Connection-management surface re-hosted behind the Database menu; owned by the connection-management feature, mounted into this shell")
+  Component(undoedit, "Undo/Redo Menu Component", "Rust, cxx-qt, QML", "Edit-menu undo/redo entries and the Ctrl+Z / Ctrl+Shift+Z shortcuts; owned by the undo-history feature, mounted into this shell")
   Component(importwizard, "Import Wizard", "Rust, cxx-qt, QML", "Schema selection at import start, granular progress, and the privilege/skip warnings report")
   Component(workspaceview, "Schema Workspace View-Model", "Rust, cxx-qt", "Exposes one tab per imported schema and the single collapsible entity tree; visual rendering owned by FR-003")
 }
@@ -33,8 +38,18 @@ Container(app, "App", "Rust", "Composition root; wires the Introspector port to 
 
 System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
 
+Rel(user, workspaceshell, "Launches the app; drives menus and standard shortcuts", "Wayland")
 Rel(user, importwizard, "Selects schemas, watches progress, cancels", "Wayland")
 Rel(app, importservice, "Constructs and injects the Introspector port", "in-process")
+
+Rel(workspaceshell, menubar, "Hosts the menu bar", "in-process")
+Rel(workspaceshell, emptystate, "Shows before a model is loaded", "in-process")
+Rel(workspaceshell, workspaceview, "Shows the schema workspace once a model loads", "in-process")
+Rel(menubar, undoedit, "Edit menu mounts the undo/redo entries", "registered by undo-history")
+Rel(menubar, connectionsdialog, "Database menu opens the Connections dialog", "in-process")
+Rel(menubar, importwizard, "Database menu launches the import", "in-process")
+Rel(emptystate, connectionsdialog, "Manage connections action opens", "in-process")
+Rel(emptystate, importwizard, "Import a database action launches", "in-process")
 
 Rel(importwizard, importservice, "Starts and cancels import; observes progress and warnings", "cxx-qt queued signals")
 Rel(importservice, introspector, "Discovers non-system schemas, reads catalog per entity kind", "port trait")
@@ -58,6 +73,13 @@ note right of importservice
   • Commit is atomic; any pre-existing model is left intact
   • Merge is OID-anchored; survivors keep identity
   • Tabs and tree rendering owned by FR-003
+end note
+
+note right of workspaceshell
+  • Menu bar: Project, Edit, Database
+  • Standard shortcuts: Ctrl+S / Ctrl+O / Ctrl+Q
+  • Empty state offers manage connections, import, open project
+  • Sibling features register entries; unlanded entries are absent
 end note
 
 SHOW_LEGEND()
