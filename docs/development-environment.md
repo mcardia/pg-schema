@@ -26,6 +26,7 @@ Everything a machine needs to develop, build, and test pg-schema. A fresh enviro
 | `cargo-nextest` | Test runner |
 | `cargo-insta` | Snapshot review workflow |
 | `cargo-llvm-cov` | Coverage |
+| `cargo-audit` | Security-advisory sub-check in `scripts/check-deps-currency.sh` (CI.md gate 5) |
 
 ## Container images
 
@@ -53,7 +54,7 @@ cmake --version | head -1
 qtpaths6 --qt-version                       # must be >= 6.5
 ls /usr/lib64/qt6/bin/qmllint               # or distro equivalent
 docker --version && docker image ls postgres --format '{{.Tag}}'
-cargo nextest --version && cargo insta --version && cargo llvm-cov --version
+cargo nextest --version && cargo insta --version && cargo llvm-cov --version && cargo audit --version
 ```
 
 All tooling above is free and open-source, per the tooling policy.

@@ -1,0 +1,10 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Process entry and composition root; wires UI, core and adapters; owns the background tokio runtime"
+
+[dependencies]

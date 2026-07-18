@@ -1,0 +1,10 @@
+[package]
+name = "adapter-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Persists app-level state (connection metadata, theme override, recent projects) to the XDG config directory"
+
+[dependencies]

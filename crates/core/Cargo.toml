@@ -1,0 +1,10 @@
+[package]
+name = "pg-schema-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Schema model, diff/DDL engine, layout and orthogonal-routing engine, snapshot undo/redo; defines the ports"
+
+[dependencies]

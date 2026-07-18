@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Pre-push mirror of docs/standards/CI.md's local gates: 2 (pure-core guard),
+# 3 (formatting and lints), 5 (dependency currency), 5a (docs lint), plus the
+# fast non-container test loop. The container matrix (gate 1), the i18n
+# completeness gate (4, inactive until the i18n feature lands), and the
+# coverage artifact (6) stay CI-only.
+#
+# Tracked at scripts/hooks/pre-push; installed into .git/hooks/pre-push by
+# scripts/install-git-hooks.sh (run once per clone).
+
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+step() { printf '\n==> %s\n' "$1"; }
+
+step "Fast test loop (workspace, non-container)"
+if cargo nextest --version >/dev/null 2>&1; then
+  cargo nextest run --workspace
+else
+  echo "note: cargo-nextest not installed, falling back to cargo test" >&2
+  cargo test --workspace
+fi
+
+step "Gate 2: pure-core guard (crates/core has zero Qt, zero tokio)"
+# The workspace test run above already covers crates/core; only the
+# dependency-graph purity scan is specific to this gate.
+if cargo tree -p pg-schema-core -e normal --prefix none 2>/dev/null \
+    | grep -Eiq '^(tokio|cxx-qt|cxx-qt-lib|cxx-qt-build|qt6|qtcore)([[:space:]/]|$)'; then
+  echo "FAIL: crates/core depends on a forbidden GUI/runtime crate (ADR-003 purity)" >&2
+  exit 1
+fi
+
+step "Gate 3: formatting and lints"
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+QML_FILES=$(find . -path ./target -prune -o -name '*.qml' -print 2>/dev/null | sed '/^$/d')
+if [ -n "$QML_FILES" ]; then
+  QMLLINT=$(command -v qmllint || echo /usr/lib64/qt6/bin/qmllint)
+  QMLFORMAT=$(command -v qmlformat || echo /usr/lib64/qt6/bin/qmlformat)
+  if [ -x "$QMLLINT" ]; then
+    # shellcheck disable=SC2086
+    "$QMLLINT" $QML_FILES
+  else
+    echo "FAIL: qmllint not found (docs/development-environment.md Qt QML tools)" >&2
+    exit 1
+  fi
+  if [ -x "$QMLFORMAT" ]; then
+    # shellcheck disable=SC2086
+    "$QMLFORMAT" --check $QML_FILES
+  else
+    echo "FAIL: qmlformat not found (docs/development-environment.md Qt QML tools)" >&2
+    exit 1
+  fi
+else
+  echo "note: no QML files yet, skipping qmllint/qmlformat"
+fi
+
+step "Gate 5: dependency currency"
+scripts/check-deps-currency.sh
+
+step "Gate 5a: docs lint"
+scripts/check-docs.sh
+
+printf '\nAll local pre-push gates passed.\n'

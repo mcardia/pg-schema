@@ -1,0 +1,10 @@
+[package]
+name = "adapter-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Catalog introspection, DDL apply and data browsing on background worker threads, with cancellation"
+
+[dependencies]
