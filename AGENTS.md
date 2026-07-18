@@ -56,14 +56,15 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 - Feature execution order (operator-defined; dependency-driven):
   1. `connection-management` — bootstraps the workspace, tracing scaffolding, app-config adapter, session port
   2. `i18n` — translation infrastructure before the UI surface grows; every subsequent surface uses catalog keys from day one
-  3. `reverse-engineering` — domain model, introspection, workspace shell
-  4. `project-save-load` — durable projects; completes `docs/reference/model-files.md` that later features cite
-  5. `diagram-layout` — canvas, placement, routing over the imported model
-  6. `model-editing`
-  7. `ddl-generation`
-  8. `live-sync`
-  9. `data-browsing`
-  10. `theming` — final styling pass over all existing surfaces
+  3. `undo-history` — the generic ADR-011 snapshot service, built before every consumer of undo
+  4. `reverse-engineering` — domain model, introspection, workspace shell
+  5. `project-save-load` — durable projects; completes `docs/reference/model-files.md` that later features cite
+  6. `diagram-layout` — canvas, placement, routing over the imported model
+  7. `model-editing`
+  8. `ddl-generation`
+  9. `live-sync`
+  10. `data-browsing`
+  11. `theming` — final styling pass over all existing surfaces
 - Execute each feature's `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
 - Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md` once authored.
 - Workspace layout planned by the specs — canonical crate map: `crates/core` (pure domain), `crates/adapter-pg` (PostgreSQL: introspection, DDL apply, browsing), `crates/adapter-fs` (JSON project-directory storage), `crates/adapter-secrets` (Secret Service / portal), `crates/adapter-config` (app-level XDG config), `crates/ui` (cxx-qt + QML), `crates/app` (binary). These names are authoritative; specs and diagrams use them verbatim.
