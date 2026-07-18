@@ -15,7 +15,9 @@ System_Ext(secretservice, "OS Secret Service", "Desktop keyring (GNOME Keyring /
 System_Ext(portal, "XDG Desktop Portal", "System color-scheme preference and native file dialogs")
 System_Ext(filesystem, "Project Directory", "Local directory of JSON model, layout and manifest files")
 System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) holding app-level state: connection metadata, theme override, recent projects")
+System_Ext(catalogdir, "User Catalog Directory", "XDG data directory (~/.local/share/pg-schema/catalogs/) for drop-in .ftl language catalogs")
 System_Ext(externaleditors, "External Project Editors", "Humans, AI assistants or MCP tooling editing the JSON project files")
+Person_Ext(contributors, "Translation Contributors", "Humans or AIs authoring and editing .ftl language catalog files")
 
 Rel(user, pgschema, "Reverse-engineers, edits, diagrams and syncs schemas")
 Rel(pgschema, postgres, "Introspects pg_catalog, applies DDL, browses data", "TCP/TLS")
@@ -23,7 +25,9 @@ Rel(pgschema, secretservice, "Stores and retrieves connection passwords", "D-Bus
 Rel(pgschema, portal, "Follows color-scheme, opens native file dialogs", "D-Bus")
 Rel(pgschema, filesystem, "Reads and writes project files atomically")
 Rel(pgschema, configdir, "Reads and writes app-level configuration")
+Rel(pgschema, catalogdir, "Loads drop-in language catalogs at runtime")
 Rel(externaleditors, filesystem, "Edit the schema-validated JSON files directly")
+Rel(contributors, catalogdir, "Author and edit .ftl language catalogs")
 
 note right of pgschema
   • Wayland-only, Qt 6.5+, native on KDE and GNOME

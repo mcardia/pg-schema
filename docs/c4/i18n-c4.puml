@@ -1,0 +1,114 @@
+@startuml
+!pragma charset UTF-8
+
+skinparam packageStyle rectangle
+
+title C4 • Code - Internationalization (i18n module)
+
+package "crates/ui :: i18n" {
+
+  class LanguageId <<newtype>> {
+    +parse(String): Result<LanguageId, ParseError>
+  }
+  class MessageKey <<newtype>> {
+    ' stable, hierarchical identifier
+  }
+
+  enum LanguageOverride {
+    System
+    Specific(LanguageId)
+  }
+
+  class Catalog {
+    +language: LanguageId
+    +display_name: String
+    -bundle: FluentBundle
+  }
+
+  enum CatalogError {
+    Malformed(path, position, reason)
+    Unreadable(path)
+  }
+
+  class LoadReport {
+    +registered: Vec<LanguageId>
+    +errors: Vec<CatalogError>
+    +overrides: Vec<LanguageId>
+  }
+
+  class CatalogRegistry {
+    -catalogs: Map<LanguageId, Catalog>
+    +load(resources: &Resources, user_dir: &Path): LoadReport
+    +get(&LanguageId): Option<&Catalog>
+    +available(): Vec<(LanguageId, String)>
+  }
+
+  class LanguageSelector {
+    +resolve(ov: &LanguageOverride, system: Option<LanguageId>, reg: &CatalogRegistry): LanguageId
+  }
+
+  enum Resolution {
+    Found
+    FellBackToEnglish
+    MissingEverywhere
+    InterpolationError
+  }
+
+  class Resolver {
+    -active: Catalog
+    -baseline: Catalog
+    -reported: Set<MessageKey>
+    +resolve(key: &MessageKey, args: &FluentArgs): String
+    +set_active(Catalog)
+    -report_once(&MessageKey, Resolution)
+  }
+
+  interface Translation <<trait>> {
+    +tr(key: &MessageKey): String
+    +tr_args(key: &MessageKey, args: &FluentArgs): String
+    +set_language(LanguageId)
+  }
+
+  class TranslationBridge <<QObject singleton>> {
+    +revision: u64
+    +tr(key: QString): QString
+    +tr(key: QString, args: QVariantMap): QString
+    -bump_revision()
+  }
+
+  class ErrorMapper {
+    +key_for(code: &ErrorCode): MessageKey
+    ' unmapped code → generic key with visible code
+  }
+}
+
+package "crates/core :: error" {
+  enum ErrorCode {
+    ' typed codes with parameters
+    ' never user-visible text (ADR-003)
+  }
+}
+
+Catalog *-- LanguageId
+LanguageOverride ..> LanguageId
+CatalogRegistry o-- Catalog
+LoadReport *-- CatalogError
+CatalogRegistry ..> LoadReport : produces
+
+LanguageSelector ..> LanguageOverride : reads
+LanguageSelector ..> CatalogRegistry : queries
+LanguageSelector ..> LanguageId : returns
+
+Resolver o-- Catalog : active + baseline
+Resolver ..> MessageKey : resolves
+Resolver ..> Resolution : reports
+
+Translation ..> MessageKey : resolves
+TranslationBridge ..|> Translation : implements
+TranslationBridge ..> Resolver : delegates lookups
+TranslationBridge ..> LanguageSelector : set_language
+
+ErrorMapper ..> ErrorCode : reads
+ErrorMapper ..> MessageKey : produces
+
+@enduml

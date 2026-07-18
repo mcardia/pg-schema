@@ -7,11 +7,12 @@ element already listed here. If a feature needs a container that is absent, add 
 row here during a platform run rather than inventing a divergent name in a feature
 diagram.
 
-## Actor and system
+## Actors and system
 
 | alias | label | kind | technology | description |
 |---|---|---|---|---|
 | user | User | Person | — | DBA or backend developer modeling PostgreSQL schemas |
+| contributors | Translation Contributors | Person_Ext | — | Humans or AIs authoring and editing .ftl language catalog files (supported input per ADR-012) |
 | pgschema | pg-schema | System | — | Native Linux desktop app to reverse-engineer, edit, diagram and sync PostgreSQL 14-17 schemas |
 
 ## Containers (inside pg-schema)
@@ -35,6 +36,7 @@ diagram.
 | portal | XDG Desktop Portal | System_Ext | — | System color-scheme preference and native file dialogs |
 | filesystem | Project Directory | System_Ext | — | Local directory of JSON model, layout and manifest files |
 | configdir | App Config Directory | System_Ext | — | XDG config directory (~/.config/pg-schema/) for app-level state, distinct from the project directory |
+| catalogdir | User Catalog Directory | System_Ext | — | XDG data directory (~/.local/share/pg-schema/catalogs/) for drop-in .ftl language catalogs, distinct from configdir and the project directory |
 | externaleditors | External Project Editors | System_Ext | — | Humans, AI assistants or MCP tooling editing the JSON project files |
 
 ## Notes for feature-scope C3 authors
@@ -47,6 +49,12 @@ diagram.
 - `configadapter` persists app-level state to `configdir` (the XDG config
   directory), which is separate from `filesystem` (the per-project directory).
   The connection-management and theming C3s already use these aliases verbatim.
+- The `ui` container resolves UI text from Fluent `.ftl` catalogs (ADR-012) and
+  loads user drop-in catalogs from `catalogdir` (the XDG data directory), which is
+  distinct from both `configdir` and `filesystem`. Bundled catalogs shipped with
+  the app are internal to the app and are not modeled as an external.
+- `contributors` (Person_Ext) author `.ftl` catalog files; keep this distinct from
+  `externaleditors`, who edit JSON project files. The i18n C3 uses both aliases verbatim.
 - The `ui` container is the driving/primary adapter (cxx-qt + QML). It also owns
   the direct interaction with `portal` (color-scheme, file dialogs) that Qt provides.
 - Kind `Person` is used for `user`; the C4 macro is `Person(...)`, not `System(...)`.

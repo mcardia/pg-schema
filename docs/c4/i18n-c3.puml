@@ -1,0 +1,78 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Internationalization (i18n)
+
+Person(user, "User", "DBA or backend developer on a KDE or GNOME Wayland desktop")
+Person_Ext(contributors, "Translation Contributors", "Humans or AIs authoring or fixing .ftl catalog files (provisional: not yet in platform registry)")
+
+Container(app, "App", "Rust — crates/app", "Composition root; loads the persisted override and initializes the registry and selector before the first window")
+
+Container_Boundary(ui, "UI") {
+  Component(catalogregistry, "Catalog Registry", "Rust, fluent-rs (crates/ui)", "Discovers shipped catalogs from app resources plus drop-ins from the user catalog directory; validates each on load and registers it by language identifier; drop-ins override shipped languages")
+  Component(languageselector, "Language Selector", "Rust, cxx-qt (crates/ui)", "Combines the persisted override with the detected QLocale::system locale and resolves the effective language to the closest registered catalog")
+  Component(resolver, "Resolver", "Rust, fluent-rs (crates/ui)", "Holds the active FluentBundle and the English baseline; resolves active-then-English, reports once per session, renders the raw key as last resort")
+  Component(bridge, "Translation Bridge", "Rust QObject singleton (cxx-qt)", "Exposes tr(key) and tr(key, args) invokables and a revision property; bumping revision on a language change re-evaluates every text binding")
+  Component(errormapper, "Error Mapper", "Rust (crates/ui)", "Maps each typed core error code to a message key; an unmapped code renders a generic message with the visible code")
+  Component(langpicker, "Settings Language Picker", "QML (settings dialog)", "Lists system plus every registered catalog by its self-declared name; applies the choice immediately and persists it")
+  Component(textsurfaces, "QML Text Surfaces", "QML custom items", "Every UI surface binds visible text through tr(key) against the revision property; no literal user-facing strings (QT-QML.md)")
+}
+
+Container_Ext(core, "Domain Core", "Rust — crates/core", "Emits typed error codes with parameters, never user-visible text (ADR-003)")
+Container_Ext(configadapter, "App Config Adapter", "Rust — crates/adapter-config", "Persists the language override in its own key/file in the app-level config area; corrupt value falls back to system")
+
+System_Ext(catalogdir, "User Catalog Directory", "XDG directory holding drop-in .ftl catalogs (provisional: not yet in platform registry)")
+System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) for app-level state")
+
+Rel(user, langpicker, "Selects the interface language", "Wayland")
+Rel(user, textsurfaces, "Reads the translated interface", "Wayland")
+Rel(contributors, catalogdir, "Drop in or edit .ftl catalog files")
+
+Rel(app, catalogregistry, "Initializes at startup", "in-process")
+Rel(app, languageselector, "Loads the override and resolves the language before the first window", "in-process")
+
+Rel(langpicker, languageselector, "Sets the override", "QML invokable")
+Rel(languageselector, configadapter, "Loads and persists the override", "port call")
+Rel(languageselector, catalogregistry, "Queries the registered catalogs", "in-process")
+Rel(languageselector, resolver, "Sets the active bundle on language change", "in-process")
+Rel(languageselector, bridge, "Bumps revision on language change", "in-process")
+
+Rel(catalogregistry, catalogdir, "Scans for drop-in catalogs", "file read")
+Rel(catalogregistry, resolver, "Provides the active bundle and the English baseline", "in-process")
+
+Rel(bridge, resolver, "Looks up keys, reports fallbacks once per session", "in-process")
+Rel(textsurfaces, bridge, "Resolves keys and rebinds on revision", "QML")
+Rel(langpicker, catalogregistry, "Lists registered catalog names", "QML property")
+
+Rel(core, errormapper, "Emits typed error codes", "domain result")
+Rel(errormapper, bridge, "Maps codes to message keys for lookup", "in-process")
+
+Rel(configadapter, configdir, "Reads and writes the override", "serde_json")
+
+note right of languageselector
+  Effective-language resolution
+  • System mode → closest catalog to QLocale::system
+  • Specific override → the selected catalog directly
+  • No match, stale override or undetectable locale → English
+end note
+
+note right of resolver
+  Fallback chain
+  • Active language first, then English
+  • Missing key or fallback → reported once per key per session
+  • Missing everywhere → raw key rendered, reported as a defect
+  • Interpolation error → English message, never a crash
+end note
+
+note left of catalogregistry
+  Catalog loading
+  • Shipped catalogs from app resources, drop-ins from the user directory
+  • Malformed catalog → reported (file, position, reason) and excluded
+  • Drop-in for a shipped language overrides it, reported as a notice
+end note
+
+SHOW_LEGEND()
+@enduml
