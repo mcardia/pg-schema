@@ -8,3 +8,4 @@ publish.workspace = true
 description = "Schema model, diff/DDL engine, layout and orthogonal-routing engine, snapshot undo/redo; defines the ports"
 
 [dependencies]
+thiserror = { workspace = true }

@@ -16,3 +16,6 @@ edition = "2024"
 rust-version = "1.97.1"
 license = "GPL-3.0-only"
 publish = false
+
+[workspace.dependencies]
+thiserror = "2.0.18"
