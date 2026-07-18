@@ -58,8 +58,8 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
   2. `i18n` — translation infrastructure before the UI surface grows; every subsequent surface uses catalog keys from day one
   3. `undo-history` — the generic ADR-011 snapshot service, built before every consumer of undo
   4. `reverse-engineering` — domain model, introspection, workspace shell
-  5. `project-save-load` — durable projects; completes `docs/reference/model-files.md` that later features cite
-  6. `diagram-layout` — canvas, placement, routing over the imported model
+  5. `diagram-layout` — canvas, placement, routing over the imported model; registers the layout-data section of `docs/reference/model-files.md`
+  6. `project-save-load` — durable projects; completes `docs/reference/model-files.md` that later features cite
   7. `model-editing`
   8. `ddl-generation`
   9. `live-sync`

@@ -42,7 +42,7 @@ Non-goals
 - Given the user drags tables, then those positions become user-owned and connectors re-route around them immediately.
 - Given the default *preserve my layout* mode, when the model gains new tables or relations, then user positions are untouched, new elements are placed intelligently, and lines re-route around the existing arrangement.
 - Given *accept automatic changes* mode, when the model changes, then the engine may re-place nodes for optimal layout.
-- Given a saved model, then layout data (positions, layout mode, per schema) persists with the model per `docs/reference/model-files.md`; reopening restores the exact arrangement.
+- (Cross-feature, verified once project-save-load lands) Given a saved model, then layout data (positions, layout mode, per schema) persists with the model per `docs/reference/model-files.md`; reopening restores the exact arrangement. The `LayoutStore` types and the reference-doc layout section are this feature's; the file round-trip is project-save-load's.
 - Given the user triggers a full re-layout, then a fresh automatic layout replaces the current arrangement (confirmation required when it discards user-owned positions).
 - Given missing or corrupt layout data on load, then the app falls back to automatic layout with a warning — never a crash.
 - Given a table move or a reset, when the user undoes, then the previous arrangement is restored (ADR-011 snapshots).

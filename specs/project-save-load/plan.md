@@ -30,7 +30,7 @@ Bounded contexts / modules / files to touch
 
 - API contract: none — desktop feature, no wire API (the published JSON Schemas are themselves a public contract per ADR-007).
 - Reference docs (schema): `docs/reference/model-files.md` — this feature authors/completes it and the JSON Schemas; all shape details live there, never in this plan.
-- Other contracts: ADR-011 version identity (dirty-state pointer comparison); connection-by-name-only boundary (ADR-007/ADR-004 — verified by tests); app-level config mechanism from connection management (recent-projects list); layout-data section registered by the diagram-layout spec.
+- Other contracts: ADR-011 version identity (dirty-state pointer comparison); connection-by-name-only boundary (ADR-007/ADR-004 — verified by tests); app-level config mechanism from connection management (recent-projects list); layout-data section of `docs/reference/model-files.md` pre-exists (registered by the diagram-layout spec, which executes before this feature).
 
 ---
 

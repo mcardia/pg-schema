@@ -45,7 +45,7 @@ Non-goals
 - Given a connection lost mid-import, then the import aborts with a clear message and no corrupt/half-populated model.
 - Given an existing model, when the user re-imports, then changes merge — new objects appear, changed update, dropped are removed, surviving objects keep identity (saved layout positions remain attachable) — no duplicates.
 - Given the same reference database on PG 14, 15, 16, 17, then import results are equivalent (ADR-008 version layer).
-- Given a completed import, then the model is a valid ADR-007 model (saveable) and is handed to the auto-layout engine.
+- Given a completed import, then the model is a valid ADR-007 model (saveable). (Cross-feature: the hand-off to the auto-layout engine is verified once diagram-layout (FR-003) lands.)
 - Given a completed import, then the workspace shows one diagram tab per imported schema, with a single entity tree on the left listing the imported objects, collapsible per schema. (Visual rendering of tabs, tree, and diagrams is specced in FR-003.)
 
 ---
