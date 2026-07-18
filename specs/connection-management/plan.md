@@ -26,7 +26,7 @@ Bounded contexts / modules / files to touch
 - `crates/core/` — domain: `connection/` (definition, validation, failure enum), `ports/` (SecretStore, DefinitionStore, DbGateway), session registry (new)
 - `crates/adapter-secrets/` — oo7-based SecretStore (new)
 - `crates/adapter-config/` — JSON DefinitionStore, atomic writes, validation (new)
-- `crates/adapter-db/` — tokio-postgres DbGateway, runtime, cancellation, TLS (new)
+- `crates/adapter-pg/` — tokio-postgres DbGateway, runtime, cancellation, TLS (new)
 - `crates/ui/` — cxx-qt bridge + QML (`ConnectionManager.qml`, editor form) (new)
 - `crates/app/` — binary: wiring, runtime startup (new)
 - `docs/reference/connections-file.md` + JSON Schema — definitions-file shape (new)
@@ -59,6 +59,6 @@ Schema changes needed, registered against the reference docs (defined there, not
 | core | Unit (TDD, pure) | Validation, duplicate-name rejection, failure-enum mapping, session registry — criteria 1 (categorization logic), 4 (list semantics) |
 | core | Unit with fake `SecretStore` | Credential lifecycle on save/edit/duplicate/delete; degradation state — criteria 4, 5 |
 | adapter-config | Unit (tempdir) | Atomic write, corrupt-file backup and recovery, no-secret-in-file invariant — criteria 2 (file inspection), FR persistence exceptions |
-| adapter-db | Integration (containerized PG 14–17) | Test/connect/version-gate/TLS success and each failure category; cancellation mid-attempt — criteria 1, 6, 7, 8 |
+| adapter-pg | Integration (containerized PG 14–17) | Test/connect/version-gate/TLS success and each failure category; cancellation mid-attempt — criteria 1, 6, 7, 8 |
 | adapter-secrets | Integration (D-Bus session with test keyring; CI-optional) | Real Secret Service round-trip — criterion 2 |
 | ui | Manual validation (KDE + GNOME, X11 + Wayland) | Dialogs, state changes, degradation notice, Flatpak portal path — criteria 3, 5, 7 |

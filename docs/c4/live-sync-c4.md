@@ -44,11 +44,3 @@ statement rendering (ADR-009, `specs/ddl-generation/`), the FR-002 identity-
 preserving merge and introspection (`specs/reverse-engineering/`), the ADR-011
 snapshot service, and the connection-management session/DbGateway port. Their typed
 definitions must land in those owners before this feature draws a code level.
-
-## Note on a source inconsistency
-
-`plan.md` touchpoints name the PostgreSQL adapter crate `crates/adapter-pg/`, while
-the platform naming registry and `platform-c2.puml` use `crates/adapter-postgres`
-for the canonical `pgadapter` container. The C3 diagram follows the canonical
-registry name. Reconcile the plan's crate reference with the registry in a platform
-run or a plan correction.

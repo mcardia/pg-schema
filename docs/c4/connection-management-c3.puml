@@ -20,7 +20,7 @@ Container_Boundary(core, "Domain Core") {
   Component(dbport, "DbGateway (port)", "Rust trait", "Test connection, open session and cancel; returns domain results including the failure type")
 }
 
-Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-postgres", "Implements DbGateway on the background tokio runtime; version-gate at 14, TLS via rustls, per-operation cancellation")
+Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-pg", "Implements DbGateway on the background tokio runtime; version-gate at 14, TLS via rustls, per-operation cancellation")
 Container(secretsadapter, "Secret Storage Adapter", "Rust, oo7 — crates/adapter-secrets", "Implements SecretStore over Secret Service or the Flatpak Secret portal; absence surfaces the degradation state")
 Container(configadapter, "App Config Adapter", "Rust, serde_json — crates/adapter-config", "Implements DefinitionStore as canonical JSON in the XDG config area; atomic write, schema validation, backup-on-corruption (provisional: not yet in platform registry)")
 

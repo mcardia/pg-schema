@@ -21,7 +21,7 @@ no-fabrication rule forbids.
 - `docs/reference/` JSON Schema files — the published, embedded-at-build-time schemas that
   constrain every serialized field (ADR-007 rule 1).
 - `docs/standards/RUST.md`, `docs/standards/CXX-QT.md`, `docs/standards/QT-QML.md` — the
-  conventions the eventual `crates/core/project/`, `crates/adapter-storage`, `crates/app`
+  conventions the eventual `crates/core/project/`, `crates/adapter-fs`, `crates/app`
   and `crates/ui` code will follow.
 
 ## Component-to-code mapping (from the C3, for when code is written)
@@ -32,7 +32,7 @@ reference docs and standards above:
 - Canonical Writer, Project Reader, Schema Validator, Semantic Validator, Version Migrator,
   Dirty-State Tracker, Project Persistence Port → `crates/core/project/` (pure functions
   over strings; the port is a Rust trait per ADR-003 hexagonal boundary).
-- Atomic File-Set Writer, Directory Reader → `crates/adapter-storage` (driven adapter
+- Atomic File-Set Writer, Directory Reader → `crates/adapter-fs` (driven adapter
   implementing the persistence port; the atomic temp+fsync+rename protocol).
 - Save/Load Service, Recent Projects Store → `crates/app` (background runtime per ADR-006;
   app-level config for the paths-only recent list).

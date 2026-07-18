@@ -26,7 +26,7 @@ Container_Boundary(core, "Domain Core") {
   Component(ddl_warn, "Warnings Assembler", "Pure Rust — crates/core/ddl", "Aggregates the structured warning list and the final result: non-expressible states, assumed-to-exist notices, drop+add ambiguity")
 }
 
-Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-postgres", "Catalog introspection reused read-only for the diff flow")
+Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-pg", "Catalog introspection reused read-only for the diff flow")
 System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
 System_Ext(portal, "XDG Desktop Portal", "System color-scheme and native file dialogs")
 

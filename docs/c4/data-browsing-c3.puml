@@ -27,7 +27,7 @@ Container_Boundary(core, "Domain Core") {
 }
 
 Container_Boundary(pgadapter, "PostgreSQL Adapter") {
-  Component(descriptorExecutor, "Descriptor Executor", "Rust, tokio-postgres (crates/adapter-postgres)", "Runs the built query through the session inside a READ ONLY transaction on the background runtime, cancellable, converting cells to display strings with null markers")
+  Component(descriptorExecutor, "Descriptor Executor", "Rust, tokio-postgres (crates/adapter-pg)", "Runs the built query through the session inside a READ ONLY transaction on the background runtime, cancellable, converting cells to display strings with null markers")
 }
 
 System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")

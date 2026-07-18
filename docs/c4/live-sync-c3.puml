@@ -31,8 +31,8 @@ Container_Boundary(core, "Domain Core") {
 }
 
 Container_Boundary(pgadapter, "PostgreSQL Adapter") {
-  Component(statement_executor, "Statement Executor", "Rust, tokio-postgres — crates/adapter-postgres", "Runs the rendered statements through the session port with transaction control, per-statement results and cancellation")
-  Component(introspector, "Catalog Introspector", "Rust, tokio-postgres — crates/adapter-postgres", "Read-only pg_catalog introspection normalized into a model, for diff and drift")
+  Component(statement_executor, "Statement Executor", "Rust, tokio-postgres — crates/adapter-pg", "Runs the rendered statements through the session port with transaction control, per-statement results and cancellation")
+  Component(introspector, "Catalog Introspector", "Rust, tokio-postgres — crates/adapter-pg", "Read-only pg_catalog introspection normalized into a model, for diff and drift")
 }
 
 System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")

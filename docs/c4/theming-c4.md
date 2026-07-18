@@ -24,9 +24,9 @@ The C3 view zooms into the **`ui`** container (`crates/ui`), where the theming f
 - `app` (Container) → Theme Controller: startup wiring, initialize before the first window.
 - Theme Controller → `portal` (System_Ext): reads the system color scheme and receives change notifications; the registry records that the `ui` container owns the direct `portal` interaction Qt provides.
 
-## Registry gap flagged
+## Registry alignment
 
-The override persists through an **app-level config adapter** (`crates/adapter-config`), introduced by the connection-management feature and reused here (`plan.md` Touchpoints and Contracts). This container is **not present** in `docs/c4/platform/naming-registry.md` (which lists `storageadapter` = `crates/adapter-storage` for the JSON project directory, a different concern). To avoid inventing a divergent canonical name inside a feature diagram, it is drawn as `Container_Ext(configadapter, "App Config Adapter", ...)`. A platform run should add a canonical row for this adapter to the registry, after which this C3 should adopt the registry alias verbatim.
+The override persists through an **app-level config adapter** (`crates/adapter-config`), introduced by the connection-management feature and reused here (`plan.md` Touchpoints and Contracts). The platform naming registry lists it as `configadapter` (App Config Adapter), distinct from `storageadapter` = `crates/adapter-fs`, which owns the JSON project directory — a different concern. The C3 draws it as `Container_Ext(configadapter, "App Config Adapter", ...)`, adopting the registry alias verbatim.
 
 ## Backing decisions
 

@@ -7,7 +7,7 @@ audience: [engineering, AI agents]
 
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
-- [ ] 1. Scaffold the Cargo workspace: root `Cargo.toml`, empty crates `core`, `adapter-secrets`, `adapter-config`, `adapter-db`, `ui`, `app`; CI-runnable `cargo test` green.
+- [ ] 1. Scaffold the Cargo workspace: root `Cargo.toml`, empty crates `core`, `adapter-pg`, `adapter-fs`, `adapter-secrets`, `adapter-config`, `ui`, `app`; CI-runnable `cargo test` green.
 - [ ] 2. Wire `tracing` scaffolding into the workspace per `docs/standards/logging-errors.md` (subscriber, EnvFilter, rotating file appender, panic hook).
 - [ ] 3. core: `ConnectionDefinition` value types with validation (name, host, port, database, user, TLS options) — tests first.
 - [ ] 4. core: definitions collection with duplicate-name rejection and edit/duplicate/delete semantics — tests first.
@@ -19,10 +19,10 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 10. adapter-config: `DefinitionStore` on canonical JSON in XDG config dir — atomic temp-file-plus-rename writes, schema validation on load — tests with tempdir.
 - [ ] 11. adapter-config: corrupt-file handling — backup, empty-list start, warning surfaced — tests first.
 - [ ] 12. adapter-secrets: `SecretStore` via `oo7` (Secret Service + Flatpak portal), absence detection mapped to the degradation state; integration test against a session D-Bus test keyring (CI-optional feature flag).
-- [ ] 13. adapter-db: background tokio runtime bootstrap and channel bridge skeleton (ADR-006 two-event-loop rule) — unit tests for lifecycle.
-- [ ] 14. adapter-db: `DbGateway::test_connection` with `tokio-postgres` + rustls — success with server version, each failure category mapped — integration tests against containerized PG (14 and 17 at minimum).
-- [ ] 15. adapter-db: version gate (<14 blocked) and TLS failure categorization — integration tests.
-- [ ] 16. adapter-db: `open_session`/`disconnect` + cancellation of in-flight attempts — integration tests including mid-attempt cancel.
+- [ ] 13. adapter-pg: background tokio runtime bootstrap and channel bridge skeleton (ADR-006 two-event-loop rule) — unit tests for lifecycle.
+- [ ] 14. adapter-pg: `DbGateway::test_connection` with `tokio-postgres` + rustls — success with server version, each failure category mapped — integration tests against containerized PG (14 and 17 at minimum).
+- [ ] 15. adapter-pg: version gate (<14 blocked) and TLS failure categorization — integration tests.
+- [ ] 16. adapter-pg: `open_session`/`disconnect` + cancellation of in-flight attempts — integration tests including mid-attempt cancel.
 - [ ] 17. ui: cxx-qt bridge — definitions list model, CRUD invokables, async result signals; wire to core through the ports.
 - [ ] 18. ui: QML connection manager — list + editor form with validation feedback and duplicate-name error.
 - [ ] 19. ui: QML test-connection flow — progress, cancel, categorized error display; connect/disconnect state; keyring-degradation notice; password prompt when no stored secret.

@@ -29,8 +29,8 @@ Container_Boundary(core, "Domain Core") {
 }
 
 Container_Boundary(storageadapter, "Project Storage Adapter") {
-  Component(atomicWriter, "Atomic File-Set Writer", "Rust, serde_json (crates/adapter-storage)", "Writes each file temp+fsync+rename in dependency order with the manifest rename as the commit point; temp cleanup and step-named errors on failure")
-  Component(directoryReader, "Directory Reader", "Rust, serde_json (crates/adapter-storage)", "Reads a project directory into an in-memory file set for the core reader")
+  Component(atomicWriter, "Atomic File-Set Writer", "Rust, serde_json (crates/adapter-fs)", "Writes each file temp+fsync+rename in dependency order with the manifest rename as the commit point; temp cleanup and step-named errors on failure")
+  Component(directoryReader, "Directory Reader", "Rust, serde_json (crates/adapter-fs)", "Reads a project directory into an in-memory file set for the core reader")
 }
 
 System_Ext(portal, "XDG Desktop Portal", "Native save-as and open file dialogs")

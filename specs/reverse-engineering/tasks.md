@@ -15,13 +15,13 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 6. `core`: `Introspector` port + progress/cancellation/warning/notice types
 - [ ] 7. `core`: import orchestration service (selection → extraction → assembly → atomic commit; abort paths) + unit tests against a mock port
 - [ ] 8. `core`: merge service with identity rules (OID-anchored; rename → drop+add notice) + unit tests
-- [ ] 9. `adapter-db`: server version detection + PG 14–17 version-layer scaffold (unsupported-version refusal) + tests
-- [ ] 10. `adapter-db`: schema discovery query (non-system, privilege-aware) + Docker integration test
-- [ ] 11. `adapter-db`: tables/columns/types introspection + integration tests vs the reference database
-- [ ] 12. `adapter-db`: constraints/indexes introspection + integration tests
-- [ ] 13. `adapter-db`: views, matviews, routines, triggers, sequences, extensions, RLS introspection + integration tests
-- [ ] 14. `adapter-db`: degraded paths — privilege skips as warnings, single retry on transient errors, connection-loss abort + integration tests
-- [ ] 15. `adapter-db`: PG 14/15/16/17 matrix equivalence test
+- [ ] 9. `adapter-pg`: server version detection + PG 14–17 version-layer scaffold (unsupported-version refusal) + tests
+- [ ] 10. `adapter-pg`: schema discovery query (non-system, privilege-aware) + Docker integration test
+- [ ] 11. `adapter-pg`: tables/columns/types introspection + integration tests vs the reference database
+- [ ] 12. `adapter-pg`: constraints/indexes introspection + integration tests
+- [ ] 13. `adapter-pg`: views, matviews, routines, triggers, sequences, extensions, RLS introspection + integration tests
+- [ ] 14. `adapter-pg`: degraded paths — privilege skips as warnings, single retry on transient errors, connection-loss abort + integration tests
+- [ ] 15. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
 - [ ] 16. Background import job on the runtime: progress event stream, cancellation token, atomic commit/rollback + async tests
 - [ ] 17. Performance test: generated ~200-table database, import < 30 s
 - [ ] 18. `ui`: import wizard — schema selection, progress, cancel, warnings report
