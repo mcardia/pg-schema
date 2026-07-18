@@ -4,3 +4,4 @@
 //! pure-core guard (docs/standards/TESTING.md) fails the build otherwise.
 
 pub mod connection;
+pub mod ports;
