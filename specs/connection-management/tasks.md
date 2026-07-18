@@ -11,7 +11,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 2. Wire `tracing` scaffolding into the workspace per `docs/standards/logging-errors.md` (subscriber, EnvFilter, rotating file appender, panic hook).
 - [x] 3. core: `ConnectionDefinition` value types with validation (name, host, port, database, user, TLS options) — tests first.
 - [x] 4. core: definitions collection with duplicate-name rejection and edit/duplicate/delete semantics — tests first.
-- [ ] 5. core: `ConnectionFailure` enum (network-unreachable, auth-failed, tls-failed, unsupported-version) and test-result types — tests first.
+- [x] 5. core: `ConnectionFailure` enum (network-unreachable, auth-failed, tls-failed, unsupported-version) and test-result types — tests first.
 - [ ] 6. core: ports as traits — `SecretStore`, `DefinitionStore`, `DbGateway` (incl. cancellation handle contract) — with fake implementations for tests.
 - [ ] 7. core: credential lifecycle rules over fake `SecretStore` (save/edit/duplicate/delete propagation; degradation state when store absent) — tests first.
 - [ ] 8. core: session registry (open sessions keyed by definition; connect/disconnect state transitions) — tests first.
@@ -21,7 +21,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [ ] 12. adapter-secrets: `SecretStore` via `oo7` (Secret Service + Flatpak portal), absence detection mapped to the degradation state; integration test against a session D-Bus test keyring (CI-optional feature flag).
 - [ ] 13. adapter-pg: background tokio runtime bootstrap and channel bridge skeleton (ADR-006 two-event-loop rule) — unit tests for lifecycle.
 - [ ] 14. adapter-pg: `DbGateway::test_connection` with `tokio-postgres` + rustls — success with server version, each failure category mapped — integration tests against containerized PG (14 and 17 at minimum).
-- [ ] 15. adapter-pg: version gate (<14 blocked) and TLS failure categorization — integration tests.
+- [ ] 15. adapter-pg: version gate (<14 blocked) and TLS failure categorization — integration tests. Introduce `pub const MIN_SUPPORTED_MAJOR_VERSION` in core here, consumed by the gate (single source of truth for the threshold).
 - [ ] 16. adapter-pg: `open_session`/`disconnect` + cancellation of in-flight attempts — integration tests including mid-attempt cancel.
 - [ ] 17. ui: cxx-qt bridge — definitions list model, CRUD invokables, async result signals; wire to core through the ports.
 - [ ] 18. ui: QML connection manager — list + editor form with validation feedback and duplicate-name error.
