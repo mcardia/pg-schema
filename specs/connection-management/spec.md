@@ -36,7 +36,7 @@ Non-goals
 
 - Given valid host/port/database/user/password, when the user tests the connection, then success is reported; when any element is wrong, then the error distinguishes network-unreachable vs authentication-failure vs unsupported-version (below 14).
 - Given a saved connection, then the password is retrievable only via the OS Secret Service (GNOME Keyring / KWallet) — no plain-text occurrence in any file written by the app, verifiable by inspecting the config and project directories.
-- Given a running Flatpak install, then saving and reading credentials works via the Secret portal path.
+- (Cross-feature, verified when packaging lands) Given a running Flatpak install, then saving and reading credentials works via the Secret portal path. This feature builds and unit-covers the portal-capable code path (`oo7` selects it transparently); end-to-end validation inside a Flatpak belongs to the packaging spec.
 - Given a saved connection, when the user edits, duplicates, or deletes it, then the list reflects the change immediately and the keyring entry follows (updated / copied / removed).
 - Given no keyring daemon available, when the user saves a connection, then the connection metadata saves, the password is held for the session only, and the UI states why persistence is off (ADR-004 degradation).
 - Given a TLS-required server, when the user enables TLS options, then the connection succeeds via rustls; certificate validation failures produce a specific error.

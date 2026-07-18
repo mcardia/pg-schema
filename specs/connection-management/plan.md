@@ -61,4 +61,4 @@ Schema changes needed, registered against the reference docs (defined there, not
 | adapter-config | Unit (tempdir) | Atomic write, corrupt-file backup and recovery, no-secret-in-file invariant — criteria 2 (file inspection), FR persistence exceptions |
 | adapter-pg | Integration (containerized PG 14–17) | Test/connect/version-gate/TLS success and each failure category; cancellation mid-attempt — criteria 1, 6, 7, 8 |
 | adapter-secrets | Integration (D-Bus session with test keyring; CI-optional) | Real Secret Service round-trip — criterion 2 |
-| ui | Manual validation (KDE + GNOME, Wayland) | Dialogs, state changes, degradation notice, Flatpak portal path — criteria 3, 5, 7 |
+| ui | Manual validation (KDE + GNOME, Wayland) | Dialogs, state changes, degradation notice — criteria 3, 5, 7 (the Flatpak portal path is validated end-to-end when packaging lands) |
