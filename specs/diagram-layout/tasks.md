@@ -1,0 +1,31 @@
+---
+title: Diagram rendering and layout — Tasks
+audience: [engineering, AI agents]
+---
+
+# Tasks: Diagram rendering and layout
+
+Execute in order. Each task is one commit / one red-green-refactor cycle.
+
+- [ ] 1. Register the layout-data section in `docs/reference/model-files.md` (positions, user-owned markers, per-model mode flag)
+- [ ] 2. `core/layout`: graph types + quality-metrics module (crossing count, bend count, path length) + unit tests
+- [ ] 3. `core/layout`: placement — layering phase (Sugiyama) + tests
+- [ ] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests
+- [ ] 5. `core/layout`: placement — disconnected-component packing (no overlap) + tests
+- [ ] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
+- [ ] 7. `core/layout`: routing — orthogonal visibility/grid graph construction + tests
+- [ ] 8. `core/layout`: routing — A* with bend penalty; right-angles-only and obstacle-avoidance tests
+- [ ] 9. `core/layout`: routing — nudging/parallel-run separation + unroutable-connector fallback + tests
+- [ ] 10. `core/layout`: routing — local invalidation and incremental re-route + tests
+- [ ] 11. `core`: `LayoutStore` model aspect — save/restore round-trip, user-owned markers, mode flag, corrupt-data fallback + tests
+- [ ] 12. `core`: layout-mode policy service (*preserve* vs *automatic* applied on model change) + tests
+- [ ] 13. `core`: snapshot integration — moves and resets snapshotted, undo restores arrangement + tests
+- [ ] 14. `core`: regression harness over the PRD reference schemas with metric thresholds
+- [ ] 15. `core`: performance benchmarks — local re-route during simulated drag at 100+ tables; full placement time
+- [ ] 16. `app`: layout jobs on the background runtime (off-thread compute, apply-when-ready) + async tests
+- [ ] 17. `ui`: canvas — table scene-graph items + connector geometry rendering
+- [ ] 18. `ui`: pan/zoom/drag interaction with live re-route
+- [ ] 19. `ui`: viewport-based progressive rendering for large schemas
+- [ ] 20. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
+- [ ] 21. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore
+- [ ] 22. `README.md` feature summary update
