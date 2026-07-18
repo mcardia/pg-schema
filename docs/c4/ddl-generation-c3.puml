@@ -1,0 +1,63 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Forward engineering (DDL generation)
+
+Person(user, "User", "DBA or backend developer")
+
+Container_Boundary(ui, "UI") {
+  Component(ui_entry, "Generation Entry Points", "QML — crates/ui", "Menu, schema tab/tree and tree/diagram selection actions that set the generation scope")
+  Component(ui_bridge, "Script Viewer Bridge", "Rust, cxx-qt — crates/ui", "QObject exposing script text, warnings, progress and cancel to QML")
+  Component(ui_viewer, "Script Viewer", "QML — crates/ui", "Read-only SQL-highlighted viewer with warnings panel, copy-to-clipboard and save-to-file")
+}
+
+Container_Boundary(app, "App") {
+  Component(gen_service, "Generation Service", "Rust — crates/app", "Orchestrates both flows on the background tokio runtime; drives read-only introspection with progress and cancel; calls the pure engine")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(ddl_diff, "Model Diff", "Pure Rust — crates/core/ddl", "Pairwise comparison of two normalized models into a typed change set with identity; full generation is diff(empty, model)")
+  Component(ddl_selection, "Selection Filter", "Pure Rust — crates/core/ddl", "Filters the change set to the selected entities and derives assumed-to-exist prerequisite notices")
+  Component(ddl_order, "Dependency Orderer", "Pure Rust — crates/core/ddl", "Topological ordering over the cross-reference graph, cycle-breaking by deferred closing statements; aborts on unresolvable conflicts")
+  Component(ddl_emit, "DDL Emitters", "Pure Rust — crates/core/ddl", "Per-entity-type PostgreSQL 14+ statement rendering with pg_get_* expression normalization")
+  Component(ddl_warn, "Warnings Assembler", "Pure Rust — crates/core/ddl", "Aggregates the structured warning list and the final result: non-expressible states, assumed-to-exist notices, drop+add ambiguity")
+}
+
+Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-postgres", "Catalog introspection reused read-only for the diff flow")
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+System_Ext(portal, "XDG Desktop Portal", "System color-scheme and native file dialogs")
+
+Rel(user, ui_entry, "Chooses scope and requests DDL", "Wayland")
+Rel(user, ui_viewer, "Views, copies and saves the script", "Wayland")
+Rel(ui_entry, gen_service, "Requests generation for the chosen scope", "cxx-qt queued signals")
+
+Rel(gen_service, pgadapter, "Drives read-only introspection for the diff flow (progress, cancel)", "DbGateway port")
+Rel(gen_service, ddl_diff, "Runs the diff stage on two normalized models", "in-process")
+
+Rel(ddl_diff, ddl_selection, "Filters the change set for selection scope", "in-process")
+Rel(ddl_diff, ddl_order, "Full or diff change set", "in-process")
+Rel(ddl_selection, ddl_order, "Filtered change set", "in-process")
+Rel(ddl_order, ddl_emit, "Dependency-safe operation sequence", "in-process")
+Rel(ddl_selection, ddl_warn, "Assumed-to-exist notices", "in-process")
+Rel(ddl_emit, ddl_warn, "Rendered script and emitter caveats", "in-process")
+Rel(ddl_warn, gen_service, "Assembled script and warning list", "in-process")
+
+Rel(gen_service, ui_bridge, "Publishes script, warnings and progress", "cxx-qt queued signals")
+Rel(ui_bridge, ui_viewer, "Binds script text, warnings and progress", "QML properties")
+Rel(ui_viewer, portal, "Opens the native save-file dialog", "D-Bus")
+Rel(pgadapter, postgres, "Runs catalog queries (read-only)", "TCP/TLS")
+
+note right of core
+  Engine invariants
+  • Both stages are pure functions — no I/O
+  • Model is never mutated; no DB writes ever
+  • Semantically equal states diff to an empty change set
+  • Cycles broken by deferred closing statements
+  • Nothing non-expressible is silently dropped
+end note
+
+SHOW_LEGEND()
+@enduml

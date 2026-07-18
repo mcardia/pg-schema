@@ -1,0 +1,113 @@
+@startuml
+!pragma charset UTF-8
+skinparam packageStyle rectangle
+
+title C4 • Code - Connection management
+
+package "core::connection" {
+
+  class ConnectionDefinition {
+    +id: DefinitionId
+    +name: ConnectionName
+    +host: Host
+    +port: Port
+    +database: DatabaseName
+    +user: UserName
+    +tls: TlsOptions
+  }
+
+  class ConnectionName <<newtype>> {
+    +parse(String): Result<ConnectionName, ValidationError>
+  }
+  class Host <<newtype>>
+  class Port <<newtype>>
+  class DatabaseName <<newtype>>
+  class UserName <<newtype>>
+  class DefinitionId <<newtype>>
+
+  class TlsOptions {
+    +mode: TlsMode
+    +verify_certificate: bool
+  }
+  enum TlsMode {
+    Disable
+    Require
+  }
+
+  class DefinitionsCollection {
+    -items: Vec<ConnectionDefinition>
+    +add(ConnectionDefinition): Result<(), DuplicateName>
+    +edit(DefinitionId, ConnectionDefinition): Result<(), DuplicateName>
+    +duplicate(DefinitionId): Result<DefinitionId, DuplicateName>
+    +delete(DefinitionId)
+    +list(): &[ConnectionDefinition]
+  }
+
+  enum ConnectionFailure {
+    NetworkUnreachable
+    AuthFailed
+    TlsFailed
+    UnsupportedVersion(server_version)
+  }
+
+  class TestOutcome {
+    +server_version: String
+  }
+}
+
+package "core::session" {
+  class SessionRegistry {
+    -sessions: Map<DefinitionId, LiveSession>
+    +register(DefinitionId, LiveSession)
+    +get(DefinitionId): Option<&LiveSession>
+    +disconnect(DefinitionId)
+  }
+  class LiveSession {
+    +definition_id: DefinitionId
+    +cancel_handle: CancelHandle
+  }
+}
+
+package "core::ports" {
+  interface SecretStore <<trait>> {
+    +store(DefinitionId, Secret): Result<(), SecretError>
+    +retrieve(DefinitionId): Result<Option<Secret>, SecretError>
+    +delete(DefinitionId): Result<(), SecretError>
+    +availability(): StoreAvailability
+  }
+  interface DefinitionStore <<trait>> {
+    +load(): Result<DefinitionsCollection, StoreError>
+    +save(&DefinitionsCollection): Result<(), StoreError>
+  }
+  interface DbGateway <<trait>> {
+    +test_connection(&ConnectionDefinition, Secret): Result<TestOutcome, ConnectionFailure>
+    +open_session(&ConnectionDefinition, Secret): Result<LiveSession, ConnectionFailure>
+    +cancel(&CancelHandle)
+  }
+  enum StoreAvailability {
+    Persistent
+    SessionOnly
+  }
+}
+
+ConnectionDefinition *-- ConnectionName
+ConnectionDefinition *-- Host
+ConnectionDefinition *-- Port
+ConnectionDefinition *-- DatabaseName
+ConnectionDefinition *-- UserName
+ConnectionDefinition *-- DefinitionId
+ConnectionDefinition *-- TlsOptions
+TlsOptions *-- TlsMode
+
+DefinitionsCollection o-- ConnectionDefinition
+SessionRegistry o-- LiveSession
+
+DbGateway ..> ConnectionDefinition : reads
+DbGateway ..> ConnectionFailure : returns
+DbGateway ..> TestOutcome : returns
+DbGateway ..> LiveSession : produces
+DefinitionStore ..> DefinitionsCollection : loads / saves
+SecretStore ..> StoreAvailability : reports
+SessionRegistry ..> LiveSession : holds
+
+@enduml

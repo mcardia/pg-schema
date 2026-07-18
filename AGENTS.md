@@ -16,7 +16,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 2. **Code only after 100% of the documentation is concluded.** The full SDD corpus (PRD, all ADRs, spec/plan/tasks for every feature) must be complete and approved before any implementation. During the documentation phase, any "continue / vamos lá / seguindo" means: author the next document — never execute tasks, scaffold code, or install toolchains.
 3. **Markdown only.** SDD outputs are `.md` files. Never offer or produce JSON exports of documents.
 4. **English only** in all outputs: documents, code, comments, commit messages — even when the operator writes in Portuguese.
-5. **No push, no tags** unless explicitly ordered. Commits happen only on explicit operator approval.
+5. **No push, no tags** unless explicitly ordered. Commits happen only on explicit operator approval — with one standing exception: a completed spec set (`specs/<slug>/{spec,plan,tasks}.md`, all stages approved) is committed automatically upon completion.
 6. During interviews, ask only genuinely ambiguous questions; present drafts for approval instead of interrogating stage by stage.
 
 ## Repository structure and how to use each part
@@ -31,6 +31,8 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `connections-file.md`, `model-files.md`). Plans register changes against them, never redefine shapes elsewhere |
 | `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions); more authored by spec tasks (e.g., `logging-errors.md`) | Honored by all code once authored |
+| `docs/c4/` | C4 structural diagrams (PlantUML): `platform/` holds the canonical C1+C2 and the naming registry; feature C3/C4 files per spec | Naming registry is the canonical element-name authority; feature diagrams reuse its aliases verbatim |
+| `docs/mermaid/` | Mermaid behavior/relationship diagrams, one file per feature spec | Regenerated from spec.md+plan.md when a spec changes |
 | `plans/` | Global-methodology plan files (if any) | Superseded by `specs/` for feature work |
 | `tmp/` | Session-local scratch (gitignored) | Never commit |
 

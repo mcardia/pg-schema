@@ -1,0 +1,92 @@
+@startuml
+!pragma charset UTF-8
+skinparam packageStyle rectangle
+
+title C4 • Code - Forward engineering (DDL generation)
+
+package "crates/core/ddl" {
+
+  class GenerationRequest {
+    +base: Model
+    +target: Model
+    +scope: Scope
+  }
+
+  enum Scope {
+    WholeModel
+    Schema
+    Selection
+  }
+
+  class ChangeSet {
+    +changes: Vec<Change>
+  }
+
+  class Change {
+    +identity: EntityIdentity
+    +op: ChangeOp
+  }
+
+  enum ChangeOp {
+    Create
+    Alter
+    Drop
+  }
+
+  class EntityIdentity {
+    +schema: Name
+    +kind: EntityKind
+    +name: Name
+  }
+
+  class GenerationResult {
+    +script: String
+    +warnings: Vec<Warning>
+  }
+
+  class Warning {
+    +kind: WarningKind
+    +subject: EntityIdentity
+    +message: String
+  }
+
+  enum WarningKind {
+    NonExpressible
+    AssumedToExist
+    DropAddAmbiguity
+  }
+
+  interface DdlEngine {
+    +diff(base, target): ChangeSet
+    +filter_selection(cs, scope): (ChangeSet, Vec<Warning>)
+    +order(cs): Result<Ordered, OrderingError>
+    +emit(ordered): GenerationResult
+  }
+
+  class OrderingError {
+    +cycle: Vec<EntityIdentity>
+  }
+}
+
+package "crates/ui" {
+  class ScriptViewerBridge <<QObject>> {
+    +script_text: String
+    +warnings: Vec<Warning>
+    +progress: f32
+    +cancel(): void
+  }
+}
+
+GenerationRequest --> Scope
+ChangeSet "1" o--> "*" Change
+Change --> ChangeOp
+Change --> EntityIdentity
+GenerationResult "1" o--> "*" Warning
+Warning --> WarningKind
+Warning --> EntityIdentity
+DdlEngine ..> ChangeSet
+DdlEngine ..> GenerationResult
+DdlEngine ..> OrderingError
+ScriptViewerBridge ..> GenerationResult
+
+@enduml

@@ -1,0 +1,64 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Reverse engineering
+
+Person(user, "User", "DBA or backend developer with a live connection session")
+
+Container_Boundary(ui, "UI") {
+  Component(importwizard, "Import Wizard", "Rust, cxx-qt, QML", "Schema selection at import start, granular progress, and the privilege/skip warnings report")
+  Component(workspaceview, "Schema Workspace View-Model", "Rust, cxx-qt", "Exposes one tab per imported schema and the single collapsible entity tree; visual rendering owned by FR-003")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(importservice, "Import Orchestrator", "Pure Rust", "Reverse-engineering domain service: drives phases, streams progress, honors cancellation, commits atomically")
+  Component(introspector, "Introspector Port", "Rust port trait", "Schema discovery and per-entity-kind catalog reads; streaming and cancellable")
+  Component(assembler, "Model Assembler", "Pure Rust", "Builds model objects from raw catalog rows per schema, preserving cross-references (FKs, trigger to function, index to columns, partition to parent, view deps)")
+  Component(merge, "Merge Service", "Pure Rust", "Identity-preserving reconciliation of new, changed and dropped objects; OID-anchored so surviving objects keep identity; no duplicates")
+  Component(validator, "Model Validator", "Pure Rust", "Checks the assembled result is a valid, saveable model before commit")
+  Component(model, "Schema Model", "Pure Rust", "The domain model aggregate, organized per schema, covering all entity kinds")
+  Component(layout, "Auto-Layout Engine", "Pure Rust", "Handoff target that lays out the committed per-schema model; owned by the layout feature")
+}
+
+Container_Boundary(pgadapter, "PostgreSQL Adapter") {
+  Component(introspectionadapter, "Introspection Adapter", "Rust, tokio-postgres", "Implements the Introspector; runs read-only pg_catalog queries on the background runtime, with cancellation and single-retry on transient errors")
+  Component(versionlayer, "Version Compatibility Layer", "Rust", "Selects catalog query variants by server_version_num across PG 14-17; refuses unsupported versions")
+  Component(session, "DB Session", "Rust", "Connection-management DbGateway session, consumed not modified; carries catalog queries to the server")
+}
+
+Container(app, "App", "Rust", "Composition root; wires the Introspector port to its adapter and injects it into the import service")
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+
+Rel(user, importwizard, "Selects schemas, watches progress, cancels", "Wayland")
+Rel(app, importservice, "Constructs and injects the Introspector port", "in-process")
+
+Rel(importwizard, importservice, "Starts and cancels import; observes progress and warnings", "cxx-qt queued signals")
+Rel(importservice, introspector, "Discovers non-system schemas, reads catalog per entity kind", "port trait")
+Rel(introspectionadapter, introspector, "Implements", "trait impl")
+Rel(introspectionadapter, versionlayer, "Selects query variant by server version", "in-process")
+Rel(introspectionadapter, session, "Runs read-only pg_catalog queries", "over DbGateway session")
+Rel(session, postgres, "Executes catalog queries", "TCP/TLS")
+
+Rel(importservice, assembler, "Assembles raw catalog rows into model objects", "in-process")
+Rel(assembler, model, "Produces per-schema entities, preserves cross-references")
+Rel(importservice, merge, "Reconciles against any existing model", "in-process")
+Rel(merge, model, "Applies identity-preserving merge")
+Rel(importservice, validator, "Validates before atomic commit", "in-process")
+Rel(validator, model, "Checks model validity")
+Rel(importservice, layout, "Hands off the committed per-schema model", "in-process")
+Rel(importservice, workspaceview, "Opens one tab per schema and the entity tree", "cxx-qt queued signals")
+
+note right of importservice
+  • pg_catalog reads only; strictly read-only
+  • Runs on the background runtime; cancellable
+  • Commit is atomic; any pre-existing model is left intact
+  • Merge is OID-anchored; survivors keep identity
+  • Tabs and tree rendering owned by FR-003
+end note
+
+SHOW_LEGEND()
+@enduml

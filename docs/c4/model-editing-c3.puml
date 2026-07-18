@@ -1,0 +1,68 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Model editing
+
+Person(user, "User", "DBA or backend developer editing a loaded model")
+
+Container_Boundary(ui, "UI") {
+  Component(entryPoints, "Entry Points", "QML — context menus / double-click (crates/ui)", "Tree and diagram context menus and double-click that open the structured editors and the delete flow")
+  Component(structuredEditors, "Structured Editors", "QML dialogs/panels (crates/ui)", "One editor per entity type exposing all its properties; view-only, holds no validation logic")
+  Component(fieldComponents, "Shared Field Components", "QML (crates/ui)", "Reusable identifier field, type picker, column picker and SQL/PL body editor composed by the editors")
+  Component(editSessionBridge, "Edit-Session Bridge", "Rust, cxx-qt QObject (crates/ui)", "Loads an entity into QML properties, exposes a confirm invokable, surfaces per-field diagnostics, closes the editor when its entity is removed")
+  Component(deleteImpactDialog, "Delete-Impact Dialog", "QML (crates/ui)", "Presents the model-internal dependents before a deletion is confirmed or cancelled")
+}
+
+Container_Boundary(app, "App") {
+  Component(commitPipeline, "Commit/Notification Pipeline", "Rust (crates/app)", "Wires committed edits to model-change notifications consumed by the UI view-models")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(operationCatalog, "Edit-Operation Catalog", "Pure Rust — editing/ (crates/core)", "Typed create/update/delete payload per entity type, including schema lifecycle; applies each as validate then apply then commit")
+  Component(validationEngine, "Validation Engine", "Pure Rust — editing/ (crates/core)", "Namespace-aware name uniqueness, PostgreSQL identifier rules with quoting and reserved-word warning, contradictory-definition checks; returns field-level diagnostics")
+  Component(impactAnalyzer, "Impact Analyzer + Cascade", "Pure Rust — editing/ (crates/core)", "Walks the model cross-reference graph to list dependents and drive a consistent delete cascade with no dangling references")
+  Component(snapshotCommit, "Snapshot Commit", "Pure Rust — editing/ (crates/core)", "Commits a validated operation as exactly one snapshot and drives undo/redo history")
+  Component(schemaModel, "Schema Model", "Pure Rust — existing (crates/core)", "In-memory model the operations validate against and mutate; stays a valid, saveable model after every commit")
+  Component(snapshotHistory, "Snapshot Undo/Redo", "Pure Rust — existing (crates/core)", "Snapshot history restoring full model and diagram state; resets on live sync")
+  Component(placementEngine, "Incremental Placement/Routing", "Pure Rust — existing (crates/core)", "Places and routes new and changed nodes under the active layout mode")
+}
+
+Rel(user, entryPoints, "Creates, edits and deletes entities via", "Wayland")
+Rel(entryPoints, structuredEditors, "Opens for create/edit")
+Rel(entryPoints, deleteImpactDialog, "Opens for delete")
+Rel(structuredEditors, fieldComponents, "Built from")
+Rel(editSessionBridge, structuredEditors, "Loads entity into properties, surfaces per-field diagnostics", "cxx-qt")
+Rel(editSessionBridge, deleteImpactDialog, "Populates the dependents list")
+
+Rel(editSessionBridge, operationCatalog, "Invokes validate/apply/commit synchronously", "in-process")
+Rel(editSessionBridge, impactAnalyzer, "Requests dependents for a pending delete", "in-process")
+
+Rel(operationCatalog, validationEngine, "Validates the candidate model via", "in-process")
+Rel(operationCatalog, impactAnalyzer, "Delegates the delete cascade to", "in-process")
+Rel(operationCatalog, snapshotCommit, "Commits the applied operation via", "in-process")
+Rel(operationCatalog, schemaModel, "Applies the committed change to", "in-process")
+Rel(validationEngine, schemaModel, "Reads namespaces and identities from", "in-process")
+Rel(impactAnalyzer, schemaModel, "Walks the cross-reference graph of", "in-process")
+Rel(snapshotCommit, snapshotHistory, "Records and restores through", "in-process")
+Rel(snapshotHistory, schemaModel, "Restores full state of", "in-process")
+Rel(snapshotCommit, placementEngine, "Places/routes new and changed nodes via", "incremental contract")
+
+Rel(snapshotCommit, commitPipeline, "Emits model-change events to", "in-process")
+Rel(commitPipeline, editSessionBridge, "Delivers model-change notifications to", "cxx-qt queued signals")
+
+note right of core
+  • Edits mutate only the in-memory model; no database is contacted
+  • An operation that fails validation never touches the model
+  • Every committed edit is exactly one snapshot
+  • Cascade leaves no dangling references; external refs are informational
+end note
+
+note right of editSessionBridge
+  • Edit commands are disabled with a visible reason while import/merge runs
+end note
+
+SHOW_LEGEND()
+@enduml

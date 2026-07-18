@@ -1,0 +1,59 @@
+# C4 code-level analysis — Model editing
+
+Companion to `model-editing-c3.puml` and `model-editing-c4.puml`. It records what
+the code-level view captures, why it stops where it does, and how every element
+traces to the spec set. It carries no PlantUML.
+
+## Scope of the code view
+
+The C4 view zooms into the `editing` bounded context of `crates/core` — the only
+place editing semantics live, since the domain core is pure and the UI is a
+driving adapter that contributes no logic (ADR-003, ADR-005). It models the
+domain seam types, not the internal fields of each entity type.
+
+## Elements and their sources
+
+- **`EntityKind`** — the full entity-type set the feature must cover for
+  create/edit/delete round-trip parity with import (spec, "In scope"; the FR-002
+  coverage list). Schema is included because schema lifecycle is an edit operation.
+- **`EntityRef` / `EntityDraft`** — the target identity and the typed payload of a
+  create/update operation. Per-entity field inventories are deliberately not
+  enumerated: the spec's open-questions section states they belong to the plan's
+  editors, not the structural model, so the draft is modelled as a kind-keyed
+  carrier rather than a fabricated field list.
+- **`EditOperation`** — the "typed create/update/delete payload per entity type"
+  applied as validate → apply → commit (plan, technical approach).
+- **`ValidationEngine` / `ValidationReport` / `Diagnostic` / `Severity`** — the
+  validation engine returning field-level diagnostics; `Severity::Warning` carries
+  the reserved-word-via-quoting non-blocking warning (spec, Validation exception;
+  plan, technical approach).
+- **`ImpactAnalyzer` / `ImpactReport` / `Dependent` / `DependencyKind`** — the
+  cross-reference-graph walk producing the dependents list and driving a
+  consistent cascade with no dangling references; `external` holds the
+  informational out-of-model references (spec, Deletion with impact analysis;
+  plan, technical approach). `DependencyKind` lists the dependent relations the
+  spec names (FKs, views, triggers, partitions, sequence defaults).
+- **`EditOperationService` / `CommitOutcome`** — the apply seam: a failed
+  validation returns the report and never mutates the model; a success yields a
+  commit outcome whose `snapshot_id` is the single ADR-011 snapshot and whose
+  `changed` set feeds the FR-003 incremental placement/routing contract and the
+  model-change notification (plan, technical approach; ADR-011; ADR-007).
+
+## Deliberately excluded
+
+- **UI/QML types** — the structured editors, shared field components and the
+  edit-session bridge are view/adapter concerns held in `crates/ui`; per the
+  QML-is-view-only standard they carry no validation or apply logic, so they are
+  not part of this code view. They appear in the C3 component view instead.
+- **Persistence, DDL, sync and database ports** — editing is model-only by
+  definition (spec non-goals; plan data changes). No `storageadapter`,
+  `pgadapter` or `postgres` element appears in either the C3 or C4 view.
+- **Snapshot and placement engine internals** — owned by ADR-011 and FR-003
+  respectively; referenced through `CommitOutcome`, not redefined here.
+
+## Reused platform names
+
+The C3 view connects only to platform containers already in the naming registry —
+`ui`, `app`, `core` and the actor `user` — using their canonical aliases and
+labels verbatim. This feature introduces no new container, so the registry is
+unchanged.

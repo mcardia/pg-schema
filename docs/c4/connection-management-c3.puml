@@ -1,0 +1,62 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Connection management
+
+Person(user, "User", "DBA or backend developer")
+
+Container(ui, "UI", "Rust, cxx-qt, Qt Quick/QML — crates/ui", "QML connection manager: list, editor form, test/connect/disconnect controls, cancel and degradation notice; results cross back via queued signals")
+
+Container_Boundary(core, "Domain Core") {
+  Component(definition, "ConnectionDefinition", "Pure Rust", "Aggregate of newtype-validated fields (name, host, port, database, user, TLS options)")
+  Component(collection, "DefinitionsCollection", "Pure Rust", "In-memory set of definitions; enforces name-uniqueness; drives create, edit, duplicate and delete")
+  Component(failure, "ConnectionFailure", "Pure Rust", "Categorized failure type: network-unreachable, auth-failed, tls-failed, unsupported-version")
+  Component(registry, "SessionRegistry", "Pure Rust", "App-level registry of live sessions opened here; consumed by later features through the gateway port")
+  Component(secretport, "SecretStore (port)", "Rust trait", "Store, retrieve and delete a secret keyed by definition id")
+  Component(defstoreport, "DefinitionStore (port)", "Rust trait", "Load and save the definitions collection")
+  Component(dbport, "DbGateway (port)", "Rust trait", "Test connection, open session and cancel; returns domain results including the failure type")
+}
+
+Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-postgres", "Implements DbGateway on the background tokio runtime; version-gate at 14, TLS via rustls, per-operation cancellation")
+Container(secretsadapter, "Secret Storage Adapter", "Rust, oo7 — crates/adapter-secrets", "Implements SecretStore over Secret Service or the Flatpak Secret portal; absence surfaces the degradation state")
+Container(configadapter, "App Config Adapter", "Rust, serde_json — crates/adapter-config", "Implements DefinitionStore as canonical JSON in the XDG config area; atomic write, schema validation, backup-on-corruption (provisional: not yet in platform registry)")
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+System_Ext(secretservice, "OS Secret Service", "GNOME Keyring / KWallet / Flatpak Secret portal")
+System_Ext(configdir, "App Config Directory", "~/.config/pg-schema/connections.json — metadata only, never secrets (provisional: not yet in platform registry)")
+
+Rel(user, ui, "Manages connections", "Wayland")
+Rel(ui, collection, "Invokes CRUD, test, connect and cancel operations", "cxx-qt invokables")
+Rel(ui, registry, "Observes connected state", "cxx-qt queued signals")
+
+Rel(collection, definition, "Holds and validates")
+Rel(collection, defstoreport, "Loads and persists definitions")
+Rel(collection, secretport, "Stores, updates, copies and removes credentials")
+Rel(collection, dbport, "Tests and opens connections")
+Rel(dbport, failure, "Reports categorized failures")
+Rel(dbport, registry, "Registers the opened live session")
+
+Rel(pgadapter, dbport, "Implements", "port trait")
+Rel(secretsadapter, secretport, "Implements", "port trait")
+Rel(configadapter, defstoreport, "Implements", "port trait")
+
+Rel(pgadapter, postgres, "Connects, runs SELECT version(), applies cancellation", "TCP/TLS")
+Rel(secretsadapter, secretservice, "Stores and reads credentials", "D-Bus / portal")
+Rel(configadapter, configdir, "Reads and writes definitions atomically", "JSON")
+
+note right of secretport
+  • No keyring available: session-only credentials, degradation notice
+  • Access denied: save without password, prompt on connect
+end note
+
+note right of dbport
+  • Cancellable at any time, UI returns to idle
+  • Version below 14 blocks the session
+  • Mid-session drop flips state to disconnected
+end note
+
+SHOW_LEGEND()
+@enduml

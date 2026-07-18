@@ -1,0 +1,56 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Read-only data browsing
+
+Person(user, "User", "DBA or backend developer browsing table data")
+
+Container_Boundary(ui, "UI") {
+  Component(dataViewQml, "Data View", "QML TableView (crates/ui)", "Read-only paged grid: column headers, header sort cycling, per-column filter row, pager, busy/stale/disconnected states and read-only full-value popup")
+  Component(dataViewModel, "Data View Model", "Rust, cxx-qt QObject bridging QAbstractItemModel (crates/ui)", "One bridge per open view; holds page rows as plain display strings and drives navigation, sort and filter requests")
+}
+
+Container_Boundary(app, "App") {
+  Component(dataViewLifecycle, "Data View Lifecycle", "Rust (crates/app)", "Opens and closes data-view tabs, cancels in-flight queries on close and propagates session state to the view")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(queryDescriptor, "Query Descriptor", "Pure Rust — browse/ (crates/core)", "Target entity, sort spec, filter set and page cursor describing one browse request")
+  Component(queryBuilder, "Query Builder", "Pure Rust — browse/ (crates/core)", "Renders a descriptor into a parameterized SELECT: quoted identifiers, bound parameters, mandatory LIMIT/OFFSET paging and optional ORDER BY")
+  Component(filterValidator, "Filter Validator", "Pure Rust — browse/ (crates/core)", "Validates each column filter against its model column type; rejects invalid values before any query is issued")
+  Component(sortability, "Sortability Rules", "Pure Rust — browse/ (crates/core)", "Derives whether a column is sortable from its PostgreSQL type")
+  Component(countEstimator, "Count Estimator", "Pure Rust — browse/ (crates/core)", "Approximate row count from the planner estimate, avoiding COUNT(*) full scans")
+  Component(browsePort, "Browse Port", "Pure Rust port trait — browse/ (crates/core)", "Session port for executing a descriptor in a read-only transaction, cancellable")
+}
+
+Container_Boundary(pgadapter, "PostgreSQL Adapter") {
+  Component(descriptorExecutor, "Descriptor Executor", "Rust, tokio-postgres (crates/adapter-postgres)", "Runs the built query through the session inside a READ ONLY transaction on the background runtime, cancellable, converting cells to display strings with null markers")
+}
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+
+Rel(user, dataViewQml, "Opens data view, pages, sorts and filters", "Wayland")
+Rel(dataViewQml, dataViewModel, "Reads rows, sends navigation/sort/filter intents", "QML model/view")
+Rel(dataViewLifecycle, dataViewModel, "Creates and disposes per-view model, cancels in-flight query")
+Rel(dataViewModel, queryDescriptor, "Builds and updates the request", "in-process")
+Rel(queryBuilder, queryDescriptor, "Reads to render SQL", "in-process")
+Rel(dataViewModel, filterValidator, "Validates filters before issuing", "in-process")
+Rel(dataViewModel, sortability, "Checks column sortability for header affordance", "in-process")
+Rel(dataViewModel, browsePort, "Requests a page, count estimate; cancels", "port trait")
+Rel(browsePort, queryBuilder, "Obtains the parameterized query", "in-process")
+Rel(browsePort, countEstimator, "Obtains approximate count", "in-process")
+Rel(descriptorExecutor, browsePort, "Implements", "port trait")
+Rel(descriptorExecutor, postgres, "Runs bounded, read-only SELECT and estimate queries", "TCP/TLS")
+
+note right of core
+  • Every query carries LIMIT/OFFSET — no full-table loads
+  • User values are bound parameters, never interpolated
+  • Fetches run in READ ONLY transactions; no write path
+  • Counts are planner estimates, shown as approximate
+end note
+
+SHOW_LEGEND()
+@enduml

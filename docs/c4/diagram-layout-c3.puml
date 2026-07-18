@@ -1,0 +1,65 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Diagram rendering and layout
+
+Person(user, "User", "DBA or backend developer viewing and arranging schema diagrams")
+
+Container_Boundary(ui, "UI") {
+  Component(controls, "Layout Controls", "QML", "Layout-mode toggle (preserve vs accept automatic), reset command with confirmation dialog, and corrupt-layout warning")
+  Component(interaction, "Canvas Interaction", "QML", "Fluid pan, zoom and table drag at the 60 fps target; drives live local re-route while a table is dragged")
+  Component(canvas, "Diagram Canvas", "QML, Qt Quick scene graph", "Renders tables as scene-graph items and connectors as generated geometry; viewport-based progressive rendering for large schemas")
+  Component(viewmodel, "Diagram View-Model", "Rust, cxx-qt", "Exposes positions, connector geometry, layout mode and warnings as QML properties/invokables; change-detection between model versions")
+}
+
+Container_Boundary(app, "App") {
+  Component(jobs, "Layout Job Scheduler", "Rust, tokio", "Runs placement and routing off the UI thread on the background runtime; applies results to the view-model when ready")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(placement, "Placement Engine", "Pure Rust", "Sugiyama-style layered placement over the FK graph; packs disconnected components; in preserve mode places only new nodes near their neighbors")
+  Component(routing, "Orthogonal Routing Engine", "Pure Rust", "Visibility/grid graph + A* (cost = length + bend penalty) + parallel-run nudging; re-routes locally around a change, live during drags")
+  Component(metrics, "Quality Metrics & Regression Harness", "Pure Rust", "Crossing, bend and path-length metrics asserted as regression thresholds over the PRD reference schemas")
+  Component(layoutstore, "LayoutStore", "Pure Rust", "Model aspect carrying node positions, user-owned markers and the per-model layout-mode flag; validates on load, falls back to auto-layout")
+  Component(snapshot, "Snapshot Service", "Pure Rust", "ADR-011 immutable snapshots; captures table moves and resets so undo restores the previous arrangement")
+}
+
+Container(storageadapter, "Project Storage Adapter", "Rust, serde_json", "Schema-validated, atomic read/write of the JSON project directory")
+System_Ext(filesystem, "Project Directory", "Local directory of JSON model and layout files")
+
+Rel(user, interaction, "Pans, zooms, drags tables", "Wayland")
+Rel(user, controls, "Toggles layout mode, triggers reset", "Wayland")
+Rel(interaction, viewmodel, "Drag/move and live re-route requests", "cxx-qt invokable")
+Rel(controls, viewmodel, "Mode toggle and reset command", "cxx-qt invokable")
+Rel(viewmodel, canvas, "Publishes positions, connector geometry and warnings", "QML properties")
+
+Rel(viewmodel, jobs, "Submits placement/routing jobs", "in-process")
+Rel(jobs, placement, "Runs off the UI thread", "background runtime")
+Rel(jobs, routing, "Runs off the UI thread", "background runtime")
+Rel(jobs, viewmodel, "Applies layout results when ready", "cxx-qt queued signal")
+
+Rel(placement, layoutstore, "Reads and writes node positions", "in-process")
+Rel(placement, routing, "Placed node rectangles feed routing", "in-process")
+Rel(routing, layoutstore, "Reads node rectangles, writes connector paths", "in-process")
+Rel(metrics, placement, "Measures crossings and packing", "test harness")
+Rel(metrics, routing, "Measures bends and path length", "test harness")
+
+Rel(viewmodel, snapshot, "Moves and resets produce snapshots", "in-process")
+Rel(snapshot, layoutstore, "Versions layout state for undo", "in-process")
+Rel(layoutstore, storageadapter, "Persists positions, markers and mode flag", "project persistence port")
+Rel(storageadapter, filesystem, "Reads and writes JSON atomically")
+
+note as N1
+Layout behavior:
+• preserve my layout (default): user positions kept, new nodes placed near neighbors
+• accept automatic changes: engine may re-place all nodes on model edits
+• engines run off the UI thread; the current arrangement stays interactive
+• connectors are exclusively right-angle, obstacle-avoiding and nudged apart
+• missing or corrupt layout data falls back to automatic layout with a warning
+end note
+
+SHOW_LEGEND()
+@enduml

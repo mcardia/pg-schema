@@ -1,0 +1,76 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Live synchronization and drift detection
+
+Person(user, "User", "DBA or backend developer with a loaded model and a live session")
+
+Container_Boundary(ui, "UI") {
+  Component(preview_dialog, "Sync Preview Dialog", "QML, cxx-qt — crates/ui", "Shows the exact ordered DDL with destructive highlights, non-transactional flags and the history-reset notice; gathers the first confirmation")
+  Component(destructive_confirm, "Destructive Confirmation", "QML, cxx-qt — crates/ui", "Second, separate confirmation that names the destructive statements before they can execute")
+  Component(report_view, "Execution Report View", "QML, cxx-qt — crates/ui", "Per-statement success or failure and the server error text")
+  Component(drift_list, "Drift List View", "QML, cxx-qt — crates/ui", "Lists each model-database difference with direction; exposes import and sync resolutions and the locked-state reason")
+}
+
+Container_Boundary(app, "App") {
+  Component(sync_service, "Sync Service", "Rust — crates/app", "Orchestrates introspect, diff, classify, preview, confirm, apply and report on the background runtime")
+  Component(drift_coordinator, "Drift Coordinator", "Rust — crates/app", "Runs introspect and diff on open and on demand, cancellable; drives drift import; never continuous")
+  Component(concurrency_guard, "Concurrency Guard", "Rust — crates/app", "Serializes sync, drift, import and edit commits; read-only browsing stays available with a visible lock reason")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(destructive_classifier, "Destructive-Change Classifier", "Pure Rust — crates/core/sync", "Flags DROP TABLE, DROP COLUMN, lossy USING type changes and their cascade forms over the change set")
+  Component(tx_classifier, "Transactional-Capability Classifier", "Pure Rust — crates/core/sync", "Identifies statements PostgreSQL cannot run inside a transaction block")
+  Component(drift_report, "Drift Report Builder", "Pure Rust — crates/core/sync", "Builds the per-entity difference list with direction from the change set; empty on equal models")
+  Component(change_set_engine, "Diff/DDL Engine", "Pure Rust — crates/core", "Computes diff(introspected model, edited model) and renders the exact ordered statements; consumed as-is")
+  Component(merge_engine, "Identity-Preserving Merge", "Pure Rust — crates/core", "Merges detected database state into the model identity-preservingly for drift import")
+  Component(snapshot_service, "Snapshot Service", "Pure Rust — crates/core", "Snapshot undo/redo; clears history on successful sync; commits a drift import as one undoable snapshot")
+}
+
+Container_Boundary(pgadapter, "PostgreSQL Adapter") {
+  Component(statement_executor, "Statement Executor", "Rust, tokio-postgres — crates/adapter-postgres", "Runs the rendered statements through the session port with transaction control, per-statement results and cancellation")
+  Component(introspector, "Catalog Introspector", "Rust, tokio-postgres — crates/adapter-postgres", "Read-only pg_catalog introspection normalized into a model, for diff and drift")
+}
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+
+Rel(user, drift_list, "Requests sync and drift checks, chooses import or sync", "Wayland")
+Rel(user, preview_dialog, "Reviews the exact DDL and confirms", "Wayland")
+Rel(user, destructive_confirm, "Confirms the named destructive statements", "Wayland")
+Rel(user, report_view, "Reads the per-statement outcome", "Wayland")
+
+Rel(preview_dialog, sync_service, "Presents preview model, returns confirmation", "cxx-qt queued signals")
+Rel(destructive_confirm, sync_service, "Gates execution of destructive statements", "cxx-qt queued signals")
+Rel(sync_service, report_view, "Emits per-statement results", "cxx-qt queued signals")
+Rel(drift_list, drift_coordinator, "Triggers drift runs and resolutions", "cxx-qt queued signals")
+
+Rel(sync_service, change_set_engine, "Computes change set and renders statements", "in-process")
+Rel(sync_service, destructive_classifier, "Classifies destructive changes", "in-process")
+Rel(sync_service, tx_classifier, "Flags non-transactional statements", "in-process")
+Rel(sync_service, snapshot_service, "Clears undo history on successful sync", "in-process")
+Rel(sync_service, statement_executor, "Applies confirmed DDL through the session port", "port trait")
+Rel(sync_service, concurrency_guard, "Acquires the exclusive activity lock", "in-process")
+
+Rel(drift_coordinator, introspector, "Read-only introspection through the session port", "port trait")
+Rel(drift_coordinator, change_set_engine, "Diffs the database against the model", "in-process")
+Rel(drift_coordinator, drift_report, "Builds the drift report", "in-process")
+Rel(drift_coordinator, merge_engine, "Imports drift into the model", "in-process")
+Rel(drift_coordinator, snapshot_service, "Commits the import as one snapshot", "in-process")
+Rel(drift_coordinator, concurrency_guard, "Acquires the exclusive activity lock", "in-process")
+
+Rel(statement_executor, postgres, "Executes DDL in a transaction where PostgreSQL allows it", "TCP/TLS")
+Rel(introspector, postgres, "Reads pg_catalog", "TCP/TLS")
+
+note right of sync_service
+  • Nothing executes before explicit confirmation
+  • Empty change set short-circuits to nothing to sync
+  • Any failure rolls back; database left unchanged
+  • Success clears undo history; state becomes baseline
+  • Drift import never modifies the database
+end note
+
+SHOW_LEGEND()
+@enduml

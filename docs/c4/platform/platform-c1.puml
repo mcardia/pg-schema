@@ -1,0 +1,36 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Context>
+
+LAYOUT_LEFT_RIGHT()
+
+title C1 • System Context - pg-schema
+
+Person(user, "User", "DBA or backend developer modeling PostgreSQL schemas")
+
+System(pgschema, "pg-schema", "Native Linux desktop app (Wayland, Qt 6.5+) to reverse-engineer, edit, diagram and sync PostgreSQL 14-17 schemas")
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 database reached over TCP/TLS")
+System_Ext(secretservice, "OS Secret Service", "Desktop keyring (GNOME Keyring / KWallet) or Flatpak Secret portal")
+System_Ext(portal, "XDG Desktop Portal", "System color-scheme preference and native file dialogs")
+System_Ext(filesystem, "Project Directory", "Local directory of JSON model, layout and manifest files")
+System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) holding app-level state: connection metadata, theme override, recent projects")
+System_Ext(externaleditors, "External Project Editors", "Humans, AI assistants or MCP tooling editing the JSON project files")
+
+Rel(user, pgschema, "Reverse-engineers, edits, diagrams and syncs schemas")
+Rel(pgschema, postgres, "Introspects pg_catalog, applies DDL, browses data", "TCP/TLS")
+Rel(pgschema, secretservice, "Stores and retrieves connection passwords", "D-Bus / portal")
+Rel(pgschema, portal, "Follows color-scheme, opens native file dialogs", "D-Bus")
+Rel(pgschema, filesystem, "Reads and writes project files atomically")
+Rel(pgschema, configdir, "Reads and writes app-level configuration")
+Rel(externaleditors, filesystem, "Edit the schema-validated JSON files directly")
+
+note right of pgschema
+  • Wayland-only, Qt 6.5+, native on KDE and GNOME
+  • Pure Rust domain core with adapters at the edges
+  • Connection secrets never stored in plain text
+  • Project files are documented, AI-editable JSON
+end note
+
+SHOW_LEGEND()
+@enduml

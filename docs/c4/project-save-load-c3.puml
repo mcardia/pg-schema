@@ -1,0 +1,73 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Project save/load
+
+Person(user, "User", "DBA or backend developer saving and reopening projects")
+
+Container_Boundary(ui, "UI") {
+  Component(projectMenu, "Project Menu & Dialogs", "QML, cxx-qt (crates/ui)", "Save, save-as and open actions; native file dialogs; recent-projects submenu with missing-path flagging and remove option")
+  Component(dirtyIndicator, "Dirty Indicator & Close Prompt", "QML, cxx-qt (crates/ui)", "Visible unsaved-changes indicator; save/discard/cancel prompt when closing the project or the app")
+}
+
+Container_Boundary(app, "App") {
+  Component(saveLoadService, "Save/Load Service", "Rust (crates/app)", "Orchestrates save and load on the background runtime off the UI thread; save-as confirmation and target-directory errors")
+  Component(recentProjects, "Recent Projects Store", "Rust (crates/app)", "Paths-only recent list in the app-level config area; startup and menu listing, missing-path flagging, corrupt-list reset")
+}
+
+Container_Boundary(core, "Domain Core") {
+  Component(canonicalWriter, "Canonical Writer", "Pure Rust — project/ (crates/core)", "Maps model+layout to a file set as canonical JSON: stable key order, fixed indentation, deterministic array order by identity, formatVersion stamped, PostgreSQL vocabulary")
+  Component(projectReader, "Project Reader", "Pure Rust — project/ (crates/core)", "Two-pass load that assembles a file set into model+layout only after full validation; state is replaced only for a fully valid project")
+  Component(schemaValidator, "Schema Validator", "Pure Rust — project/ (crates/core)", "Pass 1: validates each file against its JSON Schema embedded at build time; refuses with file + JSON path + reason")
+  Component(semanticValidator, "Semantic Validator", "Pure Rust — project/ (crates/core)", "Pass 2: validates the assembled whole — cross-references resolve, identities unique")
+  Component(versionMigrator, "Version Migrator", "Pure Rust — project/ (crates/core)", "Tolerates and round-trips unknown fields per the versioning policy; migrates older supported versions forward; refuses a newer formatVersion")
+  Component(dirtyState, "Dirty-State Tracker", "Pure Rust — project/ (crates/core)", "Derives the dirty flag by comparing the current snapshot version to the last-saved version; cleared on save and on undo back to the saved version")
+  Component(persistencePort, "Project Persistence Port", "Pure Rust port trait — project/ (crates/core)", "Driven port to write and read a file set atomically; keeps file I/O out of the pure core")
+}
+
+Container_Boundary(storageadapter, "Project Storage Adapter") {
+  Component(atomicWriter, "Atomic File-Set Writer", "Rust, serde_json (crates/adapter-storage)", "Writes each file temp+fsync+rename in dependency order with the manifest rename as the commit point; temp cleanup and step-named errors on failure")
+  Component(directoryReader, "Directory Reader", "Rust, serde_json (crates/adapter-storage)", "Reads a project directory into an in-memory file set for the core reader")
+}
+
+System_Ext(portal, "XDG Desktop Portal", "Native save-as and open file dialogs")
+System_Ext(filesystem, "Project Directory", "Local directory of JSON files")
+System_Ext(externaleditors, "External Project Editors", "Humans, AI or MCP tooling")
+
+Rel(user, projectMenu, "Saves, saves-as, opens, picks a recent project", "Wayland")
+Rel(user, dirtyIndicator, "Sees unsaved state; answers the close prompt", "Wayland")
+Rel(projectMenu, portal, "Opens native save-as and open dialogs", "D-Bus")
+Rel(projectMenu, saveLoadService, "Requests save, save-as and load", "in-process")
+Rel(projectMenu, recentProjects, "Lists and opens recent projects; removes missing entries", "in-process")
+Rel(dirtyIndicator, dirtyState, "Observes the dirty flag", "cxx-qt signal")
+Rel(dirtyIndicator, saveLoadService, "On close: requests save or discard", "in-process")
+
+Rel(saveLoadService, canonicalWriter, "Serializes the current model+layout to a file set", "in-process")
+Rel(saveLoadService, projectReader, "Loads a file set into model+layout", "in-process")
+Rel(saveLoadService, persistencePort, "Persists and reads the file set atomically", "port trait")
+Rel(saveLoadService, dirtyState, "Marks the last-saved version; reads the dirty flag", "in-process")
+
+Rel(canonicalWriter, versionMigrator, "Re-emits round-tripped unknown fields", "in-process")
+Rel(projectReader, schemaValidator, "Pass 1: per-file schema validation", "in-process")
+Rel(projectReader, semanticValidator, "Pass 2: assembled-model validation", "in-process")
+Rel(projectReader, versionMigrator, "Migrates versions and captures unknown fields", "in-process")
+
+Rel(atomicWriter, persistencePort, "Implements the write side", "port trait")
+Rel(directoryReader, persistencePort, "Implements the read side", "port trait")
+Rel(atomicWriter, filesystem, "Writes files temp+fsync+rename, manifest last", "filesystem")
+Rel(directoryReader, filesystem, "Reads the project directory", "filesystem")
+Rel(externaleditors, filesystem, "Edit the JSON project files — a supported input", "filesystem")
+
+note right of core
+  • Serialization is pure core; file I/O only behind the persistence port
+  • Canonical JSON — stable keys, fixed indentation, deterministic order — gives byte-identical resaves
+  • Load validates schema then semantics before any state is replaced; errors name file + JSON path
+  • Manifest renamed last as the commit point; an interrupted save leaves the prior state loadable
+  • Projects reference connections by name only — no host or credential is ever written
+end note
+
+SHOW_LEGEND()
+@enduml

@@ -1,0 +1,44 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Container>
+
+LAYOUT_TOP_DOWN()
+
+title C2 • Container - pg-schema
+
+Person(user, "User", "DBA or backend developer")
+
+System_Boundary(pgschema, "pg-schema") {
+  Container(app, "App", "Rust — crates/app", "Process entry and composition root; wires UI, core and adapters; owns process lifecycle and the background tokio runtime")
+  Container(ui, "UI", "Rust, cxx-qt, Qt Quick/QML — crates/ui", "QML presentation, structured editors and the custom diagram canvas; exposes Rust types as QML properties and invokables")
+  Container(core, "Domain Core", "Pure Rust — crates/core", "Schema model, diff/DDL engine, layout and orthogonal-routing engine, snapshot undo/redo; defines the ports")
+  Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-pg", "Catalog introspection, DDL apply and data browsing on background worker threads, with cancellation")
+  Container(secretsadapter, "Secret Storage Adapter", "Rust, oo7 — crates/adapter-secrets", "Stores and reads connection credentials via Secret Service or the Flatpak Secret portal")
+  Container(storageadapter, "Project Storage Adapter", "Rust, serde_json — crates/adapter-fs", "Canonical, schema-validated read/write of the JSON project directory with atomic saves")
+  Container(configadapter, "App Config Adapter", "Rust, serde_json — crates/adapter-config", "Persists app-level state (connection metadata, theme override, recent projects) to the XDG config directory")
+}
+
+System_Ext(postgres, "PostgreSQL Server", "PostgreSQL 14-17 over TCP/TLS")
+System_Ext(secretservice, "OS Secret Service", "GNOME Keyring / KWallet / Flatpak Secret portal")
+System_Ext(portal, "XDG Desktop Portal", "System color-scheme and native file dialogs")
+System_Ext(filesystem, "Project Directory", "Local directory of JSON files")
+System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) for app-level state")
+System_Ext(externaleditors, "External Project Editors", "Humans, AI or MCP tooling")
+
+Rel(user, ui, "Interacts with", "Wayland")
+Rel(app, ui, "Hosts and launches", "in-process")
+Rel(app, core, "Constructs and injects ports", "in-process")
+Rel(ui, core, "Invokes domain operations, observes model/layout versions", "cxx-qt queued signals")
+Rel(core, pgadapter, "Introspection, DDL and browse ports", "port trait")
+Rel(core, secretsadapter, "Credential store port", "port trait")
+Rel(core, storageadapter, "Project persistence port", "port trait")
+Rel(core, configadapter, "App config port", "port trait")
+Rel(pgadapter, postgres, "Runs catalog queries and DDL", "TCP/TLS")
+Rel(secretsadapter, secretservice, "Stores and reads secrets", "D-Bus / portal")
+Rel(ui, portal, "Follows color-scheme, opens file dialogs", "D-Bus")
+Rel(storageadapter, filesystem, "Reads and writes JSON files atomically")
+Rel(configadapter, configdir, "Reads and writes app-level state", "serde_json")
+Rel(externaleditors, filesystem, "Edit the JSON project files")
+
+SHOW_LEGEND()
+@enduml

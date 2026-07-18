@@ -1,0 +1,118 @@
+@startuml
+!pragma charset UTF-8
+
+skinparam packageStyle rectangle
+
+title C4 • Code - Model editing (core editing module)
+
+package "crates/core :: editing" {
+
+  enum EntityKind {
+    Schema
+    Table
+    Column
+    Constraint
+    Index
+    View
+    MaterializedView
+    Function
+    Procedure
+    Trigger
+    Sequence
+    Enum
+    Domain
+    Composite
+    Extension
+    Partition
+    RlsPolicy
+  }
+
+  class EntityRef {
+    + schema : String
+    + name : String
+    + kind : EntityKind
+  }
+
+  class EntityDraft {
+    + kind : EntityKind
+    ' per-entity fields are defined by each editor
+    ' and validated against the FR-002 coverage list
+  }
+
+  class EditOperation {
+    ' Create(EntityDraft)
+    ' Update(EntityRef, EntityDraft)
+    ' Delete(EntityRef)
+  }
+
+  enum Severity {
+    Error
+    Warning
+  }
+
+  class Diagnostic {
+    + field : Option<String>
+    + message : String
+    + severity : Severity
+  }
+
+  class ValidationReport {
+    + diagnostics : Vec<Diagnostic>
+    + is_valid() : bool
+  }
+
+  enum DependencyKind {
+    ForeignKey
+    View
+    Trigger
+    Partition
+    SequenceDefault
+  }
+
+  class Dependent {
+    + entity : EntityRef
+    + via : DependencyKind
+  }
+
+  class ImpactReport {
+    + dependents : Vec<Dependent>
+    + external : Vec<Dependent>
+  }
+
+  class CommitOutcome {
+    + snapshot_id : SnapshotId
+    + changed : Vec<EntityRef>
+  }
+
+  class ValidationEngine {
+    + validate(model : &Model, op : &EditOperation) : ValidationReport
+  }
+
+  class ImpactAnalyzer {
+    + analyze(model : &Model, target : &EntityRef) : ImpactReport
+    + cascade(model : &mut Model, target : &EntityRef)
+  }
+
+  interface EditOperationService {
+    + apply(model : &mut Model, op : EditOperation) : Result<CommitOutcome, ValidationReport>
+  }
+}
+
+EntityRef --> EntityKind
+EntityDraft --> EntityKind
+EditOperation ..> EntityDraft : carries
+EditOperation ..> EntityRef : targets
+Diagnostic --> Severity
+ValidationReport *-- Diagnostic
+Dependent --> EntityRef
+Dependent --> DependencyKind
+ImpactReport *-- Dependent
+ValidationEngine ..> EditOperation : validates
+ValidationEngine ..> ValidationReport : produces
+ImpactAnalyzer ..> ImpactReport : produces
+EditOperationService ..> EditOperation : applies
+EditOperationService ..> ValidationEngine : validates via
+EditOperationService ..> ImpactAnalyzer : cascades via
+EditOperationService ..> CommitOutcome : returns
+
+@enduml

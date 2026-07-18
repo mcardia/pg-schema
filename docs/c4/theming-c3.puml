@@ -1,0 +1,50 @@
+@startuml
+!pragma charset UTF-8
+!include <C4/C4_Component>
+
+LAYOUT_TOP_DOWN()
+
+title C3 • Component - Theming
+
+Person(user, "User", "DBA or backend developer on a KDE or GNOME Wayland desktop")
+
+Container(app, "App", "Rust — crates/app", "Composition root; reads the persisted override and initializes the theme controller before the first window")
+
+Container_Boundary(ui, "UI") {
+  Component(themecontroller, "Theme Controller", "Rust bridge QObject (cxx-qt)", "Resolves the effective scheme from the persisted override and the system signal; subscribes to the color-scheme change; exposes effectiveScheme and override as QML properties")
+  Component(themesingleton, "Theme Singleton", "QML singleton", "Defines the semantic color roles with one value set per scheme; the single source of color truth")
+  Component(controlswiring, "Controls Style & Palette", "QML, qqc2-desktop-style", "Applies the desktop style and the scheme palette to Qt Quick Controls")
+  Component(settingscontrol, "Settings Theme Control", "QML (settings dialog)", "Three-state control (system / dark / light) that sets the override immediately")
+  Component(themedsurfaces, "Themed Surfaces", "QML custom items", "Diagram canvas, data grid and dialogs; consume semantic roles, never literal colors")
+}
+
+Container_Ext(configadapter, "App Config Adapter", "Rust — crates/adapter-config", "App-level config persistence shared with connection management; stores the override in its own file, corrupt value falls back to system")
+
+System_Ext(portal, "XDG Desktop Portal", "System color-scheme preference and native file dialogs")
+
+Rel(user, settingscontrol, "Selects the theme mode", "Wayland")
+Rel(app, themecontroller, "Initializes before the first window", "in-process")
+Rel(settingscontrol, themecontroller, "Sets the override", "QML property")
+Rel(themecontroller, portal, "Reads the color scheme and receives change notifications", "QStyleHints (portal, D-Bus)")
+Rel(themecontroller, configadapter, "Loads and persists the override", "port call")
+Rel(themecontroller, themesingleton, "Drives the active scheme", "QML property binding")
+Rel(controlswiring, themesingleton, "Reads the scheme palette", "QML")
+Rel(themedsurfaces, themesingleton, "Consume the semantic color roles", "QML")
+
+note right of themecontroller
+  Effective-scheme resolution
+  • Override set → override wins
+  • System mode → follows the signal
+  • Unknown scheme → resolves to light
+  • Missing or corrupt override → system mode
+end note
+
+note right of themesingleton
+  Semantic color roles
+  • background, surface, text, line
+  • selection, warning, destructive
+  • one value set per scheme
+end note
+
+SHOW_LEGEND()
+@enduml

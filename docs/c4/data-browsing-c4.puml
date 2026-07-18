@@ -1,0 +1,111 @@
+@startuml
+!pragma charset UTF-8
+
+skinparam packageStyle rectangle
+
+title C4 • Code - Read-only data browsing (core browse module)
+
+package "crates/core :: browse" {
+
+  class QueryDescriptor {
+    + target : EntityRef
+    + sort : Option<SortSpec>
+    + filters : FilterSet
+    + page : PageCursor
+  }
+
+  class EntityRef {
+    + schema : String
+    + name : String
+    + kind : EntityKind
+  }
+
+  enum EntityKind {
+    Table
+    View
+    MaterializedView
+  }
+
+  class SortSpec {
+    + column : String
+    + direction : SortDirection
+  }
+
+  enum SortDirection {
+    Ascending
+    Descending
+  }
+
+  class FilterSet {
+    + filters : Vec<ColumnFilter>
+    ' combined with AND
+  }
+
+  class ColumnFilter {
+    + column : String
+    + op : FilterOp
+    + value : Option<BoundValue>
+  }
+
+  enum FilterOp {
+    Equals
+    Contains
+    IsNull
+    IsNotNull
+  }
+
+  class PageCursor {
+    + limit : u32
+    + offset : u64
+    ' default limit = 100
+  }
+
+  class ParameterizedQuery {
+    + sql : String
+    + params : Vec<BoundValue>
+  }
+
+  class QueryBuilder {
+    + build(desc : &QueryDescriptor) : ParameterizedQuery
+  }
+
+  class FilterValidator {
+    + validate(filter : &ColumnFilter, ty : &ColumnType) : Result<(), FilterError>
+  }
+
+  class Sortability {
+    + is_sortable(ty : &ColumnType) : bool
+  }
+
+  class CountEstimator {
+    + estimate(target : &EntityRef) : ApproxCount
+  }
+
+  class ApproxCount {
+    + rows : u64
+    + is_estimate : bool
+  }
+
+  interface BrowsePort {
+    + fetch_page(query : ParameterizedQuery) : Result<Page, BrowseError>
+    + estimate_count(target : EntityRef) : Result<ApproxCount, BrowseError>
+    + cancel()
+  }
+}
+
+QueryDescriptor *-- EntityRef
+QueryDescriptor *-- SortSpec
+QueryDescriptor *-- FilterSet
+QueryDescriptor *-- PageCursor
+EntityRef --> EntityKind
+SortSpec --> SortDirection
+FilterSet *-- ColumnFilter
+ColumnFilter --> FilterOp
+QueryBuilder ..> QueryDescriptor : reads
+QueryBuilder ..> ParameterizedQuery : produces
+FilterValidator ..> ColumnFilter : validates
+CountEstimator ..> ApproxCount : produces
+BrowsePort ..> ParameterizedQuery : executes
+BrowsePort ..> ApproxCount : returns
+
+@enduml
