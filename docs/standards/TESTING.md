@@ -1,0 +1,38 @@
+# TESTING.md — Testing standard
+
+How tests are written and run in this project. Development is TDD-first (PRD): every task in a `specs/*/tasks.md` is one red-green-refactor cycle. All tooling below is free and open-source, per the tooling policy.
+
+## Stack
+
+| Need | Tool | Notes |
+|---|---|---|
+| Unit + integration harness | built-in `cargo test` (libtest) | The TDD loop; no framework dependency |
+| Test runner | `cargo-nextest` | Faster parallel runs, per-test isolation, better CI output; `cargo test` remains valid locally |
+| Property-based tests | `proptest` | Invariants over generated inputs (edit sequences, layout, ordering); shrinking on failure |
+| Golden-file / snapshot tests | `insta` | DDL emitter output and other exact-text assertions; review with `cargo insta review` |
+| Containerized PostgreSQL | `testcontainers-rs` + community `postgres` module | Programmatic PG 14/15/16/17 containers for integration families; never test against a developer's live database |
+| Port mocking | `mockall` | Trait-based ports (DbGateway, SecretStore, …); hand-written fakes acceptable where simpler |
+| Parameterized tests / fixtures | `rstest` | PG-version matrices as `#[case]`s; shared fixtures |
+| Benchmarks | `criterion` | Layout fluidity and diff performance targets; stable Rust |
+| Coverage | `cargo-llvm-cov` | LLVM source-based; composes with nextest |
+| QML smoke tests | Qt Quick Test | Minimal by design — logic lives in Rust view-models per CXX-QT.md |
+
+## Layout and placement
+
+- Unit tests live in `#[cfg(test)]` modules colocated with the code under test.
+- Integration tests live in `tests/` of the owning crate.
+- The test-type-to-layer mapping for each feature is fixed in its `plan.md` test-strategy table; tasks implement exactly that mapping.
+
+## Standing rules
+
+- **Pure-core guard:** `crates/core` compiles and passes its tests with zero Qt and zero tokio dependencies. A test build proving this runs in CI — it is the architecture regression guard for ADR-003.
+- **Fast loop stays fast:** container-backed tests are gated (cargo feature or `#[ignore]` + explicit filter) so the default `cargo test` loop stays sub-second. CI always runs the full set.
+- **Version matrix:** the ADR-009 round-trip and idempotence families, and every integration family the plans mark "containerized PG 14–17", run against all four supported majors in CI.
+- **Snapshots are reviewed, never blindly accepted:** `insta` updates go through `cargo insta review`; a snapshot diff in a PR is a reviewed artifact.
+- **Destructive scenarios only on disposable databases:** sync/rollback tests run exclusively against scratch containers (PRD validation strategy) — never against the local `db` container or any real database.
+- **Determinism:** tests seed their generators (`proptest` persisted failure seeds are committed) and never depend on wall-clock time, network beyond the test container, or test-execution order.
+- **One task, one cycle:** the task's tests are written first and fail (red), the implementation makes them pass (green), refactor follows — all within the task's single commit.
+
+## What proves what
+
+Each spec's acceptance criteria map to test families in its `plan.md` test-strategy table; that table is the authority. This standard only fixes the tools and the rules above.
