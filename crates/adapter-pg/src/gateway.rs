@@ -1,66 +1,91 @@
 //! `TokioPostgresDbGateway`: the `tokio-postgres` + `rustls`
-//! implementation of the `DbGateway` port's `test_connection` operation
-//! (ADR-006; `pg_schema_core::ports::db_gateway`).
-//!
-//! ## Why only `test_connection` exists yet
-//!
-//! `DbGateway` declares three methods -- `test_connection`,
-//! `open_session`, `disconnect` -- but this task (connection-management
-//! task 14) owns only the first; `open_session`/`disconnect` are task 16's.
-//! Rather than implementing the trait now with placeholder bodies for the
-//! other two, [`TokioPostgresDbGateway`] exposes `test_connection` as an
-//! inherent method carrying the exact signature the trait requires, and
-//! the `impl DbGateway for TokioPostgresDbGateway` block itself lands with
-//! task 16, once `open_session`/`disconnect` have a real implementation to
-//! pair it with.
-//!
-//! The alternative -- implementing the trait now with stub bodies for the
-//! other two methods -- was rejected: `ConnectionFailure` is a fixed,
-//! four-category enum (task 5) with no "not implemented yet" variant, so
-//! any `Result` a stub returned would misreport an operational failure
-//! (network/auth/TLS/version) that never actually happened. The port's own
-//! cancellation contract does permit a callback that legitimately never
-//! fires, so a stub *could* return a handle and silently never invoke
-//! `on_complete` without breaking the contract -- but that reads, to any
-//! caller, as a connection attempt that hangs forever, which is a worse
-//! caller experience than simply not offering the trait implementation
-//! until it is genuinely complete. Splitting the impl this way keeps the
-//! workspace honestly compiling: nothing here claims to implement a port
-//! it only partially satisfies.
+//! implementation of the `DbGateway` port (ADR-006;
+//! `pg_schema_core::ports::db_gateway`) -- `test_connection` (task 14),
+//! `open_session`/`disconnect` (task 16), and the `impl DbGateway`
+//! itself, which task 14 deliberately deferred until all three methods
+//! had a real implementation to pair together (see git history for that
+//! interim split; nothing here still depends on it).
 //!
 //! ## Flow
 //!
-//! `test_connection` builds a `tokio_postgres::Config` from the
-//! definition's fields plus the caller-resolved credential (`config`),
-//! resolves the TLS posture from `definition.tls_mode()` (`tls`), then
-//! submits the actual connect-plus-query work onto its own
-//! [`BackgroundRuntime`] (task 13), wrapped in [`panic_safe::panic_safe`]
-//! so a panic inside the job still resolves `on_complete` with a
-//! documented outcome instead of silently vanishing (`panic_safe`'s own
-//! module doc). Connecting, gating the server's reported version
-//! (`version`, task 15), querying `SELECT version()`, and closing the
-//! transient connection all happen inside [`run`]/[`finish`]; every
-//! `tokio_postgres::Error` this produces is categorized by
-//! [`error::map_connect_error`], and a server whose major version is
-//! below `pg_schema_core::connection::MIN_SUPPORTED_MAJOR_VERSION` is
-//! rejected by [`version::reject_if_unsupported`] before the query ever
-//! runs -- see the `version` module's own doc for the gate itself, and
-//! why it reads the `server_version` connection parameter rather than
-//! `SELECT version()`'s own return value or `server_version_num`.
+//! `test_connection` and `open_session` both build a
+//! `tokio_postgres::Config` from the definition's fields plus the
+//! caller-resolved credential (`config`), resolve the TLS posture from
+//! `definition.tls_mode()` (`tls`), then submit the actual connect work
+//! onto the gateway's own [`BackgroundRuntime`] (task 13), wrapped in
+//! [`panic_safe::panic_safe`] so a panic inside the job still resolves
+//! `on_complete` with a documented outcome instead of silently vanishing
+//! (`panic_safe`'s own module doc). Both share the same connect pipeline
+//! -- connecting, categorizing every `tokio_postgres::Error` via
+//! [`error::map_connect_error`], and gating the server's reported version
+//! via [`version::reject_if_unsupported`] before either one keeps the
+//! connection around any further -- and diverge only in what happens
+//! once a connection is established and gated: `test_connection`'s
+//! [`finish`] always queries `SELECT version()` and then closes the
+//! connection regardless of the outcome; `open_session`'s
+//! [`establish_session`] runs no query and instead hands the connection to
+//! [`session::PgSession::establish`], which keeps it open for as long as
+//! the returned session lives. See the `version` module's own doc for the
+//! gate itself -- including its documented "fails open" caveat on an
+//! unparseable `server_version` string, which applies identically at both
+//! call sites: this gate exists to give the user an actionable message
+//! for a real, known-unsupported server, not as an airtight security
+//! boundary.
 //!
-//! `test_connection` never keeps the connection open on success
-//! (`db_gateway`'s own doc) -- [`finish`] always drops the client and
-//! aborts its background connection-driver task before returning,
-//! regardless of the query's outcome. Cancellation needs no extra code
-//! here beyond [`panic_safe`]'s own abort-on-drop guard: `BackgroundRuntime::submit`
+//! ## Ownership and threading (task 16)
+//!
+//! `open_session`'s returned [`session::PgSession`] is owned entirely by
+//! its caller (ultimately task 8's `SessionRegistry`, itself called from
+//! the sync Qt thread) -- this gateway keeps no reference to it once
+//! delivered. Every method a caller can invoke on it
+//! (`on_unsolicited_disconnect`, `Drop`) is a plain, synchronous,
+//! non-blocking operation (`session`'s own module doc), so the Qt thread
+//! never needs to reach back into any async context to use it, honoring
+//! the same "never `block_on` from inside an async context" hazard
+//! `runtime.rs`'s own doc names. `disconnect` (below) is the one place a
+//! caller hands a session back to this gateway; it routes the actual
+//! close through this gateway's own `BackgroundRuntime` rather than
+//! dropping the session synchronously on the calling thread, per the
+//! port's own doc ("the implementation hands the close off to its
+//! background runtime").
+//!
+//! ## Cancellation and teardown (task 16)
+//!
+//! Cancelling `test_connection` needs no extra code beyond
+//! [`panic_safe`]'s own abort-on-drop guard: `BackgroundRuntime::submit`
 //! already drops the whole job future in place on `cancel()`
 //! (`runtime.rs`'s "Cancellation policy"), which tears down whatever
-//! half-open socket the job was holding via its own, ordinary `Drop` --
-//! the same lever `runtime.rs`'s own doc names for `DbSession` (task 16).
+//! half-open socket the job was holding via its own, ordinary `Drop`.
+//! Cancelling `open_session` is satisfied by the exact same lever, just
+//! with a different `Drop` impl doing the work: if cancellation lands
+//! *before* the connect attempt resolves, the whole in-flight future
+//! (config, half-open socket, everything) drops in place, same as
+//! `test_connection`. If cancellation instead lands *after* a connection
+//! has already been established and gated -- `establish_session` has
+//! already handed it to `session::PgSession::establish`, which has already
+//! spawned its own, detached background task to drive it -- then either
+//! the not-yet-returned `Box<dyn DbSession>` is still a local value inside
+//! the aborted job future (dropped when that future drops, running
+//! `PgSession`'s own `Drop`), or the job resolved successfully and
+//! `BackgroundRuntime::submit` itself drops the delivered `Ok(session)`
+//! because cancellation was requested (`runtime.rs`'s own doc: "dropping
+//! `outcome`... is a real [lever]... a future `DbSession` (task 16) whose
+//! `Drop` tears down its underlying `tokio-postgres` client satisfies the
+//! port's contract through exactly this path"). Either way, `PgSession`'s
+//! `Drop` clears its own `client` field, which closes the connection's
+//! request channel and lets its *detached* driver task -- spawned
+//! independently via a bare `tokio::spawn`, not scoped as a child of the
+//! aborted job future -- notice on its own and complete, dropping the
+//! underlying socket in turn (`session`'s own module doc has the full
+//! detection design). `gateway.rs`'s own hermetic tests
+//! (`cancelling_after_the_handshake_completes_tears_down_the_detached_driver`)
+//! and the Docker-gated integration suite both prove this end to end: no
+//! callback ever fires, and the server-side connection closes anyway.
 
 mod config;
 mod error;
 mod panic_safe;
+mod session;
 mod tls;
 mod version;
 
@@ -68,17 +93,18 @@ mod version;
 mod test_support;
 
 use pg_schema_core::connection::{ConnectionDefinition, ConnectionFailure, TestOutcome, TlsMode};
-use pg_schema_core::ports::{CancellationHandle, Secret, TestOutcomeCallback};
+use pg_schema_core::ports::{
+    CancellationHandle, DbGateway, DbSession, Secret, SessionOutcomeCallback, TestOutcomeCallback,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::{Client, Connection, NoTls, Socket};
 
 use crate::runtime::BackgroundRuntime;
 
 /// The `tokio-postgres` + `rustls` `DbGateway` implementation (ADR-006).
-/// Owns its own [`BackgroundRuntime`] (task 13) -- `test_connection` spawns
+/// Owns its own [`BackgroundRuntime`] (task 13) -- every operation spawns
 /// its work there and returns immediately with a cancellation handle, per
-/// the port's fire-and-forget contract. See this module's doc for why the
-/// `DbGateway` trait itself is not implemented yet.
+/// the port's fire-and-forget contract.
 pub struct TokioPostgresDbGateway {
     runtime: BackgroundRuntime,
 }
@@ -102,6 +128,13 @@ impl TokioPostgresDbGateway {
     /// posture and root-of-trust handling are resolved from
     /// `definition.tls_mode()` -- see the `tls` submodule for exactly what
     /// each mode does and does not verify.
+    ///
+    /// An inherent method (not just the `DbGateway` trait method below) so
+    /// every existing caller written against it before task 16 added the
+    /// full trait impl keeps compiling unchanged -- Rust's method
+    /// resolution favors an applicable inherent method over a trait method
+    /// of the same name, so `impl DbGateway`'s own `test_connection` below
+    /// delegates here rather than recursing.
     #[tracing::instrument(
         name = "pg.test_connection",
         skip(self, definition, credential, on_complete),
@@ -126,6 +159,87 @@ impl TokioPostgresDbGateway {
             }),
             on_complete,
         )
+    }
+}
+
+impl DbGateway for TokioPostgresDbGateway {
+    fn test_connection(
+        &self,
+        definition: &ConnectionDefinition,
+        credential: Option<Secret>,
+        on_complete: TestOutcomeCallback,
+    ) -> Box<dyn CancellationHandle> {
+        self.test_connection(definition, credential, on_complete)
+    }
+
+    /// Opens a live session from `definition`, keeping the connection open
+    /// on success -- see
+    /// `pg_schema_core::ports::db_gateway::DbGateway::open_session` for the
+    /// full port contract this satisfies (credential channel, cancellation
+    /// including the post-cancel self-close guarantee, the version gate's
+    /// "fails open on unparseable versions" caveat carried over unchanged
+    /// from `test_connection`'s reuse of the same gate). Shares
+    /// `test_connection`'s exact connect pipeline via [`open`]; the only
+    /// divergence is what happens once a connection is established and
+    /// gated -- see this module's own doc, "Ownership and threading" and
+    /// "Cancellation and teardown".
+    #[tracing::instrument(
+        name = "pg.open_session",
+        skip(self, definition, credential, on_complete),
+        fields(host = definition.host().as_str(), port = definition.port().value())
+    )]
+    fn open_session(
+        &self,
+        definition: &ConnectionDefinition,
+        credential: Option<Secret>,
+        on_complete: SessionOutcomeCallback,
+    ) -> Box<dyn CancellationHandle> {
+        let pg_config = config::build(definition, credential.as_ref());
+        let tls_mode = definition.tls_mode();
+
+        self.runtime.submit(
+            panic_safe::panic_safe(async move { open(pg_config, tls_mode).await }, || {
+                tracing::error!(
+                    "open_session job panicked; reporting NetworkUnreachable as the documented \
+                     fallback (see gateway::panic_safe's module doc)"
+                );
+                Err(ConnectionFailure::NetworkUnreachable)
+            }),
+            on_complete,
+        )
+    }
+
+    /// Closes a previously opened session -- see
+    /// `pg_schema_core::ports::db_gateway::DbGateway::disconnect` for the
+    /// full port contract. Hands the close off to this gateway's own
+    /// `BackgroundRuntime` rather than dropping `session` synchronously on
+    /// the calling thread (the port's own doc: "the implementation hands
+    /// the close off to its background runtime"); dropping `session` there
+    /// runs `session::PgSession`'s own `Drop`, which is what actually
+    /// tears the connection down (`session`'s own module doc).
+    ///
+    /// Deferring the drop this way opens one narrow, accepted race
+    /// (cascade finding 2): if the connection dies on its own (a genuine
+    /// server-side/network death) in the window between this call
+    /// returning and the submitted job actually running `drop(session)`,
+    /// `session::PgSession`'s driver task still finds `client` `Some` and
+    /// logs its `"connection dropped unexpectedly"` WARN as if this were a
+    /// genuine unsolicited disconnect -- log noise only, not a functional
+    /// bug: the session registry's generation/removal guard
+    /// (`pg_schema_core::session::SessionRegistry`) has already removed
+    /// this id's entry by the time that listener would fire, so no
+    /// spurious notice ever reaches a caller. Verified end-to-end by
+    /// `tests/open_session_integration.rs`'s
+    /// `an_unsolicited_disconnect_racing_a_reconnect_never_disturbs_the_fresh_session`.
+    #[tracing::instrument(name = "pg.disconnect", skip(self, session))]
+    fn disconnect(&self, session: Box<dyn DbSession>) {
+        let _handle = self.runtime.submit(
+            async move {
+                drop(session);
+                tracing::info!("session closed");
+            },
+            Box::new(|()| {}),
+        );
     }
 }
 
@@ -243,6 +357,93 @@ where
     outcome
 }
 
+/// Connects per `tls_mode`, applies the version gate, and on success hands
+/// the connection to [`session::PgSession::establish`] to keep it open --
+/// the `open_session` counterpart to [`run`]/[`finish`] above, sharing the
+/// exact same connect pipeline and reusing the exact same
+/// [`error::map_connect_error`]/[`version::reject_if_unsupported`] logic
+/// (this module's own doc has the full flow). Logs the categorized result
+/// exactly once, for every outcome, mirroring [`run`]'s own shape (and its
+/// own reasoning for scoping `?` to an inner `async` block rather than
+/// this function's own body, so a connect-time failure still reaches the
+/// logging match below).
+async fn open(
+    pg_config: tokio_postgres::Config,
+    tls_mode: TlsMode,
+) -> Result<Box<dyn DbSession>, ConnectionFailure> {
+    let result: Result<Box<dyn DbSession>, ConnectionFailure> = async {
+        match tls_mode {
+            TlsMode::Disable => {
+                let (client, connection) = pg_config
+                    .connect(NoTls)
+                    .await
+                    .map_err(|source| error::map_connect_error(&source, &pg_config))?;
+                establish_session(client, connection)
+            }
+            TlsMode::Require => {
+                let connector = tls::danger_accepting_connector();
+                let (client, connection) = pg_config
+                    .connect(connector)
+                    .await
+                    .map_err(|source| error::map_connect_error(&source, &pg_config))?;
+                establish_session(client, connection)
+            }
+            TlsMode::VerifyFull => {
+                let connector = tls::native_roots_connector()?;
+                let (client, connection) = pg_config
+                    .connect(connector)
+                    .await
+                    .map_err(|source| error::map_connect_error(&source, &pg_config))?;
+                establish_session(client, connection)
+            }
+        }
+    }
+    .await;
+
+    match &result {
+        Ok(_) => tracing::info!("open_session succeeded"),
+        Err(failure) => tracing::warn!(failure = ?failure, "open_session failed"),
+    }
+
+    result
+}
+
+/// Applies the version gate (`gateway::version`, reused verbatim from
+/// `test_connection`'s own [`finish`] -- see that module's own doc for the
+/// gate's exact "fails open on an unparseable `server_version`" caveat,
+/// which applies at this call site completely unchanged: it is a UX aid
+/// for a real, known-unsupported server, never an airtight boundary) to a
+/// freshly connected `client`/`connection` pair. A supported server is
+/// handed to [`session::PgSession::establish`], which spawns the
+/// connection's persistent driver task and keeps it open; a rejected one
+/// is closed immediately, the same as any other rejected `open_session`
+/// attempt -- there is no session to leak since one was never handed
+/// anywhere. Unlike `test_connection`'s `finish`, this runs no query at
+/// all: core's `DbSession` port exposes no query surface at this feature's
+/// scope (`pg_schema_core::ports::db_gateway::DbSession`'s own doc --
+/// later features extend it), so there is nothing here for one to prove
+/// beyond the version gate itself.
+fn establish_session<S>(
+    client: Client,
+    connection: Connection<Socket, S>,
+) -> Result<Box<dyn DbSession>, ConnectionFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let server_version = connection.parameter("server_version").map(str::to_owned);
+
+    if let Some(failure) = server_version
+        .as_deref()
+        .and_then(version::reject_if_unsupported)
+    {
+        drop(client);
+        drop(connection);
+        return Err(failure);
+    }
+
+    Ok(session::PgSession::establish(client, connection))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -252,7 +453,7 @@ mod tests {
         ConnectionDefinition, ConnectionFailure, ConnectionName, DatabaseName, Host, Port, TlsMode,
         Username,
     };
-    use pg_schema_core::ports::Secret;
+    use pg_schema_core::ports::{DbGateway, Secret};
 
     use super::{TokioPostgresDbGateway, test_support};
 
@@ -428,5 +629,170 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    mod open_session {
+        use super::*;
+
+        #[test]
+        fn succeeds_against_a_supported_server() {
+            let (port, ready_rx, closed_rx, server) =
+                test_support::spawn_server_hanging_after_handshake("17.5");
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Disable);
+            let (tx, rx) = mpsc::channel();
+
+            let _handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            ready_rx
+                .recv_timeout(TEST_BOUND)
+                .expect("the fixture completes the handshake");
+            let session = rx
+                .recv_timeout(TEST_BOUND)
+                .unwrap()
+                .expect("a supported server must yield a live session");
+
+            gateway.disconnect(session);
+
+            // Bounded, same as every other join in this file that depends
+            // on the code under test actually closing a socket: a
+            // regression in `disconnect`/`PgSession::Drop` must fail this
+            // test with a diagnostic, never hang the suite (TESTING.md
+            // determinism; cascade finding 1).
+            closed_rx.recv_timeout(TEST_BOUND).expect(
+                "disconnect must promptly close the connection, observed from the server side",
+            );
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn reports_network_unreachable_when_nothing_is_listening() {
+            // The categorization logic itself (`error::map_connect_error`) is
+            // already exhaustively proven by `test_connection`'s own suite
+            // and by `gateway::error`'s dedicated tests, against the exact
+            // same function this shares -- this is a wiring proof (does
+            // `open_session` actually reach that same mapping), not a repeat
+            // of every failure category.
+            let port = test_support::refused_port();
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Disable);
+            let (tx, rx) = mpsc::channel();
+
+            let _handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            assert_eq!(
+                rx.recv_timeout(TEST_BOUND).unwrap().err(),
+                Some(ConnectionFailure::NetworkUnreachable)
+            );
+        }
+
+        #[test]
+        fn rejects_a_server_reporting_a_version_below_the_minimum() {
+            let (port, server) = test_support::spawn_server_reporting_version("13.4");
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Disable);
+            let (tx, rx) = mpsc::channel();
+
+            let _handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            assert_eq!(
+                rx.recv_timeout(TEST_BOUND).unwrap().err(),
+                Some(ConnectionFailure::UnsupportedVersion("13.4".to_string()))
+            );
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn cancelling_mid_connect_never_invokes_the_callback_and_releases_the_socket() {
+            let (port, ready_rx, closed_rx, server) = test_support::spawn_hanging_server();
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Require);
+            let (tx, rx) = mpsc::channel();
+
+            let handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            ready_rx
+                .recv_timeout(TEST_BOUND)
+                .expect("the job should reach the hanging TLS negotiation read before cancelling");
+            handle.cancel();
+
+            closed_rx.recv_timeout(TEST_BOUND).expect(
+                "cancelling must promptly close the half-open socket, observed from the server \
+                 side",
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a cancelled open_session must never invoke its callback"
+            );
+
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn cancelling_after_the_handshake_completes_tears_down_the_detached_driver() {
+            // Connection-management task 16's "post-connect-phase cancel"
+            // scenario: unlike the mid-connect test above (which cancels
+            // before the server ever finishes the handshake, so `connect()`
+            // itself never resolves), this fixture lets the handshake
+            // complete fully -- proving that even once a connection exists
+            // and `session::PgSession::establish` has already spawned its
+            // own, detached background driver task, cancelling still tears
+            // it down (via `PgSession`'s own `Drop` -- this module's own doc,
+            // "Cancellation and teardown") rather than leaking it.
+            let (port, ready_rx, closed_rx, server) =
+                test_support::spawn_server_hanging_after_handshake("17.5");
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Disable);
+            let (tx, rx) = mpsc::channel();
+
+            let handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            ready_rx
+                .recv_timeout(TEST_BOUND)
+                .expect("the server completed the handshake");
+            handle.cancel();
+
+            closed_rx.recv_timeout(TEST_BOUND).expect(
+                "cancelling after the handshake completed must still tear down the detached \
+                 connection driver, observed as the server side seeing the socket close",
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a cancelled open_session must never invoke its callback, even once the connect \
+                 handshake had already completed"
+            );
+
+            server.join().unwrap();
+        }
     }
 }

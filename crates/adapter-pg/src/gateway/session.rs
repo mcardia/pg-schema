@@ -1,0 +1,308 @@
+//! `PgSession`: the `DbSession` implementation `open_session` (task 16)
+//! hands back on success -- holds the live `tokio_postgres::Client` plus
+//! drives the connection's own background task for as long as the session
+//! stays open.
+//!
+//! ## Ownership and threading
+//!
+//! [`PgSession::establish`] spawns exactly one background task, via a bare
+//! `tokio::spawn` on whatever runtime is already driving its caller
+//! (`gateway.rs`'s `open_session` runs its connect work on
+//! `TokioPostgresDbGateway`'s own `BackgroundRuntime`, so this task lands
+//! there too, per `runtime.rs`'s "Callback delivery thread" section). That
+//! one task both *drives* the connection -- the actual socket I/O
+//! `tokio_postgres` needs a task polling it to make any progress at all --
+//! and *detects* when that driving ends. [`PgSession`] itself is a thin,
+//! `Send` handle around an `Arc<Mutex<Inner>>` that this task and the
+//! session's own `Drop` both reach into; no code outside this module ever
+//! needs to touch the async runtime again once `establish` returns --
+//! `on_unsolicited_disconnect` and `Drop` are both plain, synchronous,
+//! non-blocking operations against that shared mutex (never `block_on`,
+//! per `runtime.rs`'s own hazard note), so the sync Qt thread -- this
+//! port's real caller (`db_gateway.rs`'s own module doc) -- can use either
+//! one safely.
+//!
+//! ## Unsolicited-disconnect detection
+//!
+//! The one task this module spawns awaits the raw
+//! `tokio_postgres::Connection` future to its own completion -- the same
+//! future that must be polled by *something* for the connection to work at
+//! all. That future resolves (`Ok(())` or `Err(_)`) exactly when the
+//! connection ends, for whatever reason: the `Client`'s own request
+//! channel closing (every sender dropped) or a genuine socket-level error
+//! (the server closing the connection out from under an otherwise-idle
+//! session -- the spec's "a connection dropped mid-session" case). Both
+//! look identical from this task's own vantage point once the `Connection`
+//! future actually resolves, so what tells them apart is not that future's
+//! own `Result`, but `Inner::client` itself:
+//!
+//! - [`PgSession`]'s `Drop` clears `client` -- unconditionally, on every
+//!   drop, whether that drop happens via an explicit `DbGateway::disconnect`
+//!   (which merely drops the boxed session it was handed -- `gateway.rs`'s
+//!   own `disconnect`), or via a cancelled `open_session` discarding a
+//!   session nobody will ever receive (`db_gateway.rs`'s cancellation
+//!   contract: "the implementation closes that connection itself" -- the
+//!   post-cancel self-close case).
+//! - The driver task checks `client` right after the `Connection` future
+//!   resolves. If it is already `None`, an explicit close is already
+//!   underway (or already finished) -- there is nothing further to do,
+//!   and in particular the `on_unsolicited_disconnect` listener must never
+//!   fire (the port's own contract: "never invoke this listener when the
+//!   session is closed via an explicit `disconnect` call"). If `client` is
+//!   still `Some`, this is a genuine unsolicited disconnect: the task
+//!   clears it (there is nothing left to serve) and, if a listener was
+//!   registered, fires it exactly once -- both while still under the one
+//!   lock `Drop` also takes, so the two paths can never both believe they
+//!   own the cleanup.
+//!
+//! This design has one narrow, deliberately unhandled edge: if the
+//! connection dies unsolicited in the brief window between `open_session`'s
+//! own success callback handing the session to its caller and that caller
+//! registering a listener via `on_unsolicited_disconnect`, the notice is
+//! simply never delivered -- there is no listener yet to store it against,
+//! and this module does not buffer an "already disconnected, fire on next
+//! registration" state for it. Nothing in the port's contract requires
+//! that buffering (`on_unsolicited_disconnect`'s own doc only promises "at
+//! most once", never "at least once"), and adding it would be speculative
+//! complexity against a window no real caller in this codebase leaves open
+//! (YAGNI): task 8's `SessionRegistry::connect` registers its listener
+//! synchronously, in the same call that receives the session.
+
+use std::sync::{Arc, Mutex};
+
+use pg_schema_core::ports::{DbSession, DisconnectNotice};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::{Client, Connection, Socket};
+
+/// The state [`PgSession`]'s `Drop` and its own background driver task
+/// both reach into -- see the module doc's "Unsolicited-disconnect
+/// detection" section. `client` doubles as the "is this session still
+/// open" signal: `Some` while open, `None` once closed by either path --
+/// there is no separate flag to fall out of sync with it.
+struct Inner {
+    client: Option<Client>,
+    listener: Option<DisconnectNotice>,
+}
+
+/// The `tokio-postgres` `DbSession` implementation `open_session` hands
+/// back on success. See the module doc for its ownership/threading design.
+pub(crate) struct PgSession {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl PgSession {
+    /// Takes ownership of an already-connected, already version-gated
+    /// `client`/`connection` pair (the caller, `gateway.rs`'s
+    /// `establish_session`, has already resolved TLS and checked the
+    /// version gate) and spawns the one background task that both drives
+    /// the connection and detects an eventual unsolicited disconnect
+    /// (module doc). Must be called from inside a live tokio context
+    /// (`open_session`'s own job, already running on
+    /// `TokioPostgresDbGateway`'s `BackgroundRuntime`) -- `tokio::spawn`
+    /// panics otherwise.
+    pub(crate) fn establish<S>(
+        client: Client,
+        connection: Connection<Socket, S>,
+    ) -> Box<dyn DbSession>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let inner = Arc::new(Mutex::new(Inner {
+            client: Some(client),
+            listener: None,
+        }));
+        let inner_for_task = Arc::clone(&inner);
+
+        tokio::spawn(drive(connection, inner_for_task));
+
+        Box::new(PgSession { inner })
+    }
+}
+
+/// The background task body: drives `connection` to its own completion,
+/// then applies the module doc's `client`-as-signal protocol.
+async fn drive<S>(connection: Connection<Socket, S>, inner: Arc<Mutex<Inner>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if let Err(source) = connection.await {
+        tracing::debug!(%source, "session's connection driver ended with an error");
+    }
+
+    let listener = {
+        let mut guard = inner.lock().unwrap();
+        if guard.client.is_none() {
+            // Already closed via an explicit `disconnect`/drop (or a
+            // cancelled `open_session`'s self-close) -- nothing left to
+            // do, and in particular no unsolicited notice to fire.
+            return;
+        }
+        guard.client = None;
+        guard.listener.take()
+    };
+
+    tracing::warn!(
+        "session's connection dropped unexpectedly; firing the unsolicited-disconnect notice"
+    );
+    if let Some(listener) = listener {
+        listener();
+    }
+}
+
+impl DbSession for PgSession {
+    fn on_unsolicited_disconnect(&self, listener: DisconnectNotice) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.client.is_none() {
+            // Already closed (explicitly, or an unsolicited disconnect
+            // already fired) -- storing this now would either never fire
+            // (the module doc's deliberately unhandled narrow window) or
+            // violate "never invoke this listener when the session is
+            // closed via an explicit disconnect call".
+            return;
+        }
+        guard.listener = Some(listener);
+    }
+}
+
+impl Drop for PgSession {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.client = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    use tokio_postgres::Config;
+    use tokio_postgres::tls::NoTlsStream;
+
+    use super::{DisconnectNotice, PgSession};
+    use crate::gateway::test_support;
+
+    const TEST_BOUND: Duration = Duration::from_secs(5);
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Drives one real (hermetic, loopback-only) `tokio_postgres::connect`
+    /// attempt against a fixture server to completion, returning the live
+    /// `Client`/`Connection` pair `PgSession::establish` needs -- the same
+    /// dedicated-runtime idiom `gateway/error.rs`'s own tests use, for the
+    /// same reason: nothing outside `tokio_postgres` can fabricate one of
+    /// these values directly.
+    fn connect(
+        rt: &tokio::runtime::Runtime,
+        port: u16,
+    ) -> (
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, NoTlsStream>,
+    ) {
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("probe")
+            .dbname("probe")
+            .connect_timeout(Duration::from_secs(2));
+
+        rt.block_on(config.connect(tokio_postgres::NoTls))
+            .expect("the hermetic fixture completes a real, successful handshake")
+    }
+
+    /// A notice callback plus a shared flag recording whether it fired --
+    /// mirrors `core::session`'s own test helper.
+    fn notice() -> (Arc<StdMutex<bool>>, DisconnectNotice) {
+        let fired = Arc::new(StdMutex::new(false));
+        let flag = Arc::clone(&fired);
+        let callback: DisconnectNotice = Box::new(move || {
+            *flag.lock().unwrap() = true;
+        });
+        (fired, callback)
+    }
+
+    #[test]
+    fn establishing_a_session_never_fires_the_listener_on_its_own() {
+        let rt = runtime();
+        let (port, _ready_rx, _closed_rx, server) =
+            test_support::spawn_server_hanging_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+
+        let (fired, listener) = notice();
+        let session = {
+            let _guard = rt.enter();
+            let session = PgSession::establish(client, connection);
+            session.on_unsolicited_disconnect(listener);
+            session
+        };
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !*fired.lock().unwrap(),
+            "a healthy, still-open session must never fire the unsolicited notice"
+        );
+
+        drop(session);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_a_session_never_fires_the_unsolicited_listener() {
+        let rt = runtime();
+        let (port, _ready_rx, _closed_rx, server) =
+            test_support::spawn_server_hanging_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+
+        let (fired, listener) = notice();
+        let session = {
+            let _guard = rt.enter();
+            let session = PgSession::establish(client, connection);
+            session.on_unsolicited_disconnect(listener);
+            session
+        };
+
+        drop(session);
+        std::thread::sleep(Duration::from_millis(100));
+
+        assert!(
+            !*fired.lock().unwrap(),
+            "an explicitly dropped (closed) session must never fire the unsolicited-disconnect \
+             listener -- the port's own contract"
+        );
+
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_initiated_disconnect_fires_the_listener_exactly_once() {
+        let rt = runtime();
+        let (port, server) = test_support::spawn_server_that_disconnects_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+
+        let (tx, rx) = mpsc::channel();
+        let session = {
+            let _guard = rt.enter();
+            let session = PgSession::establish(client, connection);
+            session.on_unsolicited_disconnect(Box::new(move || {
+                let _ = tx.send(());
+            }));
+            session
+        };
+
+        rx.recv_timeout(TEST_BOUND)
+            .expect("a server-initiated disconnect must fire the unsolicited-disconnect listener");
+
+        drop(session);
+        drop(rt);
+        server.join().unwrap();
+    }
+}

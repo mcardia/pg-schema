@@ -140,23 +140,65 @@ pub(crate) fn spawn_password_required_server() -> (u16, thread::JoinHandle<()>) 
     (port, handle)
 }
 
-/// Spawns a background thread that completes a full, successful,
-/// passwordless (`trust`-equivalent) startup handshake -- reading and
-/// discarding the client's `StartupMessage`, replying `AuthenticationOk`
-/// (tag `b'R'`, length 8, code 0), a `ParameterStatus` (tag `b'S'`)
-/// reporting `server_version` as `reported_version`, then `ReadyForQuery`
-/// (tag `b'Z'`, status `b'I'` -- idle) -- then blocks until the client
-/// closes its side. Exists to exercise `gateway::version`'s gate
-/// hermetically: a real disposable `postgres:13` container is not part of
-/// this project's sanctioned image matrix
-/// (`docs/development-environment.md` pre-pulls only 14-17, the
-/// PRD-supported range, and does not sanction pulling an unlisted image),
-/// so this fixture reproduces, without a container, the one behavior a
-/// below-minimum server actually exhibits that this task's gate reads --
-/// reporting its own major version during the startup handshake, before
-/// any query is ever sent. `test_connection` never reaches
-/// `SELECT version()` for a rejected server (`gateway.rs`'s `finish`), so
-/// this fixture never needs to answer one either.
+/// Reads and discards a client's `StartupMessage`, then writes a full,
+/// successful, passwordless (`trust`-equivalent) startup handshake reply
+/// -- `AuthenticationOk` (tag `b'R'`, length 8, code 0), a `ParameterStatus`
+/// (tag `b'S'`) reporting `server_version` as `reported_version`, then
+/// `ReadyForQuery` (tag `b'Z'`, status `b'I'` -- idle). This is the point
+/// at which a real client's own `connect()` future resolves successfully.
+/// Shared by every fixture below that needs a connect attempt to actually
+/// succeed before diverging on what happens next (task 16: `open_session`
+/// needs a completed handshake to test post-connect behavior, unlike
+/// [`spawn_hanging_server`], which never lets `connect()` resolve at all).
+fn complete_passwordless_handshake(stream: &mut (impl Read + Write), reported_version: &str) {
+    let mut length_bytes = [0u8; 4];
+    stream
+        .read_exact(&mut length_bytes)
+        .expect("read the StartupMessage's 4-byte length prefix");
+    let total_length = u32::from_be_bytes(length_bytes) as usize;
+    let mut rest = vec![0u8; total_length - length_bytes.len()];
+    stream
+        .read_exact(&mut rest)
+        .expect("read (and discard) the remainder of the StartupMessage");
+
+    let mut auth_ok = Vec::with_capacity(9);
+    auth_ok.push(b'R');
+    auth_ok.extend_from_slice(&8i32.to_be_bytes());
+    auth_ok.extend_from_slice(&0i32.to_be_bytes());
+    stream.write_all(&auth_ok).expect("send AuthenticationOk");
+
+    let mut parameter_body = Vec::new();
+    parameter_body.extend_from_slice(b"server_version");
+    parameter_body.push(0);
+    parameter_body.extend_from_slice(reported_version.as_bytes());
+    parameter_body.push(0);
+    let mut parameter_status = Vec::with_capacity(5 + parameter_body.len());
+    parameter_status.push(b'S');
+    parameter_status.extend_from_slice(&(4 + parameter_body.len() as i32).to_be_bytes());
+    parameter_status.extend_from_slice(&parameter_body);
+    stream
+        .write_all(&parameter_status)
+        .expect("send ParameterStatus(server_version)");
+
+    stream
+        .write_all(&[b'Z', 0, 0, 0, 5, b'I'])
+        .expect("send ReadyForQuery");
+}
+
+/// Spawns a background thread that completes
+/// [`complete_passwordless_handshake`] reporting `server_version` as
+/// `reported_version`, then blocks until the client closes its side.
+/// Exists to exercise `gateway::version`'s gate hermetically: a real
+/// disposable `postgres:13` container is not part of this project's
+/// sanctioned image matrix (`docs/development-environment.md` pre-pulls
+/// only 14-17, the PRD-supported range, and does not sanction pulling an
+/// unlisted image), so this fixture reproduces, without a container, the
+/// one behavior a below-minimum server actually exhibits that this task's
+/// gate reads -- reporting its own major version during the startup
+/// handshake, before any query is ever sent. Neither `test_connection` nor
+/// `open_session` ever reaches a query for a rejected server
+/// (`gateway.rs`'s `finish`/`establish_session`), so this fixture never
+/// needs to answer one either.
 pub(crate) fn spawn_server_reporting_version(
     reported_version: &str,
 ) -> (u16, thread::JoinHandle<()>) {
@@ -168,47 +210,88 @@ pub(crate) fn spawn_server_reporting_version(
         let (mut stream, _) = listener
             .accept()
             .expect("accept the one expected connection");
+        complete_passwordless_handshake(&mut stream, &reported_version);
 
-        let mut length_bytes = [0u8; 4];
-        stream
-            .read_exact(&mut length_bytes)
-            .expect("read the StartupMessage's 4-byte length prefix");
-        let total_length = u32::from_be_bytes(length_bytes) as usize;
-        let mut rest = vec![0u8; total_length - length_bytes.len()];
-        stream
-            .read_exact(&mut rest)
-            .expect("read (and discard) the remainder of the StartupMessage");
-
-        let mut auth_ok = Vec::with_capacity(9);
-        auth_ok.push(b'R');
-        auth_ok.extend_from_slice(&8i32.to_be_bytes());
-        auth_ok.extend_from_slice(&0i32.to_be_bytes());
-        stream.write_all(&auth_ok).expect("send AuthenticationOk");
-
-        let mut parameter_body = Vec::new();
-        parameter_body.extend_from_slice(b"server_version");
-        parameter_body.push(0);
-        parameter_body.extend_from_slice(reported_version.as_bytes());
-        parameter_body.push(0);
-        let mut parameter_status = Vec::with_capacity(5 + parameter_body.len());
-        parameter_status.push(b'S');
-        parameter_status.extend_from_slice(&(4 + parameter_body.len() as i32).to_be_bytes());
-        parameter_status.extend_from_slice(&parameter_body);
-        stream
-            .write_all(&parameter_status)
-            .expect("send ParameterStatus(server_version)");
-
-        stream
-            .write_all(&[b'Z', 0, 0, 0, 5, b'I'])
-            .expect("send ReadyForQuery");
-
-        // The real caller (`test_connection`) never sends a query once the
-        // version gate rejects the connection -- there is nothing more to
-        // read. Block until the client closes its side, the same "observe
-        // the close" idiom `spawn_hanging_server` uses, so this thread
-        // does not race ahead of the assertion it exists to support.
+        // The real caller (`test_connection`/`open_session`) never sends a
+        // query once the version gate rejects the connection -- there is
+        // nothing more to read. Block until the client closes its side,
+        // the same "observe the close" idiom `spawn_hanging_server` uses,
+        // so this thread does not race ahead of the assertion it exists
+        // to support.
         let mut probe = [0u8; 1];
         let _ = stream.read(&mut probe);
+    });
+
+    (port, handle)
+}
+
+/// Spawns a background thread that completes
+/// [`complete_passwordless_handshake`] reporting `server_version` as
+/// `reported_version` -- a supported version, in every current caller --
+/// signals `ready_tx` the instant it has done so (the point at which a
+/// real client's own `connect()` future resolves successfully), then
+/// blocks on a further read, and reports through `closed_rx` once it
+/// observes the client closing its side. Exists to exercise cancelling
+/// `open_session` *after* its connect handshake has already completed --
+/// connection-management task 16's "post-connect-phase cancel" scenario,
+/// proving the detached connection driver still tears down via client
+/// drop -- as distinct from [`spawn_hanging_server`]'s mid-connect
+/// cancellation, where `connect()` itself never gets the chance to
+/// resolve.
+pub(crate) fn spawn_server_hanging_after_handshake(
+    reported_version: &str,
+) -> (
+    u16,
+    mpsc::Receiver<()>,
+    mpsc::Receiver<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
+    let port = listener.local_addr().unwrap().port();
+    let reported_version = reported_version.to_string();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("accept the one expected connection");
+        complete_passwordless_handshake(&mut stream, &reported_version);
+        let _ = ready_tx.send(());
+
+        let mut probe = [0u8; 1];
+        let _ = stream.read(&mut probe);
+        let _ = closed_tx.send(());
+    });
+
+    (port, ready_rx, closed_rx, handle)
+}
+
+/// Spawns a background thread that completes
+/// [`complete_passwordless_handshake`] reporting `server_version` as
+/// `reported_version`, then immediately closes its own side of the
+/// connection -- simulating a genuine server-initiated ("unsolicited")
+/// disconnect, unlike every other fixture in this module, which instead
+/// waits for the *client* to close first. Exists to exercise
+/// `gateway::session::PgSession`'s own unsolicited-disconnect detection
+/// hermetically, without a real PostgreSQL server (spec: "a connection
+/// dropped mid-session changes state to disconnected with a notice").
+pub(crate) fn spawn_server_that_disconnects_after_handshake(
+    reported_version: &str,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
+    let port = listener.local_addr().unwrap().port();
+    let reported_version = reported_version.to_string();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("accept the one expected connection");
+        complete_passwordless_handshake(&mut stream, &reported_version);
+
+        // Close this end immediately -- the server-initiated disconnect
+        // this fixture exists to simulate.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     });
 
     (port, handle)

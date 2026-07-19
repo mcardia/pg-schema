@@ -142,12 +142,13 @@
 //! *closed*, not merely left leaking a live server-side connection. This
 //! bridge offers exactly one lever for that, and it is a real one: dropping
 //! `outcome` (hence dropping `O`) the instant cancellation is observed, so
-//! whatever `O`'s own `Drop` impl does runs right there. A future
-//! `DbSession` (task 16) whose `Drop` tears down its underlying
-//! `tokio-postgres` client satisfies the port's contract through exactly
-//! this path — no further code is needed in this bridge for that to work,
-//! since closing a `tokio-postgres` connection is already an ordinary,
-//! synchronous `Drop` operation, not something requiring a further `await`.
+//! whatever `O`'s own `Drop` impl does runs right there. `gateway::session::PgSession`
+//! (task 16) is exactly this: its `Drop` tears down its underlying
+//! `tokio-postgres` client and satisfies the port's contract through
+//! exactly this path — no further code is needed in this bridge for that
+//! to work, since closing a `tokio-postgres` connection is already an
+//! ordinary, synchronous `Drop` operation, not something requiring a
+//! further `await`.
 //!
 //! `submit`'s signature is deliberately **not** reshaped to give `job` a way
 //! to observe `cancelled` from inside its own body before returning (e.g. by
