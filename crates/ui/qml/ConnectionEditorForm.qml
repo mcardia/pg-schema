@@ -32,6 +32,11 @@ Pane {
     id: root
 
     required property DefinitionsModel definitionsModel
+    // The sibling test-connection/connect/disconnect controller (task 19,
+    // `crates/ui/src/connection_manager.rs`) — a distinct bridge object from
+    // `definitionsModel`, sharing only the same underlying collection on the
+    // Rust side (`crate::view_model`'s own module doc).
+    required property ConnectionManagerBridge connectionManagerBridge
     // `null` selects "new definition" mode; otherwise the selected row's
     // snapshot forwarded by `ConnectionList.qml`'s `definitionSelected`
     // signal: `{ id, name, host, port, database, user, tlsMode }`.
@@ -49,7 +54,73 @@ Pane {
     // stale rejection never lingers over a freshly loaded or blanked form.
     property bool saveAttempted: false
 
+    // --- Test-connection / connect / disconnect state (task 19) -----------
+    //
+    // None of this is validation or a connection decision of its own — it
+    // only mirrors what `ConnectionManagerBridge`'s signals already reported,
+    // so QML stays a declarative view over Rust-owned state per
+    // docs/standards/QT-QML.md. `editingRow.id` is the only field this
+    // component reads back out of that snapshot after the initial load (the
+    // one field the snapshot comment guarantees stays valid, per
+    // `ConnectionManager.qml`'s own note).
+    property bool testInProgress: false
+    property bool connectInProgress: false
+    property bool sessionConnected: false
+    // "" (nothing tested yet this selection) | "success" | "failure".
+    property string testResultKind: ""
+    property string testResultText: ""
+    // A standing notice about the live session: "already connected" on a
+    // redundant Connect, or the unsolicited-disconnect message (spec: "a
+    // connection dropped mid-session changes state to disconnected with a
+    // notice") or a categorized connect failure. Cleared on a fresh
+    // Connect click and on selecting a different row.
+    property string connectNotice: ""
+
+    // The definition id `connectPasswordRequired` was actually raised for,
+    // captured from the signal's own argument at the moment the prompt
+    // opens — not re-derived from `root.editingRow.id` later, at Accept
+    // time (cascade review, task 19, finding 4: re-deriving from mutable
+    // state that could, in principle, have moved on by then is the fragile
+    // pattern, even though `ConnectPasswordDialog`'s `modal: true` makes no
+    // input path reachable to actually change `editingRow` while it is open
+    // today — see `onEditingRowChanged` below for the accompanying
+    // defense-in-depth). `-1` means "no prompt pending".
+    property double pendingPasswordId: -1
+
+    // Maps a `ConnectionFailure` category int (`crate::connection_manager::
+    // failure_category`'s own 0..=3 mapping — NetworkUnreachable, AuthFailed,
+    // TlsFailed, UnsupportedVersion, in that order) to an interim-English,
+    // spec-worded message (QT-QML.md's connection-management exception).
+    // Trivial label formatting only (QT-QML.md: "JavaScript in QML is
+    // limited to trivial glue") — the categorization itself already happened
+    // in Rust; this only chooses the matching text.
+    function categoryMessage(category) {
+        switch (category) {
+        case 0:
+            return "Network unreachable: could not reach the server.";
+        case 1:
+            return "Authentication failed: check the username and password.";
+        case 2:
+            return "TLS/certificate validation failed.";
+        case 3:
+            return "Server version is below PostgreSQL 14, which is not supported.";
+        default:
+            return "Connection attempt failed.";
+        }
+    }
+
     signal deleted
+    // Raised after every CRUD or save-to-keyring attempt that could have
+    // touched the secret store (add/edit/duplicate/delete, and a prompted
+    // connect with "save to keyring" checked) — `ConnectionManager.qml`
+    // re-reads `isSecretStorePersistent()` on this signal so the
+    // keyring-degradation banner tracks a save-time trigger (spec.md: "when
+    // the user saves a connection...the UI states why persistence is off")
+    // instead of only the value read once at load (cascade review, task 19,
+    // finding 5 / missed item 1). `isSecretStorePersistent` itself carries
+    // no `NOTIFY`, so this is the cheap, non-polling substitute — re-check
+    // only at the moments a save could plausibly have changed the answer.
+    signal mutationAttempted
 
     function resetFields() {
         nameField.text = "";
@@ -83,22 +154,121 @@ Pane {
             passwordField.text = "";
             root.saveAttempted = false;
         }
+        root.mutationAttempted();
     }
 
     function remove() {
         if (root.definitionsModel.removeDefinition(root.editingRow.id)) {
             root.deleted();
         }
+        root.mutationAttempted();
     }
 
+    // Selecting a different row (or dropping back to "new") abandons
+    // whatever test-connection/connect attempt was in flight for the
+    // previous one — best-effort, per `cancelTestConnection`/
+    // `cancelConnectSession`'s own contract (a late result may still
+    // arrive, but the signal handlers below already ignore anything not
+    // matching `root.editingRow.id` at the time it fires) — and re-syncs
+    // the connected-state badge for whichever row is now selected via
+    // `isConnected`, the one synchronous, point-in-time query this bridge
+    // exposes (no polling: every subsequent update rides the bridge's own
+    // signals, handled below). Also closes `connectPasswordDialog` and
+    // clears `pendingPasswordId` — defense in depth alongside finding 4's
+    // fix, in case a future composition ever adds a way to change
+    // `editingRow` out from under an open, `modal: true` dialog that no
+    // input path can reach today.
     onEditingRowChanged: {
+        if (root.testInProgress) {
+            root.connectionManagerBridge.cancelTestConnection();
+        }
+        if (root.connectInProgress) {
+            root.connectionManagerBridge.cancelConnectSession();
+        }
+        root.testInProgress = false;
+        root.connectInProgress = false;
+        root.testResultKind = "";
+        root.testResultText = "";
+        root.connectNotice = "";
+        connectPasswordDialog.close();
+        root.pendingPasswordId = -1;
         if (root.editingRow === null) {
             root.resetFields();
+            root.sessionConnected = false;
         } else {
             root.loadFields(root.editingRow);
+            root.sessionConnected = root.connectionManagerBridge.isConnected(root.editingRow.id);
         }
     }
     Component.onCompleted: root.resetFields()
+
+    Connections {
+        target: root.connectionManagerBridge
+
+        function onTestSucceeded(id, serverVersion) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.testInProgress = false;
+            root.testResultKind = "success";
+            root.testResultText = "Connected successfully — server version " + serverVersion + ".";
+        }
+
+        function onTestFailed(id, category, detail) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.testInProgress = false;
+            root.testResultKind = "failure";
+            root.testResultText = root.categoryMessage(category);
+        }
+
+        function onSessionConnected(id) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.connectInProgress = false;
+            root.sessionConnected = true;
+            root.connectNotice = "";
+        }
+
+        function onSessionConnectFailed(id, category, detail) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.connectInProgress = false;
+            root.connectNotice = root.categoryMessage(category);
+        }
+
+        function onSessionAlreadyConnected(id) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.connectInProgress = false;
+            root.sessionConnected = true;
+            root.connectNotice = "A session for this connection is already open.";
+        }
+
+        function onSessionDisconnected(id, unsolicited) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.sessionConnected = false;
+            root.connectNotice = unsolicited ? "The connection was dropped unexpectedly." : "";
+        }
+
+        function onConnectPasswordRequired(id) {
+            if (root.isNew || id !== root.editingRow.id)
+                return;
+
+            root.connectInProgress = false;
+            // Captured here, from the signal's own argument — not
+            // re-derived from `root.editingRow.id` later, at Accept time
+            // (cascade review, task 19, finding 4).
+            root.pendingPasswordId = id;
+            connectPasswordDialog.open();
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -268,6 +438,123 @@ Pane {
                 onClicked: root.remove()
             }
         }
+
+        // Test-connection / connect / disconnect (task 19). Only meaningful
+        // for an already-saved definition: `ConnectionManagerBridge`
+        // resolves everything by the collection-assigned `id`
+        // (`crate::view_model::ConnectionOpsState::definition_for`), which a
+        // brand-new, unsaved definition does not have yet — save first, per
+        // the same constraint task 17's bridge already committed to.
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            visible: !root.isNew
+
+            Button {
+                id: testButton
+
+                text: "Test connection"
+                enabled: !root.testInProgress
+
+                onClicked: {
+                    root.testResultKind = "";
+                    root.testResultText = "";
+                    root.testInProgress = true;
+                    // A synchronous `false` (the id no longer names a saved
+                    // definition — nothing started) must not leave the
+                    // button stuck disabled with no result ever arriving to
+                    // reset it (cascade review, task 19, finding 8).
+                    if (!root.connectionManagerBridge.testConnection(root.editingRow.id, passwordField.text)) {
+                        root.testInProgress = false;
+                    }
+                }
+            }
+
+            Button {
+                id: cancelTestButton
+
+                text: "Cancel test"
+                visible: root.testInProgress
+
+                onClicked: {
+                    root.connectionManagerBridge.cancelTestConnection();
+                    root.testInProgress = false;
+                }
+            }
+
+            Button {
+                id: connectButton
+
+                text: "Connect"
+                visible: !root.sessionConnected
+                enabled: !root.connectInProgress
+
+                onClicked: {
+                    root.connectNotice = "";
+                    root.connectInProgress = true;
+                    // No password/confirmation/save yet: the plain Connect
+                    // action always tries the stored secret first
+                    // (`ConnectionOpsState::connect`'s own resolution rule);
+                    // `connectPasswordRequired` opens the prompt below only
+                    // if that resolution comes up empty (and already resets
+                    // `connectInProgress` itself when it fires). A
+                    // synchronous `false` for any other reason (the id no
+                    // longer names a saved definition) must equally not
+                    // leave the button stuck disabled (cascade review, task
+                    // 19, finding 8).
+                    if (!root.connectionManagerBridge.connectSession(root.editingRow.id, "", false, false)) {
+                        root.connectInProgress = false;
+                    }
+                }
+            }
+
+            Button {
+                id: cancelConnectButton
+
+                text: "Cancel connect"
+                visible: root.connectInProgress
+
+                onClicked: {
+                    root.connectionManagerBridge.cancelConnectSession();
+                    root.connectInProgress = false;
+                }
+            }
+
+            Button {
+                id: disconnectButton
+
+                text: "Disconnect"
+                visible: root.sessionConnected
+
+                onClicked: root.connectionManagerBridge.disconnectSession(root.editingRow.id)
+            }
+        }
+
+        Label {
+            id: testResultLabel
+
+            Layout.fillWidth: true
+            visible: !root.isNew && root.testResultText.length > 0
+            text: root.testResultText
+            wrapMode: Text.WordWrap
+        }
+
+        Label {
+            id: connectionStateLabel
+
+            Layout.fillWidth: true
+            visible: !root.isNew && root.sessionConnected
+            text: "Connected."
+        }
+
+        Label {
+            id: connectNoticeLabel
+
+            Layout.fillWidth: true
+            visible: !root.isNew && root.connectNotice.length > 0
+            text: root.connectNotice
+            wrapMode: Text.WordWrap
+        }
     }
 
     DuplicateConnectionDialog {
@@ -276,6 +563,29 @@ Pane {
         onAccepted: {
             root.saveAttempted = true;
             root.definitionsModel.duplicate(root.editingRow.id, duplicateDialog.newName);
+            root.mutationAttempted();
+        }
+    }
+
+    ConnectPasswordDialog {
+        id: connectPasswordDialog
+
+        onAccepted: {
+            // Defensive: `pendingPasswordId` is only ever set by
+            // `onConnectPasswordRequired` right before opening this dialog,
+            // and cleared (dialog closed alongside it) by
+            // `onEditingRowChanged` — a negative value here means the
+            // prompt is being accepted with nothing actually pending, which
+            // should be unreachable, but this guard costs nothing and never
+            // sends a bogus id to the bridge (cascade review, task 19,
+            // finding 4).
+            if (root.pendingPasswordId < 0)
+                return;
+
+            root.connectInProgress = true;
+            root.connectionManagerBridge.connectSession(root.pendingPasswordId, connectPasswordDialog.password, true, connectPasswordDialog.saveToKeyring);
+            root.pendingPasswordId = -1;
+            root.mutationAttempted();
         }
     }
 }

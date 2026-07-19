@@ -13,7 +13,8 @@
 // `.qml_files(...)` registers this task's connection-manager surface (list +
 // editor form, `specs/connection-management/tasks.md` task 18) with the Qt
 // Resource System, ahead-of-time compiled via `qmlcachegen` — task 19's
-// test-connection/connect surface lands in this same list once it exists.
+// test-connection/connect surface (`ConnectPasswordDialog.qml`) lands in this
+// same list.
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
@@ -22,6 +23,7 @@ fn main() {
         "qml/ConnectionList.qml",
         "qml/ConnectionEditorForm.qml",
         "qml/DuplicateConnectionDialog.qml",
+        "qml/ConnectPasswordDialog.qml",
     ]);
     CxxQtBuilder::new_qml_module(qml_module)
         .files(["src/definitions_model.rs", "src/connection_manager.rs"])

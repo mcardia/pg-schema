@@ -61,6 +61,7 @@
 //! reach every QObject that needs it — `Arc` is what makes that possible
 //! without unsafe lifetime laundering.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pg_schema_core::connection::{
@@ -460,6 +461,34 @@ pub enum LookupError {
     NotFound(DefinitionId),
 }
 
+/// Why [`ConnectionOpsState::connect`] did not even reach `DbGateway` —
+/// [`LookupError`]'s connect-specific counterpart, widened with the one
+/// additional precondition connecting (unlike testing) enforces: a
+/// resolvable credential. `NotFound` mirrors `LookupError` exactly (task
+/// 17's original, unconditional lookup failure); `NeedsPassword` is task
+/// 19's addition — see [`ConnectionOpsState::connect`]'s own doc for
+/// exactly when it fires and how a caller is expected to recover from it
+/// (task 19's QML modal prompt, per the spec's connect/disconnect FR:
+/// "Connecting without a stored password prompts for it, with an option to
+/// save it to the keyring").
+///
+/// Kept as its own type rather than adding a variant to `LookupError`:
+/// `test_connection` (task 17) deliberately keeps its original,
+/// unconditional-credential contract unchanged at this task (see that
+/// method's own doc for why) and still returns `LookupError` — a shared
+/// enum would carry a `NeedsPassword` arm `test_connection`'s own callers
+/// could never actually construct, which is more confusing than a second,
+/// narrowly-scoped type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectRequestError {
+    /// No definition exists for the requested id (mirrors `LookupError::NotFound`).
+    NotFound(DefinitionId),
+    /// No password was supplied, none is stored for this definition (or the
+    /// secret store could not be reached to check) — the caller must
+    /// obtain one from the user and retry.
+    NeedsPassword,
+}
+
 /// The outcome `ConnectionOpsState::connect`'s `on_result` callback
 /// receives: a successful open plus registry registration, a categorized
 /// connection failure, or the registry's own rejection of a redundant
@@ -478,23 +507,91 @@ pub enum ConnectResult {
 /// test-connection, connect, disconnect, and connected-state queries, over
 /// the shared, read-only view of the same collection
 /// [`DefinitionsModelState`] owns and mutates.
+///
+/// Holds `secrets: Arc<dyn SecretStore>` since task 19: [`Self::connect`]
+/// resolves a definition's stored password itself (retrieving it silently
+/// when the caller supplied none, rather than the port's own "not yet
+/// supplied" `None` reaching `DbGateway` unauthenticated) — see that
+/// method's doc for the full credential-resolution rule this drives. This
+/// is a distinct `Arc` from whatever [`DefinitionsModelState`] holds inside
+/// its own `CredentialLifecycle` (both ultimately wrap the same concrete
+/// adapter instance the composition root, task 20, constructs once and
+/// clones into every consumer — mirroring how both states already share
+/// one `Arc<Mutex<DefinitionsCollection>>` without being the same value).
+///
+/// ## Per-attempt result tokens (cascade review, task 19, finding 2)
+///
+/// `test_attempt`/`connect_attempt` are monotonic counters, each shared
+/// (`Arc`) with the completion closure [`Self::test_connection`]/
+/// [`Self::connect`] builds for the in-flight attempt they were called for.
+/// The port's own cancellation contract puts the caller on notice that a
+/// completion callback "may still fire" after `cancel()` returns
+/// (`pg_schema_core::ports::db_gateway`'s own doc) — nothing on the adapter
+/// side can be relied on to suppress a late result, so this state must do
+/// it itself: every call captures the counter's value *after* incrementing
+/// it as its own attempt's token, and the completion closure only forwards
+/// the outcome to `on_result` if the counter still reads that same value
+/// when the outcome actually arrives. [`Self::invalidate_test_attempt`]/
+/// [`Self::invalidate_connect_attempt`] (called by the bridge's
+/// `cancelTestConnection`/`cancelConnectSession`, alongside the existing
+/// `CancellationHandle::cancel()` call) bump the counter again, so a result
+/// that arrives after an explicit cancel is dropped regardless of whether
+/// the underlying handle's own best-effort cancellation actually stopped
+/// anything. Starting a *new* attempt of the same kind has the identical
+/// effect on whatever attempt it supersedes, since incrementing the shared
+/// counter invalidates every token captured before that point — a rapid
+/// double click (or a row switch that starts a fresh attempt without an
+/// explicit cancel first) cannot let a stale result overwrite a newer one.
+///
+/// For `test_connection` a dropped result is simply dropped: the operation
+/// keeps no session open on success in the first place (that method's own
+/// doc). For `connect`, dropping is scoped to the *notification* only —
+/// the session-registry bookkeeping (registering a newly opened session, or
+/// routing a redundant one through `DbGateway::disconnect`) still runs
+/// unconditionally even when the token is stale, so a late-but-genuine
+/// `Ok(session)` is never silently leaked; only the caller-visible
+/// `on_result` call is suppressed (see that method's own doc).
 pub struct ConnectionOpsState {
     gateway: Arc<dyn DbGateway>,
+    secrets: Arc<dyn SecretStore>,
     registry: Arc<SessionRegistry>,
     definitions: Arc<Mutex<DefinitionsCollection>>,
+    test_attempt: Arc<AtomicU64>,
+    connect_attempt: Arc<AtomicU64>,
 }
 
 impl ConnectionOpsState {
     pub fn new(
         gateway: Arc<dyn DbGateway>,
         definitions: Arc<Mutex<DefinitionsCollection>>,
+        secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let registry = Arc::new(SessionRegistry::new(Arc::clone(&gateway)));
         Self {
             gateway,
+            secrets,
             registry,
             definitions,
+            test_attempt: Arc::new(AtomicU64::new(0)),
+            connect_attempt: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Invalidates the current in-flight `test_connection` attempt's result
+    /// token: a completion result that arrives after this call is dropped
+    /// rather than reaching `on_result`, whatever the underlying
+    /// `CancellationHandle` itself did or didn't manage to stop (see this
+    /// type's own "Per-attempt result tokens" doc). The bridge's
+    /// `cancelTestConnection` calls this alongside the handle's own
+    /// `cancel()`; harmless to call with nothing in flight.
+    pub fn invalidate_test_attempt(&self) {
+        self.test_attempt.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The `connect` counterpart of [`Self::invalidate_test_attempt`] —
+    /// see that method's doc.
+    pub fn invalidate_connect_attempt(&self) {
+        self.connect_attempt.fetch_add(1, Ordering::SeqCst);
     }
 
     fn definition_for(&self, id: DefinitionId) -> Result<ConnectionDefinition, LookupError> {
@@ -538,6 +635,12 @@ impl ConnectionOpsState {
             tracing::warn!("test-connection requested for an unknown definition id");
         })?;
         tracing::info!("test-connection requested");
+        // See this type's "Per-attempt result tokens" doc: incrementing
+        // first and capturing the post-increment value both mints this
+        // attempt's own token and invalidates whatever earlier attempt (if
+        // any) was still in flight.
+        let attempt_token = Arc::clone(&self.test_attempt);
+        let my_attempt = attempt_token.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(self.gateway.test_connection(
             &definition,
             credential,
@@ -554,6 +657,13 @@ impl ConnectionOpsState {
                         "test-connection failed"
                     ),
                 }
+                if attempt_token.load(Ordering::SeqCst) != my_attempt {
+                    tracing::info!(
+                        definition_id = id.value(),
+                        "dropping a stale test-connection result superseded by cancel or a newer attempt"
+                    );
+                    return;
+                }
                 on_result(result);
             }),
         ))
@@ -569,51 +679,156 @@ impl ConnectionOpsState {
     /// from whatever thread the adapter's background runtime notices the
     /// drop on.
     ///
+    /// ## Credential resolution (task 19)
+    ///
+    /// The spec's connect/disconnect FR: "Connecting without a stored
+    /// password prompts for it, with an option to save it to the keyring."
+    /// `password`/`password_confirmed` together encode the three states a
+    /// caller (the QML bridge) can be in:
+    ///
+    /// - `password: Some(_)` — an explicitly typed credential always wins,
+    ///   whatever `password_confirmed` says; this covers both a first
+    ///   attempt with a freshly typed password and a retry after the
+    ///   password prompt this method's own `NeedsPassword` triggered.
+    /// - `password: None, password_confirmed: false` — nothing was typed and
+    ///   the caller has not yet asked the user: this method itself checks
+    ///   `SecretStore::retrieve` for `id` first. A hit is used silently (no
+    ///   prompt needed — the common "just click Connect" path for an
+    ///   already-saved password); a miss, or a retrieval error (store
+    ///   unreachable or access denied — both mean no credential is actually
+    ///   available), returns [`ConnectRequestError::NeedsPassword`] without
+    ///   ever reaching `DbGateway`. The caller must show the password prompt
+    ///   and retry.
+    /// - `password: None, password_confirmed: true` — the caller already
+    ///   asked (the user submitted the prompt with the field left blank):
+    ///   this is an explicit passwordless attempt, not "not yet asked"
+    ///   again, so no `SecretStore` lookup or `NeedsPassword` happens here —
+    ///   `None` reaches `DbGateway` exactly as `test_connection`'s own
+    ///   `credential` parameter always has.
+    ///
+    /// `test_connection` (above) deliberately keeps its original,
+    /// unconditional contract: it is only ever called from the editor form,
+    /// which already shows a password field the user can retype into
+    /// directly, so there is no separate modal to gate — only `connect`
+    /// (invoked from a saved definition with no such field in view) needs
+    /// this resolution. Scoped to the spec's own wording, which states the
+    /// prompt-on-connect exception only for this FR, not for "Test
+    /// connection".
+    ///
+    /// `save_password`, when `true` together with a resolved credential
+    /// (typed or explicit-passwordless-not-applicable — saving `None` is a
+    /// no-op), stores it via `SecretStore::store` before the connection
+    /// attempt starts. A save failure is logged at `WARN` and never blocks
+    /// or fails the connect attempt itself (mirrors
+    /// `CredentialLifecycle`'s own "never rolls back" rule, applied here
+    /// without going through that service directly: there is no
+    /// accompanying `DefinitionsCollection` mutation to coordinate with, so
+    /// a raw `SecretStore::store` call is all this needs) — the standing
+    /// keyring-degradation notice (`DefinitionsModelState::store_availability`,
+    /// task 19's QML surface) is what tells the user such a save may not
+    /// persist, not a dedicated signal from this call.
+    ///
     /// See [`Self::test_connection`]'s doc for this crate's logging
     /// obligation and payload-hygiene choices, applied identically here.
     #[tracing::instrument(
         name = "ui.connect",
-        skip(self, credential, on_result, on_unsolicited_disconnect),
+        skip(self, password, on_result, on_unsolicited_disconnect),
         fields(definition_id = id.value())
     )]
     pub fn connect(
         &self,
         id: DefinitionId,
-        credential: Option<Secret>,
+        password: Option<Secret>,
+        password_confirmed: bool,
+        save_password: bool,
         on_result: impl FnOnce(ConnectResult) + Send + 'static,
         on_unsolicited_disconnect: impl FnOnce() + Send + 'static,
-    ) -> Result<Box<dyn CancellationHandle>, LookupError> {
-        let definition = self.definition_for(id).inspect_err(|_| {
+    ) -> Result<Box<dyn CancellationHandle>, ConnectRequestError> {
+        let definition = self.definition_for(id).map_err(|_| {
             tracing::warn!("connect requested for an unknown definition id");
+            ConnectRequestError::NotFound(id)
         })?;
+
+        let credential = if password.is_some() {
+            password
+        } else if password_confirmed {
+            None
+        } else {
+            match self.secrets.retrieve(id) {
+                Ok(Some(secret)) => Some(secret),
+                Ok(None) => {
+                    tracing::info!("connect needs a password: none stored for this definition");
+                    return Err(ConnectRequestError::NeedsPassword);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "connect needs a password: the stored one could not be retrieved"
+                    );
+                    return Err(ConnectRequestError::NeedsPassword);
+                }
+            }
+        };
+
+        if save_password
+            && let Some(secret) = &credential
+            && let Err(error) = self.secrets.store(id, secret.clone())
+        {
+            tracing::warn!(
+                %error,
+                "failed to save the connect-time password to the secret store"
+            );
+        }
+
         tracing::info!("connect requested");
         let registry = Arc::clone(&self.registry);
+        // See this type's "Per-attempt result tokens" doc: minted the same
+        // way as `test_connection`'s own token, but gates only the
+        // caller-visible `on_result` notification below — the session-
+        // registry bookkeeping (`registry.connect`/routing a redundant
+        // session through disconnect) always runs, token or no token, so a
+        // late-but-genuine `Ok(session)` is never silently leaked just
+        // because its notification was dropped as stale.
+        let attempt_token = Arc::clone(&self.connect_attempt);
+        let my_attempt = attempt_token.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(self.gateway.open_session(
             &definition,
             credential,
-            Box::new(move |result| match result {
-                Ok(session) => {
-                    // `SessionRegistry::connect`'s only error is
-                    // `AlreadyConnected` (its own doc); any `Err` here is
-                    // that one case.
-                    match registry.connect(id, session, Box::new(on_unsolicited_disconnect)) {
-                        Ok(()) => {
-                            tracing::info!(definition_id = id.value(), "connect succeeded");
-                            on_result(ConnectResult::Connected)
-                        }
-                        Err(SessionRegistryError::AlreadyConnected(_))
-                        | Err(SessionRegistryError::NotConnected(_)) => {
-                            tracing::warn!(
-                                definition_id = id.value(),
-                                "connect rejected: a session is already registered for this id"
-                            );
-                            on_result(ConnectResult::AlreadyConnected)
+            Box::new(move |result| {
+                let notify = |connect_result: ConnectResult| {
+                    if attempt_token.load(Ordering::SeqCst) == my_attempt {
+                        on_result(connect_result);
+                    } else {
+                        tracing::info!(
+                            definition_id = id.value(),
+                            "dropping a stale connect result superseded by cancel or a newer attempt"
+                        );
+                    }
+                };
+                match result {
+                    Ok(session) => {
+                        // `SessionRegistry::connect`'s only error is
+                        // `AlreadyConnected` (its own doc); any `Err` here is
+                        // that one case.
+                        match registry.connect(id, session, Box::new(on_unsolicited_disconnect)) {
+                            Ok(()) => {
+                                tracing::info!(definition_id = id.value(), "connect succeeded");
+                                notify(ConnectResult::Connected)
+                            }
+                            Err(SessionRegistryError::AlreadyConnected(_))
+                            | Err(SessionRegistryError::NotConnected(_)) => {
+                                tracing::warn!(
+                                    definition_id = id.value(),
+                                    "connect rejected: a session is already registered for this id"
+                                );
+                                notify(ConnectResult::AlreadyConnected)
+                            }
                         }
                     }
-                }
-                Err(failure) => {
-                    tracing::warn!(definition_id = id.value(), %failure, "connect failed");
-                    on_result(ConnectResult::Failed(failure));
+                    Err(failure) => {
+                        tracing::warn!(definition_id = id.value(), %failure, "connect failed");
+                        notify(ConnectResult::Failed(failure));
+                    }
                 }
             }),
         ))
@@ -700,6 +915,18 @@ mod tests {
         pending_opens: Mutex<Vec<PendingOpen>>,
         live_sessions: LiveSessions,
         disconnect_calls: AtomicU32,
+        // Every credential each operation kind actually received, in call
+        // order — cascade review, task 19, finding 1: the production
+        // `connect()` resolution logic (typed / stored / passwordless) is
+        // this fake's entire reason for existing in this file, but until
+        // this was added, neither operation read its `credential` argument
+        // at all (`_credential`), so no test could tell a swapped or
+        // silently dropped credential from a correct one. An empty vec
+        // after a call proves the operation was *never invoked* — the
+        // property the `NeedsPassword` tests need (stronger than relying
+        // solely on `Scriptable`'s own "panic if unscripted" safety net).
+        received_test_credentials: Mutex<Vec<Option<Secret>>>,
+        received_open_credentials: Mutex<Vec<Option<Secret>>>,
     }
 
     impl FakeDbGateway {
@@ -744,6 +971,42 @@ mod tests {
                     (pending.callback)(pending.outcome);
                 }
             }
+        }
+
+        /// Delivers every pending deferred outcome **regardless of whether
+        /// its handle was cancelled** — `drain_pending` above only ever
+        /// models the well-behaved-adapter case (suppressing a cancelled
+        /// callback). The port's own cancellation contract equally allows
+        /// the *other* case: "the callback may still fire after `cancel()`
+        /// returns... if the operation had already reached its outcome
+        /// before the adapter noticed the cancellation flag"
+        /// (`pg_schema_core::ports::db_gateway`). This is the opt-in a test
+        /// needs to exercise that adversarial race — cascade review, task
+        /// 19, finding 2 / missed item 2: without it, `ConnectionOpsState`'s
+        /// per-attempt result token could never be proven to matter, since
+        /// this fake's own cancellation bookkeeping would always suppress
+        /// the late callback on its own first.
+        fn drain_pending_ignoring_cancellation(&self) {
+            let due: Vec<PendingTest> = self.pending_tests.lock().unwrap().drain(..).collect();
+            for pending in due {
+                (pending.callback)(pending.outcome);
+            }
+            let due: Vec<PendingOpen> = self.pending_opens.lock().unwrap().drain(..).collect();
+            for pending in due {
+                (pending.callback)(pending.outcome);
+            }
+        }
+
+        /// Every credential `test_connection` has been called with, in call
+        /// order (cascade review, task 19, finding 1).
+        fn test_credentials(&self) -> Vec<Option<Secret>> {
+            self.received_test_credentials.lock().unwrap().clone()
+        }
+
+        /// Every credential `open_session` has been called with, in call
+        /// order.
+        fn open_credentials(&self) -> Vec<Option<Secret>> {
+            self.received_open_credentials.lock().unwrap().clone()
         }
 
         fn simulate_unsolicited_disconnect(&self, name: &str) {
@@ -792,9 +1055,13 @@ mod tests {
         fn test_connection(
             &self,
             definition: &ConnectionDefinition,
-            _credential: Option<Secret>,
+            credential: Option<Secret>,
             on_complete: TestOutcomeCallback,
         ) -> Box<dyn CancellationHandle> {
+            self.received_test_credentials
+                .lock()
+                .unwrap()
+                .push(credential.clone());
             let name = definition.name().as_str().to_string();
             let (outcome, delivery) = self
                 .test_scripts
@@ -818,9 +1085,13 @@ mod tests {
         fn open_session(
             &self,
             definition: &ConnectionDefinition,
-            _credential: Option<Secret>,
+            credential: Option<Secret>,
             on_complete: SessionOutcomeCallback,
         ) -> Box<dyn CancellationHandle> {
+            self.received_open_credentials
+                .lock()
+                .unwrap()
+                .push(credential.clone());
             let name = definition.name().as_str().to_string();
             let (outcome, delivery) = self
                 .open_scripts
@@ -1112,18 +1383,28 @@ mod tests {
         )
     }
 
-    fn ops_state() -> (ConnectionOpsState, Arc<FakeDbGateway>, DefinitionId) {
+    fn ops_state() -> (
+        ConnectionOpsState,
+        Arc<FakeDbGateway>,
+        Arc<FakeSecretStore>,
+        DefinitionId,
+    ) {
         let gateway = Arc::new(FakeDbGateway::new());
+        let secrets = Arc::new(FakeSecretStore::new());
         let mut collection = DefinitionsCollection::new();
         let id = collection.add(definition("prod")).unwrap();
         let definitions = Arc::new(Mutex::new(collection));
-        let ops = ConnectionOpsState::new(Arc::clone(&gateway) as Arc<dyn DbGateway>, definitions);
-        (ops, gateway, id)
+        let ops = ConnectionOpsState::new(
+            Arc::clone(&gateway) as Arc<dyn DbGateway>,
+            definitions,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        );
+        (ops, gateway, secrets, id)
     }
 
     #[test]
     fn test_connection_reports_the_scripted_success() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
@@ -1135,11 +1416,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(*result.lock().unwrap(), Some(Ok(TestOutcome::new("16.2"))));
+        assert_eq!(
+            gateway.test_credentials(),
+            vec![None],
+            "no credential was supplied, so none must reach the gateway"
+        );
     }
 
     #[test]
     fn test_connection_reports_a_categorized_failure() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_test(
             "prod",
             Err(ConnectionFailure::AuthFailed),
@@ -1162,7 +1448,7 @@ mod tests {
 
     #[test]
     fn test_connection_on_an_unknown_id_is_a_lookup_error_never_reaching_the_gateway() {
-        let (ops, _gateway, _id) = ops_state();
+        let (ops, _gateway, _secrets, _id) = ops_state();
         let unknown = DefinitionId::new(999);
 
         let result = ops.test_connection(unknown, None, |_| {
@@ -1174,7 +1460,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_deferred_test_connection_before_drain_prevents_delivery() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Deferred);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
@@ -1192,7 +1478,7 @@ mod tests {
 
     #[test]
     fn connect_registers_the_session_and_reports_connected() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_open("prod", Ok(()), Delivery::Immediate);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
@@ -1201,6 +1487,8 @@ mod tests {
             .connect(
                 id,
                 None,
+                true,
+                false,
                 move |outcome| *slot.lock().unwrap() = Some(outcome),
                 || {},
             )
@@ -1212,7 +1500,7 @@ mod tests {
 
     #[test]
     fn connect_reports_a_categorized_failure_and_never_registers_a_session() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_open(
             "prod",
             Err(ConnectionFailure::NetworkUnreachable),
@@ -1225,6 +1513,8 @@ mod tests {
             .connect(
                 id,
                 None,
+                true,
+                false,
                 move |outcome| *slot.lock().unwrap() = Some(outcome),
                 || {},
             )
@@ -1239,9 +1529,9 @@ mod tests {
 
     #[test]
     fn a_second_connect_for_an_already_connected_id_reports_already_connected() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_open("prod", Ok(()), Delivery::Immediate);
-        let _handle = ops.connect(id, None, |_| {}, || {}).unwrap();
+        let _handle = ops.connect(id, None, true, false, |_| {}, || {}).unwrap();
 
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
@@ -1249,6 +1539,8 @@ mod tests {
             .connect(
                 id,
                 None,
+                true,
+                false,
                 move |outcome| *slot.lock().unwrap() = Some(outcome),
                 || {},
             )
@@ -1266,20 +1558,20 @@ mod tests {
     }
 
     #[test]
-    fn connect_on_an_unknown_id_is_a_lookup_error() {
-        let (ops, _gateway, _id) = ops_state();
+    fn connect_on_an_unknown_id_is_a_not_found_error() {
+        let (ops, _gateway, _secrets, _id) = ops_state();
         let unknown = DefinitionId::new(999);
 
-        let result = ops.connect(unknown, None, |_| {}, || {});
+        let result = ops.connect(unknown, None, true, false, |_| {}, || {});
 
-        assert_eq!(result.err(), Some(LookupError::NotFound(unknown)));
+        assert_eq!(result.err(), Some(ConnectRequestError::NotFound(unknown)));
     }
 
     #[test]
     fn disconnect_closes_a_connected_session() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_open("prod", Ok(()), Delivery::Immediate);
-        let _handle = ops.connect(id, None, |_| {}, || {}).unwrap();
+        let _handle = ops.connect(id, None, true, false, |_| {}, || {}).unwrap();
 
         ops.disconnect(id).unwrap();
 
@@ -1289,17 +1581,277 @@ mod tests {
 
     #[test]
     fn an_unsolicited_disconnect_fires_the_notice_and_flips_state() {
-        let (ops, gateway, id) = ops_state();
+        let (ops, gateway, _secrets, id) = ops_state();
         gateway.script_open("prod", Ok(()), Delivery::Immediate);
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
 
         let _handle = ops
-            .connect(id, None, |_| {}, move || flag.store(true, Ordering::SeqCst))
+            .connect(
+                id,
+                None,
+                true,
+                false,
+                |_| {},
+                move || flag.store(true, Ordering::SeqCst),
+            )
             .unwrap();
         gateway.simulate_unsolicited_disconnect("prod");
 
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(ops.state(id), SessionState::Disconnected);
+    }
+
+    // --- Credential resolution on connect (task 19) ------------------------
+
+    #[test]
+    fn connect_with_no_typed_password_and_none_stored_needs_a_password() {
+        let (ops, gateway, _secrets, id) = ops_state();
+
+        // No `script_open` call: if the implementation incorrectly reached
+        // the gateway anyway, `FakeDbGateway::open_session` would panic on
+        // the missing script — this test's real assertion is that it never
+        // gets that far.
+        let result = ops.connect(
+            id,
+            None,
+            false,
+            false,
+            |_| panic!("must not be called: no credential was ever resolved"),
+            || {},
+        );
+
+        assert_eq!(result.err(), Some(ConnectRequestError::NeedsPassword));
+        assert!(
+            gateway.open_credentials().is_empty(),
+            "open_session must never be called when no credential resolved"
+        );
+    }
+
+    #[test]
+    fn connect_with_no_typed_password_reuses_a_stored_secret_silently() {
+        let (ops, gateway, secrets, id) = ops_state();
+        secrets.store(id, Secret::new("s3cret")).unwrap();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+
+        let outcome = ops.connect(
+            id,
+            None,
+            false,
+            false,
+            move |r| *slot.lock().unwrap() = Some(r),
+            || {},
+        );
+
+        assert!(
+            outcome.is_ok(),
+            "a stored secret must be used without needing a prompt"
+        );
+        assert_eq!(*result.lock().unwrap(), Some(ConnectResult::Connected));
+        assert_eq!(
+            gateway.open_credentials(),
+            vec![Some(Secret::new("s3cret"))],
+            "the stored secret itself — not merely the absence of an error \
+             — must be what reaches DbGateway (cascade review finding 1)"
+        );
+    }
+
+    #[test]
+    fn connect_with_password_confirmed_and_no_password_proceeds_passwordless() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+
+        let result = ops.connect(id, None, true, false, |_| {}, || {});
+
+        assert!(
+            result.is_ok(),
+            "an explicitly confirmed empty password must not be treated as needing one"
+        );
+        assert_eq!(
+            gateway.open_credentials(),
+            vec![None],
+            "an explicit passwordless attempt must reach the gateway as None, \
+             not some other resolved value"
+        );
+    }
+
+    #[test]
+    fn connect_when_the_secret_store_cannot_be_reached_also_needs_a_password() {
+        let (ops, gateway, secrets, id) = ops_state();
+        *secrets.available.lock().unwrap() = false;
+
+        let result = ops.connect(
+            id,
+            None,
+            false,
+            false,
+            |_| panic!("must not be called: the store could not be reached"),
+            || {},
+        );
+
+        assert_eq!(result.err(), Some(ConnectRequestError::NeedsPassword));
+        assert!(
+            gateway.open_credentials().is_empty(),
+            "open_session must never be called when the store could not be reached"
+        );
+    }
+
+    #[test]
+    fn connect_with_a_typed_password_overrides_a_different_stored_secret() {
+        let (ops, gateway, secrets, id) = ops_state();
+        secrets.store(id, Secret::new("old")).unwrap();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+
+        let _handle = ops
+            .connect(id, Some(Secret::new("new")), true, true, |_| {}, || {})
+            .unwrap();
+
+        assert_eq!(secrets.retrieve(id).unwrap(), Some(Secret::new("new")));
+        assert_eq!(
+            gateway.open_credentials(),
+            vec![Some(Secret::new("new"))],
+            "the freshly typed password, not the stale stored one, must be \
+             what actually reaches DbGateway (cascade review finding 1)"
+        );
+    }
+
+    #[test]
+    fn connect_with_save_password_stores_the_credential_used() {
+        let (ops, gateway, secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+
+        let _handle = ops
+            .connect(id, Some(Secret::new("fresh")), true, true, |_| {}, || {})
+            .unwrap();
+
+        assert_eq!(secrets.retrieve(id).unwrap(), Some(Secret::new("fresh")));
+        assert_eq!(gateway.open_credentials(), vec![Some(Secret::new("fresh"))]);
+    }
+
+    #[test]
+    fn connect_without_save_password_leaves_the_secret_store_untouched() {
+        let (ops, gateway, secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+
+        let _handle = ops
+            .connect(id, Some(Secret::new("fresh")), true, false, |_| {}, || {})
+            .unwrap();
+
+        assert_eq!(secrets.retrieve(id).unwrap(), None);
+        assert_eq!(gateway.open_credentials(), vec![Some(Secret::new("fresh"))]);
+    }
+
+    #[test]
+    fn connect_with_save_password_checked_still_stores_the_password_on_a_connect_failure() {
+        // F3 (cascade review, downgraded to MINOR): eager save is
+        // spec-permitted (spec.md's connect FR states no ordering
+        // constraint between "save to the keyring" and the connect
+        // outcome), but the failure path was previously untested. This
+        // documents, as an asserted behavior rather than a silent gap,
+        // that a prompted "save this password" persists even when the
+        // connect attempt it accompanies then fails — the user's only
+        // recourse to a mistyped-but-saved password is retyping it via the
+        // editor form's own Save/Edit path.
+        let (ops, gateway, secrets, id) = ops_state();
+        gateway.script_open(
+            "prod",
+            Err(ConnectionFailure::AuthFailed),
+            Delivery::Immediate,
+        );
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+
+        let _handle = ops
+            .connect(
+                id,
+                Some(Secret::new("mistyped")),
+                true,
+                true,
+                move |r| *slot.lock().unwrap() = Some(r),
+                || {},
+            )
+            .unwrap();
+
+        assert_eq!(
+            *result.lock().unwrap(),
+            Some(ConnectResult::Failed(ConnectionFailure::AuthFailed))
+        );
+        assert_eq!(
+            secrets.retrieve(id).unwrap(),
+            Some(Secret::new("mistyped")),
+            "an unverified, later-rejected password is still persisted — \
+             eager save is spec-permitted (spec.md connect/disconnect FR), \
+             not a silent side effect"
+        );
+    }
+
+    // --- Cancellation drops a late result (task 19 cascade review finding 2) --
+
+    #[test]
+    fn cancelling_a_test_connection_drops_a_late_result_even_if_the_adapter_delivers_it_anyway() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Deferred);
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+
+        let handle = ops
+            .test_connection(id, None, move |outcome| {
+                *slot.lock().unwrap() = Some(outcome);
+            })
+            .unwrap();
+        handle.cancel();
+        ops.invalidate_test_attempt();
+        // Simulates the adversarial race the port's own cancellation
+        // contract explicitly allows: the adapter delivers the callback
+        // anyway, despite the handle already being cancelled
+        // (`drain_pending`, by contrast, would itself suppress this —
+        // `drain_pending_ignoring_cancellation` is the opt-in that proves
+        // the *token*, not the fake's own bookkeeping, is what stops it).
+        gateway.drain_pending_ignoring_cancellation();
+
+        assert_eq!(
+            *result.lock().unwrap(),
+            None,
+            "a late result after cancel must be dropped by the attempt \
+             token, not merely by the fake's own cancellation bookkeeping"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_connect_drops_a_late_result_but_still_registers_the_session() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Deferred);
+        let result = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&result);
+
+        let handle = ops
+            .connect(
+                id,
+                None,
+                true,
+                false,
+                move |outcome| *slot.lock().unwrap() = Some(outcome),
+                || {},
+            )
+            .unwrap();
+        handle.cancel();
+        ops.invalidate_connect_attempt();
+        gateway.drain_pending_ignoring_cancellation();
+
+        assert_eq!(
+            *result.lock().unwrap(),
+            None,
+            "a late connect result after cancel must be dropped from the \
+             caller-visible notification"
+        );
+        assert_eq!(
+            ops.state(id),
+            SessionState::Connected,
+            "the session-registry bookkeeping must still run even when the \
+             notification is dropped as stale — otherwise a late-but-genuine \
+             Ok(session) would leak a live connection nothing can close"
+        );
     }
 }

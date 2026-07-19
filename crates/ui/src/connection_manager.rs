@@ -48,11 +48,17 @@ pub mod qobject {
         /// Attempts a real connection plus `SELECT version()`, without
         /// keeping it open. The outcome arrives later via `testSucceeded`
         /// or `testFailed`, never as this call's return value — an empty
-        /// `password` means no password was supplied (spec: connecting
-        /// without a stored password prompts for it; resolving that secret
-        /// is the caller's job, task 19's QML flow). Returns `false`
-        /// immediately, without starting anything, if `id` no longer names
-        /// a saved definition.
+        /// `password` means no password was supplied, full stop: unlike
+        /// `connectSession` (task 19), this method never falls back to
+        /// `SecretStore` and never prompts. The spec's "connecting without
+        /// a stored password prompts for it" exception names the
+        /// connect/disconnect FR specifically, not test-connection; this
+        /// call is only ever made from the editor form, which already shows
+        /// a password field the user can retype into directly, so there is
+        /// no separate prompt to gate here (`crate::view_model::ConnectionOpsState::connect`'s
+        /// own doc has the full rationale). Returns `false` immediately,
+        /// without starting anything, if `id` no longer names a saved
+        /// definition.
         #[cxx_name = "testConnection"]
         #[qinvokable]
         fn test_connection(
@@ -72,13 +78,32 @@ pub mod qobject {
         /// Opens a live session from the definition at `id`. The outcome
         /// arrives later via `sessionConnected`, `sessionConnectFailed`, or
         /// `sessionAlreadyConnected`. Returns `false` immediately if `id` no
-        /// longer names a saved definition.
+        /// longer names a saved definition, or if no credential could be
+        /// resolved (see below) — the latter case additionally emits
+        /// `connectPasswordRequired`.
+        ///
+        /// `password` empty means "nothing typed"; whether that is treated
+        /// as "not yet asked" or "explicitly confirmed passwordless" is
+        /// `password_confirmed`'s job (`crate::view_model::ConnectionOpsState::connect`'s
+        /// own doc has the full rule): `false` (the plain "Connect" action,
+        /// with no password field in view) triggers this method's own
+        /// `SecretStore` lookup, and — if nothing is stored either —
+        /// `connectPasswordRequired` instead of ever reaching `DbGateway`;
+        /// `true` (the password-prompt dialog's own "Connect" action, task
+        /// 19's QML) honors `password` as-is, even empty, without
+        /// re-checking. `save_password`, when `true`, stores whatever
+        /// credential this call resolves to (typed or already-stored) —
+        /// spec: "with an option to save it to the keyring" — best-effort;
+        /// a save failure never blocks or fails the connect attempt (see
+        /// `ConnectionOpsState::connect`'s own doc).
         #[cxx_name = "connectSession"]
         #[qinvokable]
         fn connect_session(
             self: Pin<&mut ConnectionManagerBridge>,
             id: i64,
             password: &QString,
+            password_confirmed: bool,
+            save_password: bool,
         ) -> bool;
 
         /// Cancels the most recently started `connectSession`, if it has
@@ -164,6 +189,17 @@ pub mod qobject {
             id: i64,
             unsolicited: bool,
         );
+
+        /// `connectSession` did not reach `DbGateway`: no password was
+        /// typed and none is stored for `id` either (or the secret store
+        /// could not be reached) — spec: "Connecting without a stored
+        /// password prompts for it, with an option to save it to the
+        /// keyring." The caller (task 19's QML modal) must collect a
+        /// password and retry `connectSession` with `passwordConfirmed:
+        /// true`.
+        #[qsignal]
+        #[cxx_name = "connectPasswordRequired"]
+        fn connect_password_required(self: Pin<&mut ConnectionManagerBridge>, id: i64);
     }
 
     // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` — the module
@@ -180,10 +216,10 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
 use pg_schema_core::connection::{ConnectionFailure, DefinitionId, DefinitionsCollection};
-use pg_schema_core::ports::{CancellationHandle, DbGateway, Secret};
+use pg_schema_core::ports::{CancellationHandle, DbGateway, Secret, SecretStore};
 use pg_schema_core::session::SessionState;
 
-use crate::view_model::{ConnectResult, ConnectionOpsState, LookupError};
+use crate::view_model::{ConnectRequestError, ConnectResult, ConnectionOpsState, LookupError};
 
 fn optional_secret(password: &QString) -> Option<Secret> {
     if password.is_empty() {
@@ -224,16 +260,18 @@ pub struct ConnectionManagerBridgeRust {
 }
 
 impl qobject::ConnectionManagerBridge {
-    /// Wires this controller to `DbGateway` and the collection it shares
-    /// (read-only) with the sibling `DefinitionsModel`. Plain Rust method,
-    /// never exposed to QML — see `crate::definitions_model`'s "Configuring
-    /// before use" section; the same rationale applies here.
+    /// Wires this controller to `DbGateway`, the `SecretStore` [`ConnectionOpsState::connect`]
+    /// resolves a stored password through (task 19), and the collection it
+    /// shares (read-only) with the sibling `DefinitionsModel`. Plain Rust
+    /// method, never exposed to QML — see `crate::definitions_model`'s
+    /// "Configuring before use" section; the same rationale applies here.
     pub fn configure(
         self: Pin<&mut Self>,
         gateway: Arc<dyn DbGateway>,
         definitions: Arc<Mutex<DefinitionsCollection>>,
+        secrets: Arc<dyn SecretStore>,
     ) {
-        self.rust_mut().state = Some(ConnectionOpsState::new(gateway, definitions));
+        self.rust_mut().state = Some(ConnectionOpsState::new(gateway, definitions, secrets));
     }
 
     fn state(&self) -> &ConnectionOpsState {
@@ -294,13 +332,27 @@ impl qobject::ConnectionManagerBridge {
         }
     }
 
-    pub fn cancel_test_connection(self: Pin<&mut Self>) {
-        if let Some(handle) = self.rust_mut().test_handle.take() {
+    pub fn cancel_test_connection(mut self: Pin<&mut Self>) {
+        // Invalidate this state's own result token *and* request the
+        // handle's best-effort cancellation — the token is what actually
+        // guarantees a late result never overwrites the idle state a
+        // cancel just asked for (`ConnectionOpsState::test_connection`'s own
+        // "Per-attempt result tokens" doc); the handle's `cancel()` is a
+        // courtesy to the adapter, not something this relies on alone
+        // (cascade review, task 19, finding 2).
+        self.as_ref().state().invalidate_test_attempt();
+        if let Some(handle) = self.as_mut().rust_mut().test_handle.take() {
             handle.cancel();
         }
     }
 
-    pub fn connect_session(mut self: Pin<&mut Self>, id: i64, password: &QString) -> bool {
+    pub fn connect_session(
+        mut self: Pin<&mut Self>,
+        id: i64,
+        password: &QString,
+        password_confirmed: bool,
+        save_password: bool,
+    ) -> bool {
         let definition_id = DefinitionId::new(id as u64);
         let credential = optional_secret(password);
         let qt_thread_for_result = self.as_mut().qt_thread();
@@ -309,6 +361,8 @@ impl qobject::ConnectionManagerBridge {
         let outcome = self.as_ref().state().connect(
             definition_id,
             credential,
+            password_confirmed,
+            save_password,
             move |result| {
                 let _ = qt_thread_for_result.queue(
                     move |mut bridge: Pin<&mut qobject::ConnectionManagerBridge>| {
@@ -348,18 +402,28 @@ impl qobject::ConnectionManagerBridge {
                 self.as_mut().rust_mut().connect_handle = Some(handle);
                 true
             }
-            Err(LookupError::NotFound(missing)) => {
+            Err(ConnectRequestError::NotFound(missing)) => {
                 self.as_mut().set_last_error(QString::from(&format!(
                     "no connection definition exists for id {}",
                     missing.value()
                 )));
                 false
             }
+            Err(ConnectRequestError::NeedsPassword) => {
+                // Not a `lastError`-worthy rejection — an expected branch
+                // the caller (task 19's QML) reacts to by opening the
+                // password prompt, not a message to show in the editor
+                // form's error label.
+                self.as_mut().connect_password_required(id);
+                false
+            }
         }
     }
 
-    pub fn cancel_connect_session(self: Pin<&mut Self>) {
-        if let Some(handle) = self.rust_mut().connect_handle.take() {
+    pub fn cancel_connect_session(mut self: Pin<&mut Self>) {
+        // See `cancel_test_connection`'s identical rationale.
+        self.as_ref().state().invalidate_connect_attempt();
+        if let Some(handle) = self.as_mut().rust_mut().connect_handle.take() {
             handle.cancel();
         }
     }

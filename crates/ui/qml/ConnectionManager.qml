@@ -7,8 +7,9 @@ import PgSchema.ConnectionManagement 1.0
 // The connection-manager surface (`specs/connection-management/tasks.md`
 // task 18): the saved-definitions list plus the editor form, wired to
 // `DefinitionsModel` (`crates/ui/src/definitions_model.rs`). Test-connection,
-// connect/disconnect, and the keyring-degradation notice are
-// `ConnectionManagerBridge`'s surface — task 19, deliberately absent here.
+// connect/disconnect, and the keyring-degradation notice (task 19) ride
+// `ConnectionManagerBridge` (`crates/ui/src/connection_manager.rs`) and this
+// component's own `isSecretStorePersistent` banner, respectively.
 //
 // `editingRow` is the only state this component owns: `null` for "add a new
 // definition", otherwise the snapshot of whichever row `ConnectionList.qml`'s
@@ -21,6 +22,7 @@ Pane {
     id: root
 
     required property DefinitionsModel definitionsModel
+    required property ConnectionManagerBridge connectionManagerBridge
 
     // Snapshot only — never refreshed after a successful edit. `.id` stays
     // valid (edit cannot change a definition's id), but `.name`/`.host`/
@@ -29,46 +31,80 @@ Pane {
     // `ConnectionEditorForm.qml`'s `save()` just persisted through
     // `DefinitionsModel::edit`. Harmless today: nothing here reads those
     // fields back out of `editingRow` after a save, only the form's own
-    // controls do. Any future consumer of this property (tasks 19/20) that
-    // needs a field other than `.id` after an edit must re-fetch the row
-    // from `definitionsModel` first — do not assume this snapshot is fresh.
+    // controls do. `ConnectionEditorForm.qml` (task 19) additionally relies
+    // on `.id` staying valid across a row switch to re-sync its own
+    // connection-state and cancel any in-flight attempt for the previously
+    // selected row.
     property var editingRow: null
 
-    RowLayout {
+    // The ADR-004 degradation notice (spec: "Given no keyring daemon
+    // available, when the user saves a connection... the UI states why
+    // persistence is off"). `DefinitionsModel::isSecretStorePersistent` is
+    // a plain invokable, not a `#[qproperty]` — nothing on the Rust side
+    // pushes a change notification for it, so this cannot be a live
+    // binding; a plain one-shot binding would only ever reflect
+    // availability at component-completion time, decoupled from the "when
+    // the user saves" trigger the criterion actually names. Re-checked
+    // instead on `ConnectionEditorForm.qml`'s own `mutationAttempted`
+    // signal — every add/edit/duplicate/delete and every prompted
+    // save-to-keyring attempt, exactly the moments availability could
+    // plausibly have just been exercised or changed (cascade review, task
+    // 19, finding 5 / missed item 1) — not a polling timer QT-QML.md
+    // forbids, just a re-read at the specific events that matter.
+    property bool secretStorePersistent: definitionsModel.isSecretStorePersistent()
+
+    ColumnLayout {
         anchors.fill: parent
-        spacing: 12
+        spacing: 8
 
-        ConnectionList {
-            id: connectionList
-
-            Layout.preferredWidth: 260
-            Layout.fillHeight: true
-            definitionsModel: root.definitionsModel
-            selectedId: root.editingRow ? root.editingRow.id : -1
-
-            onDefinitionSelected: (id, name, host, port, database, user, tlsMode) => {
-                root.editingRow = {
-                    "id": id,
-                    "name": name,
-                    "host": host,
-                    "port": port,
-                    "database": database,
-                    "user": user,
-                    "tlsMode": tlsMode
-                };
-            }
-            onNewRequested: root.editingRow = null
-        }
-
-        ConnectionEditorForm {
-            id: editorForm
+        Label {
+            id: keyringDegradationNotice
 
             Layout.fillWidth: true
-            Layout.fillHeight: true
-            definitionsModel: root.definitionsModel
-            editingRow: root.editingRow
+            visible: !root.secretStorePersistent
+            text: "No persistent secret store is available. Passwords will be held for this session only."
+            wrapMode: Text.WordWrap
+        }
 
-            onDeleted: root.editingRow = null
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 12
+
+            ConnectionList {
+                id: connectionList
+
+                Layout.preferredWidth: 260
+                Layout.fillHeight: true
+                definitionsModel: root.definitionsModel
+                selectedId: root.editingRow ? root.editingRow.id : -1
+
+                onDefinitionSelected: (id, name, host, port, database, user, tlsMode) => {
+                    root.editingRow = {
+                        "id": id,
+                        "name": name,
+                        "host": host,
+                        "port": port,
+                        "database": database,
+                        "user": user,
+                        "tlsMode": tlsMode
+                    };
+                }
+                onNewRequested: root.editingRow = null
+            }
+
+            ConnectionEditorForm {
+                id: editorForm
+
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                definitionsModel: root.definitionsModel
+                connectionManagerBridge: root.connectionManagerBridge
+                editingRow: root.editingRow
+
+                onDeleted: root.editingRow = null
+                onMutationAttempted: root.secretStorePersistent = root.definitionsModel.isSecretStorePersistent()
+            }
         }
     }
 }

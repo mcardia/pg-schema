@@ -10,7 +10,25 @@
 //! `FakeDbGateway` is deliberately not here: only `crate::view_model`'s own
 //! tests need it (`crate::definitions_model`'s tests never touch
 //! `DbGateway`), so it stays local to that module's test submodule (YAGNI).
+//!
+//! ## `FakeSecretStore` actually stores (task 19)
+//!
+//! Through task 18, `store`/`retrieve`/`delete` below were dumb stubs
+//! (`retrieve` always returned `Ok(None)`, `store`/`delete` touched nothing)
+//! — good enough while no test needed a real round trip. Task 19's
+//! `ConnectionOpsState::connect` (`crate::view_model`) now resolves a
+//! definition's stored secret via `SecretStore::retrieve` before deciding
+//! whether to signal "needs password", so its tests need this fake to
+//! actually remember what `store` was called with — mirroring
+//! `pg_schema_core::ports::fakes::FakeSecretStore`'s own in-memory
+//! `HashMap`-backed implementation exactly, just without that fake's
+//! `deny_access` toggle (nothing in this crate's tests needs to distinguish
+//! `SecretStoreError::AccessDenied` from `Unavailable` — both collapse to
+//! "prompt for a password" identically at the `ConnectionOpsState` layer, so
+//! the existing `available` toggle alone is enough to exercise the
+//! error-returning branch).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -21,12 +39,14 @@ use pg_schema_core::ports::{
 
 pub(crate) struct FakeSecretStore {
     pub(crate) available: Mutex<bool>,
+    secrets: Mutex<HashMap<DefinitionId, Secret>>,
 }
 
 impl FakeSecretStore {
     pub(crate) fn new() -> Self {
         Self {
             available: Mutex::new(true),
+            secrets: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -36,19 +56,26 @@ impl SecretStore for FakeSecretStore {
         *self.available.lock().unwrap()
     }
 
-    fn store(&self, _id: DefinitionId, _password: Secret) -> Result<(), SecretStoreError> {
-        if self.is_available() {
-            Ok(())
-        } else {
-            Err(SecretStoreError::Unavailable)
+    fn store(&self, id: DefinitionId, password: Secret) -> Result<(), SecretStoreError> {
+        if !self.is_available() {
+            return Err(SecretStoreError::Unavailable);
         }
+        self.secrets.lock().unwrap().insert(id, password);
+        Ok(())
     }
 
-    fn retrieve(&self, _id: DefinitionId) -> Result<Option<Secret>, SecretStoreError> {
-        Ok(None)
+    fn retrieve(&self, id: DefinitionId) -> Result<Option<Secret>, SecretStoreError> {
+        if !self.is_available() {
+            return Err(SecretStoreError::Unavailable);
+        }
+        Ok(self.secrets.lock().unwrap().get(&id).cloned())
     }
 
-    fn delete(&self, _id: DefinitionId) -> Result<(), SecretStoreError> {
+    fn delete(&self, id: DefinitionId) -> Result<(), SecretStoreError> {
+        if !self.is_available() {
+            return Err(SecretStoreError::Unavailable);
+        }
+        self.secrets.lock().unwrap().remove(&id);
         Ok(())
     }
 }
