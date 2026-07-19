@@ -205,8 +205,17 @@ Pane {
     Connections {
         target: root.connectionManagerBridge
 
+        // `id` is `testConnectionWithValues`'s own `existing_id` argument
+        // echoed back (`-1` for a brand-new, unsaved form) — unlike the
+        // connect/disconnect signals below, it is only meaningful to match
+        // against `root.editingRow.id` while editing an existing row; a new
+        // row has no id to match against, so any result while one is in
+        // flight is necessarily this form's own (the Rust-side per-attempt
+        // token already drops anything superseded by a row switch or a
+        // newer attempt — `crate::view_model::ConnectionOpsState`'s own
+        // "Per-attempt result tokens" doc).
         function onTestSucceeded(id, serverVersion) {
-            if (root.isNew || id !== root.editingRow.id)
+            if (!root.isNew && id !== root.editingRow.id)
                 return;
 
             root.testInProgress = false;
@@ -215,7 +224,7 @@ Pane {
         }
 
         function onTestFailed(id, category, detail) {
-            if (root.isNew || id !== root.editingRow.id)
+            if (!root.isNew && id !== root.editingRow.id)
                 return;
 
             root.testInProgress = false;
@@ -329,6 +338,15 @@ Pane {
                 from: 1
                 to: 65535
                 editable: true
+                // A port is an identifier, not a quantity: SpinBox's default
+                // textFromValue applies the current locale's digit grouping
+                // (e.g. "5,432"), which must never appear on a port number.
+                textFromValue: function (value, locale) {
+                    return value.toString();
+                }
+                valueFromText: function (text, locale) {
+                    return parseInt(text, 10);
+                }
             }
         }
 
@@ -439,32 +457,35 @@ Pane {
             }
         }
 
-        // Test-connection / connect / disconnect (task 19). Only meaningful
-        // for an already-saved definition: `ConnectionManagerBridge`
-        // resolves everything by the collection-assigned `id`
-        // (`crate::view_model::ConnectionOpsState::definition_for`), which a
-        // brand-new, unsaved definition does not have yet — save first, per
-        // the same constraint task 17's bridge already committed to.
+        // Test-connection (task 20): works on the *current form values*,
+        // saved or not — spec.md's Test connection FR names no
+        // saved-definition precondition ("on demand, attempts a real
+        // connection"). `enabled` reuses `root.formValid` as-is: that
+        // property was never a uniqueness check (only `add`/`edit`'s own
+        // collision check is, at save time) — it only requires the
+        // newtype-backed fields to be individually valid, which is exactly
+        // what `testConnectionWithValues` needs to build a definition to
+        // test, so no separate "testValid" property is needed.
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            visible: !root.isNew
 
             Button {
                 id: testButton
 
                 text: "Test connection"
-                enabled: !root.testInProgress
+                enabled: !root.testInProgress && root.formValid
 
                 onClicked: {
                     root.testResultKind = "";
                     root.testResultText = "";
                     root.testInProgress = true;
-                    // A synchronous `false` (the id no longer names a saved
-                    // definition — nothing started) must not leave the
-                    // button stuck disabled with no result ever arriving to
-                    // reset it (cascade review, task 19, finding 8).
-                    if (!root.connectionManagerBridge.testConnection(root.editingRow.id, passwordField.text)) {
+                    // A synchronous `false` (an invalid field slipped past
+                    // `formValid` somehow — nothing started) must not leave
+                    // the button stuck disabled with no result ever
+                    // arriving to reset it (cascade review, task 19, finding
+                    // 8, applied identically here).
+                    if (!root.connectionManagerBridge.testConnectionWithValues(nameField.text, hostField.text, portField.value, databaseField.text, userField.text, passwordField.text, tlsCombo.currentIndex, root.isNew ? -1 : root.editingRow.id)) {
                         root.testInProgress = false;
                     }
                 }
@@ -481,6 +502,21 @@ Pane {
                     root.testInProgress = false;
                 }
             }
+        }
+
+        // Connect / disconnect (task 19). Only meaningful for an
+        // already-saved definition: `ConnectionManagerBridge` resolves the
+        // live session by the collection-assigned `id`
+        // (`crate::view_model::ConnectionOpsState::definition_for`), which a
+        // brand-new, unsaved definition does not have yet — save first.
+        // Unlike Test connection above, this is not a spec-driven
+        // constraint task 20 removes: the spec's connect/disconnect FR
+        // itself opens a *live session from a definition*, which only ever
+        // makes sense for one the user has actually saved.
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            visible: !root.isNew
 
             Button {
                 id: connectButton
@@ -534,7 +570,9 @@ Pane {
             id: testResultLabel
 
             Layout.fillWidth: true
-            visible: !root.isNew && root.testResultText.length > 0
+            // Not gated by `!root.isNew` (task 20): Test connection now
+            // works on a brand-new, unsaved form too.
+            visible: root.testResultText.length > 0
             text: root.testResultText
             wrapMode: Text.WordWrap
         }

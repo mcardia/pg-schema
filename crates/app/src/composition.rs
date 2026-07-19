@@ -1,0 +1,196 @@
+//! The composition root's testable seam: constructs the concrete adapters
+//! behind `pg_schema_core`'s three ports and the shared, still-empty
+//! `DefinitionsCollection` — everything `main()` needs before it ever
+//! touches Qt (docs/standards/CXX-QT.md's "Application entry" recipe runs
+//! only after this succeeds). Kept free of `cxx-qt`/Qt entirely so it stays
+//! unit-testable as plain Rust (docs/standards/TESTING.md), unlike the
+//! `DefinitionsModel`/`ConnectionManagerBridge` QObjects `main()` builds
+//! next: this project's own precedent (`crates/ui`'s test suite never
+//! constructs a real `#[qobject]` instance in a `#[test]`, deferring that to
+//! the Qt Quick Test harness — `crates/ui/src/definitions_model.rs`'s own
+//! module doc) keeps real QObject construction out of the fast, headless
+//! unit tier `assemble`'s own tests belong to. The one exception is this
+//! module's `definitions_model_surfaces_the_recovery_warning_to_its_first_caller_only`
+//! test, which deliberately *does* construct the real `DefinitionsModel`
+//! QObject — a regression fence for a bug the cascade review caught: an
+//! earlier revision of `main()` called `take_recovery_warning()` itself
+//! right after `load()`, which silently drained the one-shot warning
+//! before `ConnectionManager.qml`'s `Component.onCompleted` ever got a
+//! turn to read it. `DefinitionsModelState`-level testing alone cannot
+//! catch that regression, since the bug is specifically about *which
+//! caller* (bridge vs. QML) reads the bridge invokable first.
+//!
+//! ## Startup sequence
+//!
+//! `main()`'s full order, this module's part in **bold**:
+//!
+//! 1. `telemetry::init()` — the `tracing` subscriber and panic hook must be
+//!    live before anything below logs (docs/standards/logging-errors.md).
+//! 2. **[`assemble`]** — construct `Oo7SecretStore`, `TokioPostgresDbGateway`,
+//!    and a fresh, empty, shared `Arc<Mutex<DefinitionsCollection>>`. The
+//!    caller supplies the already-constructed `DefinitionStore`
+//!    (production: `JsonDefinitionStore::xdg()`; tests: a tempdir-backed
+//!    `JsonDefinitionStore::new(..)`) so this function's own success or
+//!    failure is only ever about the two adapters it actually builds.
+//! 3. `QGuiApplication::new()` → `QQmlApplicationEngine::new()` (Qt's own
+//!    application object first, matching docs/standards/CXX-QT.md's
+//!    recipe literally), then `DefinitionsModel::new()`, `.configure(..)`,
+//!    and `.load()` — seeds the collection from disk and records any
+//!    corrupt-file recovery warning ([`Composition`]'s fields are exactly
+//!    `configure`'s parameters) without ever reading it back, since the
+//!    QML surface is the sole, first consumer (this module's own doc
+//!    above); `ConnectionManagerBridge::new()` and `.configure(..)` share
+//!    the same collection.
+//! 4. `set_initial_properties` (the two configured QObjects, via
+//!    `qobject_variant::qobject_to_qvariant`) → `load()`, guarded by the
+//!    `objectCreated` signal → `exec()`.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context;
+
+use adapter_pg::TokioPostgresDbGateway;
+use adapter_secrets::Oo7SecretStore;
+use pg_schema_core::connection::DefinitionsCollection;
+use pg_schema_core::ports::{DbGateway, DefinitionStore, SecretStore};
+
+/// Every port instance and the shared collection `main()` needs to
+/// `configure` the two `ui` QObjects — everything except the QObjects
+/// themselves and the Qt application/engine (the module doc's numbered
+/// sequence, step 2).
+pub struct Composition {
+    pub secrets: Arc<dyn SecretStore>,
+    pub definitions_store: Arc<dyn DefinitionStore>,
+    pub gateway: Arc<dyn DbGateway>,
+    pub definitions: Arc<Mutex<DefinitionsCollection>>,
+}
+
+/// Builds every adapter and the shared, still-empty collection.
+/// `definitions_store` is injected rather than resolved here (production
+/// resolves it from the real XDG directory; tests point it at a tempdir) —
+/// see the module doc's numbered sequence for why this function's own job
+/// stops at the secrets/gateway adapters and the fresh collection.
+pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<Composition> {
+    let secrets: Arc<dyn SecretStore> =
+        Arc::new(Oo7SecretStore::new().context("failed to initialize the secret-store adapter")?);
+    let gateway: Arc<dyn DbGateway> = Arc::new(
+        TokioPostgresDbGateway::new()
+            .context("failed to start the database gateway's background runtime")?,
+    );
+    let definitions = Arc::new(Mutex::new(DefinitionsCollection::new()));
+
+    Ok(Composition {
+        secrets,
+        definitions_store,
+        gateway,
+        definitions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use adapter_config::JsonDefinitionStore;
+    use pg_schema_core::ports::DefinitionStore;
+
+    #[test]
+    fn assemble_constructs_every_adapter_and_an_empty_shared_collection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+
+        let composition =
+            super::assemble(store).expect("assemble must succeed with hermetic adapters");
+
+        assert!(
+            composition.definitions.lock().unwrap().list().is_empty(),
+            "assemble seeds an empty collection — DefinitionsModel::load populates it later"
+        );
+    }
+
+    /// Proves the full non-GUI startup sequence end to end: the adapters
+    /// `assemble` builds, handed to the same pure `DefinitionsModelState`
+    /// `DefinitionsModel::configure` builds internally
+    /// (`ui::view_model::DefinitionsModelState`), correctly load a
+    /// deliberately corrupt `connections.json` and surface the recovery
+    /// warning docs/reference/app-config.md's corrupt-file rule requires —
+    /// everything task 20 wires except the QObject/QML layer itself (see
+    /// the module doc's precedent for why real `#[qobject]` construction
+    /// stays out of this crate's own unit tier too).
+    #[test]
+    fn assembled_adapters_load_a_corrupt_file_and_surface_the_recovery_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("connections.json"), b"not valid json").unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+
+        let composition = super::assemble(Arc::clone(&store)).unwrap();
+        let mut state = ui::view_model::DefinitionsModelState::new(
+            Arc::clone(&composition.secrets),
+            Arc::clone(&composition.definitions_store),
+            Arc::clone(&composition.definitions),
+        );
+
+        state
+            .load()
+            .expect("a corrupt file recovers rather than failing load");
+
+        assert!(
+            composition.definitions.lock().unwrap().list().is_empty(),
+            "a corrupt file starts the app with an empty list (spec.md)"
+        );
+        assert!(
+            state.take_recovery_warning().is_some(),
+            "a corrupt file's recovery must surface a warning (spec.md)"
+        );
+    }
+
+    /// Regression fence for the recovery-warning drain bug the cascade
+    /// review caught (task 20): `main()` used to call
+    /// `DefinitionsModel::takeRecoveryWarning()` itself, right after
+    /// `load()` — which silently emptied the one-shot warning before
+    /// `ConnectionManager.qml`'s `Component.onCompleted` (the QML surface
+    /// this task added specifically to show it) ever got a turn. The fix
+    /// is that `main()` never calls `take_recovery_warning()` at all; this
+    /// test proves the *first* caller after `configure`/`load` — standing
+    /// in for that `Component.onCompleted` read — still gets the message,
+    /// and that the one-shot contract holds on a second read. Deliberately
+    /// constructs the real `ui::definitions_model::qobject::DefinitionsModel`
+    /// QObject (not just `DefinitionsModelState`, unlike the test above):
+    /// the bug was specifically about *which caller* reads the bridge
+    /// invokable first, which a state-level test cannot distinguish — see
+    /// the module doc's own note on this one exception to the "no real
+    /// QObject in this crate's tests" precedent.
+    #[test]
+    fn definitions_model_surfaces_the_recovery_warning_to_its_first_caller_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("connections.json"), b"not valid json").unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+
+        let composition = super::assemble(store).unwrap();
+
+        let mut definitions_model = ui::definitions_model::qobject::DefinitionsModel::new();
+        definitions_model.pin_mut().configure(
+            composition.secrets,
+            composition.definitions_store,
+            composition.definitions,
+        );
+        definitions_model.pin_mut().load();
+
+        // `main()` must NOT call `take_recovery_warning()` here — that was
+        // the bug. The next read below is the first one, exactly as
+        // `ConnectionManager.qml`'s `Component.onCompleted` is in the real
+        // composition root.
+
+        let first_read = definitions_model.pin_mut().take_recovery_warning();
+        assert!(
+            !first_read.is_empty(),
+            "the QML-facing first caller must still see the recovery warning"
+        );
+
+        let second_read = definitions_model.pin_mut().take_recovery_warning();
+        assert!(
+            second_read.is_empty(),
+            "take_recovery_warning is one-shot: a second read must be empty"
+        );
+    }
+}

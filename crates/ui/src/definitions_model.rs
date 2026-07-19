@@ -171,6 +171,37 @@ pub mod qobject {
         #[cxx_name = "isSecretStorePersistent"]
         #[qinvokable]
         fn is_secret_store_persistent(self: &DefinitionsModel) -> bool;
+
+        /// Returns, and clears, the most recent `connections.json`
+        /// corrupt-file recovery warning (docs/reference/app-config.md's
+        /// recovery rule; spec.md's persistence exception: "a corrupt
+        /// definitions file starts the app with an empty list plus a
+        /// warning"). An empty string means no warning is pending. The
+        /// composition root (task 20) calls `load` once at startup, then
+        /// the QML surface calls this once (e.g. `Component.onCompleted`)
+        /// to read whatever `load` found — never a poll, since a recovery
+        /// can only happen during that one `load` call.
+        #[cxx_name = "takeRecoveryWarning"]
+        #[qinvokable]
+        fn take_recovery_warning(self: Pin<&mut DefinitionsModel>) -> QString;
+    }
+
+    #[namespace = "rust::cxxqtlib1"]
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/common.h");
+
+        /// Constructs a new, unconfigured `DefinitionsModel` on the heap —
+        /// the composition root (task 20) is the one caller outside this
+        /// crate's own QML that needs an instance to hand to
+        /// `QQmlApplicationEngine::set_initial_properties` before
+        /// `engine.load()` runs (a plain QML-declared `DefinitionsModel {
+        /// }` cannot be `configure`d from Rust afterwards). The generic
+        /// `rust::cxxqtlib1::make_unique<T>()` template
+        /// (`cxx-qt-lib/common.h`) this calls is the KDAB book's
+        /// "Instantiating in Rust" pattern, applied to this crate's own
+        /// `#[qobject]` type rather than a `cxx-qt-lib`-builtin one.
+        #[cxx_name = "make_unique"]
+        fn definitions_model_new() -> UniquePtr<DefinitionsModel>;
     }
 
     unsafe extern "RustQt" {
@@ -282,6 +313,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use cxx_qt::CxxQtType;
+use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QByteArray, QHash, QModelIndex, QString, QVariant};
 
 use pg_schema_core::connection::{ConnectionName, DefinitionId, DefinitionsCollection, TlsMode};
@@ -289,6 +321,22 @@ use pg_schema_core::credentials::StoreAvailability;
 use pg_schema_core::ports::{DefinitionStore, Secret, SecretStore};
 
 use crate::view_model::{DefinitionFields, DefinitionMutationError, DefinitionsModelState};
+
+// `DefinitionsModel`'s declared `#[base = QAbstractListModel]` only gets
+// cxx-qt-gen's auto-generated `Upcast<QAbstractListModel>` — reaching the
+// universal `cxx_qt::QObject` root needs one more hop
+// (`QAbstractListModel`'s own auto-generated `Upcast<QObject>`, since it is
+// itself declared with no explicit base, i.e. implicitly QObject-derived),
+// which `impl_transitive_cast!` bridges (`cxx_qt::casting`'s own doc: "A ->
+// B -> C exist, `impl_transitive_cast!(A, B, C)` implements A -> C"). The
+// composition root (task 20) needs `Upcast<QObject>` to hand a configured
+// `DefinitionsModel` instance to `QQmlApplicationEngine::
+// set_initial_properties` (`crates/app/src/qobject_variant.rs`).
+cxx_qt::impl_transitive_cast!(
+    qobject::DefinitionsModel,
+    qobject::QAbstractListModel,
+    cxx_qt::QObject
+);
 
 /// Role ints this model exposes, starting at `Qt::UserRole` (256) per Qt's
 /// own convention for custom list-model roles, so they never collide with a
@@ -340,7 +388,11 @@ fn optional_secret(password: &QString) -> Option<Secret> {
     }
 }
 
-fn fields_from_boundary(
+/// `pub(crate)`: `crate::connection_manager`'s `testConnectionWithValues`
+/// reuses this exact QString/i32-to-`DefinitionFields` boundary conversion
+/// (task 20 cascade review) rather than duplicating it — the same field
+/// set, the same boundary types, no reason for two copies.
+pub(crate) fn fields_from_boundary(
     name: &QString,
     host: &QString,
     port: i32,
@@ -438,6 +490,16 @@ pub struct DefinitionsModelRust {
 }
 
 impl qobject::DefinitionsModel {
+    /// Constructs a new, unconfigured instance on the heap — see the
+    /// module doc's "Configuring before use" section: the composition
+    /// root (task 20) calls `configure` then `load` on the result
+    /// immediately, before it is ever handed to QML. Mirrors
+    /// `cxx_qt_lib::QGuiApplication::new`/`QQmlApplicationEngine::new`'s
+    /// own inherent-`new`-over-a-bridge-free-function convention.
+    pub fn new() -> cxx::UniquePtr<Self> {
+        qobject::definitions_model_new()
+    }
+
     /// Wires this model to the ports and the collection it shares with the
     /// sibling `ConnectionManagerBridge`. Plain Rust method — never exposed
     /// to QML; see the module doc's "Configuring before use".
@@ -463,6 +525,13 @@ impl qobject::DefinitionsModel {
         if let Err(error) = outcome {
             self.as_mut()
                 .set_last_error(QString::from(&error.to_string()));
+        }
+    }
+
+    pub fn take_recovery_warning(self: Pin<&mut Self>) -> QString {
+        match self.state().take_recovery_warning() {
+            Some(reason) => QString::from(&reason),
+            None => QString::default(),
         }
     }
 

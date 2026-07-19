@@ -604,37 +604,106 @@ impl ConnectionOpsState {
     }
 
     /// Attempts a real connection plus `SELECT version()`, without keeping
-    /// it open. `on_result` is the fire-and-forget completion callback
+    /// it open, using the *current form's field values* rather than a saved
+    /// definition looked up by id. spec.md's Test connection FR names no
+    /// saved-definition precondition ("on demand, attempts a real
+    /// connection"); requiring a save first (this method's task-17
+    /// predecessor, `test_connection(id, ...)`, since removed — nothing
+    /// else called it once `ConnectionEditorForm.qml` switched to this
+    /// method) was an implementation constraint, not a spec one.
+    ///
+    /// `fields` goes through the exact same newtype validation `add`/`edit`
+    /// already enforce ([`build_definition`]) — an invalid field (e.g. a
+    /// blank host) is rejected here, presentationally, before ever reaching
+    /// `DbGateway`, mirroring how `DefinitionsModelState::add`'s own
+    /// pre-check never lets an invalid definition start a mutation. Unlike
+    /// `add`/`edit`/`duplicate`, this never checks name *uniqueness* — that
+    /// is a collection-level invariant (`DefinitionsCollection::
+    /// reject_duplicate_name`) this method never touches the collection to
+    /// enforce; testing two rows that happen to share a name (or share a
+    /// name with nothing saved at all) is fine. A blank name is still
+    /// rejected, but only because `ConnectionName::new` treats blank as
+    /// invalid for every caller, not because of a test-specific rule.
+    ///
+    /// ## Credential resolution
+    ///
+    /// - `password: Some(_)` — the typed password always wins, whatever
+    ///   `existing_id` is.
+    /// - `password: None`, `existing_id: Some(id)` — the field was left
+    ///   blank while editing an already-saved definition: falls back to
+    ///   that definition's stored secret, matching the password field's
+    ///   documented "blank means keep the stored one" semantics
+    ///   (`ConnectionEditorForm.qml`'s own label, "leave blank to keep the
+    ///   current one"). A retrieval failure or a miss is treated as "no
+    ///   credential", not an error — this method keeps its predecessor's
+    ///   unconditional contract (no `NeedsPassword`-style gate: unlike
+    ///   `connect`, this is only ever called from the editor form, which
+    ///   already shows a password field the user can retype into directly,
+    ///   so the gateway's own resulting `AuthFailed`/whatever category is
+    ///   the only feedback needed).
+    /// - `password: None`, `existing_id: None` — a brand-new, unsaved
+    ///   definition has no stored secret to fall back to: `None` reaches
+    ///   `DbGateway` directly.
+    ///
+    /// `on_result` is the fire-and-forget completion callback
     /// (`pg_schema_core::ports::db_gateway`'s cancellation contract governs
     /// whether/when it fires); the bridge file wraps it in
     /// `qt_thread.queue(...)` before it ever touches a `QObject` property or
-    /// signal, since it may run on a background thread (ADR-006).
+    /// signal, since it may run on a background thread (ADR-006). Shares
+    /// this type's single `test_attempt` counter (see "Per-attempt result
+    /// tokens" above) — this is the sole entry point into that one
+    /// in-flight test-connection attempt.
     ///
     /// Logged per docs/standards/logging-errors.md's "user-action
-    /// milestones at INFO" obligation: the request and its eventual,
-    /// categorized result (mirroring `adapter-pg::gateway`'s own
-    /// `test_connection`/`open_session` events, but tagged with this
-    /// crate's own `definition_id` — the adapter's own span only carries
-    /// `host`/`port`, not the id a bug report would actually reference).
-    /// `credential` is never logged (`skip`); a categorized failure is
-    /// WARN, matching `adapter-pg`'s own classification of an ordinary,
-    /// anticipated rejection (wrong password, unreachable host) as
-    /// something the app survives, not an application fault.
+    /// milestones at INFO" obligation, mirroring the predecessor method's
+    /// own choices: `credential`/`fields` are never logged (`skip`); a
+    /// categorized failure is WARN, not an application fault.
     #[tracing::instrument(
-        name = "ui.test_connection",
-        skip(self, credential, on_result),
-        fields(definition_id = id.value())
+        name = "ui.test_connection_with_values",
+        skip(self, fields, password, on_result),
+        fields(name = %fields.name)
     )]
-    pub fn test_connection(
+    pub fn test_connection_with_values(
         &self,
-        id: DefinitionId,
-        credential: Option<Secret>,
+        fields: &DefinitionFields,
+        password: Option<Secret>,
+        existing_id: Option<DefinitionId>,
         on_result: impl FnOnce(Result<TestOutcome, ConnectionFailure>) + Send + 'static,
-    ) -> Result<Box<dyn CancellationHandle>, LookupError> {
-        let definition = self.definition_for(id).inspect_err(|_| {
-            tracing::warn!("test-connection requested for an unknown definition id");
+    ) -> Result<Box<dyn CancellationHandle>, ConnectionDefinitionError> {
+        let definition = build_definition(fields).inspect_err(|error| {
+            tracing::warn!(%error, "test-connection (form values) rejected: invalid field");
         })?;
-        tracing::info!("test-connection requested");
+
+        let credential = if password.is_some() {
+            password
+        } else if let Some(id) = existing_id {
+            // A blank password while editing falls back to the stored
+            // secret (this method's own doc). A retrieve *failure*
+            // (keyring unreachable, access denied) and a genuine *miss*
+            // (nothing ever stored) both still proceed with `None` — Test
+            // keeps its unconditional contract, no `NeedsPassword`-style
+            // gate (spec.md scopes prompting to connect only) — but unlike
+            // a miss, a failure is a degraded path
+            // (docs/standards/logging-errors.md: "Degraded paths are WARN,
+            // not ERROR (e.g., keyring unavailable) ... the app keeps
+            // working and says why") and must not be silently
+            // indistinguishable from one, mirroring `connect`'s identical
+            // `Err` handling of this same port call below.
+            match self.secrets.retrieve(id) {
+                Ok(secret) => secret,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "test-connection (form values): the stored password could not be retrieved, proceeding without one"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        tracing::info!("test-connection (form values) requested");
         // See this type's "Per-attempt result tokens" doc: incrementing
         // first and capturing the post-increment value both mints this
         // attempt's own token and invalidates whatever earlier attempt (if
@@ -647,19 +716,16 @@ impl ConnectionOpsState {
             Box::new(move |result| {
                 match &result {
                     Ok(outcome) => tracing::info!(
-                        definition_id = id.value(),
                         server_version = outcome.server_version(),
-                        "test-connection succeeded"
+                        "test-connection (form values) succeeded"
                     ),
                     Err(failure) => tracing::warn!(
-                        definition_id = id.value(),
                         %failure,
-                        "test-connection failed"
+                        "test-connection (form values) failed"
                     ),
                 }
                 if attempt_token.load(Ordering::SeqCst) != my_attempt {
                     tracing::info!(
-                        definition_id = id.value(),
                         "dropping a stale test-connection result superseded by cancel or a newer attempt"
                     );
                     return;
@@ -1145,6 +1211,28 @@ mod tests {
     }
 
     #[test]
+    fn take_recovery_warning_delegates_to_the_definition_store() {
+        let (state, store) = model_state();
+        assert_eq!(
+            state.take_recovery_warning(),
+            None,
+            "a fresh store reports no recovery warning"
+        );
+
+        store.simulate_recovery_warning("connections.json was corrupt");
+
+        assert_eq!(
+            state.take_recovery_warning(),
+            Some("connections.json was corrupt".to_string())
+        );
+        assert_eq!(
+            state.take_recovery_warning(),
+            None,
+            "take_recovery_warning is one-shot"
+        );
+    }
+
+    #[test]
     fn add_appears_as_a_row_and_persists() {
         let (mut state, store) = model_state();
 
@@ -1402,15 +1490,25 @@ mod tests {
         (ops, gateway, secrets, id)
     }
 
+    // --- ConnectionOpsState::test_connection_with_values -------------------
+    //
+    // Replaces the task-17 id-based `test_connection` (removed — spec.md's
+    // Test connection FR names no saved-definition precondition; requiring
+    // a save first was an implementation constraint, not a spec one). These
+    // tests build a `DefinitionFields` directly rather than adding anything
+    // to the collection first — proving this method never consults the
+    // collection to build the definition it tests (only `existing_id`, when
+    // present, is used, and only to look up a stored secret).
+
     #[test]
-    fn test_connection_reports_the_scripted_success() {
-        let (ops, gateway, _secrets, id) = ops_state();
+    fn test_connection_with_values_reports_the_scripted_success() {
+        let (ops, gateway, _secrets, _id) = ops_state();
         gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
 
         let _handle = ops
-            .test_connection(id, None, move |outcome| {
+            .test_connection_with_values(&fields("prod"), None, None, move |outcome| {
                 *slot.lock().unwrap() = Some(outcome);
             })
             .unwrap();
@@ -1424,8 +1522,8 @@ mod tests {
     }
 
     #[test]
-    fn test_connection_reports_a_categorized_failure() {
-        let (ops, gateway, _secrets, id) = ops_state();
+    fn test_connection_with_values_reports_a_categorized_failure() {
+        let (ops, gateway, _secrets, _id) = ops_state();
         gateway.script_test(
             "prod",
             Err(ConnectionFailure::AuthFailed),
@@ -1435,7 +1533,7 @@ mod tests {
         let slot = Arc::clone(&result);
 
         let _handle = ops
-            .test_connection(id, None, move |outcome| {
+            .test_connection_with_values(&fields("prod"), None, None, move |outcome| {
                 *slot.lock().unwrap() = Some(outcome);
             })
             .unwrap();
@@ -1447,26 +1545,113 @@ mod tests {
     }
 
     #[test]
-    fn test_connection_on_an_unknown_id_is_a_lookup_error_never_reaching_the_gateway() {
-        let (ops, _gateway, _secrets, _id) = ops_state();
-        let unknown = DefinitionId::new(999);
+    fn test_connection_with_values_rejects_invalid_fields_without_reaching_the_gateway() {
+        let (ops, gateway, _secrets, _id) = ops_state();
+        let mut invalid = fields("prod");
+        invalid.host = String::new();
 
-        let result = ops.test_connection(unknown, None, |_| {
-            panic!("must never be called for an unknown id")
+        let result = ops.test_connection_with_values(&invalid, None, None, |_| {
+            panic!("must never be called: an invalid field must not reach the gateway")
         });
 
-        assert_eq!(result.err(), Some(LookupError::NotFound(unknown)));
+        assert!(result.is_err());
+        assert!(
+            gateway.test_credentials().is_empty(),
+            "an invalid-field rejection must never call DbGateway::test_connection"
+        );
     }
 
     #[test]
-    fn cancelling_a_deferred_test_connection_before_drain_prevents_delivery() {
-        let (ops, gateway, _secrets, id) = ops_state();
+    fn test_connection_with_values_uses_the_typed_password_over_a_stored_one() {
+        let (ops, gateway, secrets, id) = ops_state();
+        secrets.store(id, Secret::new("stored")).unwrap();
+        gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
+
+        let _handle = ops
+            .test_connection_with_values(
+                &fields("prod"),
+                Some(Secret::new("typed")),
+                Some(id),
+                |_| {},
+            )
+            .unwrap();
+
+        assert_eq!(
+            gateway.test_credentials(),
+            vec![Some(Secret::new("typed"))],
+            "an explicitly typed password always wins over a stored one"
+        );
+    }
+
+    #[test]
+    fn test_connection_with_values_falls_back_to_the_stored_secret_when_editing_and_blank() {
+        let (ops, gateway, secrets, id) = ops_state();
+        secrets.store(id, Secret::new("stored")).unwrap();
+        gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
+
+        let _handle = ops
+            .test_connection_with_values(&fields("prod"), None, Some(id), |_| {})
+            .unwrap();
+
+        assert_eq!(
+            gateway.test_credentials(),
+            vec![Some(Secret::new("stored"))],
+            "a blank password while editing an existing definition falls back to its stored secret"
+        );
+    }
+
+    /// Cascade review (task 20b, finding 1): a `SecretStore::retrieve`
+    /// failure (keyring unreachable, access denied) while editing and
+    /// blank must still let the test proceed with `None` — Test keeps its
+    /// unconditional contract, no `NeedsPassword` gate — but must not be
+    /// silently indistinguishable from a genuine miss (the WARN log this
+    /// exercises is not asserted here; `gateway.test_credentials()` is the
+    /// cheap, already-established assertion seam this test module uses
+    /// throughout, and is what proves the *behavior* half of the fix).
+    #[test]
+    fn test_connection_with_values_proceeds_with_no_credential_when_the_store_is_unavailable() {
+        let (ops, gateway, secrets, id) = ops_state();
+        secrets.store(id, Secret::new("stored")).unwrap();
+        *secrets.available.lock().unwrap() = false;
+        gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
+
+        let _handle = ops
+            .test_connection_with_values(&fields("prod"), None, Some(id), |_| {})
+            .unwrap();
+
+        assert_eq!(
+            gateway.test_credentials(),
+            vec![None],
+            "a retrieve failure must still reach the gateway, with no credential, rather than \
+             blocking the test attempt"
+        );
+    }
+
+    #[test]
+    fn test_connection_with_values_uses_no_credential_for_a_new_definition_when_blank() {
+        let (ops, gateway, _secrets, _id) = ops_state();
+        gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Immediate);
+
+        let _handle = ops
+            .test_connection_with_values(&fields("prod"), None, None, |_| {})
+            .unwrap();
+
+        assert_eq!(
+            gateway.test_credentials(),
+            vec![None],
+            "a blank password with no existing definition to fall back to must reach the gateway as None"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_deferred_test_connection_with_values_before_drain_prevents_delivery() {
+        let (ops, gateway, _secrets, _id) = ops_state();
         gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Deferred);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
 
         let handle = ops
-            .test_connection(id, None, move |outcome| {
+            .test_connection_with_values(&fields("prod"), None, None, move |outcome| {
                 *slot.lock().unwrap() = Some(outcome);
             })
             .unwrap();
@@ -1790,14 +1975,15 @@ mod tests {
     // --- Cancellation drops a late result (task 19 cascade review finding 2) --
 
     #[test]
-    fn cancelling_a_test_connection_drops_a_late_result_even_if_the_adapter_delivers_it_anyway() {
-        let (ops, gateway, _secrets, id) = ops_state();
+    fn cancelling_a_test_connection_with_values_drops_a_late_result_even_if_the_adapter_delivers_it_anyway()
+     {
+        let (ops, gateway, _secrets, _id) = ops_state();
         gateway.script_test("prod", Ok(TestOutcome::new("16.2")), Delivery::Deferred);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
 
         let handle = ops
-            .test_connection(id, None, move |outcome| {
+            .test_connection_with_values(&fields("prod"), None, None, move |outcome| {
                 *slot.lock().unwrap() = Some(outcome);
             })
             .unwrap();

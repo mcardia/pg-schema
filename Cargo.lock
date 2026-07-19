@@ -94,11 +94,20 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "adapter-config",
+ "adapter-pg",
+ "adapter-secrets",
  "anyhow",
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-schema-core",
  "tempfile",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ui",
 ]
 
 [[package]]

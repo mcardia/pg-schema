@@ -12,6 +12,17 @@ anyhow = "1.0.104"
 tracing = { workspace = true }
 tracing-appender = "0.2.5"
 tracing-subscriber = { workspace = true }
+cxx = { workspace = true }
+cxx-qt = { workspace = true }
+cxx-qt-lib = { workspace = true }
+pg-schema-core = { path = "../core" }
+adapter-config = { path = "../adapter-config" }
+adapter-secrets = { path = "../adapter-secrets" }
+adapter-pg = { path = "../adapter-pg" }
+ui = { path = "../ui" }
+
+[build-dependencies]
+cxx-qt-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

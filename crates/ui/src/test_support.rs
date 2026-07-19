@@ -83,6 +83,11 @@ impl SecretStore for FakeSecretStore {
 pub(crate) struct FakeDefinitionStore {
     fail_save: AtomicBool,
     save_calls: AtomicU32,
+    /// Mirrors `pg_schema_core::ports::fakes::FakeDefinitionStore`'s own
+    /// `recovery_warning` field (task 20): lets
+    /// `DefinitionsModelState::take_recovery_warning`'s pass-through be
+    /// exercised without a real `adapter-config` file on disk.
+    recovery_warning: Mutex<Option<String>>,
 }
 
 impl FakeDefinitionStore {
@@ -90,6 +95,7 @@ impl FakeDefinitionStore {
         Self {
             fail_save: AtomicBool::new(false),
             save_calls: AtomicU32::new(0),
+            recovery_warning: Mutex::new(None),
         }
     }
 
@@ -99,6 +105,13 @@ impl FakeDefinitionStore {
 
     pub(crate) fn save_call_count(&self) -> u32 {
         self.save_calls.load(Ordering::SeqCst)
+    }
+
+    /// Scripts a recovery warning for the next `take_recovery_warning` call
+    /// to return — see `pg_schema_core::ports::fakes`'s identically-named
+    /// method for the same rationale, applied here.
+    pub(crate) fn simulate_recovery_warning(&self, reason: &str) {
+        *self.recovery_warning.lock().unwrap() = Some(reason.to_string());
     }
 }
 
@@ -114,5 +127,9 @@ impl DefinitionStore for FakeDefinitionStore {
         } else {
             Ok(())
         }
+    }
+
+    fn take_recovery_warning(&self) -> Option<String> {
+        self.recovery_warning.lock().unwrap().take()
     }
 }

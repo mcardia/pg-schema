@@ -53,9 +53,29 @@ Pane {
     // forbids, just a re-read at the specific events that matter.
     property bool secretStorePersistent: definitionsModel.isSecretStorePersistent()
 
+    // The config-file recovery notice (spec.md's connection-definition-
+    // persistence exception: "a corrupt definitions file starts the app
+    // with an empty list plus a warning"; docs/reference/app-config.md's
+    // shared corrupt-file-recovery rule). `DefinitionsModel::load` (called
+    // once by the composition root, task 20, before this component is ever
+    // instantiated) is the only moment a recovery can happen, so reading
+    // `takeRecoveryWarning` once here — not a poll — is enough to catch it.
+    property string configRecoveryWarning: ""
+
+    Component.onCompleted: root.configRecoveryWarning = root.definitionsModel.takeRecoveryWarning()
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 8
+
+        Label {
+            id: configRecoveryNotice
+
+            Layout.fillWidth: true
+            visible: root.configRecoveryWarning.length > 0
+            text: root.configRecoveryWarning
+            wrapMode: Text.WordWrap
+        }
 
         Label {
             id: keyringDegradationNotice

@@ -26,5 +26,5 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 17. ui: cxx-qt bridge — definitions list model, CRUD invokables, async result signals; wire to core through the ports. Settle here whether `SessionRegistry`/`CredentialLifecycle` keep borrowed `&dyn` ports or move to `Arc` ownership, driven by the QObject embedding lifetimes. Also weigh the calling-context precondition of adapter-secrets' sync-over-async bridge (its methods must never run inside a tokio runtime context — task 12 cascade deferral; rustdoc on `Oo7SecretStore` documents it).
 - [x] 18. ui: QML connection manager — list + editor form with validation feedback and duplicate-name error.
 - [x] 19. ui: QML test-connection flow — progress, cancel, categorized error display; connect/disconnect state; keyring-degradation notice; password prompt when no stored secret.
-- [ ] 20. app: binary wiring (adapters into ports, runtime startup, tracing init); manual validation pass on KDE and GNOME (Wayland) against the acceptance criteria, including the no-plain-text file inspection.
+- [x] 20. app: binary wiring (adapters into ports, runtime startup, tracing init); manual validation pass on KDE and GNOME (Wayland) against the acceptance criteria, including the no-plain-text file inspection.
 - [ ] 21. Update `README.md` with the feature summary and current project state.

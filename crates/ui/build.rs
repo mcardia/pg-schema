@@ -14,7 +14,10 @@
 // editor form, `specs/connection-management/tasks.md` task 18) with the Qt
 // Resource System, ahead-of-time compiled via `qmlcachegen` — task 19's
 // test-connection/connect surface (`ConnectPasswordDialog.qml`) lands in this
-// same list.
+// same list. `qml/main.qml` (task 20) is the application's root document —
+// lowercase, so it is bundled as a plain resource rather than registered as
+// a reusable `qmldir` component (`QmlModule::qml_file`'s own doc: "If the
+// Qml file starts is uppercase, it will be treated as a QML component").
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
@@ -24,8 +27,19 @@ fn main() {
         "qml/ConnectionEditorForm.qml",
         "qml/DuplicateConnectionDialog.qml",
         "qml/ConnectPasswordDialog.qml",
+        "qml/main.qml",
     ]);
-    CxxQtBuilder::new_qml_module(qml_module)
-        .files(["src/definitions_model.rs", "src/connection_manager.rs"])
-        .build();
+    // Qt 6's own headers (e.g. qchar.h) trip GCC 16's new `-Wsfinae-incomplete`
+    // diagnostic when included from the cxx-qt-generated C++ — a warning about
+    // Qt's headers, not this crate's code, so it is silenced rather than
+    // fixed; `flag_if_supported` keeps this a no-op on compilers that do not
+    // recognize the flag (older GCC, Clang, MSVC).
+    unsafe {
+        CxxQtBuilder::new_qml_module(qml_module)
+            .files(["src/definitions_model.rs", "src/connection_manager.rs"])
+            .cc_builder(|cc| {
+                cc.flag_if_supported("-Wno-sfinae-incomplete");
+            })
+            .build();
+    }
 }

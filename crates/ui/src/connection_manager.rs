@@ -9,7 +9,7 @@
 //!
 //! ## Thread marshaling (ADR-006, docs/standards/CXX-QT.md)
 //!
-//! `test_connection`/`connect_session` are fire-and-forget: `DbGateway`
+//! `test_connection_with_values`/`connect_session` are fire-and-forget: `DbGateway`
 //! returns immediately and delivers its outcome later, from whatever thread
 //! the real adapter's background runtime happens to run on (never the Qt
 //! thread) — `crate::view_model::ConnectionOpsState`'s own doc. Every
@@ -26,6 +26,13 @@
 //! `disconnect_session` needs no such marshaling: `SessionRegistry::disconnect`
 //! is itself non-blocking and safe to call directly from the Qt thread
 //! (`crate::view_model::ConnectionOpsState::disconnect`'s own doc).
+
+// `testConnectionWithValues` takes one argument per connection-definition
+// field plus `existing_id` — same rationale as `crate::definitions_model`'s
+// identical `#![allow(...)]` for `add`/`edit`: a cxx-qt bridge invokable's
+// parameters must each be individually cxx-representable, so bundling them
+// into a struct would need a shared cxx-qt struct type.
+#![allow(clippy::too_many_arguments)]
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -46,29 +53,39 @@ pub mod qobject {
         type ConnectionManagerBridge = super::ConnectionManagerBridgeRust;
 
         /// Attempts a real connection plus `SELECT version()`, without
-        /// keeping it open. The outcome arrives later via `testSucceeded`
-        /// or `testFailed`, never as this call's return value — an empty
-        /// `password` means no password was supplied, full stop: unlike
-        /// `connectSession` (task 19), this method never falls back to
-        /// `SecretStore` and never prompts. The spec's "connecting without
-        /// a stored password prompts for it" exception names the
-        /// connect/disconnect FR specifically, not test-connection; this
-        /// call is only ever made from the editor form, which already shows
-        /// a password field the user can retype into directly, so there is
-        /// no separate prompt to gate here (`crate::view_model::ConnectionOpsState::connect`'s
-        /// own doc has the full rationale). Returns `false` immediately,
-        /// without starting anything, if `id` no longer names a saved
-        /// definition.
-        #[cxx_name = "testConnection"]
+        /// keeping it open, using the *current form's field values* rather
+        /// than a saved definition looked up by id (task 20 — replaces the
+        /// task-17 `testConnection(id, password)`, removed: spec.md's Test
+        /// connection FR names no saved-definition precondition, so
+        /// requiring a save first was an implementation constraint, not a
+        /// spec one). The outcome arrives later via `testSucceeded` or
+        /// `testFailed`, never as this call's return value — see
+        /// `crate::view_model::ConnectionOpsState::test_connection_with_values`'s
+        /// own doc for the full field-validation and credential-resolution
+        /// rules (`existing_id` is what drives the latter: pass the
+        /// currently-edited definition's id, or a negative value for a
+        /// brand-new, unsaved one — `existing_id < 0` is this bridge's own
+        /// "no id yet" sentinel, mirroring `ConnectionEditorForm.qml`'s own
+        /// `pendingPasswordId: -1` convention). Returns `false` immediately,
+        /// without starting anything and with `lastError` set, if any field
+        /// fails its own newtype validation (e.g. a blank host) — never a
+        /// name-uniqueness rejection, since testing needs no unique name.
+        #[cxx_name = "testConnectionWithValues"]
         #[qinvokable]
-        fn test_connection(
+        fn test_connection_with_values(
             self: Pin<&mut ConnectionManagerBridge>,
-            id: i64,
+            name: &QString,
+            host: &QString,
+            port: i32,
+            database: &QString,
+            user: &QString,
             password: &QString,
+            tls_mode: i32,
+            existing_id: i64,
         ) -> bool;
 
-        /// Cancels the most recently started `testConnection`, if it has
-        /// not already completed — a best-effort request
+        /// Cancels the most recently started `testConnectionWithValues`, if
+        /// it has not already completed — a best-effort request
         /// (`pg_schema_core::ports::db_gateway`'s cancellation contract: the
         /// result signal may still fire).
         #[cxx_name = "cancelTestConnection"]
@@ -127,9 +144,10 @@ pub mod qobject {
     }
 
     unsafe extern "RustQt" {
-        /// `testConnection` succeeded; `server_version` is the string the
-        /// server reported (spec: "success is reported ... with server
-        /// version").
+        /// `testConnectionWithValues` succeeded; `server_version` is the
+        /// string the server reported (spec: "success is reported ... with
+        /// server version"). `id` echoes back whatever `existing_id` the
+        /// call was made with (see that invokable's own doc).
         #[qsignal]
         #[cxx_name = "testSucceeded"]
         fn test_succeeded(
@@ -138,7 +156,7 @@ pub mod qobject {
             server_version: &QString,
         );
 
-        /// `testConnection` failed; `category` is one of the four
+        /// `testConnectionWithValues` failed; `category` is one of the four
         /// `ConnectionFailure` categories (`crate::connection_manager`'s own
         /// `failure_category` mapping), `detail` a log-only description
         /// (never shown verbatim to the user — task 19 maps `category` to
@@ -207,6 +225,20 @@ pub mod qobject {
     // it, and only to reach the Qt thread from a `DbGateway` completion
     // callback running on some other thread.
     impl cxx_qt::Threading for ConnectionManagerBridge {}
+
+    #[namespace = "rust::cxxqtlib1"]
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/common.h");
+
+        /// Constructs a new, unconfigured `ConnectionManagerBridge` on the
+        /// heap — see `crate::definitions_model`'s identical
+        /// `definitions_model_new` for the full rationale (the composition
+        /// root, task 20, is the one caller outside this crate's own QML
+        /// that needs an instance to `configure` before handing it to
+        /// `QQmlApplicationEngine::set_initial_properties`).
+        #[cxx_name = "make_unique"]
+        fn connection_manager_bridge_new() -> UniquePtr<ConnectionManagerBridge>;
+    }
 }
 
 use std::pin::Pin;
@@ -219,7 +251,7 @@ use pg_schema_core::connection::{ConnectionFailure, DefinitionId, DefinitionsCol
 use pg_schema_core::ports::{CancellationHandle, DbGateway, Secret, SecretStore};
 use pg_schema_core::session::SessionState;
 
-use crate::view_model::{ConnectRequestError, ConnectResult, ConnectionOpsState, LookupError};
+use crate::view_model::{ConnectRequestError, ConnectResult, ConnectionOpsState};
 
 fn optional_secret(password: &QString) -> Option<Secret> {
     if password.is_empty() {
@@ -260,6 +292,13 @@ pub struct ConnectionManagerBridgeRust {
 }
 
 impl qobject::ConnectionManagerBridge {
+    /// Constructs a new, unconfigured instance on the heap — see
+    /// `crate::definitions_model::qobject::DefinitionsModel::new`'s
+    /// identical doc for the full rationale.
+    pub fn new() -> cxx::UniquePtr<Self> {
+        qobject::connection_manager_bridge_new()
+    }
+
     /// Wires this controller to `DbGateway`, the `SecretStore` [`ConnectionOpsState::connect`]
     /// resolves a stored password through (task 19), and the collection it
     /// shares (read-only) with the sibling `DefinitionsModel`. Plain Rust
@@ -280,53 +319,72 @@ impl qobject::ConnectionManagerBridge {
             .expect("ConnectionManagerBridge::configure must be called before use")
     }
 
-    pub fn test_connection(mut self: Pin<&mut Self>, id: i64, password: &QString) -> bool {
-        let definition_id = DefinitionId::new(id as u64);
+    pub fn test_connection_with_values(
+        mut self: Pin<&mut Self>,
+        name: &QString,
+        host: &QString,
+        port: i32,
+        database: &QString,
+        user: &QString,
+        password: &QString,
+        tls_mode: i32,
+        existing_id: i64,
+    ) -> bool {
+        let fields = crate::definitions_model::fields_from_boundary(
+            name, host, port, database, user, tls_mode,
+        );
         let credential = optional_secret(password);
+        // `< 0` is this bridge's own "no id yet" sentinel — see the bridge
+        // module's own doc, mirroring `ConnectionEditorForm.qml`'s
+        // `pendingPasswordId: -1` convention. The same value is echoed back
+        // on `testSucceeded`/`testFailed` below, so the QML caller can
+        // correlate a result to the request it made without needing a real
+        // definition id for a brand-new, unsaved form.
+        let existing_definition_id =
+            (existing_id >= 0).then(|| DefinitionId::new(existing_id as u64));
         let qt_thread = self.as_mut().qt_thread();
 
-        let outcome =
-            self.as_ref()
-                .state()
-                .test_connection(definition_id, credential, move |result| {
-                    let _ = qt_thread.queue(
-                        move |mut bridge: Pin<&mut qobject::ConnectionManagerBridge>| {
-                            bridge.as_mut().rust_mut().test_handle = None;
-                            match result {
-                                Ok(outcome) => {
-                                    let server_version = QString::from(outcome.server_version());
-                                    bridge.as_mut().test_succeeded(id, &server_version);
-                                }
-                                Err(failure) => {
-                                    let category = failure_category(&failure);
-                                    let detail = QString::from(&failure.to_string());
-                                    bridge.as_mut().test_failed(id, category, &detail);
-                                }
+        let outcome = self.as_ref().state().test_connection_with_values(
+            &fields,
+            credential,
+            existing_definition_id,
+            move |result| {
+                let _ = qt_thread.queue(
+                    move |mut bridge: Pin<&mut qobject::ConnectionManagerBridge>| {
+                        bridge.as_mut().rust_mut().test_handle = None;
+                        match result {
+                            Ok(outcome) => {
+                                let server_version = QString::from(outcome.server_version());
+                                bridge.as_mut().test_succeeded(existing_id, &server_version);
                             }
-                        },
-                    );
-                });
+                            Err(failure) => {
+                                let category = failure_category(&failure);
+                                let detail = QString::from(&failure.to_string());
+                                bridge.as_mut().test_failed(existing_id, category, &detail);
+                            }
+                        }
+                    },
+                );
+            },
+        );
 
         match outcome {
             Ok(handle) => {
-                // Clears whatever `lastError` a previous lookup failure left
+                // Clears whatever `lastError` a previous rejection left
                 // behind — mirrors `DefinitionsModel`'s CRUD invokables,
                 // which all clear `lastError` on success; otherwise a stale
-                // "no connection definition exists for id N" message would
-                // outlive a subsequent, successful `testConnection` call
-                // against a valid id (cascade review finding 4). This
-                // property only ever reports the synchronous lookup
-                // outcome — the async test result itself arrives via
-                // `testSucceeded`/`testFailed`, not `lastError`.
+                // message would outlive a subsequent, successful
+                // `testConnectionWithValues` call. This property only ever
+                // reports the synchronous validation outcome — the async
+                // test result itself arrives via `testSucceeded`/
+                // `testFailed`, not `lastError`.
                 self.as_mut().set_last_error(QString::default());
                 self.as_mut().rust_mut().test_handle = Some(handle);
                 true
             }
-            Err(LookupError::NotFound(missing)) => {
-                self.as_mut().set_last_error(QString::from(&format!(
-                    "no connection definition exists for id {}",
-                    missing.value()
-                )));
+            Err(error) => {
+                self.as_mut()
+                    .set_last_error(QString::from(&error.to_string()));
                 false
             }
         }
