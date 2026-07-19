@@ -7,17 +7,77 @@ license.workspace = true
 publish.workspace = true
 description = "Catalog introspection, DDL apply and data browsing on background worker threads, with cancellation"
 
+[features]
+# CI-optional: gates the containerized integration family in tests/ that
+# spins up disposable postgres:14/postgres:17 containers via
+# `testcontainers` + `testcontainers-modules` (docs/standards/TESTING.md's
+# sanctioned tool for "containerized PostgreSQL" integration families) --
+# task-12 naming precedent (adapter-secrets' `keyring-integration-tests`).
+# Off by default so `cargo nextest run --workspace` never needs Docker; a
+# developer opts in with `--features postgres-integration-tests` on a
+# machine with a reachable Docker daemon
+# (docs/development-environment.md's container-image checklist).
+postgres-integration-tests = []
+
 [dependencies]
 pg-schema-core = { path = "../core" }
 tracing = { workspace = true }
-# Only "rt-multi-thread" (the multi-thread scheduler, which implies "rt":
-# spawn, JoinHandle/AbortHandle) is needed for this task's runtime-bootstrap
-# and channel-bridge skeleton (see runtime.rs's module doc, "Why a
-# multi-thread runtime, not a current-thread one"). Neither "time" nor "net"
-# is enabled: nothing here schedules a timer or opens a socket yet — that
-# lands with task 14's `tokio-postgres` + rustls, which is this adapter's own
-# next task, not this one (YAGNI).
-tokio = { version = "1.53.0", default-features = false, features = ["rt-multi-thread"] }
+# "rt-multi-thread" (task 13: the background runtime's own scheduler) plus,
+# as of this task, "net" and "time": `tokio-postgres`'s own default
+# "runtime" feature (see below) requires exactly these two tokio features
+# to drive its TCP socket and its `Config::connect_timeout` bound (see
+# runtime.rs's own "Why a multi-thread runtime, not a current-thread one"
+# for the scheduler choice this task does not revisit). No test-only tokio
+# features (`macros`, `sync`) are needed: every test in this crate --
+# hermetic and Docker-gated alike -- is a plain, synchronous `#[test]`
+# (`tests/postgres_integration.rs`'s own module doc explains why: this
+# port's real caller is the sync Qt thread, and `BackgroundRuntime::drop`
+# cannot run from inside any async task regardless of which runtime owns
+# it), so nothing here ever needs `#[tokio::test]` or `tokio::sync`.
+tokio = { version = "1.53.0", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+] }
+# Default features (just "runtime", which itself requires tokio/net +
+# tokio/time -- see above) are exactly what this adapter needs: no ORM, no
+# compile-time query checking (ADR-006 rejected both as offering nothing
+# for an entirely-dynamic-SQL workload) -- a plain async client is enough.
+tokio-postgres = "0.7.18"
+# No cargo feature enabled here: this adapter builds its own
+# `rustls::ClientConfig` directly (`gateway::tls`) rather than using this
+# crate's `with_native_certs`/`with_webpki_roots` convenience constructors
+# -- the only things its "native-certs"/"webpki-roots" features gate. Its
+# "ring"/"aws-lc-rs" features likewise gate only this crate's own test
+# suite, never the library code this adapter actually links against, so
+# neither is needed here either.
+tokio-postgres-rustls = "0.14.0"
+# "ring", not this crate's own default ("aws_lc_rs"): both satisfy ADR-006's
+# "no OpenSSL linkage" driver, but `ring` needs nothing beyond the C
+# compiler already required for cxx-qt
+# (docs/development-environment.md), while `aws-lc-rs` additionally wants
+# `cmake`-driven native codegen on some platforms -- `ring` is simply the
+# smaller, longer-established option with nothing extra to justify
+# (gateway::tls's module doc has the full rationale). "std" and "tls12" are
+# part of this crate's own default feature set, restated here only because
+# `default-features = false` is needed to swap "aws_lc_rs" for "ring";
+# "tls12" specifically widens server compatibility beyond a TLS-1.3-only
+# handshake.
+rustls = { version = "0.23.42", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+# Platform root-of-trust for `TlsMode::VerifyFull` (`gateway::tls`).
+rustls-native-certs = "0.8.4"
 
 [dev-dependencies]
+rstest = "0.26.1"
+# "blocking" (this crate's own opt-in): `SyncRunner`/`Container`, the
+# plain-synchronous container API `tests/postgres_integration.rs` uses --
+# see that file's own doc for why these tests are sync `#[test]`s rather
+# than `#[tokio::test]`. Default features (`ring`) are otherwise fine as
+# they are: TLS to the Docker daemon itself is not this task's concern.
+testcontainers = { version = "0.27.3", features = ["blocking"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
 tracing-subscriber = { workspace = true }

@@ -229,7 +229,15 @@ impl BackgroundRuntime {
     /// `shutdown_timeout`, for callers (tests, mainly) that want a tighter
     /// bound than [`DEFAULT_SHUTDOWN_TIMEOUT`] on how long `Drop` may block.
     pub fn with_shutdown_timeout(shutdown_timeout: Duration) -> std::io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().build()?;
+        // `enable_all()` turns on the IO and time drivers task 14's
+        // `tokio-postgres` + `rustls` gateway needs (TCP dial, connect
+        // timeout, TLS negotiation reads) -- task 13 needed only the
+        // scheduler itself (this module's own "Why a multi-thread runtime,
+        // not a current-thread one" section), so it built the runtime
+        // without either driver running.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
         tracing::info!("background runtime started");
         Ok(Self {
             runtime: Some(runtime),
