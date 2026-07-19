@@ -7,4 +7,31 @@ license.workspace = true
 publish.workspace = true
 description = "Stores and reads connection credentials via Secret Service or the Flatpak Secret portal"
 
+[features]
+# CI-optional: gates the integration tests in tests/ that need a reachable
+# session D-Bus (and, for the round-trip test, a real Secret Service such as
+# GNOME Keyring or KWallet) — TESTING.md's "container-backed tests are gated"
+# rule, applied here to a keyring-backed rather than container-backed family.
+# Off by default so `cargo nextest run --workspace` stays green on a machine
+# with no keyring daemon; a developer opts in with `--features
+# keyring-integration-tests` on a session that has one.
+keyring-integration-tests = []
+
 [dependencies]
+pg-schema-core = { path = "../core" }
+tracing = { workspace = true }
+# Default features (`tokio`, `native_crypto`): `tokio` keeps this adapter on
+# the same async runtime family ADR-006 already sanctions for the workspace
+# (see secret_store.rs's module doc for why an owned tokio runtime, not
+# `async-std`, is used to bridge oo7's async API to this port's sync
+# contract); `native_crypto` avoids an OpenSSL linkage (Dev Tooling Policy:
+# free/OSS, and consistent with ADR-006's own "no OpenSSL linkage" driver for
+# the database adapter).
+oo7 = "0.6.0"
+# Only `rt` (a runtime to `block_on` on) and `time` (bounding the connection
+# wait) are needed directly; oo7 pulls in whatever further tokio features
+# its own "tokio" backend requires.
+tokio = { version = "1.53.0", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

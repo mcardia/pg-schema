@@ -32,6 +32,23 @@ Everything a machine needs to develop, build, and test pg-schema. A fresh enviro
 
 Pre-pull the integration-test matrix: `postgres:14`, `postgres:15`, `postgres:16`, `postgres:17` (`docker pull postgres:<v>`). Destructive/integration tests run **only** against disposable containers spawned by the harness — never against a developer's own databases.
 
+## Keyring-backed integration tests (adapter-secrets, optional)
+
+`crates/adapter-secrets`'s integration family (connection-management task 12) is gated behind the
+`keyring-integration-tests` cargo feature — off by default, so the default `cargo nextest run --workspace` never
+needs a keyring and stays green on a machine with none. It needs only a reachable **session D-Bus** (present on any
+logged-in KDE or GNOME Wayland session per the Platform assumptions above); the round-trip sub-test additionally
+needs a **running Secret Service provider** (GNOME Keyring or KWallet — either desktop's default already satisfies
+this) and skips itself, rather than failing, when none is reachable. No extra package install is required on a
+standard KDE/GNOME desktop session; a headless/minimal-WM machine can still run the suite; only the round-trip
+sub-test then reports itself skipped.
+
+Run the full opt-in family with:
+
+```bash
+cargo nextest run -p adapter-secrets --features keyring-integration-tests
+```
+
 ## Runtime crates fixed by the corpus
 
 Declared here for orientation; exact versions live in `Cargo.toml` under the dependency policy:
