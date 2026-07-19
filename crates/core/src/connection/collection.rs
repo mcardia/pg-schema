@@ -52,6 +52,12 @@ pub enum DefinitionsError {
     /// deleted.
     #[error("no connection definition exists for id {0:?}")]
     NotFound(DefinitionId),
+    /// Two entries passed to [`DefinitionsCollection::restore`] claim the
+    /// same id — the persisted state being restored from (task 10's
+    /// `DefinitionStore::load`) already violates the collection's own
+    /// identity invariant.
+    #[error("more than one connection definition claims id {0:?}")]
+    DuplicateId(DefinitionId),
 }
 
 /// The in-memory collection of saved connection definitions. Backed by an
@@ -192,6 +198,45 @@ impl DefinitionsCollection {
         let id = DefinitionId::new(self.next_id);
         self.next_id += 1;
         id
+    }
+
+    /// Reconstructs a collection from previously persisted entries — each
+    /// paired with the [`DefinitionId`] it was saved under — and seeds the
+    /// id mint to resume strictly above the highest id among them.
+    ///
+    /// This is `DefinitionStore::load`'s (task 10) reconstruction path: the
+    /// adapter reads `connections.json`, and every restored entry must keep
+    /// its own persisted id rather than receive a freshly minted one, while
+    /// the collection must still be able to mint fresh, non-colliding ids
+    /// for anything added afterward — even across gaps left by deleted
+    /// entries whose ids were never reused.
+    ///
+    /// Entries are kept in the order given: the caller (the adapter reading
+    /// the file) is expected to pass them in the file's own array order,
+    /// which is the authoritative insertion order
+    /// (`docs/reference/app-config.md`).
+    ///
+    /// Rejects a duplicate id or a duplicate name across the given entries,
+    /// mirroring the same invariants `add`/`edit` enforce on a live
+    /// collection — a collection can never end up in a state neither method
+    /// could have produced.
+    pub fn restore(
+        entries: Vec<(DefinitionId, ConnectionDefinition)>,
+    ) -> Result<Self, DefinitionsError> {
+        let mut collection = Self::new();
+        for (id, definition) in entries {
+            if collection
+                .entries
+                .iter()
+                .any(|(existing, _)| *existing == id)
+            {
+                return Err(DefinitionsError::DuplicateId(id));
+            }
+            collection.reject_duplicate_name(definition.name(), None)?;
+            collection.entries.push((id, definition));
+            collection.next_id = collection.next_id.max(id.value().saturating_add(1));
+        }
+        Ok(collection)
     }
 }
 
@@ -431,6 +476,97 @@ mod tests {
         assert_ne!(
             second, first,
             "a new entry must never inherit a deleted entry's id"
+        );
+    }
+
+    #[test]
+    fn restore_of_empty_entries_behaves_like_a_new_collection() {
+        let mut collection = DefinitionsCollection::restore(Vec::new()).unwrap();
+
+        assert!(collection.list().is_empty());
+        assert_eq!(
+            collection.add(definition("prod")).unwrap(),
+            DefinitionId::new(1)
+        );
+    }
+
+    #[test]
+    fn restore_keeps_each_entrys_persisted_id() {
+        let entries = vec![(DefinitionId::new(42), definition("prod"))];
+
+        let collection = DefinitionsCollection::restore(entries).unwrap();
+
+        assert_eq!(collection.list()[0].0, DefinitionId::new(42));
+    }
+
+    #[test]
+    fn restore_preserves_the_given_entry_order() {
+        let entries = vec![
+            (DefinitionId::new(5), definition("staging")),
+            (DefinitionId::new(1), definition("prod")),
+        ];
+
+        let collection = DefinitionsCollection::restore(entries).unwrap();
+
+        let names: Vec<&str> = collection
+            .list()
+            .iter()
+            .map(|(_, def)| def.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["staging", "prod"]);
+    }
+
+    #[test]
+    fn restore_seeds_the_id_mint_past_the_highest_restored_id_even_with_gaps() {
+        let entries = vec![
+            (DefinitionId::new(1), definition("a")),
+            (DefinitionId::new(5), definition("b")),
+            (DefinitionId::new(3), definition("c")),
+        ];
+        let mut collection = DefinitionsCollection::restore(entries).unwrap();
+
+        let new_id = collection.add(definition("d")).unwrap();
+
+        assert_eq!(new_id, DefinitionId::new(6));
+    }
+
+    #[test]
+    fn restore_of_a_single_entry_seeds_the_id_mint_past_it() {
+        let entries = vec![(DefinitionId::new(7), definition("prod"))];
+        let mut collection = DefinitionsCollection::restore(entries).unwrap();
+
+        let new_id = collection.add(definition("staging")).unwrap();
+
+        assert_eq!(new_id, DefinitionId::new(8));
+    }
+
+    #[test]
+    fn restore_rejects_a_duplicate_id() {
+        let entries = vec![
+            (DefinitionId::new(1), definition("a")),
+            (DefinitionId::new(1), definition("b")),
+        ];
+
+        let result = DefinitionsCollection::restore(entries);
+
+        assert_eq!(
+            result.unwrap_err(),
+            DefinitionsError::DuplicateId(DefinitionId::new(1))
+        );
+    }
+
+    #[test]
+    fn restore_rejects_a_duplicate_name() {
+        let entries = vec![
+            (DefinitionId::new(1), definition("prod")),
+            (DefinitionId::new(2), definition("prod")),
+        ];
+
+        let result = DefinitionsCollection::restore(entries);
+
+        assert_eq!(
+            result.unwrap_err(),
+            DefinitionsError::DuplicateName(ConnectionName::new("prod").unwrap())
         );
     }
 

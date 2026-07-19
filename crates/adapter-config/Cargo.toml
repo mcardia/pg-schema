@@ -8,3 +8,10 @@ publish.workspace = true
 description = "Persists app-level state (connection metadata, theme override, recent projects) to the XDG config directory"
 
 [dependencies]
+pg-schema-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
