@@ -3,13 +3,10 @@
 //! open-session, cancellation — plus catalog introspection, DDL apply, and
 //! data browsing for later features.
 //!
-//! Wiring lands in later connection-management tasks; this scaffold only
-//! proves the crate builds and its test harness runs.
+//! Task 13 lands the background runtime bootstrap and channel-bridge
+//! skeleton (`runtime`) the `DbGateway` implementation (tasks 14-16) spawns
+//! its work on; the port implementation itself lands with those tasks.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn workspace_test_harness_runs() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+mod runtime;
+
+pub use runtime::BackgroundRuntime;

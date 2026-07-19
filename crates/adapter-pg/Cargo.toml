@@ -8,3 +8,16 @@ publish.workspace = true
 description = "Catalog introspection, DDL apply and data browsing on background worker threads, with cancellation"
 
 [dependencies]
+pg-schema-core = { path = "../core" }
+tracing = { workspace = true }
+# Only "rt-multi-thread" (the multi-thread scheduler, which implies "rt":
+# spawn, JoinHandle/AbortHandle) is needed for this task's runtime-bootstrap
+# and channel-bridge skeleton (see runtime.rs's module doc, "Why a
+# multi-thread runtime, not a current-thread one"). Neither "time" nor "net"
+# is enabled: nothing here schedules a timer or opens a socket yet — that
+# lands with task 14's `tokio-postgres` + rustls, which is this adapter's own
+# next task, not this one (YAGNI).
+tokio = { version = "1.53.0", default-features = false, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
