@@ -14,6 +14,18 @@
 //!   `qobject::ConnectionManagerBridge` with the test-connection/connect/
 //!   disconnect invokables and their async result signals, thinly delegating
 //!   to [`view_model::ConnectionOpsState`].
+//! - `qml/` — the `PgSchema.ConnectionManagement` QML module's `.qml` sources
+//!   (registered in `build.rs`'s `QmlModule`, compiled into the binary via
+//!   the Qt Resource System, never loaded loose from disk per
+//!   docs/standards/QT-QML.md): `ConnectionManager.qml` (the connection-
+//!   manager surface, task 18 of `specs/connection-management/tasks.md`),
+//!   `ConnectionList.qml` and `ConnectionEditorForm.qml` (its two halves),
+//!   and `DuplicateConnectionDialog.qml` (the "Duplicate" action's name
+//!   prompt). Declarative only, per-field validation feedback presentational
+//!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
+//!   `DefinitionsModel` remains the sole source of truth for every CRUD
+//!   decision. Task 19 adds the test-connection/connect/disconnect surface
+//!   over `ConnectionManagerBridge` to this same module.
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!

@@ -5,16 +5,25 @@
 // an ordinary Rust dependency rather than through a C++ executable).
 //
 // `QmlModule::new(...)` registers the module URI every `#[qml_element]` type
-// in this crate belongs to; no `.qml_file(...)` calls yet since this task
-// owns the bridge only — the QML surfaces land in tasks 18/19, and will be
-// added to this module once they exist. `CxxQtBuilder::new_qml_module`
-// already links the Qt "Qml" module; `QAbstractListModel` (the definitions
-// list model's base) lives in Qt "Core", linked unconditionally, so no
-// further `.qt_module(...)` call is needed here.
+// in this crate belongs to. `CxxQtBuilder::new_qml_module` already links the
+// Qt "Qml" module; `QAbstractListModel` (the definitions list model's base)
+// lives in Qt "Core", linked unconditionally, so no further `.qt_module(...)`
+// call is needed here.
+//
+// `.qml_files(...)` registers this task's connection-manager surface (list +
+// editor form, `specs/connection-management/tasks.md` task 18) with the Qt
+// Resource System, ahead-of-time compiled via `qmlcachegen` — task 19's
+// test-connection/connect surface lands in this same list once it exists.
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
-    CxxQtBuilder::new_qml_module(QmlModule::new("PgSchema.ConnectionManagement"))
+    let qml_module = QmlModule::new("PgSchema.ConnectionManagement").qml_files([
+        "qml/ConnectionManager.qml",
+        "qml/ConnectionList.qml",
+        "qml/ConnectionEditorForm.qml",
+        "qml/DuplicateConnectionDialog.qml",
+    ]);
+    CxxQtBuilder::new_qml_module(qml_module)
         .files(["src/definitions_model.rs", "src/connection_manager.rs"])
         .build();
 }
