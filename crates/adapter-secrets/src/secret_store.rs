@@ -55,11 +55,16 @@
 //! credential... The caller... resolves the secret... and passes it in
 //! explicitly." As long as that rule holds, no `SecretStore` call
 //! originates from inside `adapter-pg`'s own background runtime (task
-//! 13+). The one caller that could still get this wrong is task 17's UI
-//! bridge (its `&dyn` vs `Arc` port-ownership question is explicitly
-//! unsettled per `specs/connection-management/tasks.md`) — that task, not
-//! this one, is where this precondition must be actively honored, since no
-//! such caller exists yet to guard against.
+//! 13+). The one caller that could get this wrong is task 17's UI bridge
+//! (`crates/ui`), which settled its own `&dyn` vs `Arc` port-ownership
+//! question in favor of `Arc` (`pg_schema_core::credentials`'s and
+//! `pg_schema_core::session`'s own module docs) and actively honors this
+//! precondition by construction: every `SecretStore` call the bridge makes
+//! (via `CredentialLifecycle`) happens synchronously, directly inside a
+//! `#[qinvokable]`'s call stack on the Qt thread — never spawned onto, or
+//! called out from inside, any tokio runtime (`crates/ui`'s own crate-root
+//! doc has the full rationale, including why this holds even though
+//! `DbGateway` results *do* need marshaling back onto that same thread).
 //!
 //! ## Reconnecting per call
 //!

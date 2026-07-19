@@ -15,10 +15,10 @@ Container_Boundary(core, "Domain Core") {
   Component(collection, "DefinitionsCollection", "Pure Rust", "In-memory set of definitions; enforces name-uniqueness; drives create, edit, duplicate and delete")
   Component(lifecycle, "CredentialLifecycle", "Pure Rust", "Domain service holding the SecretStore port; on save, edit, duplicate and delete it mutates the collection first, then propagates the secret, reporting the outcome and store availability")
   Component(failure, "ConnectionFailure", "Pure Rust", "Categorized failure type: network-unreachable, auth-failed, tls-failed, unsupported-version")
-  Component(registry, "SessionRegistry", "Pure Rust", "App-level registry of live sessions opened here; consumed by later features through the gateway port")
+  Component(registry, "SessionRegistry", "Pure Rust", "App-level registry of live sessions keyed by definition id; holds a DbGateway reference to close a session on disconnect or on a redundant connect; consumed by later features through the gateway port")
   Component(secretport, "SecretStore (port)", "Rust trait", "Store, retrieve and delete a secret keyed by definition id")
   Component(defstoreport, "DefinitionStore (port)", "Rust trait", "Load and save the definitions collection")
-  Component(dbport, "DbGateway (port)", "Rust trait", "Test connection, open session and cancel; returns domain results including the failure type")
+  Component(dbport, "DbGateway (port)", "Rust trait", "Test connection, open session and disconnect; every attempt returns a cancellation handle, the outcome arrives later via callback")
 }
 
 Container(pgadapter, "PostgreSQL Adapter", "Rust, tokio-postgres, rustls — crates/adapter-pg", "Implements DbGateway on the background tokio runtime; version-gate at 14, TLS via rustls, per-operation cancellation")
@@ -31,17 +31,17 @@ System_Ext(configdir, "App Config Directory", "~/.config/pg-schema/connections.j
 
 Rel(user, ui, "Manages connections", "Wayland")
 Rel(ui, lifecycle, "Invokes save, edit, duplicate and delete", "cxx-qt invokables")
-Rel(ui, collection, "Invokes test, connect and cancel operations", "cxx-qt invokables")
-Rel(ui, registry, "Observes connected state", "cxx-qt queued signals")
+Rel(ui, collection, "Reads rows for display; looks up a definition by id before a connection operation", "shared, in-process")
+Rel(ui, defstoreport, "Loads on startup and persists after each successful mutation", "port trait")
+Rel(ui, dbport, "Invokes test-connection and connect (open session), with cancellation", "cxx-qt invokables")
+Rel(ui, registry, "Registers an opened session, disconnects and queries connected state", "cxx-qt invokables")
 
 Rel(collection, definition, "Holds and validates")
-Rel(collection, defstoreport, "Loads and persists definitions")
-Rel(collection, dbport, "Tests and opens connections")
 
 Rel(lifecycle, collection, "Mutates definitions", "&mut per call")
 Rel(lifecycle, secretport, "Stores, copies and removes secrets")
 Rel(dbport, failure, "Reports categorized failures")
-Rel(dbport, registry, "Registers the opened live session")
+Rel(registry, dbport, "Closes sessions on disconnect or on a redundant connect", "Arc<dyn DbGateway>")
 
 Rel(pgadapter, dbport, "Implements", "port trait")
 Rel(secretsadapter, secretport, "Implements", "port trait")
@@ -68,6 +68,12 @@ note right of lifecycle
   • No rollback: metadata saves even when the store degrades
   • Delete removes the definition regardless of the keyring outcome
   • Outcome: NoPassword, Applied or Degraded; availability: Persistent or SessionOnly
+end note
+
+note right of registry
+  • One live session per definition id; a redundant connect closes the new session via the gateway
+  • An unsolicited drop flips the id back to disconnected and notifies the caller
+  • An unsolicited drop never calls DbGateway again: the adapter has already released its resources
 end note
 
 SHOW_LEGEND()

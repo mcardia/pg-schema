@@ -156,16 +156,29 @@ struct Entry {
 }
 
 /// The app-level live-session registry — see the module documentation.
-pub struct SessionRegistry<'a> {
-    gateway: &'a dyn DbGateway,
+///
+/// Holds `gateway` as an `Arc<dyn DbGateway>`, not a borrowed `&'a dyn
+/// DbGateway` (this type's original shape, through task 8) — settled at
+/// task 17 together with the identical question for `CredentialLifecycle`
+/// (`crate::credentials`'s own doc has the full rationale). The short
+/// version: this registry ends up owned by the `cxx-qt` bridge's backing
+/// struct, itself heap-owned by the generated QObject with no stack frame to
+/// borrow a port from, and the same `Arc<dyn DbGateway>` the composition root
+/// (task 20) constructs once must also reach the bridge invokables that call
+/// `DbGateway::test_connection` directly — a borrowed `&'a dyn DbGateway`
+/// cannot be that shared, cloneable handle. `DbGateway: Send + Sync`
+/// (`crate::ports`) already makes `Arc<dyn DbGateway>` sound to hand to
+/// however many owners need it.
+pub struct SessionRegistry {
+    gateway: Arc<dyn DbGateway>,
     entries: Arc<Mutex<HashMap<DefinitionId, Entry>>>,
     next_generation: AtomicU64,
 }
 
-impl<'a> SessionRegistry<'a> {
+impl SessionRegistry {
     /// Builds a registry over `gateway`, used to close sessions removed by
     /// `disconnect` (and any rejected as redundant by `connect`).
-    pub fn new(gateway: &'a dyn DbGateway) -> Self {
+    pub fn new(gateway: Arc<dyn DbGateway>) -> Self {
         Self {
             gateway,
             entries: Arc::new(Mutex::new(HashMap::new())),
@@ -310,8 +323,8 @@ mod tests {
 
     #[test]
     fn state_of_an_unregistered_definition_is_disconnected() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
 
         assert_eq!(
             registry.state(DefinitionId::new(1)),
@@ -321,8 +334,8 @@ mod tests {
 
     #[test]
     fn connect_transitions_the_definition_to_connected() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session = open_fake_session(&gateway, "prod");
         let (_fired, notice) = notice();
@@ -334,8 +347,8 @@ mod tests {
 
     #[test]
     fn connecting_one_definition_does_not_affect_another() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let prod_id = DefinitionId::new(1);
         let staging_id = DefinitionId::new(2);
         let session = open_fake_session(&gateway, "prod");
@@ -349,8 +362,8 @@ mod tests {
 
     #[test]
     fn connect_rejects_a_session_already_registered_for_the_same_id_and_closes_the_redundant_one() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let first = open_fake_session(&gateway, "prod");
         let (_fired_first, notice_first) = notice();
@@ -375,8 +388,8 @@ mod tests {
 
     #[test]
     fn disconnect_transitions_back_to_disconnected_and_closes_the_session() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session = open_fake_session(&gateway, "prod");
         let (_fired, notice) = notice();
@@ -390,8 +403,8 @@ mod tests {
 
     #[test]
     fn disconnect_of_an_unregistered_definition_is_an_error() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
 
         let result = registry.disconnect(id);
@@ -401,8 +414,8 @@ mod tests {
 
     #[test]
     fn an_unsolicited_disconnect_transitions_to_disconnected_and_fires_the_notice() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session = open_fake_session(&gateway, "prod");
         let (fired, notice) = notice();
@@ -422,8 +435,8 @@ mod tests {
 
     #[test]
     fn an_unsolicited_disconnect_after_an_explicit_disconnect_does_not_refire_the_notice() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session = open_fake_session(&gateway, "prod");
         let (fired, notice) = notice();
@@ -443,8 +456,8 @@ mod tests {
 
     #[test]
     fn reconnecting_after_an_unsolicited_disconnect_succeeds() {
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session = open_fake_session(&gateway, "prod");
         let (_fired, on_disconnect) = notice();
@@ -469,8 +482,8 @@ mod tests {
         use std::sync::Barrier;
         use std::thread;
 
-        let gateway = FakeDbGateway::new();
-        let registry = SessionRegistry::new(&gateway);
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
         let id = DefinitionId::new(1);
         let session_one = open_fake_session(&gateway, "one");
         let session_two = open_fake_session(&gateway, "two");

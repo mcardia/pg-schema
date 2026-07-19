@@ -324,8 +324,8 @@ fn an_unsolicited_disconnect_fires_the_registry_notice_and_leaves_the_session_di
     let port = container.get_host_port_ipv4(5432).unwrap();
     let control = Control::connect(&host, port);
 
-    let gateway = TokioPostgresDbGateway::new().unwrap();
-    let registry = SessionRegistry::new(&gateway);
+    let gateway = Arc::new(TokioPostgresDbGateway::new().unwrap());
+    let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
     let id = DefinitionId::new(1);
     let connection_definition = definition(&host, port, TlsMode::Disable);
 
@@ -378,8 +378,8 @@ fn an_unsolicited_disconnect_racing_a_reconnect_never_disturbs_the_fresh_session
     let port = container.get_host_port_ipv4(5432).unwrap();
     let control = Control::connect(&host, port);
 
-    let gateway = TokioPostgresDbGateway::new().unwrap();
-    let registry = SessionRegistry::new(&gateway);
+    let gateway = Arc::new(TokioPostgresDbGateway::new().unwrap());
+    let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
     let id = DefinitionId::new(1);
     let connection_definition = definition(&host, port, TlsMode::Disable);
 

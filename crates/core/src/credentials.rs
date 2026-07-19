@@ -23,6 +23,8 @@
 //! session-only (ADR-004) or absent, reported back as [`CredentialOutcome`]
 //! rather than as an error the caller must handle specially.
 
+use std::sync::Arc;
+
 use crate::connection::{
     ConnectionDefinition, ConnectionName, DefinitionId, DefinitionsCollection, DefinitionsError,
 };
@@ -70,13 +72,30 @@ pub enum StoreAvailability {
 /// Coordinates a [`DefinitionsCollection`] mutation with the matching
 /// `SecretStore` propagation. See the module documentation for the
 /// dependency-injection and never-rolls-back rationale.
-pub struct CredentialLifecycle<'a> {
-    secrets: &'a dyn SecretStore,
+///
+/// Holds `secrets` as an `Arc<dyn SecretStore>`, not a borrowed `&dyn
+/// SecretStore` (this type's original shape, through task 7) — settled at
+/// task 17, driven by where this service ends up living: the `cxx-qt`
+/// bridge's backing struct, itself heap-owned by the generated QObject with
+/// no stack frame of its own to borrow from ("QObject embedding lifetimes",
+/// per `specs/connection-management/tasks.md` task 17). A borrowed port
+/// would tie this service's lifetime to whatever stack frame constructed the
+/// concrete adapter, which the bridge does not have — the composition root
+/// (task 20) constructs each adapter once and must be able to hand a clone of
+/// the same shared instance to every QObject that needs it (this service, a
+/// sibling `SessionRegistry`, and — for `DbGateway` specifically — the bridge
+/// invokables that call it directly for `test_connection`). `Arc` is the
+/// natural fit: every port (`SecretStore`, `DefinitionStore`, `DbGateway`) is
+/// already declared `Send + Sync` (`crate::ports`), so `Arc<dyn Port>` is
+/// `Send + Sync` too and freely cloneable across however many owners the
+/// bridge needs, with no unsafe lifetime laundering.
+pub struct CredentialLifecycle {
+    secrets: Arc<dyn SecretStore>,
 }
 
-impl<'a> CredentialLifecycle<'a> {
+impl CredentialLifecycle {
     /// Builds a lifecycle service over `secrets`.
-    pub fn new(secrets: &'a dyn SecretStore) -> Self {
+    pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
         Self { secrets }
     }
 
@@ -194,8 +213,8 @@ mod tests {
 
         #[test]
         fn with_a_password_stores_it_under_the_minted_id() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
 
             let (id, outcome) = lifecycle
@@ -212,8 +231,8 @@ mod tests {
 
         #[test]
         fn without_a_password_does_not_touch_the_secret_store() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
 
             let (id, outcome) = lifecycle
@@ -226,9 +245,9 @@ mod tests {
 
         #[test]
         fn propagates_a_duplicate_name_rejection_without_touching_the_secret_store() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_deny_access(true);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             collection.add(definition("prod")).unwrap();
 
@@ -246,9 +265,9 @@ mod tests {
 
         #[test]
         fn reports_degraded_when_the_secret_store_is_unavailable_but_still_saves_metadata() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_available(false);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
 
             let (id, outcome) = lifecycle
@@ -271,9 +290,9 @@ mod tests {
 
         #[test]
         fn reports_degraded_when_access_is_denied_but_still_saves_metadata() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_deny_access(true);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
 
             let (id, outcome) = lifecycle
@@ -300,8 +319,8 @@ mod tests {
 
         #[test]
         fn with_a_new_password_updates_the_stored_secret() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -326,8 +345,8 @@ mod tests {
 
         #[test]
         fn without_a_password_leaves_the_existing_secret_untouched() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -348,9 +367,9 @@ mod tests {
 
         #[test]
         fn propagates_not_found_without_touching_the_secret_store() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_deny_access(true);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let unknown_id = DefinitionId::new(999);
 
@@ -366,8 +385,8 @@ mod tests {
 
         #[test]
         fn reports_degraded_when_the_secret_store_is_unavailable_but_still_saves_metadata() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(&mut collection, definition("prod"), None)
@@ -396,8 +415,8 @@ mod tests {
 
         #[test]
         fn copies_the_source_secret_to_the_new_id() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -424,8 +443,8 @@ mod tests {
 
         #[test]
         fn of_a_definition_with_no_stored_secret_copies_nothing() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(&mut collection, definition("prod"), None)
@@ -445,8 +464,8 @@ mod tests {
 
         #[test]
         fn propagates_a_duplicate_name_rejection_without_touching_the_secret_store() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -469,8 +488,8 @@ mod tests {
 
         #[test]
         fn reports_degraded_when_retrieving_the_source_secret_is_denied() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -505,8 +524,8 @@ mod tests {
 
         #[test]
         fn removes_the_stored_secret() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -526,8 +545,8 @@ mod tests {
 
         #[test]
         fn of_a_definition_with_no_stored_secret_is_not_an_error() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(&mut collection, definition("prod"), None)
@@ -540,9 +559,9 @@ mod tests {
 
         #[test]
         fn propagates_not_found_without_touching_the_secret_store() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_deny_access(true);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let unknown_id = DefinitionId::new(999);
 
@@ -553,8 +572,8 @@ mod tests {
 
         #[test]
         fn reports_degraded_but_still_removes_the_definition_when_the_store_is_unavailable() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
             let mut collection = DefinitionsCollection::new();
             let (id, _) = lifecycle
                 .save(
@@ -584,8 +603,8 @@ mod tests {
 
         #[test]
         fn is_persistent_by_default() {
-            let store = FakeSecretStore::new();
-            let lifecycle = CredentialLifecycle::new(&store);
+            let store = Arc::new(FakeSecretStore::new());
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
 
             assert_eq!(
                 lifecycle.store_availability(),
@@ -595,9 +614,9 @@ mod tests {
 
         #[test]
         fn is_session_only_when_the_store_is_unavailable() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_available(false);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
 
             assert_eq!(
                 lifecycle.store_availability(),
@@ -607,9 +626,9 @@ mod tests {
 
         #[test]
         fn is_unaffected_by_access_denial() {
-            let store = FakeSecretStore::new();
+            let store = Arc::new(FakeSecretStore::new());
             store.set_deny_access(true);
-            let lifecycle = CredentialLifecycle::new(&store);
+            let lifecycle = CredentialLifecycle::new(Arc::clone(&store) as Arc<dyn SecretStore>);
 
             assert_eq!(
                 lifecycle.store_availability(),

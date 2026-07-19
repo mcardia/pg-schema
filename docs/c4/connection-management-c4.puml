@@ -63,42 +63,53 @@ package "core::connection" {
     +delete(DefinitionId): Result<ConnectionDefinition, DefinitionsError>
     +get(DefinitionId): Option<&ConnectionDefinition>
     +list(): Vec<(DefinitionId, &ConnectionDefinition)>
+    +restore(Vec<(DefinitionId, ConnectionDefinition)>): Result<DefinitionsCollection, DefinitionsError>
   }
 
   enum DefinitionsError {
     DuplicateName(ConnectionName)
     NotFound(DefinitionId)
+    DuplicateId(DefinitionId)
   }
 
-  enum ConnectionFailure <<planned>> {
+  enum ConnectionFailure {
     NetworkUnreachable
     AuthFailed
     TlsFailed
-    UnsupportedVersion(server_version)
+    UnsupportedVersion(String)
   }
 
-  class TestOutcome <<planned>> {
-    +server_version: String
+  class TestOutcome {
+    -server_version: String
+    +new(impl Into<String>): TestOutcome
+    +server_version(): &str
   }
 }
 
 package "core::session" {
-  class SessionRegistry <<planned>> {
-    -sessions: Map<DefinitionId, LiveSession>
-    +register(DefinitionId, LiveSession)
-    +get(DefinitionId): Option<&LiveSession>
-    +disconnect(DefinitionId)
+  class SessionRegistry {
+    -gateway: Arc<dyn DbGateway>
+    -entries: Arc<Mutex<HashMap<DefinitionId, Entry>>>
+    -next_generation: AtomicU64
+    +new(Arc<dyn DbGateway>): SessionRegistry
+    +connect(DefinitionId, Box<dyn DbSession>, DisconnectNotice): Result<(), SessionRegistryError>
+    +disconnect(DefinitionId): Result<(), SessionRegistryError>
+    +state(DefinitionId): SessionState
   }
-  class LiveSession <<planned>> {
-    +definition_id: DefinitionId
-    +cancel_handle: CancelHandle
+  enum SessionState {
+    Disconnected
+    Connected
+  }
+  enum SessionRegistryError {
+    AlreadyConnected(DefinitionId)
+    NotConnected(DefinitionId)
   }
 }
 
 package "core::credentials" {
   class CredentialLifecycle {
-    -secrets: &dyn SecretStore
-    +new(&dyn SecretStore): CredentialLifecycle
+    -secrets: Arc<dyn SecretStore>
+    +new(Arc<dyn SecretStore>): CredentialLifecycle
     +save(&mut DefinitionsCollection, ConnectionDefinition, Option<Secret>): Result<(DefinitionId, CredentialOutcome), DefinitionsError>
     +edit(&mut DefinitionsCollection, DefinitionId, ConnectionDefinition, Option<Secret>): Result<CredentialOutcome, DefinitionsError>
     +duplicate(&mut DefinitionsCollection, DefinitionId, ConnectionName): Result<(DefinitionId, CredentialOutcome), DefinitionsError>
@@ -117,7 +128,11 @@ package "core::credentials" {
 }
 
 package "core::ports" {
-  interface SecretStore <<planned trait>> {
+  class Secret <<newtype>> {
+    +new(impl Into<String>): Secret
+    +expose_secret(): &str
+  }
+  interface SecretStore <<trait>> {
     +is_available(): bool
     +store(DefinitionId, Secret): Result<(), SecretStoreError>
     +retrieve(DefinitionId): Result<Option<Secret>, SecretStoreError>
@@ -127,14 +142,26 @@ package "core::ports" {
     Unavailable
     AccessDenied
   }
-  interface DefinitionStore <<planned trait>> {
-    +load(): Result<DefinitionsCollection, StoreError>
-    +save(&DefinitionsCollection): Result<(), StoreError>
+  interface DefinitionStore <<trait>> {
+    +load(): Result<DefinitionsCollection, DefinitionStoreError>
+    +save(&DefinitionsCollection): Result<(), DefinitionStoreError>
+    +take_recovery_warning(): Option<String>
   }
-  interface DbGateway <<planned trait>> {
-    +test_connection(&ConnectionDefinition, Secret): Result<TestOutcome, ConnectionFailure>
-    +open_session(&ConnectionDefinition, Secret): Result<LiveSession, ConnectionFailure>
-    +cancel(&CancelHandle)
+  enum DefinitionStoreError {
+    LoadFailed(String)
+    SaveFailed(String)
+  }
+  interface DbGateway <<trait>> {
+    +test_connection(&ConnectionDefinition, Option<Secret>, TestOutcomeCallback): Box<dyn CancellationHandle>
+    +open_session(&ConnectionDefinition, Option<Secret>, SessionOutcomeCallback): Box<dyn CancellationHandle>
+    +disconnect(Box<dyn DbSession>)
+  }
+  interface DbSession <<trait>> {
+    +on_unsolicited_disconnect(DisconnectNotice)
+  }
+  interface CancellationHandle <<trait>> {
+    +cancel()
+    +is_cancelled(): bool
   }
 }
 
@@ -155,19 +182,25 @@ DefinitionsCollection o-- ConnectionDefinition
 DefinitionsCollection ..> DefinitionId : mints and keys on
 DefinitionsCollection ..> DefinitionsError : returns
 
-SessionRegistry o-- LiveSession
+SessionRegistry ..> DbGateway : holds Arc<dyn>, closes sessions
+SessionRegistry o-- DbSession : holds Box<dyn> per entry
 SessionRegistry ..> DefinitionId : keyed by
-LiveSession ..> DefinitionId : references
+SessionRegistry ..> SessionRegistryError : returns
+SessionRegistry ..> SessionState : reports
 
 SecretStore ..> DefinitionId : keyed by
+SecretStore ..> Secret : stores / retrieves
 SecretStore ..> SecretStoreError : returns
 DefinitionStore ..> DefinitionsCollection : loads / saves
+DefinitionStore ..> DefinitionStoreError : returns
 DbGateway ..> ConnectionDefinition : reads
-DbGateway ..> ConnectionFailure : returns
-DbGateway ..> TestOutcome : returns
-DbGateway ..> LiveSession : produces
+DbGateway ..> Secret : accepts as credential
+DbGateway ..> ConnectionFailure : returns via callback
+DbGateway ..> TestOutcome : returns via callback
+DbGateway ..> DbSession : produces on open_session
+DbGateway ..> CancellationHandle : returns
 
-CredentialLifecycle ..> SecretStore : holds &dyn
+CredentialLifecycle ..> SecretStore : holds Arc<dyn>
 CredentialLifecycle ..> DefinitionsCollection : mutates (&mut per call)
 CredentialLifecycle ..> CredentialOutcome : returns
 CredentialLifecycle ..> StoreAvailability : derives
@@ -178,6 +211,7 @@ note bottom of DefinitionsCollection
   • Ids minted monotonically from 1, never reused after delete
   • Name-uniqueness enforced across entries (DuplicateName)
   • edit keeps the same id; duplicate mints a new one under a caller-supplied name
+  • restore() reconstructs from persisted (id, definition) pairs and resumes minting past the highest id
 end note
 
 note bottom of ConnectionDefinition
@@ -186,11 +220,24 @@ note bottom of ConnectionDefinition
   • TlsMode is a closed 3-variant set: no separate verify flag to desync
 end note
 
+note bottom of ConnectionFailure
+  • MIN_SUPPORTED_MAJOR_VERSION = 14 is the single source of truth for the version gate (adapter-pg)
+  • Carries no adapter source-error payload, so core never depends on tokio-postgres/rustls types
+end note
+
 note bottom of CredentialLifecycle
-  • Holds the SecretStore port; the collection is passed &mut per call
+  • Holds SecretStore as Arc<dyn>, not a borrowed reference: the same adapter instance is shared
+    by every owner that needs it (the cxx-qt bridge's heap-owned backing struct among them)
   • Collection mutation first; a rejected mutation never reaches the store
   • A store failure never rolls back the mutation — reported as Degraded, not an error
   • store_availability derives Persistent / SessionOnly from SecretStore::is_available
+end note
+
+note bottom of SessionRegistry
+  • Holds DbGateway as Arc<dyn>, for the same sharing reason as CredentialLifecycle above
+  • connect does not call DbGateway::open_session itself — the caller hands it an already-open session
+  • One live session per definition id; a redundant connect closes the new session via the gateway
+  • A generation counter discards a stale unsolicited-disconnect notice from a superseded session
 end note
 
 @enduml
