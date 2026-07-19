@@ -27,4 +27,4 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 18. ui: QML connection manager — list + editor form with validation feedback and duplicate-name error.
 - [x] 19. ui: QML test-connection flow — progress, cancel, categorized error display; connect/disconnect state; keyring-degradation notice; password prompt when no stored secret.
 - [x] 20. app: binary wiring (adapters into ports, runtime startup, tracing init); manual validation pass on KDE and GNOME (Wayland) against the acceptance criteria, including the no-plain-text file inspection.
-- [ ] 21. Update `README.md` with the feature summary and current project state.
+- [x] 21. Update `README.md` with the feature summary and current project state.
