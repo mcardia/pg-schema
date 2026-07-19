@@ -109,15 +109,29 @@ impl SecretStore for FakeSecretStore {
 /// enough for tasks 7/8/9's tests, which only need the load/save round
 /// trip to work, not real file I/O (that is adapter-config's integration
 /// tests, tasks 10/11).
+///
+/// Mirrors the port's additive `take_recovery_warning` (task 11): this
+/// fake never encounters a real corrupt file, so nothing sets a warning on
+/// its own, but `simulate_recovery_warning` lets a test script one anyway
+/// — keeping this fake capable of exercising every port-level signal a
+/// real implementation can produce.
 pub(crate) struct FakeDefinitionStore {
     collection: Mutex<DefinitionsCollection>,
+    recovery_warning: Mutex<Option<String>>,
 }
 
 impl FakeDefinitionStore {
     pub(crate) fn new() -> Self {
         Self {
             collection: Mutex::new(DefinitionsCollection::new()),
+            recovery_warning: Mutex::new(None),
         }
+    }
+
+    /// Scripts a recovery warning for the next `take_recovery_warning` call
+    /// to return, as if a corrupt-file recovery had just happened.
+    pub(crate) fn simulate_recovery_warning(&self, reason: &str) {
+        *self.recovery_warning.lock().unwrap() = Some(reason.to_string());
     }
 }
 
@@ -135,6 +149,10 @@ impl DefinitionStore for FakeDefinitionStore {
     fn save(&self, collection: &DefinitionsCollection) -> Result<(), DefinitionStoreError> {
         *self.collection.lock().unwrap() = collection.clone();
         Ok(())
+    }
+
+    fn take_recovery_warning(&self) -> Option<String> {
+        self.recovery_warning.lock().unwrap().take()
     }
 }
 
@@ -591,6 +609,29 @@ mod tests {
             let loaded = store.load().unwrap();
             assert_eq!(loaded.list().len(), 1);
             assert_eq!(loaded.list()[0].1.name().as_str(), "staging");
+        }
+
+        #[test]
+        fn a_fresh_store_has_no_recovery_warning() {
+            let store = FakeDefinitionStore::new();
+
+            assert_eq!(store.take_recovery_warning(), None);
+        }
+
+        #[test]
+        fn take_recovery_warning_returns_the_scripted_reason_exactly_once() {
+            let store = FakeDefinitionStore::new();
+            store.simulate_recovery_warning("connections.json was corrupt");
+
+            assert_eq!(
+                store.take_recovery_warning(),
+                Some("connections.json was corrupt".to_string())
+            );
+            assert_eq!(
+                store.take_recovery_warning(),
+                None,
+                "a taken warning must not be reported again"
+            );
         }
     }
 

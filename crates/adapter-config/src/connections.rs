@@ -3,9 +3,16 @@
 //! JSON (docs/reference/app-config.md), written atomically via
 //! temp-file-plus-rename, with strict schema validation on load.
 //!
-//! Corrupt-file recovery (backup, empty-list start, warning) is task 11's
-//! scope, not this module's: a file that fails to parse or fails strict
-//! validation here simply surfaces as `DefinitionStoreError::LoadFailed`.
+//! Corrupt-file recovery (backup, empty-list start, warning) is this
+//! module's task-11 addition: a file that fails to parse, fails strict
+//! validation, or declares an unrecognized `formatVersion` is backed up
+//! next to the original (see [`first_available_backup_path`]) and `load`
+//! returns an empty collection instead of an error, per
+//! `docs/reference/app-config.md`'s Shared-conventions item 5. Only a
+//! genuine I/O failure reading the file at all (permissions, the path
+//! being a directory, ...) still surfaces as `DefinitionStoreError::
+//! LoadFailed` — that is not one of the recovery rule's enumerated
+//! triggers, and there is no parseable content to preserve anyway.
 
 use pg_schema_core::connection::{
     ConnectionDefinition, ConnectionName, DatabaseName, DefinitionId, DefinitionsCollection, Host,
@@ -15,6 +22,7 @@ use pg_schema_core::ports::{DefinitionStore, DefinitionStoreError};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
@@ -58,6 +66,14 @@ const MAX_DEFINITION_ID: u64 = u64::MAX - 1;
 /// without touching a real home directory.
 pub struct JsonDefinitionStore {
     config_dir: PathBuf,
+    /// Set by `load` the moment it recovers from a corrupt file; read and
+    /// cleared by [`DefinitionStore::take_recovery_warning`]. A plain
+    /// `Mutex`, not an atomic or a `Cell`, because the payload is a
+    /// `String`: `load`/`take_recovery_warning` both take `&self` (the
+    /// trait's shape), so interior mutability is required either way, and
+    /// this concern is written to at most once per `load` call, on the
+    /// rare corrupt-file path — no contention to optimize away.
+    recovery_warning: Mutex<Option<String>>,
 }
 
 impl JsonDefinitionStore {
@@ -67,6 +83,7 @@ impl JsonDefinitionStore {
     pub fn new(config_dir: impl Into<PathBuf>) -> Self {
         Self {
             config_dir: config_dir.into(),
+            recovery_warning: Mutex::new(None),
         }
     }
 
@@ -86,6 +103,11 @@ impl JsonDefinitionStore {
 }
 
 impl DefinitionStore for JsonDefinitionStore {
+    #[tracing::instrument(
+        name = "config_store.load",
+        skip(self),
+        fields(concern = "connections", path = %self.file_path().display()),
+    )]
     fn load(&self) -> Result<DefinitionsCollection, DefinitionStoreError> {
         let path = self.file_path();
         if !path.exists() {
@@ -97,9 +119,27 @@ impl DefinitionStore for JsonDefinitionStore {
                 source,
             })
             .map_err(load_failed)?;
-        parse_collection(&path, &contents).map_err(load_failed)
+        match parse_collection(&path, &contents) {
+            Ok(collection) => Ok(collection),
+            Err(cause) => self.recover_from_corrupt_file(&path, cause),
+        }
     }
 
+    // `docs/standards/logging-errors.md`'s Levels section names "save start
+    // and result (with counts and durations)" as an INFO-level convention.
+    // The span above already brackets "start" (a span's entry marks the
+    // operation as underway per the standard's own Spans bullet, "every ...
+    // job ... runs inside a span") and its close records duration on the
+    // file layer — no separate start event adds information the span
+    // doesn't already carry. What the span cannot carry is an outcome value
+    // like "how many definitions were saved", since that is only known once
+    // the write succeeds: the explicit `tracing::info!` below is the
+    // minimal addition that closes the "result (with counts)" half.
+    #[tracing::instrument(
+        name = "config_store.save",
+        skip(self, collection),
+        fields(concern = "connections", path = %self.file_path().display()),
+    )]
     fn save(&self, collection: &DefinitionsCollection) -> Result<(), DefinitionStoreError> {
         fs::create_dir_all(&self.config_dir)
             .map_err(|source| ConnectionsFileError::CreateConfigDir {
@@ -115,7 +155,68 @@ impl DefinitionStore for JsonDefinitionStore {
         // canonical example in docs/reference/app-config.md).
         let contents = format!("{json}\n");
         write_atomically(&self.config_dir, &self.file_path(), contents.as_bytes())
-            .map_err(save_failed)
+            .map_err(save_failed)?;
+
+        tracing::info!(count = collection.list().len(), "connections.json saved");
+
+        Ok(())
+    }
+
+    fn take_recovery_warning(&self) -> Option<String> {
+        self.recovery_warning.lock().unwrap().take()
+    }
+}
+
+impl JsonDefinitionStore {
+    /// Handles a [`parse_collection`] failure per docs/reference/
+    /// app-config.md's corrupt-file recovery rule: back the file up under a
+    /// deterministic, non-clobbering name (see
+    /// [`first_available_backup_path`]), emit a `WARN` event
+    /// (docs/standards/logging-errors.md names "corrupt-file recoveries" as
+    /// a `WARN`-level example), record the same reason for
+    /// [`DefinitionStore::take_recovery_warning`], and start with an empty
+    /// collection. Never itself returns the content-corruption error to the
+    /// caller — the whole point is that a corrupt file recovers instead of
+    /// failing `load`. The one error this *can* still return is a failure
+    /// to perform the backup rename itself (e.g. the config directory
+    /// became unwritable between reading and here): that is a fresh I/O
+    /// failure distinct from the content corruption, so it is escalated as
+    /// `LoadFailed` rather than silently dropped, since silently discarding
+    /// it would leave the corrupt content backed up nowhere while still
+    /// claiming a clean recovery.
+    fn recover_from_corrupt_file(
+        &self,
+        path: &Path,
+        cause: ConnectionsFileError,
+    ) -> Result<DefinitionsCollection, DefinitionStoreError> {
+        let backup_path = first_available_backup_path(path);
+        // Rendered once, up front, as a `String`: `ConnectionsFileError`
+        // itself is not `Clone` (it carries a `serde_json::Error`/
+        // `std::io::Error`), but `cause` is needed on both branches below —
+        // embedded in `Backup` if the rename itself fails, and folded into
+        // the recorded/logged reason if it succeeds — so rendering it once
+        // avoids needing to move or clone the original error value.
+        let cause_text = cause.to_string();
+
+        fs::rename(path, &backup_path)
+            .map_err(|source| ConnectionsFileError::Backup {
+                from: path.to_path_buf(),
+                to: backup_path.clone(),
+                cause: cause_text.clone(),
+                source,
+            })
+            .map_err(load_failed)?;
+
+        let reason = format!("{cause_text} (backed up to {})", backup_path.display());
+        tracing::warn!(
+            path = %path.display(),
+            backup = %backup_path.display(),
+            reason = %cause_text,
+            "connections.json is corrupt; recovered with an empty collection",
+        );
+        *self.recovery_warning.lock().unwrap() = Some(reason);
+
+        Ok(DefinitionsCollection::new())
     }
 }
 
@@ -158,6 +259,39 @@ fn parse_collection(
     })
 }
 
+/// The backup-file naming scheme for a corrupt `connections.json`
+/// (docs/reference/app-config.md: "The exact backup-file naming is an
+/// adapter implementation detail (task 11 owns it)"). The first candidate
+/// is `<file-name>.corrupt`; if that name is already taken by an earlier
+/// recovery, `.1`, `.2`, ... are tried in order until a free one is found.
+/// No timestamp or random component: given the same starting directory
+/// contents, this always returns the same path, which is what keeps
+/// recovery behavior reproducible in tests and in a bug report (two
+/// recoveries a second apart do not need distinguishable names beyond
+/// this counter). This is a single-process, single-user desktop adapter,
+/// so the small window between checking `exists()` and the caller's own
+/// `rename` is not hardened against a second concurrent writer — no
+/// current or planned caller runs two `JsonDefinitionStore`s against the
+/// same directory at once.
+fn first_available_backup_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .expect("connections.json's path always has a file name: it is dir.join(FILE_NAME)")
+        .to_string_lossy()
+        .into_owned();
+    let dir = path
+        .parent()
+        .expect("connections.json's path always has a parent: it is dir.join(FILE_NAME)");
+
+    let mut candidate = dir.join(format!("{file_name}.corrupt"));
+    let mut suffix: u64 = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("{file_name}.corrupt.{suffix}"));
+        suffix += 1;
+    }
+    candidate
+}
+
 /// Writes `contents` to `dest` atomically: a uniquely named temp file is
 /// written first in `dir` (`dest`'s own parent), then renamed into place.
 /// `rename` within the same directory is atomic on POSIX filesystems, so a
@@ -168,6 +302,34 @@ fn parse_collection(
 /// serialization, strict reading, and PostgreSQL vocabulary instead). The
 /// temp file is removed on both a failed write and a failed rename; nothing
 /// is left behind either way.
+///
+/// **Fsync/crash-durability posture (task 11, settled):** this function
+/// deliberately does *not* call `sync_all` on the temp file or the
+/// directory before returning. ADR-007's atomicity driver, and
+/// `docs/reference/app-config.md` item 2 that applies it here, are both
+/// about *never observing a partial/torn file* — exactly what
+/// write-temp-then-rename already guarantees on its own, since a same-
+/// directory `rename` is atomic at the filesystem-metadata level regardless
+/// of whether the data behind it has reached disk. Neither document asks
+/// for full power-loss durability (surviving the OS's page cache being
+/// discarded before it flushes), and the two risks are very different in
+/// practice: the failure mode `write_atomically` exists to prevent — this
+/// process crashing, panicking, or being killed mid-write — never leaves
+/// the temp file half-written *and* renamed over `dest`, because the
+/// rename only ever runs after the write call has already returned
+/// successfully. The residual risk `sync_all` would additionally close is
+/// narrower and rarer still: a full system power loss in the brief window
+/// between a successful `rename` and the filesystem journal committing it.
+/// For a small (kilobytes), infrequently-rewritten (only on explicit
+/// connection CRUD) desktop metadata file — never the user's actual
+/// database, and fully re-enterable by hand if ever lost — paying for an
+/// extra `fsync` on every save to close that narrow a window is not
+/// proportionate; a future feature persisting higher-stakes data (e.g. the
+/// project model in `project-save-load`) can make its own, independently
+/// justified durability decision against its own risk profile, per
+/// AGENTS.md's "reference docs own file/data shapes; plans register
+/// changes against them" — this decision is scoped to `connections.json`
+/// only.
 fn write_atomically(dir: &Path, dest: &Path, contents: &[u8]) -> Result<(), ConnectionsFileError> {
     let temp_path = dir.join(temp_file_name());
     fs::write(&temp_path, contents).map_err(|source| {
@@ -303,6 +465,28 @@ enum ConnectionsFileError {
     Rename {
         from: PathBuf,
         to: PathBuf,
+        source: std::io::Error,
+    },
+
+    /// The corrupt-file recovery itself (task 11) failed to back the file
+    /// up. Distinct from [`Self::Rename`], which is `write_atomically`'s
+    /// own temp-to-destination rename on the write path — this is the
+    /// read-path rename that moves a corrupt file out of the way. Carries
+    /// `cause` — a rendering of *why* the file was judged corrupt in the
+    /// first place — alongside the rename's own `source`, so this compound
+    /// failure (corrupt content, and the backup attempt itself failing)
+    /// never drops the more actionable half of the story: an operator
+    /// reading this message learns both that the backup failed and why the
+    /// file was flagged as corrupt to begin with.
+    #[error(
+        "cannot back up corrupt file {from} to {to} (file was corrupt because: {cause}): {source}",
+        from = from.display(),
+        to = to.display()
+    )]
+    Backup {
+        from: PathBuf,
+        to: PathBuf,
+        cause: String,
         source: std::io::Error,
     },
 }
@@ -456,13 +640,41 @@ mod tests {
         fs::write(dir.join("connections.json"), contents).unwrap();
     }
 
-    fn assert_load_fails(dir: &std::path::Path) {
+    /// Asserts the task-11 corrupt-file recovery contract for a
+    /// `connections.json` already written into `dir` by the caller: `load`
+    /// must succeed with an empty collection (never an error), the corrupt
+    /// file must be moved to its backup path (never left at the canonical
+    /// path), and the recovery must be surfaced both through the port
+    /// (`take_recovery_warning`) and as a `tracing` `WARN` event (asserted
+    /// separately by the `tracing` tests below, which need their own
+    /// subscriber scope).
+    /// Returns the taken warning (never empty per the assertion below) so
+    /// callers that care about cause-specific content (docs/reference/
+    /// app-config.md: "a warning states why") can inspect it further; most
+    /// call sites only care that recovery happened at all and ignore the
+    /// return value.
+    fn assert_load_recovers(dir: &std::path::Path) -> String {
         let store = JsonDefinitionStore::new(dir);
-        let result = store.load();
+
+        let loaded = store
+            .load()
+            .expect("a corrupt file must recover, never fail load");
+
         assert!(
-            matches!(result, Err(DefinitionStoreError::LoadFailed(_))),
-            "expected a LoadFailed error, got {result:?}"
+            loaded.list().is_empty(),
+            "recovery must start with an empty collection"
         );
+        assert!(
+            !dir.join("connections.json").exists(),
+            "the corrupt file must be moved out of the canonical path"
+        );
+        assert!(
+            dir.join("connections.json.corrupt").exists(),
+            "the corrupt file must be backed up next to the original"
+        );
+        store
+            .take_recovery_warning()
+            .expect("a recovery must surface a warning through the port")
     }
 
     #[test]
@@ -670,26 +882,34 @@ mod tests {
     }
 
     #[test]
-    fn load_rejects_a_file_that_is_not_valid_json() {
+    fn load_recovers_from_a_file_that_is_not_valid_json() {
         let dir = tempdir().unwrap();
         write_raw(dir.path(), "not json at all");
 
-        assert_load_fails(dir.path());
+        let warning = assert_load_recovers(dir.path());
+
+        // docs/reference/app-config.md item 5: "a warning states why" — not
+        // just that something went wrong. Guards against the warning
+        // collapsing to a generic, non-diagnostic constant string.
+        assert!(
+            warning.contains("not valid JSON"),
+            "the warning must state why the file was judged corrupt, got: {warning}"
+        );
     }
 
     #[test]
-    fn load_rejects_an_unknown_top_level_field() {
+    fn load_recovers_from_an_unknown_top_level_field() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
             r#"{"formatVersion": 1, "definitions": [], "extra": true}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_an_unknown_field_on_a_definition() {
+    fn load_recovers_from_an_unknown_field_on_a_definition() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -700,19 +920,19 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_missing_required_top_level_field() {
+    fn load_recovers_from_a_missing_required_top_level_field() {
         let dir = tempdir().unwrap();
         write_raw(dir.path(), r#"{"formatVersion": 1}"#);
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_missing_required_definition_field() {
+    fn load_recovers_from_a_missing_required_definition_field() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -722,19 +942,27 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_an_unsupported_format_version() {
+    fn load_recovers_from_an_unsupported_format_version() {
         let dir = tempdir().unwrap();
         write_raw(dir.path(), r#"{"formatVersion": 2, "definitions": []}"#);
 
-        assert_load_fails(dir.path());
+        let warning = assert_load_recovers(dir.path());
+
+        // Same diagnostic-content guard as the not-valid-JSON case above,
+        // for the other recovery trigger: the declared, unrecognized
+        // formatVersion must actually appear in the warning.
+        assert!(
+            warning.contains("formatVersion 2"),
+            "the warning must mention the unrecognized formatVersion, got: {warning}"
+        );
     }
 
     #[test]
-    fn load_rejects_an_invalid_tls_mode() {
+    fn load_recovers_from_an_invalid_tls_mode() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -744,11 +972,11 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_port_of_zero() {
+    fn load_recovers_from_a_port_of_zero() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -758,11 +986,11 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_port_above_65535() {
+    fn load_recovers_from_a_port_above_65535() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -772,11 +1000,11 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_blank_name() {
+    fn load_recovers_from_a_blank_name() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -786,11 +1014,11 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_an_id_of_zero() {
+    fn load_recovers_from_an_id_of_zero() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -800,7 +1028,7 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     /// F1 (cascade task 10 review): a persisted `id` of `u64::MAX` would
@@ -813,7 +1041,7 @@ mod tests {
     /// above, closes the concretely demonstrated repro without touching
     /// `core`'s mint at all.
     #[test]
-    fn load_rejects_an_id_that_would_overflow_the_id_mint() {
+    fn load_recovers_from_an_id_that_would_overflow_the_id_mint() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -826,7 +1054,7 @@ mod tests {
             ),
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     /// The companion boundary case to the test above: an id one below the
@@ -853,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn load_rejects_a_duplicate_id() {
+    fn load_recovers_from_a_duplicate_id() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -865,11 +1093,11 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
-    fn load_rejects_a_duplicate_name() {
+    fn load_recovers_from_a_duplicate_name() {
         let dir = tempdir().unwrap();
         write_raw(
             dir.path(),
@@ -881,7 +1109,7 @@ mod tests {
             ]}"#,
         );
 
-        assert_load_fails(dir.path());
+        assert_load_recovers(dir.path());
     }
 
     #[test]
@@ -926,6 +1154,347 @@ mod tests {
             .map(|(_, def)| def.name().as_str())
             .collect();
         assert_eq!(names, vec!["staging", "prod"]);
+    }
+
+    #[test]
+    fn a_missing_file_never_triggers_recovery_or_a_warning() {
+        let dir = tempdir().unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.list().is_empty());
+        assert!(
+            !dir.path().join("connections.json.corrupt").exists(),
+            "a missing file must never produce a backup"
+        );
+        assert_eq!(
+            store.take_recovery_warning(),
+            None,
+            "a missing file is not corrupt, so it must not surface a warning"
+        );
+    }
+
+    /// The recovery rule (docs/reference/app-config.md item 5) only covers
+    /// content that fails to parse, fails schema validation, or declares an
+    /// unrecognized `formatVersion` — not an I/O-level read failure. A
+    /// directory in place of the file forces `fs::read_to_string` to fail
+    /// (a portable way to trigger a real `Read` error without needing
+    /// filesystem permission tricks), which must still surface as a hard
+    /// `LoadFailed` and must never attempt a backup, since there is no
+    /// parseable (or even readable) content to preserve.
+    #[test]
+    fn an_unreadable_path_hard_fails_without_attempting_recovery() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("connections.json")).unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+
+        let result = store.load();
+
+        assert!(
+            matches!(result, Err(DefinitionStoreError::LoadFailed(_))),
+            "expected a LoadFailed error, got {result:?}"
+        );
+        assert!(!dir.path().join("connections.json.corrupt").exists());
+        assert_eq!(store.take_recovery_warning(), None);
+    }
+
+    /// The backup-naming scheme (task 11's own choice, docs/reference/
+    /// app-config.md: "an adapter implementation detail") must never
+    /// overwrite an earlier backup: `connections.json.corrupt` is only the
+    /// first candidate, `.1`, `.2`, ... follow for later corruptions found
+    /// in the same directory.
+    #[test]
+    fn a_second_corrupt_load_does_not_clobber_an_existing_backup() {
+        let dir = tempdir().unwrap();
+        write_raw(dir.path(), "first corrupt contents");
+        let store = JsonDefinitionStore::new(dir.path());
+        store.load().unwrap();
+        assert!(dir.path().join("connections.json.corrupt").exists());
+
+        write_raw(dir.path(), "second corrupt contents");
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.list().is_empty());
+        assert!(dir.path().join("connections.json.corrupt.1").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("connections.json.corrupt")).unwrap(),
+            "first corrupt contents",
+            "the first backup must survive untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("connections.json.corrupt.1")).unwrap(),
+            "second corrupt contents"
+        );
+    }
+
+    /// The representative post-recovery path: after `load` recovers from a
+    /// corrupt file, the natural next real action is the user re-adding a
+    /// definition and the app calling `save`. Proves the fresh
+    /// `connections.json` this writes round-trips normally afterward,
+    /// alongside the untouched `.corrupt` backup, and that a clean
+    /// save/reload — once the original warning has already been taken —
+    /// does not resurface it.
+    #[test]
+    fn after_recovering_from_a_corrupt_file_a_fresh_save_and_reload_round_trips_normally() {
+        let dir = tempdir().unwrap();
+        write_raw(dir.path(), "not json at all");
+        let store = JsonDefinitionStore::new(dir.path());
+
+        let mut collection = store.load().unwrap();
+        assert!(collection.list().is_empty());
+        assert!(
+            store.take_recovery_warning().is_some(),
+            "the initial corrupt load must report a recovery warning"
+        );
+
+        collection.add(sample_definition("prod")).unwrap();
+        store.save(&collection).unwrap();
+        let reloaded = store.load().unwrap();
+
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.list()[0].1.name().as_str(), "prod");
+        assert_eq!(
+            store.take_recovery_warning(),
+            None,
+            "a clean save/reload after the recovery was already handled must not repeat it"
+        );
+        assert!(
+            dir.path().join("connections.json.corrupt").exists(),
+            "the original corrupt backup must remain untouched by the later save"
+        );
+    }
+
+    /// The real `JsonDefinitionStore`'s own `Mutex`-backed warning slot —
+    /// not `FakeDefinitionStore`'s independent implementation — must uphold
+    /// the same one-shot "take" contract: a second, un-preceded-by-a-new-
+    /// recovery call returns `None`, and a later, independent recovery
+    /// repopulates it with a fresh, distinguishable reason.
+    #[test]
+    fn take_recovery_warning_on_the_real_store_is_one_shot_and_a_later_recovery_repopulates_it() {
+        let dir = tempdir().unwrap();
+        write_raw(dir.path(), "not json at all");
+        let store = JsonDefinitionStore::new(dir.path());
+        store.load().unwrap();
+
+        let first = store.take_recovery_warning();
+        assert!(first.is_some());
+        assert_eq!(
+            store.take_recovery_warning(),
+            None,
+            "a taken warning must not be reported again"
+        );
+
+        // A second, independent corruption — the app being re-run against a
+        // fresh bad file after the first was already backed up away.
+        write_raw(dir.path(), "still not json");
+        store.load().unwrap();
+
+        let second = store.take_recovery_warning();
+        assert!(
+            second.is_some(),
+            "a later recovery must repopulate the warning"
+        );
+        assert_ne!(
+            first, second,
+            "the two backups land at different paths, so their reasons must differ"
+        );
+    }
+
+    /// Detects an effective UID of 0 by reading `/proc/self/status` — no
+    /// `libc` dependency needed for a single check, and this project is
+    /// Linux-only (AGENTS.md), so `/proc` is always available. Root bypasses
+    /// Unix permission checks entirely, which would silently defeat the
+    /// permission-based failure the test below relies on.
+    fn running_as_root() -> bool {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .map(|line| line.split_whitespace().nth(1) == Some("0"))
+            })
+            .unwrap_or(false)
+    }
+
+    /// F7 (cascade task 11 review): a compound failure — content corruption
+    /// *and* the backup rename itself failing — must not drop the original
+    /// corruption cause from the propagated error. Revoking write
+    /// permission on the containing directory (read/execute only) forces
+    /// the backup `fs::rename` to fail with `EACCES` deterministically.
+    /// Pre-occupying the backup *path* itself (as task 10's cascade review
+    /// did for `write_atomically`'s fixed-destination rename) does not work
+    /// here: `first_available_backup_path` would simply scan past an
+    /// occupied name and pick the next free one instead of failing.
+    #[test]
+    fn a_failed_backup_rename_still_reports_the_original_corruption_cause() {
+        if running_as_root() {
+            eprintln!(
+                "skipping a_failed_backup_rename_still_reports_the_original_corruption_cause: \
+                 running as root bypasses the permission check this test relies on"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        write_raw(dir.path(), "not json at all");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+
+        let result = store.load();
+
+        // Restore write permission immediately, before any assertion can
+        // panic, so the tempdir's own `Drop` cleanup (which needs to remove
+        // entries from this directory) never fails regardless of outcome.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let Err(DefinitionStoreError::LoadFailed(message)) = result else {
+            panic!("expected a LoadFailed error, got {result:?}");
+        };
+        assert!(
+            message.contains("not valid JSON"),
+            "the original corruption cause must survive into the error, got: {message}"
+        );
+    }
+
+    /// A minimal in-process `Write`r so a test can assert against captured
+    /// `tracing` output without touching stdio or the filesystem — the same
+    /// pattern `crates/app/src/telemetry.rs` uses for its own subscriber
+    /// tests. `tracing::subscriber::with_default` scopes the subscriber to
+    /// the current thread for the duration of the closure, so, unlike a
+    /// global `try_init`, any number of tests may use this concurrently
+    /// without colliding (TESTING.md: `cargo-nextest` isolates tests into
+    /// separate processes anyway, but this stays safe under the `cargo
+    /// test` fallback too).
+    #[derive(Clone, Default)]
+    struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl SharedBuffer {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Builds a `tracing_subscriber` that renders every span (including
+    /// close events, so a span's own name is captured even for a
+    /// zero-work, instantaneous operation) and event into `buf`.
+    fn capturing_subscriber(buf: SharedBuffer) -> impl tracing::Subscriber + Send + Sync {
+        use tracing_subscriber::fmt::format::FmtSpan;
+        use tracing_subscriber::prelude::*;
+
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_span_events(FmtSpan::CLOSE)
+            .with_writer(move || buf.clone());
+        tracing_subscriber::registry().with(layer)
+    }
+
+    #[test]
+    fn load_emits_a_span_named_config_store_load() {
+        let dir = tempdir().unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+        let buf = SharedBuffer::default();
+        let subscriber = capturing_subscriber(buf.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            store.load().unwrap();
+        });
+
+        assert!(
+            buf.contents().contains("config_store.load"),
+            "expected a config_store.load span in: {}",
+            buf.contents()
+        );
+    }
+
+    #[test]
+    fn save_emits_a_span_named_config_store_save() {
+        let dir = tempdir().unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+        let buf = SharedBuffer::default();
+        let subscriber = capturing_subscriber(buf.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            store.save(&DefinitionsCollection::new()).unwrap();
+        });
+
+        assert!(
+            buf.contents().contains("config_store.save"),
+            "expected a config_store.save span in: {}",
+            buf.contents()
+        );
+    }
+
+    /// docs/standards/logging-errors.md's Levels section: "save start and
+    /// result (with counts and durations)" at INFO. The span above already
+    /// covers "start"/duration; this is the minimal adapter-side addition
+    /// that closes the "result (with counts)" half — one INFO event naming
+    /// the outcome and carrying the saved definition count.
+    #[test]
+    fn save_emits_an_info_result_event_carrying_the_definition_count() {
+        let dir = tempdir().unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+        let mut collection = DefinitionsCollection::new();
+        collection.add(sample_definition("prod")).unwrap();
+        collection.add(sample_definition("staging")).unwrap();
+        let buf = SharedBuffer::default();
+        let subscriber = capturing_subscriber(buf.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            store.save(&collection).unwrap();
+        });
+
+        let contents = buf.contents();
+        assert!(
+            contents.contains("connections.json saved"),
+            "expected a save-result event in: {contents}"
+        );
+        assert!(
+            contents.contains("count=2"),
+            "expected the result event to carry the saved definition count in: {contents}"
+        );
+    }
+
+    /// docs/standards/logging-errors.md names "corrupt-file recoveries"
+    /// explicitly as a `WARN`-level example; this asserts the adapter
+    /// actually emits one at the moment of recovery, alongside the
+    /// port-level `take_recovery_warning` signal `assert_load_recovers`
+    /// already covers.
+    #[test]
+    fn load_of_a_corrupt_file_emits_a_warn_event() {
+        let dir = tempdir().unwrap();
+        write_raw(dir.path(), "not json at all");
+        let store = JsonDefinitionStore::new(dir.path());
+        let buf = SharedBuffer::default();
+        let subscriber = capturing_subscriber(buf.clone());
+
+        tracing::subscriber::with_default(subscriber, || {
+            store.load().unwrap();
+        });
+
+        let contents = buf.contents();
+        assert!(
+            contents.contains("WARN"),
+            "expected a WARN event in: {contents}"
+        );
+        assert!(
+            contents.to_lowercase().contains("corrupt"),
+            "expected the warning to mention corruption in: {contents}"
+        );
     }
 
     mod xdg {

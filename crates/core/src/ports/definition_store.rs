@@ -3,13 +3,19 @@
 //! (load/save the definitions collection)").
 //!
 //! The adapter-config implementation (task 10) persists canonical JSON in
-//! the XDG config directory and owns corrupt-file recovery (task 11); this
-//! port fixes only the operations' shape. `load`'s contract already
+//! the XDG config directory; task 11 adds corrupt-file recovery on top.
+//! This port fixes only the operations' shape. `load`'s contract already
 //! reflects the spec's corruption exception: a corrupt file is the
 //! adapter's problem to recover from (backup, then start with an empty
 //! list plus a logged warning) — never surfaced here as an error, so
 //! `DefinitionStoreError` covers only failures the adapter cannot itself
 //! recover from (e.g. the config directory is unwritable).
+//!
+//! [`DefinitionStore::take_recovery_warning`] (task 11) is the additive
+//! port-level channel for that logged warning: `load` itself cannot carry
+//! it without turning a successful recovery into something that looks like
+//! a failure, so the warning is a separate, pull-based signal a caller
+//! reads after calling `load`.
 
 use crate::connection::DefinitionsCollection;
 use thiserror::Error;
@@ -41,4 +47,25 @@ pub trait DefinitionStore: Send + Sync {
 
     /// Persists `collection`, replacing whatever was previously saved.
     fn save(&self, collection: &DefinitionsCollection) -> Result<(), DefinitionStoreError>;
+
+    /// Returns, and clears, a description of the most recent corrupt-file
+    /// recovery this store performed during `load` — `None` if no recovery
+    /// has happened since the last time this was read (or ever).
+    ///
+    /// docs/reference/app-config.md's corrupt-file recovery rule requires
+    /// the app to state why a concern was reset to its empty/default
+    /// state; this is the port-level half of that (task 11), alongside the
+    /// `tracing` `WARN` event the adapter also emits at the moment of
+    /// recovery (docs/standards/logging-errors.md: "corrupt-file
+    /// recoveries" are named explicitly as a `WARN`-level example). A
+    /// missing file is never a recovery — only a file that failed to
+    /// parse, failed schema validation, or declared an unrecognized
+    /// `formatVersion` is.
+    ///
+    /// Defaults to always returning `None`, so implementations (and fakes)
+    /// that never need to recover — because they hold no on-disk
+    /// representation that can go corrupt — need not override it.
+    fn take_recovery_warning(&self) -> Option<String> {
+        None
+    }
 }
