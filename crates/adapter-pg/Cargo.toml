@@ -72,6 +72,15 @@ rustls = { version = "0.23.42", default-features = false, features = [
 rustls-native-certs = "0.8.4"
 
 [dev-dependencies]
+# Generates a fresh, throwaway self-signed certificate/key pair per test
+# run (connection-management task 15's `spawn_self_signed_tls_server`
+# fixture) -- proves the `TlsMode::VerifyFull` certificate-verification-
+# failure shape against a real `rustls::ServerConnection` handshake,
+# hermetically, with no committed certificate file to ever go stale.
+# Default features ("ring") match this crate's own choice of crypto
+# provider (`rustls`'s own "ring" feature above; `gateway::tls`'s module
+# doc has the full rationale) -- no separate justification needed here.
+rcgen = "0.14.8"
 rstest = "0.26.1"
 # "blocking" (this crate's own opt-in): `SyncRunner`/`Container`, the
 # plain-synchronous container API `tests/postgres_integration.rs` uses --

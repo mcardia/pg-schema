@@ -201,13 +201,20 @@ mod tests {
     // real (see the impl above -- both unconditionally return `Ok`) but is
     // only end-to-end exercised once a real TLS handshake actually reaches
     // the signature-verification step, which requires a TLS-terminating
-    // PostgreSQL server. None of this task's containers configure one (the
-    // default `postgres` image ships with TLS off) -- standing one up with
-    // a real certificate/key pair, solely to exercise these two
-    // unconditional-`Ok` methods, is exactly the "disproportionate"
-    // TLS-enabled-container case the task brief allows deferring; task 15
-    // (TLS failure sub-categorization) is the natural place to add it if a
-    // real handshake fixture becomes valuable there anyway.
+    // server. Task 15 did add exactly such a fixture
+    // (`test_support::spawn_self_signed_tls_server`, a genuine
+    // `rustls::ServerConnection` presenting an `rcgen`-generated
+    // certificate) -- but for `TlsMode::VerifyFull`
+    // (`native_roots_connector`), whose own certificate-verification
+    // failure it exists to prove; it does not (and, having no
+    // `SELECT version()` responder, could not) exercise a *successful*
+    // `TlsMode::Require` handshake all the way through
+    // `DangerAcceptingVerifier`'s signature-verification methods.
+    // Extending that fixture to also serve a full success path, solely to
+    // reach these two unconditional-`Ok` methods, remains the
+    // "disproportionate" case the task brief allows deferring -- their
+    // "always accept" contract is still fully proven by the direct test
+    // below plus the impl itself.
 
     #[test]
     fn danger_accepting_verifier_reports_a_non_empty_supported_scheme_list() {

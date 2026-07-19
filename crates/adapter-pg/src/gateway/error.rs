@@ -96,6 +96,31 @@
 //! not come from a real `io::Error` -- correctly isolates only the
 //! client-side "you never gave me a password to try" refusal, without
 //! disturbing the genuine network-failure case.
+//!
+//! ## TLS-shape completeness (connection-management task 15)
+//!
+//! The single `message.contains("TLS handshake")` check above is a
+//! *complete* categorization of every TLS failure shape `tokio_postgres`'s
+//! public API can produce, not merely the one shape (server refuses TLS
+//! outright, the `'N'` reply under `SslMode::Require`) task 14's own test
+//! happened to cover first. `tokio_postgres::Error::tls` -- the *only*
+//! constructor of the `Kind::Tls` variant whose `Display` text is this
+//! exact string (grepping this crate's own source confirms every one of
+//! its call sites) -- is used for every failure `connect_tls` can produce:
+//! the server declining TLS, a missing hostname, *and* the actual
+//! `tls.connect(stream)` call that performs the real handshake and
+//! certificate verification. A `rustls` certificate-verification failure
+//! (untrusted/self-signed issuer, hostname/IP mismatch, or any other
+//! verification error) surfaces from that same `tls.connect` call, gets
+//! wrapped by the *same* `Error::tls(e.into())`, and therefore produces
+//! the *same* `Kind::Tls`/`"error performing TLS handshake"` shape this
+//! function already recognizes -- no separate branch was needed to make
+//! this function correct for that shape; `test_support::spawn_self_signed_tls_server`
+//! and this module's own
+//! `a_self_signed_certificate_under_verify_full_maps_to_tls_failed` test
+//! (plus `gateway.rs`'s equivalent end-to-end test through the real
+//! `TokioPostgresDbGateway`) exist to *prove* that claim against a real
+//! `rustls` handshake, not to add new categorization logic for it.
 
 use pg_schema_core::connection::ConnectionFailure;
 use tokio_postgres::error::SqlState;
@@ -272,6 +297,35 @@ mod tests {
             ConnectionFailure::AuthFailed,
             "a server demanding a password the client never supplied must be reported as \
              AuthFailed, not NetworkUnreachable"
+        );
+    }
+
+    #[test]
+    fn a_self_signed_certificate_under_verify_full_maps_to_tls_failed() {
+        let (port, server) = test_support::spawn_self_signed_tls_server();
+
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("probe")
+            .dbname("probe")
+            .ssl_mode(SslMode::Require)
+            .connect_timeout(Duration::from_secs(2));
+
+        let connector =
+            tls::native_roots_connector().expect("native roots load on this development machine");
+        let error = runtime()
+            .block_on(config.connect(connector))
+            .err()
+            .expect("a self-signed certificate must fail verification under VerifyFull");
+
+        server.join().unwrap();
+        assert_eq!(
+            map_connect_error(&error, &config),
+            ConnectionFailure::TlsFailed,
+            "a certificate-verification failure must be categorized identically to an outright \
+             TLS refusal (this module's own doc, \"TLS-shape completeness\")"
         );
     }
 

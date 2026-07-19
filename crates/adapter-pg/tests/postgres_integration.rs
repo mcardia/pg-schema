@@ -51,9 +51,37 @@
 //! configures TLS) and confirms the hermetic fake server's behavior
 //! matches a real server's -- deliberately not standing up a
 //! TLS-*terminating* container (self-signed certificate, custom
-//! `postgresql.conf`) for the deeper certificate-verification path, which
-//! would be disproportionate for this task; that lands, if ever needed,
-//! with task 15's TLS failure sub-categorization work.
+//! `postgresql.conf`) for the deeper certificate-verification path.
+//!
+//! ## Task 15 additions: version gate and TLS certificate verification
+//!
+//! The version gate (`gateway::version`, task 15) needs no *new* test in
+//! this file: `succeeds_and_reports_the_server_version`'s existing
+//! 14/15/16/17 matrix already proves the gate does not falsely reject any
+//! PRD-supported server (each real container's reported major version
+//! passes `version::reject_if_unsupported` and the query still runs) --
+//! adding a fifth, below-minimum case here would need a `postgres:13`
+//! container, which is not part of this project's sanctioned image matrix
+//! (`docs/development-environment.md` pre-pulls only 14-17); that shape is
+//! covered hermetically instead, by
+//! `src/gateway.rs::tests::rejects_a_server_reporting_a_version_below_the_minimum`
+//! against `test_support::spawn_server_reporting_version`, a fixture that
+//! completes a full, real startup handshake reporting an arbitrary
+//! `server_version` without needing any actual PostgreSQL binary at all.
+//!
+//! The certificate-verification-failure shape under `TlsMode::VerifyFull`
+//! (self-signed certificate, hostname mismatch) is likewise covered
+//! hermetically rather than with a TLS-terminating container here:
+//! `test_support::spawn_self_signed_tls_server` drives a genuine
+//! `rustls::ServerConnection` (not a hand-rolled fake), which reproduces
+//! the real certificate-verification failure a TLS-terminating container
+//! would, without the extra complexity of building and mounting a custom
+//! `postgresql.conf` plus a certificate/key pair into a container image
+//! solely for this. `src/gateway.rs`'s and `src/gateway/error.rs`'s own
+//! test modules use it; see `src/gateway/error.rs`'s "TLS-shape
+//! completeness" doc section for why this one fixture is a complete proof
+//! for every TLS-phase failure shape, not only the one it directly
+//! constructs.
 //!
 //! ## Why these tests are plain, synchronous `#[test]`s -- not `#[tokio::test]`
 //!

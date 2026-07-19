@@ -37,10 +37,16 @@
 //! [`BackgroundRuntime`] (task 13), wrapped in [`panic_safe::panic_safe`]
 //! so a panic inside the job still resolves `on_complete` with a
 //! documented outcome instead of silently vanishing (`panic_safe`'s own
-//! module doc). Connecting, querying `SELECT version()`, and closing the
+//! module doc). Connecting, gating the server's reported version
+//! (`version`, task 15), querying `SELECT version()`, and closing the
 //! transient connection all happen inside [`run`]/[`finish`]; every
 //! `tokio_postgres::Error` this produces is categorized by
-//! [`error::map_connect_error`].
+//! [`error::map_connect_error`], and a server whose major version is
+//! below `pg_schema_core::connection::MIN_SUPPORTED_MAJOR_VERSION` is
+//! rejected by [`version::reject_if_unsupported`] before the query ever
+//! runs -- see the `version` module's own doc for the gate itself, and
+//! why it reads the `server_version` connection parameter rather than
+//! `SELECT version()`'s own return value or `server_version_num`.
 //!
 //! `test_connection` never keeps the connection open on success
 //! (`db_gateway`'s own doc) -- [`finish`] always drops the client and
@@ -56,6 +62,7 @@ mod config;
 mod error;
 mod panic_safe;
 mod tls;
+mod version;
 
 #[cfg(test)]
 mod test_support;
@@ -186,13 +193,21 @@ async fn run(
 }
 
 /// Runs `SELECT version()` on a freshly connected `client`, then closes the
-/// transient connection regardless of the query's outcome
-/// (`test_connection` never keeps a connection open on success --
-/// `db_gateway`'s own doc). `pg_config` is the same config the connect
-/// attempt just used -- threaded through only so a query-phase failure can
-/// still be categorized by `error::map_connect_error` on equal footing
-/// with a connect-phase one (in practice a query-phase failure is never
-/// the missing-password shape that config informs, since authentication
+/// transient connection regardless of the outcome (`test_connection` never
+/// keeps a connection open on success -- `db_gateway`'s own doc). Before
+/// ever issuing that query, the server's own reported `server_version` --
+/// read off `connection` before it moves into the spawned driver task
+/// below, since `Connection::parameter` only exists on the value itself
+/// (`gateway::version`'s module doc has the full source-selection
+/// rationale) -- is checked against `MIN_SUPPORTED_MAJOR_VERSION` (task
+/// 15): a server below the floor is rejected with
+/// `ConnectionFailure::UnsupportedVersion` without ever running the query
+/// at all -- there is nothing useful to report for a server this app does
+/// not support. `pg_config` is the same config the connect attempt just
+/// used -- threaded through only so a query-phase failure can still be
+/// categorized by `error::map_connect_error` on equal footing with a
+/// connect-phase one (in practice a query-phase failure is never the
+/// missing-password shape that config informs, since authentication
 /// already succeeded by the time `finish` is ever called).
 async fn finish<S>(
     client: Client,
@@ -202,17 +217,25 @@ async fn finish<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let server_version = connection.parameter("server_version").map(str::to_owned);
+
     let connection_task = tokio::spawn(async move {
         if let Err(source) = connection.await {
             tracing::debug!(%source, "test-connection's transient connection ended with an error");
         }
     });
 
-    let outcome = client
-        .query_one("SELECT version()", &[])
-        .await
-        .map(|row| TestOutcome::new(row.get::<_, String>(0)))
-        .map_err(|source| error::map_connect_error(&source, pg_config));
+    let outcome = match server_version
+        .as_deref()
+        .and_then(version::reject_if_unsupported)
+    {
+        Some(failure) => Err(failure),
+        None => client
+            .query_one("SELECT version()", &[])
+            .await
+            .map(|row| TestOutcome::new(row.get::<_, String>(0)))
+            .map_err(|source| error::map_connect_error(&source, pg_config)),
+    };
 
     drop(client);
     connection_task.abort();
@@ -315,6 +338,50 @@ mod tests {
         let (port, server) = test_support::spawn_tls_declining_server();
         let gateway = TokioPostgresDbGateway::new().unwrap();
         let definition = definition_at(port, TlsMode::Require);
+        let (tx, rx) = mpsc::channel();
+
+        let _handle = gateway.test_connection(
+            &definition,
+            None,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+
+        assert_eq!(
+            rx.recv_timeout(TEST_BOUND).unwrap(),
+            Err(ConnectionFailure::TlsFailed)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_a_server_reporting_a_version_below_the_minimum() {
+        let (port, server) = test_support::spawn_server_reporting_version("13.4");
+        let gateway = TokioPostgresDbGateway::new().unwrap();
+        let definition = definition_at(port, TlsMode::Disable);
+        let (tx, rx) = mpsc::channel();
+
+        let _handle = gateway.test_connection(
+            &definition,
+            None,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+
+        assert_eq!(
+            rx.recv_timeout(TEST_BOUND).unwrap(),
+            Err(ConnectionFailure::UnsupportedVersion("13.4".to_string()))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_tls_failed_when_the_server_presents_a_self_signed_certificate_under_verify_full() {
+        let (port, server) = test_support::spawn_self_signed_tls_server();
+        let gateway = TokioPostgresDbGateway::new().unwrap();
+        let definition = definition_at(port, TlsMode::VerifyFull);
         let (tx, rx) = mpsc::channel();
 
         let _handle = gateway.test_connection(

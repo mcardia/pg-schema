@@ -11,4 +11,4 @@ pub use definition::{
     ConnectionDefinition, ConnectionDefinitionError, ConnectionName, DatabaseName, Host, Port,
     TlsMode, Username,
 };
-pub use test_result::{ConnectionFailure, TestOutcome};
+pub use test_result::{ConnectionFailure, MIN_SUPPORTED_MAJOR_VERSION, TestOutcome};

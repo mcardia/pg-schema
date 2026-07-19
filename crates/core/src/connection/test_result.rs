@@ -11,6 +11,17 @@
 
 use thiserror::Error;
 
+/// The minimum PostgreSQL major version this app supports (PRD scope:
+/// PostgreSQL 14-17) -- the single source of truth for the version-gate
+/// threshold `adapter-pg`'s `DbGateway` enforces after a successful
+/// connect (connection-management task 15; consumed by
+/// `adapter-pg::gateway::version`). No upper bound is defined: the PRD
+/// only blocks versions *below* 14 (task 5 cascade review explicitly
+/// rejected a `MAX_SUPPORTED_MAJOR_VERSION` counterpart) -- a server
+/// reporting a newer major than this app has been tested against is never
+/// rejected by this threshold, only versions below it are.
+pub const MIN_SUPPORTED_MAJOR_VERSION: u32 = 14;
+
 /// Successful outcome of testing (or opening) a connection: the server
 /// accepted the connection and answered `SELECT version()`. Carries the
 /// server-reported version string so the UI can display it (spec: "success
@@ -52,17 +63,22 @@ pub enum ConnectionFailure {
     /// TLS negotiation or certificate validation failed.
     #[error("TLS negotiation or certificate validation failed")]
     TlsFailed,
-    /// The server answered but reports a version below the minimum
-    /// supported major version (14; PRD scope is PostgreSQL 14-17). Carries
-    /// the server-reported version string, so the UI can state which
-    /// version was found.
+    /// The server answered but reports a major version below
+    /// [`MIN_SUPPORTED_MAJOR_VERSION`] (PRD scope is PostgreSQL 14-17).
+    /// Carries the server-reported version string, so the UI can state
+    /// which version was found.
     #[error("unsupported server version: {0}")]
     UnsupportedVersion(String),
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionFailure, TestOutcome};
+    use super::{ConnectionFailure, MIN_SUPPORTED_MAJOR_VERSION, TestOutcome};
+
+    #[test]
+    fn min_supported_major_version_is_fourteen() {
+        assert_eq!(MIN_SUPPORTED_MAJOR_VERSION, 14);
+    }
 
     #[test]
     fn test_outcome_exposes_the_server_version() {

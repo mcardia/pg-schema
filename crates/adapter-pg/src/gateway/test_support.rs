@@ -10,8 +10,10 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 /// Binds an ephemeral loopback port and immediately drops the listener, so
 /// nothing is listening there afterward -- a subsequent connection attempt
@@ -133,6 +135,154 @@ pub(crate) fn spawn_password_required_server() -> (u16, thread::JoinHandle<()>) 
         stream
             .write_all(&response)
             .expect("send AuthenticationCleartextPassword");
+    });
+
+    (port, handle)
+}
+
+/// Spawns a background thread that completes a full, successful,
+/// passwordless (`trust`-equivalent) startup handshake -- reading and
+/// discarding the client's `StartupMessage`, replying `AuthenticationOk`
+/// (tag `b'R'`, length 8, code 0), a `ParameterStatus` (tag `b'S'`)
+/// reporting `server_version` as `reported_version`, then `ReadyForQuery`
+/// (tag `b'Z'`, status `b'I'` -- idle) -- then blocks until the client
+/// closes its side. Exists to exercise `gateway::version`'s gate
+/// hermetically: a real disposable `postgres:13` container is not part of
+/// this project's sanctioned image matrix
+/// (`docs/development-environment.md` pre-pulls only 14-17, the
+/// PRD-supported range, and does not sanction pulling an unlisted image),
+/// so this fixture reproduces, without a container, the one behavior a
+/// below-minimum server actually exhibits that this task's gate reads --
+/// reporting its own major version during the startup handshake, before
+/// any query is ever sent. `test_connection` never reaches
+/// `SELECT version()` for a rejected server (`gateway.rs`'s `finish`), so
+/// this fixture never needs to answer one either.
+pub(crate) fn spawn_server_reporting_version(
+    reported_version: &str,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
+    let port = listener.local_addr().unwrap().port();
+    let reported_version = reported_version.to_string();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("accept the one expected connection");
+
+        let mut length_bytes = [0u8; 4];
+        stream
+            .read_exact(&mut length_bytes)
+            .expect("read the StartupMessage's 4-byte length prefix");
+        let total_length = u32::from_be_bytes(length_bytes) as usize;
+        let mut rest = vec![0u8; total_length - length_bytes.len()];
+        stream
+            .read_exact(&mut rest)
+            .expect("read (and discard) the remainder of the StartupMessage");
+
+        let mut auth_ok = Vec::with_capacity(9);
+        auth_ok.push(b'R');
+        auth_ok.extend_from_slice(&8i32.to_be_bytes());
+        auth_ok.extend_from_slice(&0i32.to_be_bytes());
+        stream.write_all(&auth_ok).expect("send AuthenticationOk");
+
+        let mut parameter_body = Vec::new();
+        parameter_body.extend_from_slice(b"server_version");
+        parameter_body.push(0);
+        parameter_body.extend_from_slice(reported_version.as_bytes());
+        parameter_body.push(0);
+        let mut parameter_status = Vec::with_capacity(5 + parameter_body.len());
+        parameter_status.push(b'S');
+        parameter_status.extend_from_slice(&(4 + parameter_body.len() as i32).to_be_bytes());
+        parameter_status.extend_from_slice(&parameter_body);
+        stream
+            .write_all(&parameter_status)
+            .expect("send ParameterStatus(server_version)");
+
+        stream
+            .write_all(&[b'Z', 0, 0, 0, 5, b'I'])
+            .expect("send ReadyForQuery");
+
+        // The real caller (`test_connection`) never sends a query once the
+        // version gate rejects the connection -- there is nothing more to
+        // read. Block until the client closes its side, the same "observe
+        // the close" idiom `spawn_hanging_server` uses, so this thread
+        // does not race ahead of the assertion it exists to support.
+        let mut probe = [0u8; 1];
+        let _ = stream.read(&mut probe);
+    });
+
+    (port, handle)
+}
+
+/// Spawns a background thread that answers the `SSLRequest` handshake
+/// affirmatively (`b'S'` -- TLS supported, unlike
+/// [`spawn_tls_declining_server`]'s `b'N'`), then completes a real TLS
+/// server handshake (genuine `rustls::ServerConnection`, not a hand-rolled
+/// fake) presenting a self-signed certificate for `"localhost"` --
+/// generated fresh per call via `rcgen`, never a committed fixture file,
+/// so nothing here can ever go stale against a future `rcgen`/`rustls`
+/// version. Exercises the `TlsMode::VerifyFull`
+/// (`gateway::tls::native_roots_connector`) certificate-verification-
+/// failure shape hermetically: a self-signed certificate never chains to
+/// any root in the platform trust store, and its only SAN is the DNS name
+/// `"localhost"`, not the IP address these tests connect through -- either
+/// mismatch alone fails verification, so this one fixture reproduces both
+/// of the shapes the task brief names ("self-signed, hostname mismatch").
+/// `tokio_postgres` funnels every such failure into the exact same
+/// `Kind::Tls` category as the outright-SSL-refusal shape
+/// [`spawn_tls_declining_server`] covers (`gateway/error.rs`'s own module
+/// doc has the full completeness argument), so `ConnectionFailure::TlsFailed`
+/// is the expected outcome here too.
+///
+/// A five-second read timeout is set on the accepted socket as a defensive
+/// bound: a genuine TLS 1.3 handshake against a real `rustls` client
+/// should never need it, but this fixture is meaningfully more complex
+/// than this module's other ones, so failing fast with a clear I/O error
+/// (surfaced only as a discarded `Result` here -- see below) is preferable
+/// to a hung test thread if some future change ever breaks that
+/// assumption.
+///
+/// The handshake's own outcome on this (server) side is not asserted:
+/// `complete_io` naturally errors once the client aborts having rejected
+/// the certificate, which is the expected shape of that rejection from the
+/// server's own vantage point, not a fixture bug -- the client's reported
+/// `ConnectionFailure` is what the test using this fixture actually
+/// asserts.
+pub(crate) fn spawn_self_signed_tls_server() -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
+    let port = listener.local_addr().unwrap().port();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener
+            .accept()
+            .expect("accept the one expected connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set a defensive read timeout on the accepted socket");
+
+        let mut request = [0u8; 8];
+        stream
+            .read_exact(&mut request)
+            .expect("read the fixed-size SSLRequest packet");
+        stream
+            .write_all(b"S")
+            .expect("tell the client TLS is supported");
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                .expect("generate a fresh self-signed certificate");
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports its own default protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], signing_key.into())
+        .expect("install the self-signed certificate and key");
+
+        let mut connection = rustls::ServerConnection::new(Arc::new(server_config))
+            .expect("build the server-side TLS connection state");
+        let _ = connection.complete_io(&mut stream);
     });
 
     (port, handle)
