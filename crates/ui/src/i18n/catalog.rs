@@ -1,6 +1,6 @@
 //! The catalog registry (task 2 of `specs/i18n/tasks.md`): discovers
 //! shipped and drop-in Fluent (`.ftl`) catalogs, validates each against
-//! `docs/reference/translations.md`'s two validation-failure modes, and
+//! `docs/reference/translations.md`'s three validation-failure modes, and
 //! registers the survivors by language identifier. Built once, at startup
 //! ([`CatalogRegistry::discover`] / [`CatalogRegistry::discover_from_xdg`]):
 //! that document is explicit that "discovery runs once, at application
@@ -97,9 +97,9 @@ impl std::fmt::Debug for Catalog {
 }
 
 /// Why a candidate catalog (shipped or drop-in) was excluded from the
-/// registry — the two, and only two, validation-failure modes
+/// registry — the three, and only three, validation-failure modes
 /// `docs/reference/translations.md` fixes ("Validation on load
-/// distinguishes two ways a candidate catalog fails").
+/// distinguishes three ways a candidate catalog fails").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogIssueKind {
     /// The file does not parse as Fluent. `line`/`column` are 1-indexed,

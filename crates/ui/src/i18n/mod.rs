@@ -13,10 +13,17 @@
 //!   first — every later i18n task is built on top of
 //!   [`catalog::CatalogRegistry`].
 //!
+//! - [`selector`] — the language selector (task 3 of
+//!   `specs/i18n/tasks.md`): combines the persisted override ("system" or a
+//!   specific language, taken as a plain input value — persistence itself
+//!   is task 7's job) with the detected system locale (also a plain input
+//!   value — real `QLocale::system` wiring is task 6's job) to resolve which
+//!   [`catalog::CatalogRegistry`]-registered catalog becomes active.
+//!
 //! Later tasks add sibling modules here, in `specs/i18n/tasks.md` order:
-//! a language selector (task 3), a fallback-chain resolver (task 4), the
-//! completeness gate (task 5), and the `cxx-qt` bridge singleton (task 6,
-//! the first piece of this tree that does depend on Qt). None of that
-//! exists yet.
+//! a fallback-chain resolver (task 4), the completeness gate (task 5), and
+//! the `cxx-qt` bridge singleton (task 6, the first piece of this tree that
+//! does depend on Qt). None of that exists yet.
 
 pub mod catalog;
+pub mod selector;
