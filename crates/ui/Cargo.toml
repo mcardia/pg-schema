@@ -11,8 +11,13 @@ description = "QML presentation, structured editors and the custom diagram canva
 cxx = { workspace = true }
 cxx-qt = { workspace = true }
 cxx-qt-lib = { workspace = true }
+fluent = { workspace = true }
 pg-schema-core = { path = "../core" }
 tracing = { workspace = true }
+unic-langid = { workspace = true }
 
 [build-dependencies]
 cxx-qt-build = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -7,6 +7,11 @@
 //! - [`view_model`] — pure Rust, no `cxx-qt`/Qt dependency: row mapping, CRUD
 //!   validation flow, and connection-operation orchestration. Fully unit
 //!   tested (docs/standards/TESTING.md); read this module first.
+//! - [`i18n`] — internationalization (ADR-012: key-based Fluent catalogs
+//!   resolved in Rust). Pure Rust, no `cxx-qt`/Qt dependency, exactly like
+//!   [`view_model`] above — see that module's own doc tree for the
+//!   catalog registry (task 2 of `specs/i18n/tasks.md`) and the tasks
+//!   still to come on top of it.
 //! - `definitions_model` — the `cxx-qt` bridge exposing
 //!   `qobject::DefinitionsModel` (a `QAbstractListModel`) with the CRUD
 //!   invokables, thinly delegating to [`view_model::DefinitionsModelState`].
@@ -56,6 +61,7 @@
 
 pub mod connection_manager;
 pub mod definitions_model;
+pub mod i18n;
 #[cfg(test)]
 mod test_support;
 pub mod view_model;

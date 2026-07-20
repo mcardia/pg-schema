@@ -8,7 +8,7 @@ audience: [engineering, AI agents]
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
 - [x] 1. Docs: author `docs/reference/translations.md` — catalog locations (shipped + XDG drop-in), key naming convention, fallback policy, drop-in contract
-- [ ] 2. UI `i18n`: catalog registry — discovery from resources and user directory, Fluent validation with file/position reporting, malformed exclusion, drop-in override notice
+- [x] 2. UI `i18n`: catalog registry — discovery from resources and user directory, Fluent validation with file/position reporting, malformed exclusion, drop-in override notice
 - [ ] 3. UI `i18n`: language selector — system-locale detection, override precedence (system / specific), closest-catalog resolution, English default, stale-override fallback
 - [ ] 4. UI `i18n`: resolver — active→English fallback chain, once-per-session missing-key reporting, raw-key last resort, interpolation-error safety
 - [ ] 5. UI `i18n`: completeness gate — extract referenced keys from QML and Rust UI code, assert presence in the English catalog, wire as failing test

@@ -230,8 +230,8 @@ overridden:
    and a handful of message keys is valid; the fallback policy above covers
    everything else through English.
 
-**Validation on load** distinguishes two ways a candidate catalog fails, both
-excluded and both reported, with the app continuing on the remaining catalogs
+**Validation on load** distinguishes three ways a candidate catalog fails, all
+excluded and all reported, with the app continuing on the remaining catalogs
 (spec.md: "the app stays fully usable through the fallback chain"):
 
 - **Invalid Fluent syntax** — reported with the file path and the position
@@ -241,13 +241,18 @@ excluded and both reported, with the app continuing on the remaining catalogs
   cleanly but never defines that key. Reported with the file path and the
   reason (no specific position applies to a whole-file omission the way it
   does to a syntax error).
+- **A message or term identifier defined more than once within the same
+  file** — Fluent's grammar permits a repeated identifier to parse cleanly;
+  only registering the parsed file catches the collision. Reported with the
+  file path, the reason, and the duplicated key (no position, for the same
+  reason as the missing-key case above).
 
 **Override with notice:** a drop-in whose language identifier exactly matches
 an already-shipped catalog's identifier replaces it wholesale — every key
 comes from the drop-in file, not a per-key merge with the shipped one — and
 this is reported as a notice, not a warning: an intentional, sanctioned
 override (spec.md), not a defect. If that drop-in itself fails validation
-(either way above), it is excluded like any other invalid catalog and the
+(any way above), it is excluded like any other invalid catalog and the
 shipped catalog it would have overridden stays registered and active — an
 invalid override attempt never removes a working shipped language.
 
