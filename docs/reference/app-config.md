@@ -197,6 +197,83 @@ rule in Shared conventions above.
 
 ---
 
+## Language override — `language-override.json`
+
+- **Owning feature:** i18n. The value this file persists maps to
+  `crates/ui/src/i18n/selector.rs`'s `LanguageOverride` enum (`System` /
+  `Specific(String)`); `crates/adapter-config`'s own
+  `LanguageOverrideValue` mirrors that enum locally rather than importing
+  it — an adapter crate depends on `pg-schema-core` only, never on `ui`
+  (hexagonal layering, ADR-003) — and the UI wiring layer maps between the
+  two.
+- **Location:** `~/.config/pg-schema/language-override.json`.
+- **Purpose:** durable, app-level persistence of the user's manual
+  language choice across restarts. Per spec.md's "Settings language
+  picker" functional requirement, the effective language derives from
+  this persisted override: `"system"` (the default) follows the detected
+  system locale; any other value names a specific catalog identifier
+  directly.
+- **Written/read by:** the `adapter-config` crate's
+  `JsonLanguageOverrideStore`. It never validates a specific identifier
+  against a catalog registry, and never normalizes or canonicalizes it —
+  the value is stored and returned exactly as given. Discovering that a
+  persisted identifier no longer names a registered catalog is
+  `crates/ui/src/i18n/selector.rs`'s job at resolution time (spec.md: "a
+  persisted override for a catalog that no longer exists: fall back to
+  system behavior with a notice"), not this file's reader.
+
+### Shape
+
+Top-level object:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `formatVersion` | integer | yes | `1` is the only value this document currently defines. |
+| `override` | string, non-blank | yes | `"system"` selects the detected system locale (the default). Any other non-blank value is a catalog identifier, persisted exactly as given — never normalized, canonicalized, or validated against the registry by this file's reader or writer; matching against the sentinel `"system"` is exact and case-sensitive. |
+
+### Corrupt/missing-value handling
+
+This concern narrows Shared conventions item 5 above for its own file
+only. spec.md's "Settings language picker" functional requirement states
+its exception plainly: "a corrupt or missing persisted value falls back
+to `'system'` silently." A missing file (never yet created) simply
+resolves to `"system"` with no recovery at all — the ordinary first-run
+case, not a corruption. A file that fails to parse, fails strict
+validation (including a blank `override` value), or declares an
+unrecognized `formatVersion` is backed up next to the original exactly
+like every other file in this directory, and the app proceeds as if the
+override were `"system"`; the recovery is still logged (`WARN`, per
+docs/standards/logging-errors.md's "corrupt-file recoveries" convention),
+but — unlike `connections.json`'s `DefinitionStore::take_recovery_warning`
+— no port-level notice is exposed for the UI to surface: spec.md's
+"silently" is read here as no user-facing notice at all for this concern,
+narrower than the general "a warning states why" phrasing in Shared
+conventions above.
+
+### Example
+
+```json
+{
+  "formatVersion": 1,
+  "override": "system"
+}
+```
+
+```json
+{
+  "formatVersion": 1,
+  "override": "pt-BR"
+}
+```
+
+### JSON Schema
+
+Published at `docs/reference/language-override.schema.json`; validates
+every `language-override.json` file at `formatVersion: 1` per the
+strict-validation rule in Shared conventions above.
+
+---
+
 ## Reserved sections (registered by later features)
 
 This document is the single registry for every app-level config file — a
@@ -213,19 +290,13 @@ specs and plans; their file shape is reserved, not decided here:
   (`specs/theming/spec.md`: "Override persistence across restarts in the
   app-level config area"; `specs/theming/plan.md`: registers its section
   in this document).
-- **Language override** — owned by `specs/i18n/`. Persists the user's
-  language selection (system-locale default, or a specific catalog)
-  across restarts (`specs/i18n/spec.md`: "system-locale default, user
-  override (system / specific language) persisted in the app-level
-  config area"; `specs/i18n/plan.md`: registers alongside the theming
-  override).
 - **Recent projects** — owned by `specs/project-save-load/`. Persists a
   paths-only list of recently opened project directories
   (`specs/project-save-load/spec.md`: "The app maintains a recent-projects
   list (paths only) in the app-level config area"; `specs/project-save-load/plan.md`:
   registers its section in this document).
 
-None of these three concerns' file names, key layout, or `formatVersion`
+None of these two concerns' file names, key layout, or `formatVersion`
 starting shape are decided by this document — each owning feature decides
 and appends its section when its task lands, following the extension-point
 convention below.

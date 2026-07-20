@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pg-schema language override file (language-override.json)",
+  "description": "Validates ~/.config/pg-schema/language-override.json at formatVersion 1. Documented in docs/reference/app-config.md. The override value is either the literal sentinel \"system\" (follow the detected system locale, the default) or a specific catalog identifier persisted exactly as given - this schema does not, and cannot, validate that identifier against the set of currently registered catalogs (crates/ui/src/i18n/selector.rs resolves staleness at runtime, not this file's reader).",
+  "type": "object",
+  "required": ["formatVersion", "override"],
+  "additionalProperties": false,
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Schema version of this file. A breaking shape change ships a new const value here alongside an updated schema and a migration note in app-config.md; this file's schema validates version 1 only."
+    },
+    "override": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "\"system\" selects the detected system locale (the default, matched exactly and case-sensitively). Any other non-blank value is a catalog identifier, persisted verbatim - never normalized, canonicalized, or validated against the registry by this file's reader or writer."
+    }
+  }
+}

@@ -259,7 +259,7 @@ fn parse_collection(
     })
 }
 
-/// The backup-file naming scheme for a corrupt `connections.json`
+/// The backup-file naming scheme for a corrupt app-config file
 /// (docs/reference/app-config.md: "The exact backup-file naming is an
 /// adapter implementation detail (task 11 owns it)"). The first candidate
 /// is `<file-name>.corrupt`; if that name is already taken by an earlier
@@ -271,17 +271,22 @@ fn parse_collection(
 /// this counter). This is a single-process, single-user desktop adapter,
 /// so the small window between checking `exists()` and the caller's own
 /// `rename` is not hardened against a second concurrent writer — no
-/// current or planned caller runs two `JsonDefinitionStore`s against the
-/// same directory at once.
-fn first_available_backup_path(path: &Path) -> PathBuf {
+/// current or planned caller runs two stores against the *same file* at
+/// once. `pub(crate)`: shared verbatim by every concern-specific store in
+/// this crate (task 7's `language_override` module reuses it too) rather
+/// than each one duplicating the same path-naming algorithm — every store
+/// still calls it with its own file's path, so two different concerns
+/// (e.g. `connections.json` and `language-override.json`) never contend
+/// over the same backup name even though they share a directory.
+pub(crate) fn first_available_backup_path(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
-        .expect("connections.json's path always has a file name: it is dir.join(FILE_NAME)")
+        .expect("a config file's path always has a file name: it is dir.join(FILE_NAME)")
         .to_string_lossy()
         .into_owned();
     let dir = path
         .parent()
-        .expect("connections.json's path always has a parent: it is dir.join(FILE_NAME)");
+        .expect("a config file's path always has a parent: it is dir.join(FILE_NAME)");
 
     let mut candidate = dir.join(format!("{file_name}.corrupt"));
     let mut suffix: u64 = 1;
@@ -378,7 +383,13 @@ pub struct XdgResolutionError;
 /// freedesktop.org XDG Base Directory Specification ("If $XDG_CONFIG_HOME
 /// is either not set or empty, a default equal to $HOME/.config should be
 /// used").
-fn resolve_config_dir(
+///
+/// `pub(crate)`: every store in this crate resolves the exact same base
+/// directory (`docs/reference/app-config.md`'s Location section — one
+/// `configdir` for every concern), so this is shared rather than
+/// re-implemented per store; diverging copies of this logic would risk two
+/// stores silently disagreeing about where `configdir` lives.
+pub(crate) fn resolve_config_dir(
     xdg_config_home: Option<String>,
     home: Option<String>,
 ) -> Result<PathBuf, XdgResolutionError> {
