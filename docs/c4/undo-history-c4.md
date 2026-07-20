@@ -15,8 +15,8 @@ to the spec set. It carries no PlantUML.
   `naming-registry.md`). The C3 connects to platform containers by their canonical
   registry aliases.
 - **C4 Code:** generated. `plan.md` fixes a concrete, generic data structure — a
-  capped `History<T>` with a cursor, `push` / `undo` / `redo` / `clear` / `reset`
-  and `can-undo` / `can-redo`, a named depth constant (default 100), values-not-
+  capped `History<T>` with a cursor, `push` / `undo` / `redo` / `reset_to_baseline`
+  and `can_undo` / `can_redo`, a named capacity constant (default 100), values-not-
   deltas storage, and version-stamped paired state — so a code view depicts real
   code-level detail rather than inventing it.
 
@@ -40,27 +40,49 @@ The C3 view zooms into three platform containers this feature touches:
 
 ## Code elements and their sources
 
-- **`History<T: Clone>`** — the generic capped stack plus cursor with
-  push/undo/redo/clear, reset, can-undo/can-redo and a depth query (plan, technical
-  approach; spec, "History stack"). The `Clone` bound reflects ADR-011's delegated
-  memory-strategy procedure: implement over plain `Clone` first, and only switch the
-  paired state's collections to the `im` crate if the benchmark crosses the 5 ms /
-  200 MB thresholds — a change internal to the state type that leaves `History<T>`
-  untouched (plan, technical approach).
-- **`MAX_HISTORY_DEPTH = 100`** — the cap as a single named constant, default 100
-  (spec, "History stack"; plan, technical approach).
-- **`WorkspaceSnapshot`** — the paired state, the type argument `T` the workspace
-  supplies once reverse engineering introduces the version types. It pairs
-  `ModelVersion` with `LayoutVersion` so a restore swaps both atomically (spec,
-  "Paired atomic restoration"; plan, technical approach).
-- **`VersionStamp` / `StampsByAggregate`** — the monotonically increasing per-
-  aggregate stamp bumped by the edit that produced a version, and the diff that
-  yields the changed-aggregate set feeding the QML view-models (spec,
-  "Change-detection bridge"; plan, technical approach).
-- **`ModelVersion` / `LayoutVersion`** — carriers of the stamped aggregate state.
-  Their internal fields are deliberately not enumerated: the plan states they are
-  introduced later by reverse engineering and diagram layout, so they are modelled
-  as stamp-bearing seams rather than a fabricated field list.
+- **`History<T>`** — the generic capped stack plus cursor: `entries: Vec<T>` and a
+  `cursor`, with `new` / `default`, `len` / `is_empty` / `current`, `push`, `undo`,
+  `redo`, `can_undo` / `can_redo` and `reset_to_baseline` (plan, technical approach;
+  spec, "History stack"). The struct itself carries no trait bound; it derives
+  `Clone`, which reflects ADR-011's delegated memory-strategy procedure — implement
+  over plain `Clone` first, and only switch the paired state's collections to the
+  `im` crate if the benchmark crosses the 5 ms / 200 MB thresholds, a change
+  internal to the state type that leaves `History<T>` untouched (plan, technical
+  approach).
+- **`DEFAULT_CAPACITY = 100`** — the capacity as a single named constant, default
+  100; a `push` beyond it evicts the oldest entry (spec, "History stack"; plan,
+  technical approach).
+- **`WorkspaceState`** — the paired state, the type argument `T` the workspace
+  supplies once reverse engineering introduces the real version types.
+  `History<WorkspaceState>` is what the workspace composition instantiates. It pairs
+  a `model: ModelVersion` field with a `layout: LayoutVersion` field so a restore
+  swaps both atomically — one value, one entry (spec, "Paired atomic restoration";
+  plan, technical approach). Its `changed_since` returns a `WorkspaceStateDiff`.
+- **`WorkspaceStateDiff`** — the result of `WorkspaceState::changed_since`: two
+  independent `BTreeSet<AggregateId>` fields (`model`, `layout`) naming the
+  aggregates that differ between the outgoing and incoming states — the input the
+  task-5 UI bridge turns into targeted change signals (spec, "Change-detection
+  bridge"; plan, technical approach).
+- **`AggregateVersion`** — a version's stamped aggregates
+  (`stamps: BTreeMap<AggregateId, Stamp>`) with `new`, `set`, `stamp_of` and
+  `changed_since(previous) -> BTreeSet<AggregateId>`. `changed_since` is the stamp
+  convention's operational definition of "differs" — a pure stamp-equality check
+  (spec, "Change-detection bridge"; plan, technical approach).
+- **`Stamp`** — a monotonically increasing per-aggregate version stamp, an
+  immutable newtype over `u64` (`Copy`): `INITIAL`, `new`, `value`, and `next(self)
+  -> Self`, which returns a strictly greater stamp. Advancement is by producing a
+  new value via `next`, never by mutating in place (spec, "Change-detection bridge";
+  plan, technical approach).
+- **`AggregateId`** — the opaque aggregate identity keying a version's stamps, a
+  newtype over `String` (`new`, `as_str`). A placeholder for whatever identity the
+  real model (tables, views, functions) and layout (nodes, edges) end up using
+  (plan, technical approach).
+- **`ModelVersion` / `LayoutVersion`** — newtype wrappers over `AggregateVersion`
+  that share its diffing logic, each with the same `new` / `set` / `stamp_of` /
+  `changed_since` surface. Their internal aggregate fields are deliberately not
+  enumerated: the plan states they are introduced later by reverse engineering and
+  diagram layout, so they are modelled as stamp-bearing seams over the shared
+  `AggregateVersion` rather than a fabricated field list.
 
 ## Deliberately excluded
 

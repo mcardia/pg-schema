@@ -3,61 +3,99 @@
 
 skinparam packageStyle rectangle
 
-title C4 • Code - Undo history (core history module)
+title C4 • Code - Undo history (core history + workspace_state modules)
 
 package "crates/core :: history" {
 
-  class "MAX_HISTORY_DEPTH : usize = 100" as Cap << const >>
+  class "DEFAULT_CAPACITY : usize = 100" as Cap << const >>
 
-  class "History<T: Clone>" as History {
+  class "History<T>" as History {
     - entries : Vec<T>
     - cursor : usize
-    - cap : usize
-    + with_cap(cap : usize) : History<T>
+    + new() : History<T>
+    + default() : History<T>
+    + len(&self) : usize
+    + is_empty(&self) : bool
+    + current(&self) : Option<&T>
     + push(&mut self, value : T)
     + undo(&mut self) : Option<&T>
     + redo(&mut self) : Option<&T>
-    + clear(&mut self)
-    + reset(&mut self, baseline : T)
     + can_undo(&self) : bool
     + can_redo(&self) : bool
-    + depth(&self) : usize
-  }
-
-  class WorkspaceSnapshot {
-    ' the paired state; the type argument T the workspace supplies
-    ' once reverse engineering introduces the version types
-    + model : ModelVersion
-    + layout : LayoutVersion
-  }
-
-  class VersionStamp {
-    + value : u64
-    + bump(&mut self)
-  }
-
-  class ModelVersion {
-    ' introduced by reverse engineering; fields not fixed here
-    + stamps : StampsByAggregate
-  }
-
-  class LayoutVersion {
-    ' introduced by diagram layout; fields not fixed here
-    + stamps : StampsByAggregate
-  }
-
-  class StampsByAggregate {
-    + get(id : AggregateId) : VersionStamp
-    + diff(other : &StampsByAggregate) : Vec<AggregateId>
+    + reset_to_baseline(&mut self)
   }
 }
 
-History o-- WorkspaceSnapshot : entries hold\n(T = WorkspaceSnapshot)
+package "crates/core :: workspace_state" {
+
+  class WorkspaceState {
+    ' the paired state; the type argument T the workspace supplies
+    ' once reverse engineering introduces the real version types
+    + model : ModelVersion
+    + layout : LayoutVersion
+    + new() : WorkspaceState
+    + changed_since(&self, previous : &WorkspaceState) : WorkspaceStateDiff
+  }
+
+  class WorkspaceStateDiff {
+    ' the result of WorkspaceState::changed_since
+    + model : BTreeSet<AggregateId>
+    + layout : BTreeSet<AggregateId>
+  }
+
+  class ModelVersion {
+    ' newtype over AggregateVersion (shared diff logic);
+    ' the model's stamped aggregates, fields not fixed here
+    + new() : ModelVersion
+    + set(self, id : AggregateId, stamp : Stamp) : ModelVersion
+    + stamp_of(&self, id : &AggregateId) : Option<Stamp>
+    + changed_since(&self, previous : &ModelVersion) : BTreeSet<AggregateId>
+  }
+
+  class LayoutVersion {
+    ' newtype over AggregateVersion (shared diff logic);
+    ' the layout's stamped aggregates, fields not fixed here
+    + new() : LayoutVersion
+    + set(self, id : AggregateId, stamp : Stamp) : LayoutVersion
+    + stamp_of(&self, id : &AggregateId) : Option<Stamp>
+    + changed_since(&self, previous : &LayoutVersion) : BTreeSet<AggregateId>
+  }
+
+  class AggregateVersion {
+    + new() : AggregateVersion
+    + set(self, id : AggregateId, stamp : Stamp) : AggregateVersion
+    + stamp_of(&self, id : &AggregateId) : Option<Stamp>
+    + changed_since(&self, previous : &AggregateVersion) : BTreeSet<AggregateId>
+    - stamps : BTreeMap<AggregateId, Stamp>
+  }
+
+  class Stamp {
+    ' newtype over u64; Copy/immutable — advance via next(), never mutate
+    + {static} INITIAL : Stamp
+    + new(value : u64) : Stamp
+    + next(self) : Stamp
+    + value(self) : u64
+  }
+
+  class AggregateId {
+    ' newtype over String — placeholder aggregate identity
+    + new(id : impl Into<String>) : AggregateId
+    + as_str(&self) : &str
+  }
+}
+
+History o-- WorkspaceState : entries hold\n(T = WorkspaceState)
 History ..> Cap : default cap
-WorkspaceSnapshot *-- ModelVersion
-WorkspaceSnapshot *-- LayoutVersion
-ModelVersion *-- StampsByAggregate
-LayoutVersion *-- StampsByAggregate
-StampsByAggregate *-- VersionStamp
+
+WorkspaceState *-- ModelVersion
+WorkspaceState *-- LayoutVersion
+WorkspaceState ..> WorkspaceStateDiff : changed_since yields
+
+ModelVersion *-- AggregateVersion : newtype
+LayoutVersion *-- AggregateVersion : newtype
+
+AggregateVersion *-- Stamp : maps each id to
+AggregateVersion ..> AggregateId : keyed by
+WorkspaceStateDiff ..> AggregateId : sets of
 
 @enduml
