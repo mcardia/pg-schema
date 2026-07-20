@@ -3505,6 +3505,7 @@ dependencies = [
  "cxx-qt-lib",
  "fluent",
  "pg-schema-core",
+ "syn 2.0.119",
  "tempfile",
  "tracing",
  "unic-langid",

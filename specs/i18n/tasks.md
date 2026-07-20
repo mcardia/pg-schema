@@ -11,7 +11,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 2. UI `i18n`: catalog registry — discovery from resources and user directory, Fluent validation with file/position reporting, malformed exclusion, drop-in override notice
 - [x] 3. UI `i18n`: language selector — system-locale detection, override precedence (system / specific), closest-catalog resolution, English default, stale-override fallback
 - [x] 4. UI `i18n`: resolver — active→English fallback chain, once-per-session missing-key reporting, raw-key last resort, interpolation-error safety
-- [ ] 5. UI `i18n`: completeness gate — extract referenced keys from QML and Rust UI code, assert presence in the English catalog, wire as failing test
+- [x] 5. UI `i18n`: completeness gate — extract referenced keys from QML and Rust UI code, assert presence in the English catalog, wire as failing test
 - [ ] 6. UI: bridge singleton — `tr(key)` / `tr(key, args)` invokables, `revision` property, live re-resolution on language change
 - [ ] 7. Config adapter: language-override persistence (own value, corrupt → "system")
 - [ ] 8. UI: error-code → message-key mapper for core errors; unmapped-code generic path; gate coverage

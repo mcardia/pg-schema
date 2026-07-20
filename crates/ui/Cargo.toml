@@ -20,4 +20,5 @@ unic-langid = { workspace = true }
 cxx-qt-build = { workspace = true }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3.27.0"
