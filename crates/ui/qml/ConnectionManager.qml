@@ -23,6 +23,7 @@ Pane {
 
     required property DefinitionsModel definitionsModel
     required property ConnectionManagerBridge connectionManagerBridge
+    required property TranslationBridge translationBridge
 
     // Snapshot only — never refreshed after a successful edit. `.id` stays
     // valid (edit cannot change a definition's id), but `.name`/`.host`/
@@ -68,6 +69,21 @@ Pane {
         anchors.fill: parent
         spacing: 8
 
+        // Deliberately not routed through a catalog key yet.
+        // `configRecoveryWarning` is a pre-rendered diagnostic string built
+        // in `adapter-config` (`JsonDefinitionStore::recover_from_corrupt_file`):
+        // the underlying parse/IO error's own `Display` text plus the
+        // backup file path, concatenated in Rust before this property ever
+        // sees it. Interpolating it wholesale into a catalog entry via a
+        // `{ $reason }` placeholder would embed that English adapter prose
+        // inside an otherwise-localized message frame — the same shape
+        // `testFailed`/`sessionConnectFailed`'s own `detail` argument
+        // deliberately avoids by staying log-only and never reaching a
+        // label. The candidate fix is a frame-only key (a translated
+        // sentence introducing the warning, with the diagnostic detail
+        // itself left in the adapter's own WARN log rather than shown
+        // verbatim), not a hard blocker for this surface today — left for
+        // task 11 or an explicit operator decision.
         Label {
             id: configRecoveryNotice
 
@@ -82,7 +98,10 @@ Pane {
 
             Layout.fillWidth: true
             visible: !root.secretStorePersistent
-            text: "No persistent secret store is available. Passwords will be held for this session only."
+            text: {
+                root.translationBridge.revision;
+                return root.translationBridge.tr("connection-keyring-degraded-notice");
+            }
             wrapMode: Text.WordWrap
         }
 
@@ -97,6 +116,7 @@ Pane {
                 Layout.preferredWidth: 260
                 Layout.fillHeight: true
                 definitionsModel: root.definitionsModel
+                translationBridge: root.translationBridge
                 selectedId: root.editingRow ? root.editingRow.id : -1
 
                 onDefinitionSelected: (id, name, host, port, database, user, tlsMode) => {
@@ -120,6 +140,7 @@ Pane {
                 Layout.fillHeight: true
                 definitionsModel: root.definitionsModel
                 connectionManagerBridge: root.connectionManagerBridge
+                translationBridge: root.translationBridge
                 editingRow: root.editingRow
 
                 onDeleted: root.editingRow = null

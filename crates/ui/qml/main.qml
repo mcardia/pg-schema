@@ -37,7 +37,10 @@ ApplicationWindow {
     visible: true
     width: 1024
     height: 720
-    title: "pg-schema"
+    title: {
+        appWindow.translationBridge.revision;
+        return appWindow.translationBridge.tr("app-window-title");
+    }
 
     header: ToolBar {
         RowLayout {
@@ -64,6 +67,7 @@ ApplicationWindow {
         anchors.fill: parent
         definitionsModel: appWindow.definitionsModel
         connectionManagerBridge: appWindow.connectionManagerBridge
+        translationBridge: appWindow.translationBridge
     }
 
     SettingsDialog {

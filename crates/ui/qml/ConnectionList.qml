@@ -14,6 +14,7 @@ ColumnLayout {
     id: root
 
     required property DefinitionsModel definitionsModel
+    required property TranslationBridge translationBridge
     // `double`, not `int`: `DefinitionId` is a Rust `u64`/`i64` at the
     // bridge boundary (`DefinitionsModel::data`'s `role::ID` arm returns
     // `row.id.value() as i64`); QML's `int` is only 32 bits and would
@@ -31,7 +32,10 @@ ColumnLayout {
         id: newButton
 
         Layout.fillWidth: true
-        text: "New connection"
+        text: {
+            root.translationBridge.revision;
+            return root.translationBridge.tr("connection-list-new-button");
+        }
 
         onClicked: root.newRequested()
     }

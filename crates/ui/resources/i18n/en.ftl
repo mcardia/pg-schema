@@ -7,8 +7,12 @@
 ## it again with the settings dialog's own keys (the completeness gate
 ## requires every key a new surface references, per that task's own
 ## sanctioned exception to the "task 11 completes the baseline" seed
-## policy). Task 11 still owns growing this into the full baseline for
-## every other surface — do not add a key here that nothing references yet.
+## policy). i18n task 10 grows it again with every key the
+## connection-management surfaces (task 10's own migration, `qml/*.qml` and
+## `crates/ui/src/{definitions_model,connection_manager}.rs`) reference, per
+## the same sanctioned exception. Task 11 still owns growing this into the
+## full baseline for every other, not-yet-built surface — do not add a key
+## here that nothing references yet.
 
 catalog-language-name = English
 
@@ -54,4 +58,53 @@ settings-language-stale-override-notice = Your saved language is no longer avail
 ## app-* — top-level app chrome (docs/reference/translations.md): window
 ## title and common buttons shared across every feature surface.
 
+app-window-title = pg-schema
 app-settings-button = Settings
+
+## connection-* — the connection-management surfaces (docs/reference/
+## translations.md's "Connection management" namespace suggestion):
+## migrated from connection-management's own interim-English literals
+## (i18n task 10, specs/i18n/tasks.md) by the QT-QML.md "interim policy"
+## exception connection-management (execution position 1) was granted.
+
+connection-keyring-degraded-notice = No persistent secret store is available. Passwords will be held for this session only.
+connection-list-new-button = New connection
+
+connection-editor-title-new = New connection
+connection-editor-title-edit = Edit connection
+connection-editor-name-label = Name
+connection-editor-name-hint = Name must not be empty.
+connection-editor-host-label = Host
+connection-editor-host-hint = Host must not be empty.
+connection-editor-port-label = Port
+connection-editor-database-label = Database
+connection-editor-database-hint = Database must not be empty.
+connection-editor-user-label = User
+connection-editor-user-hint = User must not be empty.
+connection-editor-password-label-new = Password
+connection-editor-password-label-edit = Password (leave blank to keep the current one)
+connection-editor-tls-label = TLS mode
+connection-editor-tls-option-disable = Disable
+connection-editor-tls-option-require = Require
+connection-editor-tls-option-verify-full = Verify full
+connection-editor-add-button = Add
+connection-editor-save-button = Save
+connection-editor-duplicate-button = Duplicate
+connection-editor-delete-button = Delete
+connection-editor-test-button = Test connection
+connection-editor-cancel-test-button = Cancel test
+connection-editor-connect-button = Connect
+connection-editor-cancel-connect-button = Cancel connect
+connection-editor-disconnect-button = Disconnect
+connection-editor-connected-label = Connected.
+connection-editor-test-succeeded = Connected successfully — server version { $serverVersion }.
+connection-editor-session-already-open = A session for this connection is already open.
+connection-editor-session-dropped-notice = The connection was dropped unexpectedly.
+
+connection-password-dialog-title = Password required
+connection-password-dialog-message = No stored password was found for this connection. Enter one to continue.
+connection-password-dialog-placeholder = Password
+connection-password-dialog-save-checkbox = Save this password to the keyring
+
+connection-duplicate-dialog-title = Duplicate connection
+connection-duplicate-dialog-placeholder = New connection name

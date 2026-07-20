@@ -316,10 +316,13 @@ use cxx_qt::CxxQtType;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QByteArray, QHash, QModelIndex, QString, QVariant};
 
-use pg_schema_core::connection::{ConnectionName, DefinitionId, DefinitionsCollection, TlsMode};
+use pg_schema_core::connection::{
+    ConnectionName, DefinitionId, DefinitionsCollection, DefinitionsError, TlsMode,
+};
 use pg_schema_core::credentials::StoreAvailability;
 use pg_schema_core::ports::{DefinitionStore, Secret, SecretStore};
 
+use crate::i18n::error_mapping;
 use crate::view_model::{DefinitionFields, DefinitionMutationError, DefinitionsModelState};
 
 // `DefinitionsModel`'s declared `#[base = QAbstractListModel]` only gets
@@ -410,14 +413,22 @@ pub(crate) fn fields_from_boundary(
     }
 }
 
-/// The message `lastError` carries for a rejected mutation — logs-only
-/// text per `ConnectionDefinitionError`/`DefinitionsError`'s own doc; task
-/// 19's QML maps these to i18n keys once i18n lands (interim policy,
-/// docs/standards/QT-QML.md).
-fn mutation_error_text(error: &DefinitionMutationError) -> String {
+/// The catalog key `lastError` carries for a rejected mutation (i18n task
+/// 10, `specs/i18n/tasks.md`): routes through the same error mapper
+/// (`crate::i18n::error_mapping`) every core-error surface uses, rather
+/// than a Rust-rendered `Display` string — `lastError` is a stable message
+/// *key*, never already-resolved text; `ConnectionEditorForm.qml`'s
+/// `errorLabel` resolves it through `translationBridge.tr(...)`, which is
+/// also what makes it re-render correctly on a live language switch. See
+/// `docs/reference/translations.md`'s "error-" reserved-namespace rule:
+/// every key here is one the mapper's own exhaustive `match` already
+/// covers, so no ad hoc `connection-*` key duplicates an `error-*` one.
+fn mutation_error_key(error: &DefinitionMutationError) -> &'static str {
     match error {
-        DefinitionMutationError::InvalidField(error) => error.to_string(),
-        DefinitionMutationError::Collection(error) => error.to_string(),
+        DefinitionMutationError::InvalidField(error) => {
+            error_mapping::connection_definition_message_key(error)
+        }
+        DefinitionMutationError::Collection(error) => error_mapping::definitions_message_key(error),
     }
 }
 
@@ -431,19 +442,22 @@ fn mutation_error_text(error: &DefinitionMutationError) -> String {
 /// "Sequencing row-change calls" section; cascade review finding 1: an
 /// empty host/database/user or an out-of-range port, none of which the
 /// original name-only pre-check caught, must never reach `beginInsertRows`
-/// on its way to failing). Returns the same display-ready text
-/// `mutation_error_text` would produce for the same failure, so a
-/// rejection here and a (should-never-happen, since this pre-check mirrors
-/// the real mutation's only failure modes exactly) rejection from the real
-/// mutation read identically in `lastError`.
-fn precheck_add(state: &DefinitionsModelState, fields: &DefinitionFields) -> Result<(), String> {
+/// on its way to failing). Returns the same [`DefinitionMutationError`]
+/// value the real mutation would produce for the same failure — routed
+/// through [`mutation_error_key`] the same way, so a rejection here and a
+/// (should-never-happen, since this pre-check mirrors the real mutation's
+/// only failure modes exactly) rejection from the real mutation read
+/// identically in `lastError`.
+fn precheck_add(
+    state: &DefinitionsModelState,
+    fields: &DefinitionFields,
+) -> Result<(), DefinitionMutationError> {
     let definition = state
         .validate_definition(fields)
-        .map_err(|error| error.to_string())?;
+        .map_err(DefinitionMutationError::InvalidField)?;
     if !state.name_is_available(definition.name(), None) {
-        return Err(format!(
-            "a connection definition named {:?} already exists",
-            definition.name().as_str()
+        return Err(DefinitionMutationError::Collection(
+            DefinitionsError::DuplicateName(definition.name().clone()),
         ));
     }
     Ok(())
@@ -463,18 +477,17 @@ fn precheck_duplicate(
     state: &DefinitionsModelState,
     source_id: DefinitionId,
     new_name: &str,
-) -> Result<(), String> {
+) -> Result<(), DefinitionMutationError> {
     if state.index_of(source_id).is_none() {
-        return Err(format!(
-            "no connection definition exists for id {}",
-            source_id.value()
+        return Err(DefinitionMutationError::Collection(
+            DefinitionsError::NotFound(source_id),
         ));
     }
-    let candidate_name = ConnectionName::new(new_name).map_err(|error| error.to_string())?;
+    let candidate_name =
+        ConnectionName::new(new_name).map_err(DefinitionMutationError::InvalidField)?;
     if !state.name_is_available(&candidate_name, None) {
-        return Err(format!(
-            "a connection definition named {:?} already exists",
-            candidate_name.as_str()
+        return Err(DefinitionMutationError::Collection(
+            DefinitionsError::DuplicateName(candidate_name),
         ));
     }
     Ok(())
@@ -523,8 +536,9 @@ impl qobject::DefinitionsModel {
             self.as_mut().end_reset_model();
         }
         if let Err(error) = outcome {
-            self.as_mut()
-                .set_last_error(QString::from(&error.to_string()));
+            self.as_mut().set_last_error(QString::from(
+                error_mapping::definition_store_message_key(&error),
+            ));
         }
     }
 
@@ -552,8 +566,9 @@ impl qobject::DefinitionsModel {
         tls_mode: i32,
     ) -> bool {
         let fields = fields_from_boundary(name, host, port, database, user, tls_mode);
-        if let Err(message) = precheck_add(self.as_ref().state(), &fields) {
-            self.as_mut().set_last_error(QString::from(&message));
+        if let Err(error) = precheck_add(self.as_ref().state(), &fields) {
+            self.as_mut()
+                .set_last_error(QString::from(mutation_error_key(&error)));
             return false;
         }
 
@@ -575,12 +590,22 @@ impl qobject::DefinitionsModel {
             }
             Err(error) => {
                 self.as_mut()
-                    .set_last_error(QString::from(&mutation_error_text(&error)));
+                    .set_last_error(QString::from(mutation_error_key(&error)));
                 false
             }
         }
     }
 
+    /// `id` not found is handled uniformly with every other rejection
+    /// below: `DefinitionsModelState::edit` already returns
+    /// `DefinitionMutationError::Collection(DefinitionsError::NotFound(id))`
+    /// for a stale id (`DefinitionsCollection::edit`'s own `index_of(id)?`
+    /// propagates it), so no separate ad hoc pre-check is needed here — the
+    /// row index this method needs for `dataChanged` is only computed
+    /// *after* a successful edit, when the id is by construction still
+    /// present (i18n task 10: this also removes the last ad hoc,
+    /// non-catalog "no connection definition exists for id" string this
+    /// bridge used to build by hand).
     pub fn edit(
         mut self: Pin<&mut Self>,
         id: i64,
@@ -596,14 +621,6 @@ impl qobject::DefinitionsModel {
         let fields = fields_from_boundary(name, host, port, database, user, tls_mode);
         let password = optional_secret(password);
 
-        let Some(row_index) = self.as_ref().state().index_of(id) else {
-            self.as_mut().set_last_error(QString::from(&format!(
-                "no connection definition exists for id {}",
-                id.value()
-            )));
-            return false;
-        };
-
         let result = self
             .as_mut()
             .rust_mut()
@@ -612,6 +629,11 @@ impl qobject::DefinitionsModel {
         match result {
             Ok(_) => {
                 self.as_mut().set_last_error(QString::default());
+                let row_index = self
+                    .as_ref()
+                    .state()
+                    .index_of(id)
+                    .expect("a definition just edited must still be found in the collection");
                 let model_index = self
                     .as_ref()
                     .index(row_index as i32, 0, &QModelIndex::default());
@@ -632,7 +654,7 @@ impl qobject::DefinitionsModel {
             }
             Err(error) => {
                 self.as_mut()
-                    .set_last_error(QString::from(&mutation_error_text(&error)));
+                    .set_last_error(QString::from(mutation_error_key(&error)));
                 false
             }
         }
@@ -641,8 +663,9 @@ impl qobject::DefinitionsModel {
     pub fn duplicate(mut self: Pin<&mut Self>, id: i64, new_name: &QString) -> bool {
         let id = DefinitionId::new(id as u64);
         let new_name = new_name.to_string();
-        if let Err(message) = precheck_duplicate(self.as_ref().state(), id, &new_name) {
-            self.as_mut().set_last_error(QString::from(&message));
+        if let Err(error) = precheck_duplicate(self.as_ref().state(), id, &new_name) {
+            self.as_mut()
+                .set_last_error(QString::from(mutation_error_key(&error)));
             return false;
         }
 
@@ -663,19 +686,26 @@ impl qobject::DefinitionsModel {
             }
             Err(error) => {
                 self.as_mut()
-                    .set_last_error(QString::from(&mutation_error_text(&error)));
+                    .set_last_error(QString::from(mutation_error_key(&error)));
                 false
             }
         }
     }
 
+    /// `begin_remove_rows` needs the row index *before* `delete` actually
+    /// removes the entry (module doc's "Sequencing row-change calls"
+    /// section), so — unlike `edit` above — this pre-check cannot be
+    /// deferred past the mutation; it still routes its own rejection
+    /// through [`mutation_error_key`] via the same [`DefinitionMutationError`]
+    /// value the real `delete` call would produce for the identical id
+    /// (`DefinitionsCollection::delete`'s own `index_of(id)?`), rather than
+    /// an ad hoc string.
     pub fn remove_definition(mut self: Pin<&mut Self>, id: i64) -> bool {
         let id = DefinitionId::new(id as u64);
         let Some(row_index) = self.as_ref().state().index_of(id) else {
-            self.as_mut().set_last_error(QString::from(&format!(
-                "no connection definition exists for id {}",
-                id.value()
-            )));
+            let error = DefinitionMutationError::Collection(DefinitionsError::NotFound(id));
+            self.as_mut()
+                .set_last_error(QString::from(mutation_error_key(&error)));
             return false;
         };
 
@@ -696,7 +726,7 @@ impl qobject::DefinitionsModel {
             }
             Err(error) => {
                 self.as_mut()
-                    .set_last_error(QString::from(&mutation_error_text(&error)));
+                    .set_last_error(QString::from(mutation_error_key(&error)));
                 false
             }
         }
@@ -814,7 +844,12 @@ mod tests {
 
             let result = precheck_add(&state, &invalid);
 
-            assert!(result.is_err());
+            assert_eq!(
+                mutation_error_key(&result.unwrap_err()),
+                "error-empty-host",
+                "i18n task 10: the pre-check must route through the same catalog key the real \
+                 mutation would, not an ad hoc string"
+            );
             assert_eq!(
                 state.row_count(),
                 0,
@@ -861,7 +896,12 @@ mod tests {
 
             let result = precheck_add(&state, &valid_fields("prod"));
 
-            assert!(result.is_err());
+            assert_eq!(
+                mutation_error_key(&result.unwrap_err()),
+                "error-duplicate-name",
+                "i18n task 10: routed through the error mapper's own DuplicateName key, not a \
+                 hand-built \"already exists\" string"
+            );
             assert_eq!(state.row_count(), 1, "no second row must appear");
         }
     }
@@ -876,7 +916,12 @@ mod tests {
 
             let result = precheck_duplicate(&state, stale_id, "copy");
 
-            assert!(result.is_err());
+            assert_eq!(
+                mutation_error_key(&result.unwrap_err()),
+                "error-definition-not-found",
+                "i18n task 10: routed through the error mapper's own NotFound key, not an ad \
+                 hoc \"no connection definition exists for id\" string"
+            );
             assert_eq!(
                 state.row_count(),
                 0,
@@ -903,7 +948,10 @@ mod tests {
 
             let result = precheck_duplicate(&state, id, "staging");
 
-            assert!(result.is_err());
+            assert_eq!(
+                mutation_error_key(&result.unwrap_err()),
+                "error-duplicate-name"
+            );
             assert_eq!(state.row_count(), 2, "no third row must appear");
         }
 
@@ -915,8 +963,30 @@ mod tests {
 
             let result = precheck_duplicate(&state, id, "");
 
-            assert!(result.is_err());
+            assert_eq!(mutation_error_key(&result.unwrap_err()), "error-empty-name");
             assert_eq!(state.row_count(), 1);
+        }
+    }
+
+    mod mutation_error_key_tests {
+        use super::*;
+
+        #[test]
+        fn an_invalid_field_error_routes_through_the_connection_definition_mapper() {
+            let error = DefinitionMutationError::InvalidField(
+                pg_schema_core::connection::ConnectionDefinitionError::EmptyDatabase,
+            );
+
+            assert_eq!(mutation_error_key(&error), "error-empty-database");
+        }
+
+        #[test]
+        fn a_collection_error_routes_through_the_definitions_mapper() {
+            let error = DefinitionMutationError::Collection(DefinitionsError::DuplicateId(
+                DefinitionId::new(7),
+            ));
+
+            assert_eq!(mutation_error_key(&error), "error-duplicate-id");
         }
     }
 }

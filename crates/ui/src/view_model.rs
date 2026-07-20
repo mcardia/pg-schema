@@ -1388,6 +1388,27 @@ mod tests {
         assert_eq!(state.row(0).unwrap().host, "db2.example.com");
     }
 
+    /// Locks the layer `crate::definitions_model`'s removed ad hoc
+    /// not-found precheck (i18n task 10) now relies on entirely:
+    /// `DefinitionsCollection::edit`'s own `index_of(id)?` already
+    /// propagates `DefinitionsError::NotFound` through
+    /// `CredentialLifecycle::edit` up to this state's own `Err`, with no
+    /// separate guard needed in the bridge file above this one. Mirrors
+    /// `definitions_model::tests::precheck_duplicate_tests`'s identical
+    /// stale-id pattern, one layer down.
+    #[test]
+    fn edit_on_an_unknown_id_is_a_not_found_error() {
+        let (mut state, _store) = model_state();
+        let unknown = DefinitionId::new(999);
+
+        let result = state.edit(unknown, fields("prod"), None);
+
+        assert_eq!(
+            result.unwrap_err(),
+            DefinitionMutationError::Collection(DefinitionsError::NotFound(unknown))
+        );
+    }
+
     #[test]
     fn duplicate_creates_a_second_row_under_the_new_name() {
         let (mut state, _store) = model_state();

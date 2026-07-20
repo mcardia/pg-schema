@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import PgSchema.ConnectionManagement 1.0
 
 // A minimal prompt for the new name a "Duplicate" action needs (spec: create,
 // edit, duplicate, and delete named connection definitions). Collects the
@@ -10,9 +11,14 @@ import QtQuick.Controls
 Dialog {
     id: root
 
+    required property TranslationBridge translationBridge
+
     property alias newName: nameField.text
 
-    title: "Duplicate connection"
+    title: {
+        root.translationBridge.revision;
+        return root.translationBridge.tr("connection-duplicate-dialog-title");
+    }
     modal: true
     standardButtons: Dialog.Ok | Dialog.Cancel
 
@@ -24,6 +30,9 @@ Dialog {
     contentItem: TextField {
         id: nameField
 
-        placeholderText: "New connection name"
+        placeholderText: {
+            root.translationBridge.revision;
+            return root.translationBridge.tr("connection-duplicate-dialog-placeholder");
+        }
     }
 }

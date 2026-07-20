@@ -37,6 +37,7 @@ Pane {
     // `definitionsModel`, sharing only the same underlying collection on the
     // Rust side (`crate::view_model`'s own module doc).
     required property ConnectionManagerBridge connectionManagerBridge
+    required property TranslationBridge translationBridge
     // `null` selects "new definition" mode; otherwise the selected row's
     // snapshot forwarded by `ConnectionList.qml`'s `definitionSelected`
     // signal: `{ id, name, host, port, database, user, tlsMode }`.
@@ -68,13 +69,25 @@ Pane {
     property bool sessionConnected: false
     // "" (nothing tested yet this selection) | "success" | "failure".
     property string testResultKind: ""
-    property string testResultText: ""
+    // Cascade F1 (i18n task 10 stage-3 synthesis, ratified both stages): a
+    // catalog *key* plus its optional interpolation args, never
+    // already-resolved text — `testResultLabel`'s own `text:` binding below
+    // resolves it through `root.tr(...)`, which reads `revision` itself, so
+    // this label re-renders correctly on a live language switch exactly
+    // like every other migrated surface in this file. The previous shape
+    // (`testResultText` caching `root.tr(...)`'s *return value* at signal
+    // time) silently froze at whatever language was active the moment the
+    // signal fired — never revisited afterward.
+    property string testResultKey: ""
+    property var testResultArgs: undefined
     // A standing notice about the live session: "already connected" on a
     // redundant Connect, or the unsolicited-disconnect message (spec: "a
     // connection dropped mid-session changes state to disconnected with a
     // notice") or a categorized connect failure. Cleared on a fresh
-    // Connect click and on selecting a different row.
-    property string connectNotice: ""
+    // Connect click and on selecting a different row. Same key+args shape
+    // and the same rationale as `testResultKey`/`testResultArgs` above.
+    property string connectNoticeKey: ""
+    property var connectNoticeArgs: undefined
 
     // The definition id `connectPasswordRequired` was actually raised for,
     // captured from the signal's own argument at the moment the prompt
@@ -86,28 +99,6 @@ Pane {
     // today — see `onEditingRowChanged` below for the accompanying
     // defense-in-depth). `-1` means "no prompt pending".
     property double pendingPasswordId: -1
-
-    // Maps a `ConnectionFailure` category int (`crate::connection_manager::
-    // failure_category`'s own 0..=3 mapping — NetworkUnreachable, AuthFailed,
-    // TlsFailed, UnsupportedVersion, in that order) to an interim-English,
-    // spec-worded message (QT-QML.md's connection-management exception).
-    // Trivial label formatting only (QT-QML.md: "JavaScript in QML is
-    // limited to trivial glue") — the categorization itself already happened
-    // in Rust; this only chooses the matching text.
-    function categoryMessage(category) {
-        switch (category) {
-        case 0:
-            return "Network unreachable: could not reach the server.";
-        case 1:
-            return "Authentication failed: check the username and password.";
-        case 2:
-            return "TLS/certificate validation failed.";
-        case 3:
-            return "Server version is below PostgreSQL 14, which is not supported.";
-        default:
-            return "Connection attempt failed.";
-        }
-    }
 
     signal deleted
     // Raised after every CRUD or save-to-keyring attempt that could have
@@ -121,6 +112,18 @@ Pane {
     // no `NOTIFY`, so this is the cheap, non-polling substitute — re-check
     // only at the moments a save could plausibly have changed the answer.
     signal mutationAttempted
+
+    // A thin interpolation-aware wrapper (i18n task 6's "QML calling
+    // convention" forward-obligation note, `crates/ui/src/i18n_bridge.rs`,
+    // option 2): every call site in this file reads uniformly as
+    // `root.tr(` plus a catalog key, with an optional second, interpolation
+    // `args` object, dispatching to `translationBridge.tr`/`trWithArgs` as
+    // needed, with the `revision` read centralized here instead of
+    // repeated at every one of this form's many text bindings.
+    function tr(key, args) {
+        root.translationBridge.revision;
+        return args === undefined ? root.translationBridge.tr(key) : root.translationBridge.trWithArgs(key, args);
+    }
 
     function resetFields() {
         nameField.text = "";
@@ -188,8 +191,10 @@ Pane {
         root.testInProgress = false;
         root.connectInProgress = false;
         root.testResultKind = "";
-        root.testResultText = "";
-        root.connectNotice = "";
+        root.testResultKey = "";
+        root.testResultArgs = undefined;
+        root.connectNoticeKey = "";
+        root.connectNoticeArgs = undefined;
         connectPasswordDialog.close();
         root.pendingPasswordId = -1;
         if (root.editingRow === null) {
@@ -220,16 +225,27 @@ Pane {
 
             root.testInProgress = false;
             root.testResultKind = "success";
-            root.testResultText = "Connected successfully — server version " + serverVersion + ".";
+            // Stores the key + args, not resolved text (cascade F1) —
+            // `testResultLabel`'s own `text:` binding resolves it.
+            root.testResultKey = "connection-editor-test-succeeded";
+            root.testResultArgs = {
+                "serverVersion": serverVersion
+            };
         }
 
-        function onTestFailed(id, category, detail) {
+        // `messageKey` is the i18n catalog key the error mapper already
+        // resolved on the Rust side (`crate::i18n::error_mapping::
+        // connection_failure_message_key`, i18n task 10) — no QML-side
+        // category-to-text switch needed anymore; `testResultLabel`'s own
+        // `text:` binding resolves it directly through `root.tr(...)`.
+        function onTestFailed(id, messageKey, detail) {
             if (!root.isNew && id !== root.editingRow.id)
                 return;
 
             root.testInProgress = false;
             root.testResultKind = "failure";
-            root.testResultText = root.categoryMessage(category);
+            root.testResultKey = messageKey;
+            root.testResultArgs = undefined;
         }
 
         function onSessionConnected(id) {
@@ -238,15 +254,17 @@ Pane {
 
             root.connectInProgress = false;
             root.sessionConnected = true;
-            root.connectNotice = "";
+            root.connectNoticeKey = "";
+            root.connectNoticeArgs = undefined;
         }
 
-        function onSessionConnectFailed(id, category, detail) {
+        function onSessionConnectFailed(id, messageKey, detail) {
             if (root.isNew || id !== root.editingRow.id)
                 return;
 
             root.connectInProgress = false;
-            root.connectNotice = root.categoryMessage(category);
+            root.connectNoticeKey = messageKey;
+            root.connectNoticeArgs = undefined;
         }
 
         function onSessionAlreadyConnected(id) {
@@ -255,7 +273,8 @@ Pane {
 
             root.connectInProgress = false;
             root.sessionConnected = true;
-            root.connectNotice = "A session for this connection is already open.";
+            root.connectNoticeKey = "connection-editor-session-already-open";
+            root.connectNoticeArgs = undefined;
         }
 
         function onSessionDisconnected(id, unsolicited) {
@@ -263,7 +282,8 @@ Pane {
                 return;
 
             root.sessionConnected = false;
-            root.connectNotice = unsolicited ? "The connection was dropped unexpectedly." : "";
+            root.connectNoticeKey = unsolicited ? "connection-editor-session-dropped-notice" : "";
+            root.connectNoticeArgs = undefined;
         }
 
         function onConnectPasswordRequired(id) {
@@ -284,7 +304,7 @@ Pane {
         spacing: 8
 
         Label {
-            text: root.isNew ? "New connection" : "Edit connection"
+            text: root.isNew ? root.tr("connection-editor-title-new") : root.tr("connection-editor-title-edit")
             font.bold: true
         }
 
@@ -293,7 +313,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: "Name"
+                text: root.tr("connection-editor-name-label")
             }
             TextField {
                 id: nameField
@@ -302,7 +322,7 @@ Pane {
             }
             Label {
                 visible: !root.nameValid
-                text: "Name must not be empty."
+                text: root.tr("connection-editor-name-hint")
             }
         }
 
@@ -311,7 +331,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: "Host"
+                text: root.tr("connection-editor-host-label")
             }
             TextField {
                 id: hostField
@@ -320,7 +340,7 @@ Pane {
             }
             Label {
                 visible: !root.hostValid
-                text: "Host must not be empty."
+                text: root.tr("connection-editor-host-hint")
             }
         }
 
@@ -329,7 +349,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: "Port"
+                text: root.tr("connection-editor-port-label")
             }
             SpinBox {
                 id: portField
@@ -355,7 +375,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: "Database"
+                text: root.tr("connection-editor-database-label")
             }
             TextField {
                 id: databaseField
@@ -364,7 +384,7 @@ Pane {
             }
             Label {
                 visible: !root.databaseValid
-                text: "Database must not be empty."
+                text: root.tr("connection-editor-database-hint")
             }
         }
 
@@ -373,7 +393,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: "User"
+                text: root.tr("connection-editor-user-label")
             }
             TextField {
                 id: userField
@@ -382,7 +402,7 @@ Pane {
             }
             Label {
                 visible: !root.userValid
-                text: "User must not be empty."
+                text: root.tr("connection-editor-user-hint")
             }
         }
 
@@ -391,7 +411,7 @@ Pane {
             spacing: 2
 
             Label {
-                text: root.isNew ? "Password" : "Password (leave blank to keep the current one)"
+                text: root.isNew ? root.tr("connection-editor-password-label-new") : root.tr("connection-editor-password-label-edit")
             }
             TextField {
                 id: passwordField
@@ -406,13 +426,36 @@ Pane {
             spacing: 2
 
             Label {
-                text: "TLS mode"
+                text: root.tr("connection-editor-tls-label")
             }
             ComboBox {
                 id: tlsCombo
 
                 Layout.fillWidth: true
-                model: ["Disable", "Require", "Verify full"]
+                // Resolved once, not kept live against `revision` (unlike
+                // every other label in this file). This is not because
+                // rebinding a ComboBox's `model` on a language switch is
+                // inherently unsafe — `SettingsDialog.qml`'s own
+                // `languageCombo` (i18n task 9) already rebinds its `model`
+                // on `revision` and re-syncs `currentIndex` afterward via
+                // `onModelChanged: currentIndex = indexOfValue(...)`,
+                // proven safe in this same codebase. The difference here:
+                // that re-sync reads the selection back from an
+                // independent, stable value
+                // (`translationBridge.currentLanguageOverride()`, an
+                // identifier untouched by the rebind), whereas TLS mode has
+                // no such independent value — `currentIndex` (0/1/2) *is*
+                // the only place the selection lives, so nothing analogous
+                // to `indexOfValue` exists to recover it if a plain model
+                // reassignment reset it. Reproducing the picker's pattern
+                // here would need its own capture-and-restore step around
+                // the rebind, which this task does not build. No second
+                // shipped language exists before task 11 either, so this
+                // has zero observable effect today; left for task 11's
+                // live-switch QML verification to build the resync (or
+                // decide it is unnecessary) alongside a real second
+                // catalog.
+                model: [root.translationBridge.tr("connection-editor-tls-option-disable"), root.translationBridge.tr("connection-editor-tls-option-require"), root.translationBridge.tr("connection-editor-tls-option-verify-full")]
             }
         }
 
@@ -421,7 +464,12 @@ Pane {
 
             Layout.fillWidth: true
             visible: root.saveAttempted && root.definitionsModel.lastError.length > 0
-            text: root.definitionsModel.lastError
+            // `definitionsModel.lastError` is a catalog *key* (or empty),
+            // never already-resolved text (i18n task 10,
+            // `crates/ui/src/definitions_model.rs`'s `mutation_error_key`)
+            // — guarded so an empty key (no error) never becomes a
+            // spurious "missing everywhere" lookup.
+            text: root.definitionsModel.lastError.length > 0 ? root.tr(root.definitionsModel.lastError) : ""
             wrapMode: Text.WordWrap
         }
 
@@ -432,7 +480,7 @@ Pane {
             Button {
                 id: saveButton
 
-                text: root.isNew ? "Add" : "Save"
+                text: root.isNew ? root.tr("connection-editor-add-button") : root.tr("connection-editor-save-button")
                 enabled: root.formValid
 
                 onClicked: root.save()
@@ -441,7 +489,7 @@ Pane {
             Button {
                 id: duplicateButton
 
-                text: "Duplicate"
+                text: root.tr("connection-editor-duplicate-button")
                 enabled: !root.isNew
 
                 onClicked: duplicateDialog.open()
@@ -450,7 +498,7 @@ Pane {
             Button {
                 id: deleteButton
 
-                text: "Delete"
+                text: root.tr("connection-editor-delete-button")
                 enabled: !root.isNew
 
                 onClicked: root.remove()
@@ -473,12 +521,13 @@ Pane {
             Button {
                 id: testButton
 
-                text: "Test connection"
+                text: root.tr("connection-editor-test-button")
                 enabled: !root.testInProgress && root.formValid
 
                 onClicked: {
                     root.testResultKind = "";
-                    root.testResultText = "";
+                    root.testResultKey = "";
+                    root.testResultArgs = undefined;
                     root.testInProgress = true;
                     // A synchronous `false` (an invalid field slipped past
                     // `formValid` somehow — nothing started) must not leave
@@ -494,7 +543,7 @@ Pane {
             Button {
                 id: cancelTestButton
 
-                text: "Cancel test"
+                text: root.tr("connection-editor-cancel-test-button")
                 visible: root.testInProgress
 
                 onClicked: {
@@ -521,12 +570,13 @@ Pane {
             Button {
                 id: connectButton
 
-                text: "Connect"
+                text: root.tr("connection-editor-connect-button")
                 visible: !root.sessionConnected
                 enabled: !root.connectInProgress
 
                 onClicked: {
-                    root.connectNotice = "";
+                    root.connectNoticeKey = "";
+                    root.connectNoticeArgs = undefined;
                     root.connectInProgress = true;
                     // No password/confirmation/save yet: the plain Connect
                     // action always tries the stored secret first
@@ -547,7 +597,7 @@ Pane {
             Button {
                 id: cancelConnectButton
 
-                text: "Cancel connect"
+                text: root.tr("connection-editor-cancel-connect-button")
                 visible: root.connectInProgress
 
                 onClicked: {
@@ -559,7 +609,7 @@ Pane {
             Button {
                 id: disconnectButton
 
-                text: "Disconnect"
+                text: root.tr("connection-editor-disconnect-button")
                 visible: root.sessionConnected
 
                 onClicked: root.connectionManagerBridge.disconnectSession(root.editingRow.id)
@@ -572,8 +622,11 @@ Pane {
             Layout.fillWidth: true
             // Not gated by `!root.isNew` (task 20): Test connection now
             // works on a brand-new, unsaved form too.
-            visible: root.testResultText.length > 0
-            text: root.testResultText
+            visible: root.testResultKey.length > 0
+            // Resolved declaratively from the key (+ optional args) `root`
+            // stores — `root.tr` itself reads `revision`, so this binding
+            // re-evaluates correctly on a live language switch (cascade F1).
+            text: root.testResultKey.length > 0 ? root.tr(root.testResultKey, root.testResultArgs) : ""
             wrapMode: Text.WordWrap
         }
 
@@ -582,21 +635,25 @@ Pane {
 
             Layout.fillWidth: true
             visible: !root.isNew && root.sessionConnected
-            text: "Connected."
+            text: root.tr("connection-editor-connected-label")
         }
 
         Label {
             id: connectNoticeLabel
 
             Layout.fillWidth: true
-            visible: !root.isNew && root.connectNotice.length > 0
-            text: root.connectNotice
+            visible: !root.isNew && root.connectNoticeKey.length > 0
+            // Same declarative-resolution shape as `testResultLabel` above
+            // (cascade F1).
+            text: root.connectNoticeKey.length > 0 ? root.tr(root.connectNoticeKey, root.connectNoticeArgs) : ""
             wrapMode: Text.WordWrap
         }
     }
 
     DuplicateConnectionDialog {
         id: duplicateDialog
+
+        translationBridge: root.translationBridge
 
         onAccepted: {
             root.saveAttempted = true;
@@ -607,6 +664,8 @@ Pane {
 
     ConnectPasswordDialog {
         id: connectPasswordDialog
+
+        translationBridge: root.translationBridge
 
         onAccepted: {
             // Defensive: `pendingPasswordId` is only ever set by

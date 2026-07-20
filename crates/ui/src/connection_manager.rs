@@ -156,17 +156,20 @@ pub mod qobject {
             server_version: &QString,
         );
 
-        /// `testConnectionWithValues` failed; `category` is one of the four
-        /// `ConnectionFailure` categories (`crate::connection_manager`'s own
-        /// `failure_category` mapping), `detail` a log-only description
-        /// (never shown verbatim to the user — task 19 maps `category` to
-        /// an i18n key, docs/standards/logging-errors.md).
+        /// `testConnectionWithValues` failed; `message_key` is the i18n
+        /// catalog key the error mapper
+        /// (`crate::i18n::error_mapping::connection_failure_message_key`,
+        /// i18n task 10) resolved for the underlying `ConnectionFailure`
+        /// variant — QML resolves it directly through
+        /// `translationBridge.tr(messageKey)`, no further mapping needed on
+        /// that side. `detail` stays a log-only description, never shown
+        /// verbatim to the user (docs/standards/logging-errors.md).
         #[qsignal]
         #[cxx_name = "testFailed"]
         fn test_failed(
             self: Pin<&mut ConnectionManagerBridge>,
             id: i64,
-            category: i32,
+            message_key: &QString,
             detail: &QString,
         );
 
@@ -176,13 +179,13 @@ pub mod qobject {
         fn session_connected(self: Pin<&mut ConnectionManagerBridge>, id: i64);
 
         /// `connectSession` failed with a categorized connection failure
-        /// (same `category`/`detail` shape as `testFailed`).
+        /// (same `message_key`/`detail` shape as `testFailed`).
         #[qsignal]
         #[cxx_name = "sessionConnectFailed"]
         fn session_connect_failed(
             self: Pin<&mut ConnectionManagerBridge>,
             id: i64,
-            category: i32,
+            message_key: &QString,
             detail: &QString,
         );
 
@@ -247,10 +250,11 @@ use std::sync::{Arc, Mutex};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
-use pg_schema_core::connection::{ConnectionFailure, DefinitionId, DefinitionsCollection};
+use pg_schema_core::connection::{DefinitionId, DefinitionsCollection, DefinitionsError};
 use pg_schema_core::ports::{CancellationHandle, DbGateway, Secret, SecretStore};
 use pg_schema_core::session::SessionState;
 
+use crate::i18n::error_mapping;
 use crate::view_model::{ConnectRequestError, ConnectResult, ConnectionOpsState};
 
 fn optional_secret(password: &QString) -> Option<Secret> {
@@ -258,21 +262,6 @@ fn optional_secret(password: &QString) -> Option<Secret> {
         None
     } else {
         Some(Secret::new(password.to_string()))
-    }
-}
-
-/// Maps a [`ConnectionFailure`] to the `(category, detail)` pair
-/// `testFailed`/`sessionConnectFailed` carry. `category` is a stable,
-/// small int (0..=3, in the enum's own declaration order) rather than the
-/// variant name itself, so QML/i18n (task 19) can switch on it without any
-/// string matching; `detail` is `ConnectionFailure`'s own `Display` text —
-/// log-only, per that type's own doc.
-fn failure_category(failure: &ConnectionFailure) -> i32 {
-    match failure {
-        ConnectionFailure::NetworkUnreachable => 0,
-        ConnectionFailure::AuthFailed => 1,
-        ConnectionFailure::TlsFailed => 2,
-        ConnectionFailure::UnsupportedVersion(_) => 3,
     }
 }
 
@@ -358,9 +347,13 @@ impl qobject::ConnectionManagerBridge {
                                 bridge.as_mut().test_succeeded(existing_id, &server_version);
                             }
                             Err(failure) => {
-                                let category = failure_category(&failure);
+                                let message_key = QString::from(
+                                    error_mapping::connection_failure_message_key(&failure),
+                                );
                                 let detail = QString::from(&failure.to_string());
-                                bridge.as_mut().test_failed(existing_id, category, &detail);
+                                bridge
+                                    .as_mut()
+                                    .test_failed(existing_id, &message_key, &detail);
                             }
                         }
                     },
@@ -383,8 +376,9 @@ impl qobject::ConnectionManagerBridge {
                 true
             }
             Err(error) => {
-                self.as_mut()
-                    .set_last_error(QString::from(&error.to_string()));
+                self.as_mut().set_last_error(QString::from(
+                    error_mapping::connection_definition_message_key(&error),
+                ));
                 false
             }
         }
@@ -430,11 +424,13 @@ impl qobject::ConnectionManagerBridge {
                                 bridge.as_mut().session_connected(id);
                             }
                             ConnectResult::Failed(failure) => {
-                                let category = failure_category(&failure);
+                                let message_key = QString::from(
+                                    error_mapping::connection_failure_message_key(&failure),
+                                );
                                 let detail = QString::from(&failure.to_string());
                                 bridge
                                     .as_mut()
-                                    .session_connect_failed(id, category, &detail);
+                                    .session_connect_failed(id, &message_key, &detail);
                             }
                             ConnectResult::AlreadyConnected => {
                                 bridge.as_mut().session_already_connected(id);
@@ -461,10 +457,15 @@ impl qobject::ConnectionManagerBridge {
                 true
             }
             Err(ConnectRequestError::NotFound(missing)) => {
-                self.as_mut().set_last_error(QString::from(&format!(
-                    "no connection definition exists for id {}",
-                    missing.value()
-                )));
+                // `ConnectRequestError::NotFound` is this crate's own local
+                // condition (not a `crates/core` `thiserror` enum the error
+                // mapper enumerates), but it is semantically the exact same
+                // lookup failure `DefinitionsError::NotFound` names — reuse
+                // that key directly (i18n task 10) instead of minting a
+                // parallel `connection-*` key with duplicate meaning.
+                self.as_mut().set_last_error(QString::from(
+                    error_mapping::definitions_message_key(&DefinitionsError::NotFound(missing)),
+                ));
                 false
             }
             Err(ConnectRequestError::NeedsPassword) => {

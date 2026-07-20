@@ -122,6 +122,26 @@
 //! this bridge yet) would be scope creep this task is not positioned to
 //! validate.
 //!
+//! **Task 10 took option 2**: `ConnectionEditorForm.qml` and
+//! `ConnectPasswordDialog.qml` each declare their own local
+//! `function tr(key, args)` (the former also needs interpolation, for the
+//! test-succeeded server-version message; the latter has no interpolated
+//! call today but gets the same wrapper for consistency with every other
+//! text binding in that file) that calls `translationBridge.tr(key)` when
+//! `args` is `undefined` and `translationBridge.trWithArgs(key, args)`
+//! otherwise — every real call site in both files reads uniformly as
+//! `root.tr("key")` / `root.tr("key", { ... })`. Verified against the
+//! gate's own scanner (`crates/ui/tests/i18n_completeness_gate.rs`'s
+//! `extract_tr_calls`): the wrapper's own declaration line, `function
+//! tr(key, args) {`, is preceded by a space (a word boundary) so it *does*
+//! match the `tr(` token sequence, but its first non-whitespace character
+//! after `(` is the identifier `k`, not a quote, so
+//! `read_first_quoted_argument` returns `None` and the declaration
+//! contributes no false key — the scanner's own documented "first argument
+//! not immediately a quote" skip path, exercised here by a definition
+//! rather than a call. No change to the gate's extraction functions was
+//! needed or made.
+//!
 //! ## Detecting the OS-level locale change
 //!
 //! `refreshSystemLocale()` is the *re-resolution* primitive: call it, and

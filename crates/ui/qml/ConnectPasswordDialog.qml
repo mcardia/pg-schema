@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import PgSchema.ConnectionManagement 1.0
 
 // The password prompt task 19's connect flow shows whenever
 // `ConnectionManagerBridge::connectSession` reports `connectPasswordRequired`
@@ -18,10 +19,22 @@ import QtQuick.Layouts
 Dialog {
     id: root
 
+    required property TranslationBridge translationBridge
+
     property alias password: passwordField.text
     property alias saveToKeyring: saveCheckBox.checked
 
-    title: "Password required"
+    // A thin interpolation-agnostic wrapper (i18n task 6's "QML calling
+    // convention" forward-obligation note, `crates/ui/src/i18n_bridge.rs`):
+    // every call site here reads uniformly as `root.tr(` plus a catalog
+    // key, and the explicit `revision` read is centralized here rather
+    // than repeated at each of this dialog's four text bindings.
+    function tr(key) {
+        root.translationBridge.revision;
+        return root.translationBridge.tr(key);
+    }
+
+    title: root.tr("connection-password-dialog-title")
     modal: true
     standardButtons: Dialog.Ok | Dialog.Cancel
 
@@ -36,7 +49,7 @@ Dialog {
 
         Label {
             Layout.fillWidth: true
-            text: "No stored password was found for this connection. Enter one to continue."
+            text: root.tr("connection-password-dialog-message")
             wrapMode: Text.WordWrap
         }
 
@@ -45,13 +58,13 @@ Dialog {
 
             Layout.fillWidth: true
             echoMode: TextInput.Password
-            placeholderText: "Password"
+            placeholderText: root.tr("connection-password-dialog-placeholder")
         }
 
         CheckBox {
             id: saveCheckBox
 
-            text: "Save this password to the keyring"
+            text: root.tr("connection-password-dialog-save-checkbox")
         }
     }
 }

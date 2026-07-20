@@ -171,19 +171,36 @@
 //!   literal call site. No change was needed to
 //!   [`rust_referenced_keys`]/[`qml_referenced_keys`] themselves.
 //! - **Task 10** (migrate connection-management QML/dialogs to catalog
-//!   keys): the same literal-argument rule above applies to every call site
-//!   it introduces, in both QML and Rust. Task 10 also owns closing
-//!   plan.md's "unmapped code renders generic message with visible code"
-//!   clause end to end: `error_mapping::generic_error_message_key` (task 8)
-//!   only returns the `error-generic` key and ERROR-logs the code — it
-//!   builds no `FluentArgs` and calls no `Resolver`/bridge method. Whoever
-//!   first renders `error-generic` must pass a `code` interpolation
-//!   argument carrying the unmapped error's identifying string (the
-//!   catalog entry's own `{ $code }` placeholder, `resources/i18n/en.ftl`),
-//!   or the rendered text shows a literal, uninterpolated `{ $code }`
-//!   instead of the promised visible code. Recorded here, not only in a
-//!   commit message, per cascade stage-2's forward-obligation-durability
-//!   ruling (i18n task 8 cascade, F3).
+//!   keys, landed): the same literal-argument rule above applied to every
+//!   call site it introduced, in both QML (a shared `function tr(key,
+//!   args)` wrapper in `ConnectionEditorForm.qml`/`ConnectPasswordDialog.qml`
+//!   — see `crate::i18n_bridge`'s own module doc, "QML calling convention",
+//!   for why that wrapper's declaration line is itself invisible to
+//!   [`extract_tr_calls`]) and Rust (`crates/ui/src/{definitions_model,
+//!   connection_manager}.rs` route every mutation/connection-failure/lookup
+//!   rejection through the *key* the error mapper already assigns —
+//!   `error_mapping::connection_definition_message_key`/
+//!   `definitions_message_key`/`connection_failure_message_key`/
+//!   `definition_store_message_key` — never a hand-built string; the key
+//!   travels to QML through a `qproperty`/signal argument and is resolved
+//!   there via `translationBridge.tr(...)`, which is what the two
+//!   `Rust-side extraction functions above never see: every one of these
+//!   sites is a variable-key lookup on the QML side, already covered by
+//!   `error_mapping::all_message_keys()`'s enumeration, exactly like task
+//!   8's own gate-coverage mechanism). **`error-generic` stays unreached by
+//!   task 10**: every core error type task 10's surfaces can produce
+//!   (`ConnectionDefinitionError`, `DefinitionsError`, `ConnectionFailure`,
+//!   `DefinitionStoreError`) is exhaustively matched by its own per-type
+//!   mapper function, so no call site in this task ever calls
+//!   `generic_error_message_key` — the "whoever first renders
+//!   `error-generic` must pass a `code` `FluentArgs` argument" obligation
+//!   (recorded at task 8's landing, commit 97b1e72) is judged, not closed,
+//!   by task 10: it stays open for whichever future surface first threads
+//!   an untyped/string error code (not one of the four enums above) into
+//!   the UI. The unthrottled `tracing::error!` in
+//!   `generic_error_message_key` is judged the same way: still unreached in
+//!   production by task 10's own call sites, so still not a live throttling
+//!   concern this task's own stateful code introduces.
 //! - **Task 11** (resources: baseline catalog): ship `en.ftl`'s source at
 //!   `crates/ui/resources/i18n/en.ftl` (see above).
 //!
