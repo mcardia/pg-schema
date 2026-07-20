@@ -40,6 +40,16 @@
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD
 //!   decision. Task 19 adds the test-connection/connect/disconnect surface
 //!   over `ConnectionManagerBridge` to this same module.
+//! - `qml_smoke_probe` / `qml_test_qobject_variant` — test-only
+//!   `#[qml_element]` probe and its `QObject`-to-`QVariant` FFI helper
+//!   (task 11 of `specs/i18n/tasks.md`'s QML smoke-test harness,
+//!   `crates/ui/tests/i18n_qml_smoke.rs`); flat here for the same
+//!   `cxx-qt-build`/`QmlModule` single-directory reason as `i18n_bridge`/
+//!   `i18n_system_locale` above, never referenced by production QML. Gated
+//!   behind the `test-support` Cargo feature (cascade finding F1,
+//!   `Cargo.toml`'s own `[features]` doc has the full rationale) — absent
+//!   from both this crate's own default build and from `crates/app`'s
+//!   normal, feature-less dependency on it.
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!
@@ -73,6 +83,10 @@ pub mod definitions_model;
 pub mod i18n;
 pub mod i18n_bridge;
 pub mod i18n_system_locale;
+#[cfg(feature = "test-support")]
+pub mod qml_smoke_probe;
+#[cfg(feature = "test-support")]
+pub mod qml_test_qobject_variant;
 #[cfg(test)]
 mod test_support;
 pub mod view_model;

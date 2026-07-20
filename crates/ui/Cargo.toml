@@ -7,6 +7,21 @@ license.workspace = true
 publish.workspace = true
 description = "QML presentation, structured editors and the custom diagram canvas; exposes Rust types as QML properties/invokables"
 
+[features]
+# Gates the test-only QML smoke-test surface (`src/qml_smoke_probe.rs`,
+# `src/qml_test_qobject_variant.rs`) out of a normal build (cascade finding
+# F1, i18n task 11): `crates/app` depends on this crate as an ordinary,
+# feature-less dependency, so a release build never compiles or registers
+# `QmlSmokeProbe` into the shipped `PgSchema.ConnectionManagement` QML
+# module. Enabled below, only for this crate's own dev-dependency build (the
+# self-reference is what makes `cargo test -p ui` / `cargo nextest run -p
+# ui` — building `tests/i18n_qml_smoke.rs` — activate it); `build.rs` reads
+# `CARGO_FEATURE_TEST_SUPPORT` to decide whether to register the two files
+# with `cxx-qt-build` at all, and `src/lib.rs` gates the two `pub mod`
+# declarations the same way, so neither the Rust nor the generated-C++ side
+# exists in a build that never asked for it.
+test-support = []
+
 [dependencies]
 cxx = { workspace = true }
 cxx-qt = { workspace = true }
@@ -20,5 +35,14 @@ unic-langid = { workspace = true }
 cxx-qt-build = { workspace = true }
 
 [dev-dependencies]
+# Self-dependency, deliberately: the only way to have Cargo enable
+# `test-support` specifically for this crate's own test targets (unit +
+# integration) without ever leaking it into a normal, non-dev dependent
+# such as `crates/app` — feature unification under the workspace's
+# `resolver = "3"` keeps dev-dependency-only features scoped to the
+# package's own test build. See the `[features]` doc above for the full
+# rationale; F1's own verification (this task's final report) confirms a
+# `cargo build -p app --release` never activates it.
+ui = { path = ".", features = ["test-support"] }
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3.27.0"

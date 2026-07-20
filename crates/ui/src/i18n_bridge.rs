@@ -146,22 +146,20 @@
 //!
 //! `refreshSystemLocale()` is the *re-resolution* primitive: call it, and
 //! the bridge re-reads the real system locale and re-resolves if the caller
-//! is still in system mode. What this task does **not** provide is the
+//! is still in system mode. This task (6) does not itself provide the
 //! actual OS-level *trigger* — Qt delivers a system locale change to a
 //! running process as a `QEvent::LocaleChange` sent to the application
 //! object, which requires either subclassing `QGuiApplication` or
 //! installing an event filter on it (`qApp->installEventFilter(...)`),
 //! neither of which this bridge (an ordinary `QObject`, not the application
-//! object) can do to itself. Wiring that filter — a small addition to
-//! `crates/app`'s composition root, calling `refreshSystemLocale()` from it
-//! — is left to whichever task first makes "system" a real, user-reachable
-//! choice (task 9, or app-binary wiring alongside it): this task's own
-//! scope line ("App-binary wiring... belongs to later tasks unless the
-//! singleton registration itself requires a minimal hook") does not
-//! require it yet, since nothing calls this bridge at all before task 10's
-//! QML migration. The re-resolution logic itself is fully live-switch-
-//! capable and tested today ([`crate::i18n::bridge_state`]'s own tests) —
-//! only the automatic OS-level trigger is deferred.
+//! object) can do to itself. **Task 11 wires that filter**
+//! (`crates/app/src/locale_change_filter.rs`'s
+//! `install_locale_change_event_filter`, installed once by `main()` right
+//! after this bridge is `configure`d) — closing the exception-free
+//! live-switching FR spec.md names. The re-resolution logic itself was
+//! already fully live-switch-capable and tested when this task (6) landed
+//! ([`crate::i18n::bridge_state`]'s own tests); only the automatic OS-level
+//! trigger was deferred, and only until task 11.
 //!
 //! ## Ownership: constructed once, `configure`d before use
 //!

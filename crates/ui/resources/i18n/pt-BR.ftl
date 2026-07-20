@@ -1,0 +1,94 @@
+## pt-BR reference catalog — the complete Brazilian Portuguese translation
+## (docs/reference/translations.md: "pt-BR (the reference translation)").
+## Shipped catalog #2, registered by i18n task 11 (specs/i18n/tasks.md)
+## alongside the English baseline in
+## crates/ui/src/i18n/catalog.rs::shipped_catalogs(). Every key below
+## mirrors resources/i18n/en.ftl's own key set exactly (stability rule,
+## docs/reference/translations.md: "once a key ships in the English
+## baseline, its meaning is fixed") — no key renames, no keys added that
+## English does not also define. Comments stay in English
+## (docs/standards/logging-errors.md's English-only rule, applied here to
+## source comments generally, not just log output); only the message
+## values themselves are Portuguese.
+
+catalog-language-name = Português (Brasil)
+
+## error-* — mirrors en.ftl's error mapper namespace.
+
+error-empty-name = O nome da conexão não pode estar vazio.
+error-empty-host = O host não pode estar vazio.
+error-invalid-port = A porta deve estar entre 1 e 65535.
+error-empty-database = O nome do banco de dados não pode estar vazio.
+error-empty-user = O nome de usuário não pode estar vazio.
+error-duplicate-name = Já existe uma definição de conexão com este nome.
+error-definition-not-found = Não existe nenhuma definição de conexão para este item.
+error-duplicate-id = Mais de uma definição de conexão reivindica a mesma identidade.
+error-network-unreachable = Não foi possível alcançar o servidor.
+error-auth-failed = Falha na autenticação.
+error-tls-failed = Falha na negociação TLS ou na validação do certificado.
+error-unsupported-version = A versão do PostgreSQL do servidor não é compatível.
+error-secret-store-unavailable = Nenhum armazenamento seguro persistente está disponível.
+error-secret-store-access-denied = O acesso ao armazenamento seguro foi negado.
+error-definitions-load-failed = Falha ao carregar as definições de conexão.
+error-definitions-save-failed = Falha ao salvar as definições de conexão.
+error-session-already-connected = Já existe uma sessão conectada para esta definição.
+error-session-not-connected = Nenhuma sessão está conectada para esta definição.
+
+## { $code } is interpolated by the caller — see en.ftl's own note.
+error-generic = Ocorreu um erro inesperado (código: { $code }).
+
+## settings-* — mirrors en.ftl's settings dialog namespace.
+
+settings-dialog-title = Configurações
+settings-language-picker-label = Idioma
+settings-language-system-option = Sistema
+settings-language-stale-override-notice = O idioma salvo não está mais disponível. Usando o idioma do sistema.
+
+## app-* — top-level app chrome.
+
+app-window-title = pg-schema
+app-settings-button = Configurações
+
+## connection-* — the connection-management surfaces.
+
+connection-keyring-degraded-notice = Nenhum armazenamento seguro persistente está disponível. As senhas serão mantidas apenas durante esta sessão.
+connection-list-new-button = Nova conexão
+
+connection-editor-title-new = Nova conexão
+connection-editor-title-edit = Editar conexão
+connection-editor-name-label = Nome
+connection-editor-name-hint = O nome não pode estar vazio.
+connection-editor-host-label = Host
+connection-editor-host-hint = O host não pode estar vazio.
+connection-editor-port-label = Porta
+connection-editor-database-label = Banco de dados
+connection-editor-database-hint = O banco de dados não pode estar vazio.
+connection-editor-user-label = Usuário
+connection-editor-user-hint = O usuário não pode estar vazio.
+connection-editor-password-label-new = Senha
+connection-editor-password-label-edit = Senha (deixe em branco para manter a atual)
+connection-editor-tls-label = Modo TLS
+connection-editor-tls-option-disable = Desativar
+connection-editor-tls-option-require = Exigir
+connection-editor-tls-option-verify-full = Verificar totalmente
+connection-editor-add-button = Adicionar
+connection-editor-save-button = Salvar
+connection-editor-duplicate-button = Duplicar
+connection-editor-delete-button = Excluir
+connection-editor-test-button = Testar conexão
+connection-editor-cancel-test-button = Cancelar teste
+connection-editor-connect-button = Conectar
+connection-editor-cancel-connect-button = Cancelar conexão
+connection-editor-disconnect-button = Desconectar
+connection-editor-connected-label = Conectado.
+connection-editor-test-succeeded = Conexão bem-sucedida — versão do servidor { $serverVersion }.
+connection-editor-session-already-open = Já existe uma sessão aberta para esta conexão.
+connection-editor-session-dropped-notice = A conexão foi encerrada inesperadamente.
+
+connection-password-dialog-title = Senha necessária
+connection-password-dialog-message = Nenhuma senha armazenada foi encontrada para esta conexão. Informe uma para continuar.
+connection-password-dialog-placeholder = Senha
+connection-password-dialog-save-checkbox = Salvar esta senha no chaveiro
+
+connection-duplicate-dialog-title = Duplicar conexão
+connection-duplicate-dialog-placeholder = Nome da nova conexão

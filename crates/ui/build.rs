@@ -32,6 +32,34 @@ fn main() {
         "qml/SettingsDialog.qml",
         "qml/main.qml",
     ]);
+
+    let mut files = vec![
+        "src/definitions_model.rs",
+        "src/connection_manager.rs",
+        "src/i18n_bridge.rs",
+        "src/i18n_system_locale.rs",
+    ];
+    // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
+    // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`
+    // registered in the same `QmlModule` so `crates/ui/tests/
+    // i18n_qml_smoke.rs`'s ad hoc test document can instantiate
+    // `QmlSmokeProbe` the same way it instantiates `TranslationBridge`.
+    // Gated behind the `test-support` Cargo feature (cascade finding F1):
+    // `build.rs` runs once per crate-feature-set combination, and Cargo
+    // exposes each enabled feature to it as `CARGO_FEATURE_<NAME>` (here,
+    // `CARGO_FEATURE_TEST_SUPPORT`) — reading it here is what keeps a
+    // normal, feature-less build of this crate (`crates/app`'s own
+    // dependency on it) from ever registering `QmlSmokeProbe` with
+    // `cxx-qt-build` at all, so it is absent from both the generated C++
+    // and the shipped `PgSchema.ConnectionManagement` QML module in a
+    // release binary. `Cargo.toml`'s own `[dev-dependencies]` self-reference
+    // is the only thing that turns this feature on, and only for this
+    // crate's own test targets.
+    if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
+        files.push("src/qml_smoke_probe.rs");
+        files.push("src/qml_test_qobject_variant.rs");
+    }
+
     // Qt 6's own headers (e.g. qchar.h) trip GCC 16's new `-Wsfinae-incomplete`
     // diagnostic when included from the cxx-qt-generated C++ — a warning about
     // Qt's headers, not this crate's code, so it is silenced rather than
@@ -39,12 +67,7 @@ fn main() {
     // recognize the flag (older GCC, Clang, MSVC).
     unsafe {
         CxxQtBuilder::new_qml_module(qml_module)
-            .files([
-                "src/definitions_model.rs",
-                "src/connection_manager.rs",
-                "src/i18n_bridge.rs",
-                "src/i18n_system_locale.rs",
-            ])
+            .files(files)
             .cc_builder(|cc| {
                 cc.flag_if_supported("-Wno-sfinae-incomplete");
             })

@@ -82,8 +82,15 @@ Pane {
         // label. The candidate fix is a frame-only key (a translated
         // sentence introducing the warning, with the diagnostic detail
         // itself left in the adapter's own WARN log rather than shown
-        // verbatim), not a hard blocker for this surface today — left for
-        // task 11 or an explicit operator decision.
+        // verbatim). Task 11's own decision: deferred, not implemented —
+        // the fix needs a new `DefinitionsModelState`/`DefinitionsModel`
+        // API shape (the frame/detail split has to happen before
+        // `take_recovery_warning` hands a string to QML at all), which is
+        // orthogonal to task 11's own deliverables (resources, the
+        // OS-level locale-change trigger, QML smoke tests); left for an
+        // explicit operator decision or a later task. Explicitly
+        // allowlisted, with this same rationale, in
+        // `crates/ui/tests/i18n_no_literal_strings_lint.rs`.
         Label {
             id: configRecoveryNotice
 

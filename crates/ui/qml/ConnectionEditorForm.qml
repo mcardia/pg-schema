@@ -55,6 +55,18 @@ Pane {
     // stale rejection never lingers over a freshly loaded or blanked form.
     property bool saveAttempted: false
 
+    // The selected TLS mode, tracked independently of `tlsCombo.currentIndex`
+    // itself (i18n task 11's polish over the tlsCombo live-rebind gap this
+    // file's own history recorded: "current_index is the only place the
+    // selection lives ... reproducing the picker's pattern here would need
+    // its own capture-and-restore step around the rebind"). `tlsCombo`'s own
+    // `model` now rebinds on `revision` too (see below), which resets
+    // `currentIndex` to `-1` the same way `SettingsDialog.qml`'s
+    // `languageCombo` model rebind does — `onModelChanged` resyncs from this
+    // property, and `resetFields`/`loadFields` write both this property and
+    // `tlsCombo.currentIndex` together so the two never drift apart.
+    property int tlsSelectedIndex: 2
+
     // --- Test-connection / connect / disconnect state (task 19) -----------
     //
     // None of this is validation or a connection decision of its own — it
@@ -132,7 +144,8 @@ Pane {
         databaseField.text = "";
         userField.text = "";
         passwordField.text = "";
-        tlsCombo.currentIndex = 2;
+        root.tlsSelectedIndex = 2;
+        tlsCombo.currentIndex = root.tlsSelectedIndex;
         root.saveAttempted = false;
     }
 
@@ -143,7 +156,8 @@ Pane {
         databaseField.text = row.database;
         userField.text = row.user;
         passwordField.text = "";
-        tlsCombo.currentIndex = row.tlsMode;
+        root.tlsSelectedIndex = row.tlsMode;
+        tlsCombo.currentIndex = root.tlsSelectedIndex;
         root.saveAttempted = false;
     }
 
@@ -432,30 +446,23 @@ Pane {
                 id: tlsCombo
 
                 Layout.fillWidth: true
-                // Resolved once, not kept live against `revision` (unlike
-                // every other label in this file). This is not because
-                // rebinding a ComboBox's `model` on a language switch is
-                // inherently unsafe — `SettingsDialog.qml`'s own
-                // `languageCombo` (i18n task 9) already rebinds its `model`
-                // on `revision` and re-syncs `currentIndex` afterward via
-                // `onModelChanged: currentIndex = indexOfValue(...)`,
-                // proven safe in this same codebase. The difference here:
-                // that re-sync reads the selection back from an
-                // independent, stable value
-                // (`translationBridge.currentLanguageOverride()`, an
-                // identifier untouched by the rebind), whereas TLS mode has
-                // no such independent value — `currentIndex` (0/1/2) *is*
-                // the only place the selection lives, so nothing analogous
-                // to `indexOfValue` exists to recover it if a plain model
-                // reassignment reset it. Reproducing the picker's pattern
-                // here would need its own capture-and-restore step around
-                // the rebind, which this task does not build. No second
-                // shipped language exists before task 11 either, so this
-                // has zero observable effect today; left for task 11's
-                // live-switch QML verification to build the resync (or
-                // decide it is unnecessary) alongside a real second
-                // catalog.
-                model: [root.translationBridge.tr("connection-editor-tls-option-disable"), root.translationBridge.tr("connection-editor-tls-option-require"), root.translationBridge.tr("connection-editor-tls-option-verify-full")]
+                // i18n task 11's fix for the gap this comment used to
+                // record: `model` now rebinds on `revision` too, exactly
+                // like `SettingsDialog.qml`'s own `languageCombo`. Unlike
+                // that picker, TLS mode has no independent, rebind-proof
+                // identifier to recover the selection from
+                // (`currentIndex` — 0/1/2 — *is* the only place the
+                // selection lives), so `root.tlsSelectedIndex` above is the
+                // independent value this rebind needs: `onModelChanged`
+                // resyncs `currentIndex` from it below, and `onActivated`
+                // keeps it updated whenever the user picks a different
+                // entry.
+                model: {
+                    root.translationBridge.revision;
+                    return [root.translationBridge.tr("connection-editor-tls-option-disable"), root.translationBridge.tr("connection-editor-tls-option-require"), root.translationBridge.tr("connection-editor-tls-option-verify-full")];
+                }
+                onModelChanged: tlsCombo.currentIndex = root.tlsSelectedIndex
+                onActivated: root.tlsSelectedIndex = tlsCombo.currentIndex
             }
         }
 

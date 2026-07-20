@@ -16,18 +16,29 @@ The product's full specification is complete: goals, architecture decisions, and
 - Open and close a live database connection, cancellable at any point while connecting
 - Rely on connection definitions persisting across restarts in the app's own configuration area, kept separate from project files; a damaged configuration file is recovered automatically, with a warning, instead of losing the list or crashing
 
+**The interface speaks the system language, with pt-BR shipped as a complete
+translation.** On startup, the app follows the KDE/GNOME desktop's language
+setting automatically; users can also pick a specific language — or "system"
+— in Settings, and the interface switches instantly, no restart, whether the
+change comes from the app's own Settings dialog or from changing the
+desktop's language while the app is running. English is always the complete
+fallback, so a partial translation never shows a blank or a raw key.
+Brazilian Portuguese (pt-BR) ships as a full, community-quality reference
+translation. Translators — human or AI — can drop a new language's catalog
+file into the app's data directory and it appears in the language picker the
+next time the app starts, with no rebuild or reinstall required.
+
 **Planned next**, in implementation order:
 
-1. A fully translatable interface that follows the desktop's language setting
-2. Undo and redo across editing sessions
-3. Reverse-engineering an existing database into a diagrammed model
-4. Automatic, congestion-minimized diagram layout
-5. Saving and loading projects
-6. Visual editing of every PostgreSQL entity type, including row-level security policies
-7. DDL generation from the model
-8. Live synchronization to a connected database, with drift detection
-9. Read-only, paged data browsing
-10. Theming that follows the desktop's dark/light preference, with manual override
+1. Undo and redo across editing sessions
+2. Reverse-engineering an existing database into a diagrammed model
+3. Automatic, congestion-minimized diagram layout
+4. Saving and loading projects
+5. Visual editing of every PostgreSQL entity type, including row-level security policies
+6. DDL generation from the model
+7. Live synchronization to a connected database, with drift detection
+8. Read-only, paged data browsing
+9. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 

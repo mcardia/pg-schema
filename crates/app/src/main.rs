@@ -39,23 +39,23 @@
 //!    persistence is wired through [`i18n_wiring::ConfigLanguageOverridePersister`],
 //!    which wraps the same `JsonLanguageOverrideStore`.
 //!
-//!    **Deferred to a later task:** the `QEvent::LocaleChange` event filter
-//!    that would call `TranslationBridge::refreshSystemLocale()`
-//!    automatically when the desktop's own locale changes mid-session.
-//!    `refresh_system_locale` itself is fully implemented and unit-tested
-//!    (`ui::i18n::bridge_state`'s own tests); only the OS-level *trigger* is
-//!    missing here. Installing it needs a small new C++ helper (an event
-//!    filter installed on `QGuiApplication`, calling back into Rust on
-//!    `QEvent::LocaleChange`) — genuinely new bridge surface, not the "thin
-//!    glue over an already-tested seam" the rest of this file's i18n wiring
-//!    is, and one this session cannot verify end to end (a live Qt event
-//!    loop and a real desktop locale change, neither available to an
-//!    offscreen, non-interactive session). `TranslationBridge`'s own module
-//!    doc already named this exact deferral as expected ("whichever task
-//!    first makes 'system' a real, user-reachable choice") without
-//!    committing task 9 to also owning the automatic OS-level trigger; it
-//!    is left for task 10 or 11, alongside their own live-switching QML
-//!    verification.
+//!    **Task 11 wires the `QEvent::LocaleChange` event filter**
+//!    (`locale_change_filter::install_locale_change_event_filter`) on the
+//!    application object, right after `translation_bridge` is `configure`d:
+//!    a mid-session KDE/GNOME desktop locale change now reaches
+//!    `TranslationBridge::refreshSystemLocale()` automatically, closing
+//!    spec.md's "Live switching" FR (both of plan.md's two triggers —
+//!    settings-driven since task 9, OS-driven since this task — are wired).
+//!    `refresh_system_locale` itself was already fully implemented and
+//!    unit-tested (`ui::i18n::bridge_state`'s own tests) before this task;
+//!    only the OS-level *trigger* was missing, per the C4-recorded deferral
+//!    task 9's own cascade left on this exact line. See
+//!    `locale_change_filter`'s own module doc for the C++/cxx glue design
+//!    and its synthetic-event (`QT_QPA_PLATFORM=offscreen`,
+//!    `QCoreApplication::sendEvent`) test evidence — a live desktop locale
+//!    change is the operator's manual walkthrough (this task's own
+//!    manual-validation checklist), which this session cannot verify
+//!    end-to-end.
 //! 5. The three QObjects are handed to `main.qml`'s required properties via
 //!    `set_initial_properties` (extended by the one FFI primitive the
 //!    recipe does not provide out of the box — `qobject_variant`) →
@@ -65,6 +65,7 @@
 
 mod composition;
 mod i18n_wiring;
+mod locale_change_filter;
 mod qobject_variant;
 mod telemetry;
 
@@ -133,7 +134,7 @@ fn main() -> anyhow::Result<()> {
     // never captures one at all).
     let mut app = QGuiApplication::new();
     let mut engine = QQmlApplicationEngine::new();
-    let Some(app) = app.as_mut() else {
+    let Some(mut app) = app.as_mut() else {
         tracing::error!("QGuiApplication::new() returned a null pointer; cannot start the UI");
         anyhow::bail!("failed to construct QGuiApplication");
     };
@@ -185,10 +186,17 @@ fn main() -> anyhow::Result<()> {
         detected_locale,
         language_override_persister,
     );
-    // The `QEvent::LocaleChange` filter that would call
-    // `refreshSystemLocale()` automatically on a mid-session desktop locale
-    // change is deferred — see this file's own module doc, step 3.5, for
-    // the full rationale.
+    // The `QEvent::LocaleChange` event filter (task 11 of
+    // `specs/i18n/tasks.md`): installed on the application object itself,
+    // once, right after `translation_bridge` is configured, so a
+    // mid-session KDE/GNOME desktop locale change calls
+    // `refreshSystemLocale()` automatically — see this file's own module
+    // doc, step 3.5, and `locale_change_filter`'s own module doc for the
+    // full design.
+    locale_change_filter::install_locale_change_event_filter(
+        app.as_mut().upcast_pin(),
+        translation_bridge.pin_mut().upcast_pin(),
+    );
 
     let mut initial_properties = QMap::<QMapPair_QString_QVariant>::default();
     initial_properties.insert(

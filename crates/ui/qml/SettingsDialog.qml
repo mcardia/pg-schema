@@ -48,7 +48,24 @@ Dialog {
     modal: true
     standardButtons: Dialog.Close
 
-    onOpened: root.staleOverride = root.translationBridge.hasStaleLanguageOverride()
+    // The picker's own selection source (i18n task 9's F2 polish, closed by
+    // task 11): while the persisted override is stale, `currentLanguageOverride()`
+    // still reports the raw, no-longer-registered identifier, which
+    // `indexOfValue` below can never find in a model that only ever lists
+    // "system" plus currently-registered catalogs — visually leaving the
+    // combo unselected even though the resolved behavior is already
+    // "system" (spec.md's own stale-override fallback). Substituting
+    // `systemIdentifier` here whenever the override is stale — checked
+    // fresh, not cached — makes the combo visually default to "System" to
+    // match, both at initial construction and after any later rebuild.
+    function effectiveOverrideIdentifier() {
+        return root.translationBridge.hasStaleLanguageOverride() ? root.systemIdentifier : root.translationBridge.currentLanguageOverride();
+    }
+
+    onOpened: {
+        root.staleOverride = root.translationBridge.hasStaleLanguageOverride();
+        languageCombo.currentIndex = languageCombo.indexOfValue(root.effectiveOverrideIdentifier());
+    }
 
     // "system" first, then every registered catalog
     // (`TranslationBridge::availableLanguages`) — spec.md: "Settings offer
@@ -104,7 +121,7 @@ Dialog {
             // handler both preselects the picker on open and re-syncs it
             // whenever `languageOptions()` rebuilds the model on a
             // `revision` bump.
-            onModelChanged: languageCombo.currentIndex = languageCombo.indexOfValue(root.translationBridge.currentLanguageOverride())
+            onModelChanged: languageCombo.currentIndex = languageCombo.indexOfValue(root.effectiveOverrideIdentifier())
 
             onActivated: {
                 const identifier = languageCombo.currentValue;

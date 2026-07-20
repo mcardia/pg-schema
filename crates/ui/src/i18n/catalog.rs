@@ -68,12 +68,30 @@ pub struct ShippedCatalogSource {
 /// `resources/i18n/en.ftl`, relative to this crate's root — so growing that
 /// one file (as task 11, and this task's own settings-picker keys, do)
 /// grows what ships in the real binary too, with nothing else to keep in
-/// sync. Task 11 appends `pt-BR` to this same function the same way.
+/// sync.
+///
+/// Task 11 appends `pt-BR` here — this is the single append point
+/// `resources/i18n/en.ftl`'s own module comment and
+/// `docs/reference/translations.md`'s "Shipped catalogs" section both name
+/// ("one `.ftl` file per shipped language: `en` ... and `pt-BR`"): a
+/// complete, hand-translated reference catalog
+/// (`resources/i18n/pt-BR.ftl`), covering every key `en.ftl` defines
+/// (mechanically verified equal by this task's own red/green evidence — no
+/// completeness gate at the catalog-content level is owed beyond English
+/// itself, `docs/reference/translations.md`'s "Only the shipped English
+/// catalog must be complete", but a *reference* translation earns full
+/// coverage by construction rather than by contractual obligation).
 pub fn shipped_catalogs() -> Vec<ShippedCatalogSource> {
-    vec![ShippedCatalogSource {
-        identifier: "en".to_string(),
-        source: include_str!("../../resources/i18n/en.ftl").to_string(),
-    }]
+    vec![
+        ShippedCatalogSource {
+            identifier: "en".to_string(),
+            source: include_str!("../../resources/i18n/en.ftl").to_string(),
+        },
+        ShippedCatalogSource {
+            identifier: "pt-BR".to_string(),
+            source: include_str!("../../resources/i18n/pt-BR.ftl").to_string(),
+        },
+    ]
 }
 
 /// A successfully validated, registered catalog: its Fluent bundle plus
@@ -1021,8 +1039,8 @@ mod tests {
                 .iter()
                 .map(|s| s.identifier.as_str())
                 .collect::<Vec<_>>(),
-            vec!["en"],
-            "task 11 grows this to include pt-BR; today it ships English alone"
+            vec!["en", "pt-BR"],
+            "task 11 ships both the English baseline and the pt-BR reference catalog"
         );
 
         let registry = CatalogRegistry::discover(&sources, None);
@@ -1036,5 +1054,97 @@ mod tests {
             "the shipped baseline must never fail its own validation: {:?}",
             registry.issues()
         );
+    }
+
+    #[test]
+    fn shipped_catalogs_embeds_a_valid_pt_br_reference_catalog_that_registers_cleanly() {
+        let sources = shipped_catalogs();
+
+        let registry = CatalogRegistry::discover(&sources, None);
+
+        let catalog = registry
+            .catalog("pt-BR")
+            .expect("the embedded pt-BR.ftl must parse and register cleanly");
+        assert_eq!(catalog.display_name(), "Português (Brasil)");
+        assert!(
+            registry.issues().is_empty(),
+            "the shipped pt-BR reference catalog must never fail its own validation: {:?}",
+            registry.issues()
+        );
+    }
+
+    #[test]
+    fn shipped_pt_br_catalog_translates_every_key_the_english_baseline_defines() {
+        // The completeness gate (crates/ui/tests/i18n_completeness_gate.rs)
+        // only ever requires English to be complete
+        // (docs/reference/translations.md: "Only the shipped English
+        // catalog must be complete") -- a partial pt-BR would still pass
+        // that gate via the fallback chain. This test pins down the
+        // stronger promise this task's own deliverable makes: pt-BR is a
+        // *complete* reference translation, not merely a valid one. Compares
+        // message identifiers directly off each parsed `FluentResource`
+        // (not `Catalog`'s own bundle, which has no key-enumeration API) so
+        // this stays a mechanized, exhaustive check rather than a hardcoded
+        // key list that could silently drift from the real files.
+        let en_source = include_str!("../../resources/i18n/en.ftl");
+        let pt_br_source = include_str!("../../resources/i18n/pt-BR.ftl");
+
+        let en_keys = message_identifiers(en_source);
+        let pt_br_keys = message_identifiers(pt_br_source);
+
+        assert!(
+            !en_keys.is_empty(),
+            "sanity check: the English baseline must define at least one key"
+        );
+        let missing_from_pt_br: Vec<_> = en_keys.difference(&pt_br_keys).collect();
+        assert!(
+            missing_from_pt_br.is_empty(),
+            "pt-BR is missing translations for: {missing_from_pt_br:?}"
+        );
+        let extra_in_pt_br: Vec<_> = pt_br_keys.difference(&en_keys).collect();
+        assert!(
+            extra_in_pt_br.is_empty(),
+            "pt-BR defines key(s) absent from the English baseline (stability rule violation \
+             -- docs/reference/translations.md forbids a catalog inventing keys English does \
+             not also define): {extra_in_pt_br:?}"
+        );
+    }
+
+    /// Every top-level message identifier a Fluent source defines: a line
+    /// starting at column 0 (Fluent requires a message identifier to start
+    /// there; an attribute line starts with a leading `.`, and this
+    /// project's own catalogs never wrap a value across multiple physical
+    /// lines — verified against both `en.ftl` and `pt-BR.ftl` as they stand
+    /// today) with an identifier immediately followed by `=`. A plain text
+    /// scan rather than a full Fluent parse: this only needs to prove key
+    /// *parity* between two source files, not validate their syntax (that is
+    /// `CatalogRegistry::discover`'s job, already exercised by the two
+    /// registration tests above) — pulling in `fluent-syntax` directly as a
+    /// dev-dependency for one AST walk would be a heavier tool than this
+    /// check needs (KISS), and this mirrors the same line-based spirit
+    /// `crates/ui/tests/i18n_completeness_gate.rs`'s own QML scanner already
+    /// uses for an analogous "prove structure without a full parser" job.
+    fn message_identifiers(source: &str) -> std::collections::BTreeSet<String> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let is_identifier_char =
+                    |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+                let identifier_end = line
+                    .char_indices()
+                    .find(|&(_, c)| !is_identifier_char(c))
+                    .map_or(line.len(), |(idx, _)| idx);
+                if identifier_end == 0 {
+                    return None;
+                }
+                let (identifier, rest) = line.split_at(identifier_end);
+                if !identifier.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    return None;
+                }
+                rest.trim_start()
+                    .starts_with('=')
+                    .then(|| identifier.to_string())
+            })
+            .collect()
     }
 }
