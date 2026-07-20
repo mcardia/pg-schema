@@ -10,10 +10,13 @@
 //! plain-`Clone` memory strategy (the clone-vs-`im` benchmark is a later
 //! task).
 //!
-//! Scope for this task (specs/undo-history/tasks.md task 1): push, undo,
-//! redo, cursor semantics, redo-branch discard on push, and cap eviction.
-//! `can_undo`/`can_redo` queries and the reset-to-baseline API are task 2;
-//! this module does not expose them yet.
+//! Scope covers push, undo, redo, cursor semantics, redo-branch discard on
+//! push, and cap eviction (specs/undo-history/tasks.md task 1), plus the
+//! can-undo/can-redo availability queries and the reset-to-baseline API
+//! that establishes the current entry as a fresh baseline on sync (task
+//! 2). The paired model+layout state, per-aggregate version stamps, and
+//! the clone-vs-`im` memory-strategy decision are later tasks over this
+//! same container.
 
 /// Default cap on the number of entries a [`History`] retains —
 /// specs/undo-history/spec.md: "The cap is 100 entries by default, defined
@@ -85,7 +88,7 @@ impl<T> History<T> {
     /// at. A no-op returning `None` at the bottom — including on an empty
     /// history, where the cursor is already at its lower bound.
     pub fn undo(&mut self) -> Option<&T> {
-        if self.cursor == 0 {
+        if !self.can_undo() {
             return None;
         }
         self.cursor -= 1;
@@ -96,11 +99,51 @@ impl<T> History<T> {
     /// points at. A no-op returning `None` at the top — including on an
     /// empty history, which has no entry to move onto.
     pub fn redo(&mut self) -> Option<&T> {
-        if self.entries.is_empty() || self.cursor + 1 >= self.entries.len() {
+        if !self.can_redo() {
             return None;
         }
         self.cursor += 1;
         self.current()
+    }
+
+    /// True when a previous entry exists to undo onto — the availability
+    /// state spec.md exposes to the UI ("Undo/redo availability state
+    /// (can-undo / can-redo) exposed to the UI for menu and shortcut
+    /// enablement"). Agrees exactly with [`History::undo`]'s no-op guard:
+    /// `undo()` moves the cursor iff `can_undo()` is true.
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    /// True when a forward entry exists to redo onto. Agrees exactly with
+    /// [`History::redo`]'s no-op guard: `redo()` moves the cursor iff
+    /// `can_redo()` is true. `entries.is_empty()` is covered implicitly —
+    /// `cursor + 1 < 0` can never hold.
+    pub fn can_redo(&self) -> bool {
+        self.cursor + 1 < self.entries.len()
+    }
+
+    /// Clears the history and establishes the current entry as the sole
+    /// baseline — spec.md "Reset on successful sync": "A dedicated reset
+    /// operation clears the history and establishes the current state as
+    /// baseline"; ADR-011: a successful sync "clears the history — the
+    /// synced state becomes the new baseline." Uses the entry the cursor
+    /// currently points at (not necessarily the top of the stack, if the
+    /// caller had undone first) — any discarded redo branch is dropped
+    /// along with everything else. After this call `can_undo()` and
+    /// `can_redo()` are both `false`, matching the acceptance criterion
+    /// "both undo and redo are unavailable."
+    ///
+    /// A no-op on an empty history: there is no current entry to become
+    /// the baseline, so the history stays empty.
+    pub fn reset_to_baseline(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let current = self.entries.remove(self.cursor);
+        self.entries.clear();
+        self.entries.push(current);
+        self.cursor = 0;
     }
 }
 
@@ -353,5 +396,224 @@ mod tests {
             "entries 2, 3, and 4 must all be discarded, not just the immediate top"
         );
         assert_eq!(history.redo(), None);
+    }
+
+    // -- can_undo / can_redo --------------------------------------------
+
+    #[test]
+    fn can_undo_is_false_on_an_empty_history() {
+        let history: History<i32> = History::new();
+
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn can_redo_is_false_on_an_empty_history() {
+        let history: History<i32> = History::new();
+
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn can_undo_is_false_after_a_single_push() {
+        let mut history = History::new();
+        history.push(1);
+
+        assert!(!history.can_undo(), "nothing precedes the only entry");
+    }
+
+    #[test]
+    fn can_redo_is_false_after_a_single_push() {
+        let mut history = History::new();
+        history.push(1);
+
+        assert!(!history.can_redo(), "nothing follows the only entry");
+    }
+
+    #[test]
+    fn can_undo_is_true_after_a_second_push() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+
+        assert!(history.can_undo());
+    }
+
+    #[test]
+    fn can_redo_is_true_after_undoing_one_step() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.undo();
+
+        assert!(history.can_redo());
+    }
+
+    #[test]
+    fn can_undo_is_false_once_undone_back_to_the_bottom() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.undo();
+
+        assert!(
+            !history.can_undo(),
+            "the bottom entry has nothing before it"
+        );
+    }
+
+    #[test]
+    fn can_redo_is_false_once_redone_back_to_the_top() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.undo();
+        history.redo();
+
+        assert!(!history.can_redo(), "the top entry has nothing after it");
+    }
+
+    #[test]
+    fn can_redo_is_false_after_a_push_discards_the_redo_branch() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.push(3);
+        history.undo();
+
+        history.push(4);
+
+        assert!(
+            !history.can_redo(),
+            "the redo branch was discarded by the new push"
+        );
+    }
+
+    #[test]
+    fn can_undo_matches_whether_undo_is_a_no_op_across_a_sequence_of_states() {
+        let mut history = History::new();
+        let mut snapshots = vec![history.clone()];
+        for value in [1, 2, 3] {
+            history.push(value);
+            snapshots.push(history.clone());
+        }
+        history.undo();
+        snapshots.push(history.clone());
+        history.undo();
+        snapshots.push(history.clone());
+        history.redo();
+        snapshots.push(history.clone());
+
+        for mut snapshot in snapshots {
+            let expected_movable = snapshot.can_undo();
+            let actually_moved = snapshot.undo().is_some();
+            assert_eq!(
+                actually_moved, expected_movable,
+                "undo() must no-op exactly when can_undo() is false"
+            );
+        }
+    }
+
+    #[test]
+    fn can_redo_matches_whether_redo_is_a_no_op_across_a_sequence_of_states() {
+        let mut history = History::new();
+        let mut snapshots = vec![history.clone()];
+        for value in [1, 2, 3] {
+            history.push(value);
+            snapshots.push(history.clone());
+        }
+        history.undo();
+        snapshots.push(history.clone());
+        history.undo();
+        snapshots.push(history.clone());
+        history.redo();
+        snapshots.push(history.clone());
+        history.push(4);
+        snapshots.push(history.clone());
+
+        for mut snapshot in snapshots {
+            let expected_movable = snapshot.can_redo();
+            let actually_moved = snapshot.redo().is_some();
+            assert_eq!(
+                actually_moved, expected_movable,
+                "redo() must no-op exactly when can_redo() is false"
+            );
+        }
+    }
+
+    // -- reset_to_baseline -------------------------------------------------
+
+    #[test]
+    fn reset_to_baseline_on_an_empty_history_is_a_no_op() {
+        let mut history: History<i32> = History::new();
+
+        history.reset_to_baseline();
+
+        assert!(history.is_empty());
+        assert_eq!(history.current(), None);
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn reset_to_baseline_keeps_only_the_current_entry() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.push(3);
+
+        history.reset_to_baseline();
+
+        assert_eq!(history.len(), 1, "every other entry must be discarded");
+        assert_eq!(history.current(), Some(&3));
+    }
+
+    #[test]
+    fn reset_to_baseline_disables_both_undo_and_redo() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.push(3);
+
+        history.reset_to_baseline();
+
+        assert!(!history.can_undo(), "ADR-011: undo unavailable after reset");
+        assert!(!history.can_redo(), "ADR-011: redo unavailable after reset");
+        assert_eq!(history.undo(), None);
+        assert_eq!(history.redo(), None);
+    }
+
+    #[test]
+    fn reset_to_baseline_uses_the_entry_the_cursor_points_at_not_the_top_of_the_stack() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.push(3);
+        history.undo(); // cursor now points at 2, with 3 still a live redo branch
+
+        history.reset_to_baseline();
+
+        assert_eq!(
+            history.current(),
+            Some(&2),
+            "the current entry (2), not the discarded redo branch (3), is the new baseline"
+        );
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.redo(), None, "the redo branch to 3 must be gone");
+    }
+
+    #[test]
+    fn push_after_reset_to_baseline_starts_a_fresh_branch_from_the_baseline() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.reset_to_baseline();
+
+        history.push(3);
+
+        assert_eq!(history.current(), Some(&3));
+        assert!(history.can_undo());
+        assert_eq!(history.undo(), Some(&2), "the baseline is the new bottom");
+        assert_eq!(history.undo(), None, "nothing precedes the baseline");
     }
 }
