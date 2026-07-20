@@ -52,6 +52,30 @@ pub struct ShippedCatalogSource {
     pub source: String,
 }
 
+/// Every shipped catalog, embedded into the binary at compile time via
+/// `include_str!` — the composition root's (`crates/app`, task 9 of
+/// `specs/i18n/tasks.md`) source for [`CatalogRegistry::discover_from_xdg`].
+/// `docs/reference/translations.md` leaves the embedding mechanism to "the
+/// catalog-registry and resources tasks"; this is that mechanism, decided
+/// here so task 9's live registry has a concrete source before task 11
+/// exists (a sanctioned advance per that task's own recorded forward
+/// obligation: "Shipped-catalog embedding: the `ShippedCatalogSource` DTO
+/// was designed for `include_str!` feeding ... embedding `en.ftl` now via
+/// `include_str!` is sanctioned; task 11 adds pt-BR and completes the
+/// baseline"). Reads the exact same file
+/// `crates/ui/tests/i18n_completeness_gate.rs`'s
+/// `ENGLISH_BASELINE_RELATIVE_PATH` names as the gate's own baseline —
+/// `resources/i18n/en.ftl`, relative to this crate's root — so growing that
+/// one file (as task 11, and this task's own settings-picker keys, do)
+/// grows what ships in the real binary too, with nothing else to keep in
+/// sync. Task 11 appends `pt-BR` to this same function the same way.
+pub fn shipped_catalogs() -> Vec<ShippedCatalogSource> {
+    vec![ShippedCatalogSource {
+        identifier: "en".to_string(),
+        source: include_str!("../../resources/i18n/en.ftl").to_string(),
+    }]
+}
+
 /// A successfully validated, registered catalog: its Fluent bundle plus
 /// the identifier it is keyed by and the display name it declared for
 /// itself. `docs/reference/translations.md`: catalogs are "shown by its
@@ -986,5 +1010,31 @@ mod tests {
 
             assert_eq!(result, Err(XdgResolutionError));
         }
+    }
+
+    #[test]
+    fn shipped_catalogs_embeds_a_valid_english_baseline_that_registers_cleanly() {
+        let sources = shipped_catalogs();
+
+        assert_eq!(
+            sources
+                .iter()
+                .map(|s| s.identifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["en"],
+            "task 11 grows this to include pt-BR; today it ships English alone"
+        );
+
+        let registry = CatalogRegistry::discover(&sources, None);
+
+        let catalog = registry
+            .catalog("en")
+            .expect("the embedded en.ftl must parse and register cleanly");
+        assert_eq!(catalog.display_name(), "English");
+        assert!(
+            registry.issues().is_empty(),
+            "the shipped baseline must never fail its own validation: {:?}",
+            registry.issues()
+        );
     }
 }

@@ -48,6 +48,26 @@
 //!   [`crate::i18n::bridge_state::TranslationBridgeState::set_detected_locale`].
 //!   See "Detecting the OS-level change" below for what this invokable does
 //!   and does not do.
+//! - `availableLanguages()` / `currentLanguageOverride()` /
+//!   `hasStaleLanguageOverride()` (task 9 of `specs/i18n/tasks.md`, the
+//!   settings language picker) — the picker's data source. `availableLanguages`
+//!   returns every currently registered catalog (never a synthetic
+//!   `"system"` entry — the picker's own QML mints that one, since its
+//!   label is itself a `tr()` lookup best done in QML per the completeness
+//!   gate's own reach, see `qml/SettingsDialog.qml`) as a `QVariantList` of
+//!   `{ identifier, displayName }` maps: QML sees a plain JS array of
+//!   objects, consumable directly as a `ComboBox`'s `model` with
+//!   `textRole`/`valueRole`. `currentLanguageOverride` returns the raw
+//!   persisted override in the same `identifier` vocabulary — the literal
+//!   `"system"` sentinel, or a specific catalog identifier — so the picker
+//!   can preselect the right entry without ever confusing "the override is
+//!   System" with "System currently resolves to pt-BR."
+//!   `hasStaleLanguageOverride` answers spec.md's "Language selection"
+//!   stale-override exception ("fall back to system behavior with a
+//!   notice"): `true` right after construction/a settings change if the
+//!   persisted override named a catalog the registry does not currently
+//!   have — see `qml/SettingsDialog.qml`'s own doc for exactly where that
+//!   notice surfaces.
 //!
 //! ## Flat, top-level placement (not nested under `i18n/`)
 //!
@@ -143,19 +163,65 @@
 //! composition tests), so
 //! [`crate::i18n::bridge_state::TranslationBridgeState`]'s own tests are
 //! this task's red/green evidence instead.
+//!
+//! ## Task 9: `configure` gains a persister, `crates/app` wires the singleton
+//!
+//! [`qobject::TranslationBridge::configure`] now takes one more parameter,
+//! `persister: Arc<dyn `[`LanguageOverridePersister`]`>` — threaded straight
+//! through to
+//! [`crate::i18n::bridge_state::TranslationBridgeState::new`], whose own
+//! module doc ("Persisting a settings-driven override change") owns the
+//! full rationale for why the persistence *decision* lives in the state
+//! layer, not here. This file's own job stays exactly what its top-level
+//! doc already claims — "converts boundary types and bumps `revision`" —
+//! `configure` converts one more boundary value (an injected trait object)
+//! and nothing about `set_language_override_system`/
+//! `set_language_override_specific`'s own bodies changes at all; they still
+//! only decide whether to bump `revision`, exactly as before.
+//!
+//! Task 6's own scope line above ("No `crates/app` wiring lands in this
+//! task") no longer holds as of task 9: this is the task the singleton's
+//! own forward-obligation section anticipated ("whichever task first makes
+//! 'system' a real, user-reachable choice") — `crates/app`'s `main.rs` now
+//! constructs and `configure`s a real `TranslationBridge`, and
+//! `crates/app/src/i18n_wiring.rs` implements
+//! [`LanguageOverridePersister`] over the real
+//! `adapter_config::JsonLanguageOverrideStore`. `available_languages`/
+//! `current_language_override`/`has_stale_language_override`'s own
+//! marshalling logic is factored into free functions taking
+//! `&TranslationBridgeState`
+//! (`available_languages_for`/`current_language_override_for`/
+//! `has_stale_language_override_for`, private free functions further below
+//! in this same file) precisely so this file's own established
+//! precedent — no real `#[qobject]` construction in this crate's unit
+//! tests — still holds for this task's own new logic too: the actual
+//! `QVariant`/`QMap`/`QList` marshalling is exercised directly, the same
+//! way `qvariant_map_to_fluent_args` already is, above.
+//! `crates/app/src/i18n_wiring.rs`'s own tests are what exercise the real
+//! `#[qobject]` end to end (mirroring `crates/app/src/composition.rs`'s own
+//! precedent for exactly that exception).
 
 use std::pin::Pin;
 use std::sync::Arc;
 
 use cxx_qt::CxxQtType;
-use cxx_qt_lib::{QMetaTypeType, QString};
+use cxx_qt_lib::{QMetaTypeType, QString, QVariant};
 use fluent::FluentArgs;
 
-use crate::i18n::bridge_state::TranslationBridgeState;
+use crate::i18n::bridge_state::{LanguageOverridePersister, TranslationBridgeState};
 use crate::i18n::catalog::CatalogRegistry;
 use crate::i18n::resolver::Resolver;
 use crate::i18n::selector::LanguageOverride;
 use crate::i18n_system_locale;
+
+/// The picker's own identifier for "follow the system locale" — the same
+/// literal `setLanguageOverrideSystem`/`setLanguageOverrideSpecific` already
+/// treat as unambiguous enough (see this file's own module doc, "the
+/// `setLanguageOverrideSystem()` / `setLanguageOverrideSpecific(identifier)`"
+/// bullet, for why a sentinel string was never fully safe here and is used
+/// anyway) and `adapter-config`'s own `SYSTEM_SENTINEL` — all three layers
+/// agree on this exact string.
+const SYSTEM_OVERRIDE_IDENTIFIER: &str = "system";
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -163,8 +229,14 @@ pub mod qobject {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
 
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+
         include!("cxx-qt-lib/core/qmap/qmap_QString_QVariant.h");
         type QMap_QString_QVariant = cxx_qt_lib::QMap<cxx_qt_lib::QMapPair_QString_QVariant>;
+
+        include!("cxx-qt-lib/core/qlist/qlist_QVariant.h");
+        type QList_QVariant = cxx_qt_lib::QList<QVariant>;
     }
 
     extern "RustQt" {
@@ -220,6 +292,26 @@ pub mod qobject {
         #[cxx_name = "refreshSystemLocale"]
         #[qinvokable]
         fn refresh_system_locale(self: Pin<&mut TranslationBridge>) -> bool;
+
+        /// Every currently registered catalog (never a synthetic "system"
+        /// entry — see the module doc's task-9 bullet above), each a
+        /// `{ identifier, displayName }` `QVariantMap`.
+        #[cxx_name = "availableLanguages"]
+        #[qinvokable]
+        fn available_languages(self: &TranslationBridge) -> QList_QVariant;
+
+        /// The raw persisted override, in the same `identifier` vocabulary
+        /// `availableLanguages` returns: the literal `"system"` sentinel, or
+        /// a specific catalog identifier.
+        #[cxx_name = "currentLanguageOverride"]
+        #[qinvokable]
+        fn current_language_override(self: &TranslationBridge) -> QString;
+
+        /// Whether the persisted override currently names a catalog the
+        /// registry does not have (spec.md's stale-override exception).
+        #[cxx_name = "hasStaleLanguageOverride"]
+        #[qinvokable]
+        fn has_stale_language_override(self: &TranslationBridge) -> bool;
     }
 
     #[namespace = "rust::cxxqtlib1"]
@@ -334,6 +426,59 @@ fn qvariant_map_to_fluent_args(map: &qobject::QMap_QString_QVariant) -> FluentAr
     args
 }
 
+/// Builds one `availableLanguages` entry: a `QVariantMap` with exactly two
+/// string fields, `identifier`/`displayName` — QML sees a plain JS object
+/// (`{ identifier: "...", displayName: "..." }`), directly consumable as a
+/// `ComboBox` model row via `textRole`/`valueRole`.
+fn language_entry(identifier: &str, display_name: &str) -> QVariant {
+    let mut entry = qobject::QMap_QString_QVariant::default();
+    entry.insert(
+        QString::from("identifier"),
+        QVariant::from(&QString::from(identifier)),
+    );
+    entry.insert(
+        QString::from("displayName"),
+        QVariant::from(&QString::from(display_name)),
+    );
+    QVariant::from(&entry)
+}
+
+/// [`qobject::TranslationBridge::available_languages`]'s actual logic, as a
+/// free function over `&TranslationBridgeState` — see this file's own
+/// module doc, "Task 9: `configure` gains a persister", for why this is
+/// factored out rather than living directly on the `#[qobject]` impl below:
+/// it keeps the real `QVariant`/`QMap`/`QList` marshalling exercisable
+/// without constructing a real `#[qobject]` instance, exactly like
+/// [`qvariant_map_to_fluent_args`] above. Every currently registered
+/// catalog, in [`crate::i18n::catalog::CatalogRegistry::languages`]'s own
+/// stable order; never a synthetic `"system"` entry (the module doc's
+/// task-9 bullet explains why that is QML's own job).
+fn available_languages_for(state: &TranslationBridgeState) -> qobject::QList_QVariant {
+    let mut list = qobject::QList_QVariant::default();
+    for identifier in state.registered_languages() {
+        let display_name = state.catalog_display_name(identifier).unwrap_or(identifier);
+        list.append_clone(&language_entry(identifier, display_name));
+    }
+    list
+}
+
+/// [`qobject::TranslationBridge::current_language_override`]'s actual
+/// logic — see [`available_languages_for`]'s doc for why this is a free
+/// function.
+fn current_language_override_for(state: &TranslationBridgeState) -> QString {
+    match state.current_override() {
+        LanguageOverride::System => QString::from(SYSTEM_OVERRIDE_IDENTIFIER),
+        LanguageOverride::Specific(identifier) => QString::from(identifier.as_str()),
+    }
+}
+
+/// [`qobject::TranslationBridge::has_stale_language_override`]'s actual
+/// logic — see [`available_languages_for`]'s doc for why this is a free
+/// function.
+fn has_stale_language_override_for(state: &TranslationBridgeState) -> bool {
+    state.stale_override().is_some()
+}
+
 impl qobject::TranslationBridge {
     /// Constructs a new, unconfigured instance on the heap — see
     /// `crate::definitions_model::qobject::DefinitionsModel::new`'s
@@ -343,22 +488,26 @@ impl qobject::TranslationBridge {
     }
 
     /// Wires this singleton to the already-`Arc`-shared registry/resolver
-    /// the composition root constructs exactly once, plus the initial
-    /// override/detected-locale pair. Plain Rust method, never exposed to
-    /// QML — see `crate::definitions_model`'s "Configuring before use"
-    /// section; the same rationale applies here.
+    /// the composition root constructs exactly once, the initial
+    /// override/detected-locale pair, and the settings-picker's persistence
+    /// sink (task 9 of `specs/i18n/tasks.md`; see this file's own module
+    /// doc, "Task 9: `configure` gains a persister"). Plain Rust method,
+    /// never exposed to QML — see `crate::definitions_model`'s "Configuring
+    /// before use" section; the same rationale applies here.
     pub fn configure(
         self: Pin<&mut Self>,
         registry: Arc<CatalogRegistry>,
         resolver: Arc<Resolver>,
         override_: LanguageOverride,
         detected_locale: Option<String>,
+        persister: Arc<dyn LanguageOverridePersister>,
     ) {
         self.rust_mut().state = Some(TranslationBridgeState::new(
             registry,
             resolver,
             override_,
             detected_locale,
+            Some(persister),
         ));
     }
 
@@ -426,6 +575,18 @@ impl qobject::TranslationBridge {
         }
         changed
     }
+
+    pub fn available_languages(&self) -> qobject::QList_QVariant {
+        available_languages_for(self.state())
+    }
+
+    pub fn current_language_override(&self) -> QString {
+        current_language_override_for(self.state())
+    }
+
+    pub fn has_stale_language_override(&self) -> bool {
+        has_stale_language_override_for(self.state())
+    }
 }
 
 #[cfg(test)]
@@ -436,8 +597,11 @@ mod tests {
     use cxx_qt_lib::{QByteArray, QVariant};
     use fluent::FluentValue;
 
-    use super::{QString, qobject, qvariant_map_to_fluent_args};
-    use crate::i18n::bridge_state::TranslationBridgeState;
+    use super::{
+        QString, available_languages_for, current_language_override_for,
+        has_stale_language_override_for, qobject, qvariant_map_to_fluent_args,
+    };
+    use crate::i18n::bridge_state::{LanguageOverridePersister, TranslationBridgeState};
     use crate::i18n::catalog::{CatalogRegistry, ShippedCatalogSource};
     use crate::i18n::resolver::Resolver;
     use crate::i18n::selector::LanguageOverride;
@@ -474,6 +638,7 @@ mod tests {
             Arc::new(Resolver::new()),
             LanguageOverride::System,
             Some("en".to_string()),
+            None,
         )
     }
 
@@ -547,5 +712,133 @@ mod tests {
         let args = qvariant_map_to_fluent_args(&map);
 
         assert_eq!(args.get("weird"), None);
+    }
+
+    const EN: &str = "catalog-language-name = English\n";
+    const PT_BR: &str = "catalog-language-name = Português (Brasil)\n";
+
+    fn shipped(identifier: &str, source: &str) -> ShippedCatalogSource {
+        ShippedCatalogSource {
+            identifier: identifier.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    fn state_with(
+        sources: &[(&str, &str)],
+        override_: LanguageOverride,
+        detected_locale: Option<&str>,
+        persister: Option<Arc<dyn LanguageOverridePersister>>,
+    ) -> TranslationBridgeState {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|(identifier, source)| shipped(identifier, source))
+            .collect();
+        let registry = Arc::new(CatalogRegistry::discover(&sources, None));
+        TranslationBridgeState::new(
+            registry,
+            Arc::new(Resolver::new()),
+            override_,
+            detected_locale.map(str::to_string),
+            persister,
+        )
+    }
+
+    /// Reads one `identifier`/`displayName` field back out of a
+    /// [`language_entry`]-shaped `QVariant` — the inverse of what
+    /// [`available_languages_for`] builds, so a test can assert on the
+    /// entries it produces without hand-decoding a `QVariantMap` inline
+    /// every time.
+    fn entry_field(entry: &QVariant, field: &str) -> String {
+        let map = entry
+            .value::<qobject::QMap_QString_QVariant>()
+            .expect("an availableLanguages entry must be a QVariantMap");
+        map.get(&QString::from(field))
+            .expect("field must be present")
+            .value::<QString>()
+            .expect("field must be a QString")
+            .to_string()
+    }
+
+    #[test]
+    fn available_languages_lists_every_registered_catalog_by_its_own_display_name() {
+        let state = state_with(
+            &[("en", EN), ("pt-BR", PT_BR)],
+            LanguageOverride::System,
+            Some("en"),
+            None,
+        );
+
+        let languages = available_languages_for(&state);
+
+        assert_eq!(languages.len(), 2);
+        let first = languages.get(0).expect("first entry");
+        assert_eq!(entry_field(first, "identifier"), "en");
+        assert_eq!(entry_field(first, "displayName"), "English");
+        let second = languages.get(1).expect("second entry");
+        assert_eq!(entry_field(second, "identifier"), "pt-BR");
+        assert_eq!(entry_field(second, "displayName"), "Português (Brasil)");
+    }
+
+    #[test]
+    fn available_languages_never_includes_a_synthetic_system_entry() {
+        let state = state_with(&[("en", EN)], LanguageOverride::System, Some("en"), None);
+
+        let languages = available_languages_for(&state);
+
+        assert_eq!(
+            languages.len(),
+            1,
+            "only the one real catalog, no \"system\" row"
+        );
+        assert_eq!(entry_field(languages.get(0).unwrap(), "identifier"), "en");
+    }
+
+    #[test]
+    fn current_language_override_reports_the_system_sentinel_for_system_mode() {
+        let state = state_with(
+            &[("en", EN), ("pt-BR", PT_BR)],
+            LanguageOverride::System,
+            Some("pt-BR"),
+            None,
+        );
+
+        assert_eq!(current_language_override_for(&state).to_string(), "system");
+    }
+
+    #[test]
+    fn current_language_override_reports_the_specific_identifier_verbatim() {
+        let state = state_with(
+            &[("en", EN), ("pt-BR", PT_BR)],
+            LanguageOverride::Specific("pt-BR".to_string()),
+            Some("en"),
+            None,
+        );
+
+        assert_eq!(current_language_override_for(&state).to_string(), "pt-BR");
+    }
+
+    #[test]
+    fn has_stale_language_override_is_false_for_a_live_override() {
+        let state = state_with(
+            &[("en", EN), ("pt-BR", PT_BR)],
+            LanguageOverride::Specific("pt-BR".to_string()),
+            Some("en"),
+            None,
+        );
+
+        assert!(!has_stale_language_override_for(&state));
+    }
+
+    #[test]
+    fn has_stale_language_override_is_true_when_the_persisted_catalog_is_gone() {
+        let state = state_with(
+            &[("en", EN), ("pt-BR", PT_BR)],
+            LanguageOverride::Specific("fr".to_string()),
+            Some("en"),
+            None,
+        );
+
+        assert!(has_stale_language_override_for(&state));
     }
 }

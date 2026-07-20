@@ -3,8 +3,12 @@
 ## task 8 (specs/i18n/tasks.md) with exactly `catalog-language-name` plus
 ## the `error-*` keys crates/ui/src/i18n/error_mapping.rs references
 ## (`error_mapping::all_message_keys()`), per that task's binding cascade
-## obligation (recorded in commits 6bf897b and a0808dd). Task 11 grows this
-## file into the full baseline — do not add unrelated keys here.
+## obligation (recorded in commits 6bf897b and a0808dd). i18n task 9 grows
+## it again with the settings dialog's own keys (the completeness gate
+## requires every key a new surface references, per that task's own
+## sanctioned exception to the "task 11 completes the baseline" seed
+## policy). Task 11 still owns growing this into the full baseline for
+## every other surface — do not add a key here that nothing references yet.
 
 catalog-language-name = English
 
@@ -36,3 +40,18 @@ error-session-not-connected = No session is connected for this definition.
 ## entry above. { $code } is interpolated by the caller (see
 ## error_mapping::generic_error_message_key's own doc).
 error-generic = An unexpected error occurred (code: { $code }).
+
+## settings-* — the settings dialog's own namespace (docs/reference/
+## translations.md): the dialog is created by i18n task 9
+## (specs/i18n/tasks.md); theming later appends its own keys to this same
+## namespace for the same dialog shell.
+
+settings-dialog-title = Settings
+settings-language-picker-label = Language
+settings-language-system-option = System
+settings-language-stale-override-notice = Your saved language is no longer available. Using the system language instead.
+
+## app-* — top-level app chrome (docs/reference/translations.md): window
+## title and common buttons shared across every feature surface.
+
+app-settings-button = Settings

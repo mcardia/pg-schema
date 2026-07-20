@@ -21,7 +21,42 @@
 //!    revision did, which silently emptied the one-shot warning before
 //!    QML's own read; the adapter already logs the same event once, at the
 //!    handling site, `adapter-config`'s `recover_from_corrupt_file`).
-//! 4. The two QObjects are handed to `main.qml`'s required properties via
+//! 4. The i18n translation bridge (`specs/i18n/tasks.md` task 9,
+//!    `ui::i18n_bridge::qobject::TranslationBridge`) is constructed and
+//!    `configure`d alongside the two QObjects above: the shipped-catalog
+//!    registry (`ui::i18n::catalog::shipped_catalogs`,
+//!    `ui::i18n::catalog::CatalogRegistry::discover_from_xdg`) and a fresh
+//!    `ui::i18n::resolver::Resolver` are built once here; the persisted
+//!    override is loaded via `adapter_config::JsonLanguageOverrideStore`
+//!    and mapped to `ui`'s own `LanguageOverride`
+//!    ([`i18n_wiring::to_ui_override`], `docs/reference/app-config.md`'s
+//!    "wiring boundary" for the two crates' enums); the real system locale
+//!    is read via `ui::i18n_system_locale::detect_system_locale` — after
+//!    `QGuiApplication::new()`, unlike the two steps above and below
+//!    (`QLocale::system` is a `QtCore` call, but every other Qt-touching
+//!    construction in this function already waits for the application
+//!    object to exist first, and this seam is no exception). Settings-driven
+//!    persistence is wired through [`i18n_wiring::ConfigLanguageOverridePersister`],
+//!    which wraps the same `JsonLanguageOverrideStore`.
+//!
+//!    **Deferred to a later task:** the `QEvent::LocaleChange` event filter
+//!    that would call `TranslationBridge::refreshSystemLocale()`
+//!    automatically when the desktop's own locale changes mid-session.
+//!    `refresh_system_locale` itself is fully implemented and unit-tested
+//!    (`ui::i18n::bridge_state`'s own tests); only the OS-level *trigger* is
+//!    missing here. Installing it needs a small new C++ helper (an event
+//!    filter installed on `QGuiApplication`, calling back into Rust on
+//!    `QEvent::LocaleChange`) — genuinely new bridge surface, not the "thin
+//!    glue over an already-tested seam" the rest of this file's i18n wiring
+//!    is, and one this session cannot verify end to end (a live Qt event
+//!    loop and a real desktop locale change, neither available to an
+//!    offscreen, non-interactive session). `TranslationBridge`'s own module
+//!    doc already named this exact deferral as expected ("whichever task
+//!    first makes 'system' a real, user-reachable choice") without
+//!    committing task 9 to also owning the automatic OS-level trigger; it
+//!    is left for task 10 or 11, alongside their own live-switching QML
+//!    verification.
+//! 5. The three QObjects are handed to `main.qml`'s required properties via
 //!    `set_initial_properties` (extended by the one FFI primitive the
 //!    recipe does not provide out of the box — `qobject_variant`) →
 //!    `load()`, guarded by the `objectCreated` signal so a failed QML load
@@ -29,6 +64,7 @@
 //!    Wayland-only (ADR-013): no platform override is ever set here.
 
 mod composition;
+mod i18n_wiring;
 mod qobject_variant;
 mod telemetry;
 
@@ -41,9 +77,13 @@ use cxx_qt_lib::{
     QGuiApplication, QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString, QUrl,
 };
 
-use adapter_config::JsonDefinitionStore;
+use adapter_config::{JsonDefinitionStore, JsonLanguageOverrideStore};
 use ui::connection_manager::qobject::ConnectionManagerBridge;
 use ui::definitions_model::qobject::DefinitionsModel;
+use ui::i18n::bridge_state::LanguageOverridePersister;
+use ui::i18n::catalog::CatalogRegistry;
+use ui::i18n::resolver::Resolver;
+use ui::i18n_bridge::qobject::TranslationBridge;
 
 /// The application's root QML document: `crates/ui/qml/main.qml`, compiled
 /// into the `PgSchema.ConnectionManagement` module's Qt-resource bundle by
@@ -59,6 +99,29 @@ fn main() -> anyhow::Result<()> {
         .context("failed to resolve the app-level XDG config directory")?;
     let composition = composition::assemble(Arc::new(definitions_store))
         .context("failed to assemble the composition root's adapters")?;
+
+    // The i18n catalog registry/resolver/persisted-override load are all
+    // plain, Qt-free work (`ui::i18n::catalog`/`resolver`/`selector`'s own
+    // module docs: none of the three has a `cxx-qt`/`cxx` dependency) —
+    // safe to build here, ahead of `QGuiApplication`, exactly like
+    // `composition::assemble`'s own adapters above. Only the real system
+    // locale (`QLocale::system`, via `ui::i18n_system_locale`) waits for
+    // the application object below.
+    let language_override_store = JsonLanguageOverrideStore::xdg().context(
+        "failed to resolve the app-level XDG config directory for the language override",
+    )?;
+    let initial_language_override = i18n_wiring::to_ui_override(
+        language_override_store
+            .load()
+            .context("failed to load the persisted language override")?,
+    );
+    let catalog_registry = Arc::new(CatalogRegistry::discover_from_xdg(
+        &ui::i18n::catalog::shipped_catalogs(),
+    ));
+    let resolver = Arc::new(Resolver::new());
+    let language_override_persister: Arc<dyn LanguageOverridePersister> = Arc::new(
+        i18n_wiring::ConfigLanguageOverridePersister::new(language_override_store),
+    );
 
     // `QGuiApplication`/`QQmlApplicationEngine` constructed first, matching
     // docs/standards/CXX-QT.md's "Application entry" recipe literally
@@ -108,6 +171,25 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&composition.secrets),
     );
 
+    // The real system locale (`QLocale::system().bcp47Name()`) is read only
+    // now, after `QGuiApplication::new()` above has run — every other
+    // Qt-touching step in this function waits for the application object
+    // first, and this seam is no exception (see this file's own module doc,
+    // step 3.5).
+    let detected_locale = ui::i18n_system_locale::detect_system_locale();
+    let mut translation_bridge = TranslationBridge::new();
+    translation_bridge.pin_mut().configure(
+        catalog_registry,
+        resolver,
+        initial_language_override,
+        detected_locale,
+        language_override_persister,
+    );
+    // The `QEvent::LocaleChange` filter that would call
+    // `refreshSystemLocale()` automatically on a mid-session desktop locale
+    // change is deferred — see this file's own module doc, step 3.5, for
+    // the full rationale.
+
     let mut initial_properties = QMap::<QMapPair_QString_QVariant>::default();
     initial_properties.insert(
         QString::from("definitionsModel"),
@@ -116,6 +198,10 @@ fn main() -> anyhow::Result<()> {
     initial_properties.insert(
         QString::from("connectionManagerBridge"),
         qobject_variant::qobject_to_qvariant(connection_manager_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_variant::qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     // `set_initial_properties`/`load` both take `self: Pin<&mut Self>` by
     // value — `Pin::as_mut` reborrows rather than moving `engine` out from

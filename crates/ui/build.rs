@@ -14,10 +14,12 @@
 // editor form, `specs/connection-management/tasks.md` task 18) with the Qt
 // Resource System, ahead-of-time compiled via `qmlcachegen` — task 19's
 // test-connection/connect surface (`ConnectPasswordDialog.qml`) lands in this
-// same list. `qml/main.qml` (task 20) is the application's root document —
-// lowercase, so it is bundled as a plain resource rather than registered as
-// a reusable `qmldir` component (`QmlModule::qml_file`'s own doc: "If the
-// Qml file starts is uppercase, it will be treated as a QML component").
+// same list, and so does the i18n settings dialog (`SettingsDialog.qml`,
+// `specs/i18n/tasks.md` task 9). `qml/main.qml` (task 20) is the application's
+// root document — lowercase, so it is bundled as a plain resource rather than
+// registered as a reusable `qmldir` component (`QmlModule::qml_file`'s own
+// doc: "If the Qml file starts is uppercase, it will be treated as a QML
+// component").
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
@@ -27,6 +29,7 @@ fn main() {
         "qml/ConnectionEditorForm.qml",
         "qml/DuplicateConnectionDialog.qml",
         "qml/ConnectPasswordDialog.qml",
+        "qml/SettingsDialog.qml",
         "qml/main.qml",
     ]);
     // Qt 6's own headers (e.g. qchar.h) trip GCC 16's new `-Wsfinae-incomplete`
