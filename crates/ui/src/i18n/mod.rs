@@ -20,10 +20,19 @@
 //!   value — real `QLocale::system` wiring is task 6's job) to resolve which
 //!   [`catalog::CatalogRegistry`]-registered catalog becomes active.
 //!
+//! - [`resolver`] — the fallback-chain resolver (task 4 of
+//!   `specs/i18n/tasks.md`): given a [`catalog::CatalogRegistry`] and the
+//!   [`selector::ResolvedLanguage::identifier`] the selector chose, turns
+//!   a message key (plus optional Fluent interpolation arguments) into
+//!   user-visible text — active-then-English, once-per-key
+//!   fallback/missing-everywhere reporting, raw-key last resort, and
+//!   interpolation-error safety.
+//!
 //! Later tasks add sibling modules here, in `specs/i18n/tasks.md` order:
-//! a fallback-chain resolver (task 4), the completeness gate (task 5), and
-//! the `cxx-qt` bridge singleton (task 6, the first piece of this tree that
-//! does depend on Qt). None of that exists yet.
+//! the completeness gate (task 5) and the `cxx-qt` bridge singleton
+//! (task 6, the first piece of this tree that does depend on Qt). Neither
+//! exists yet.
 
 pub mod catalog;
+pub mod resolver;
 pub mod selector;
