@@ -17,19 +17,31 @@
 //!
 //! ## What today's true, minimal state is
 //!
-//! At the time this gate is wired (task 5), nothing in `crates/ui/src` or
-//! `crates/ui/qml` calls the bridge's `tr(key)` invokable (task 6, not yet
-//! built) or `Resolver::resolve` (task 4, already in tree, but with zero
-//! production call sites — only its own unit tests exercise it) with a real
-//! message key. [`every_referenced_key_exists_in_the_english_baseline_catalog`]
-//! passes *today* because [`rust_referenced_keys`] and
-//! [`qml_referenced_keys`] both return an empty set — there is nothing yet
-//! to check against a baseline that does not exist yet either (task 11).
-//! [`missing_keys`] is deliberately vacuous when nothing is referenced (see
-//! its own doc), so this is a true, honest green, not a gate that has been
-//! disabled or special-cased for "not implemented yet." As tasks 6, 8, and
-//! 10 land real `tr(...)`/`resolve(...)` call sites, this same test starts
-//! enforcing them automatically — no rewiring required.
+//! At the time this gate was first wired (task 5), nothing in
+//! `crates/ui/src` or `crates/ui/qml` called the bridge's `tr(key)`
+//! invokable (task 6, not yet built) or `Resolver::resolve` (task 4,
+//! already in tree, but with zero production call sites — only its own
+//! unit tests exercised it) with a real message key.
+//! [`every_referenced_key_exists_in_the_english_baseline_catalog`] passed
+//! *then* because [`rust_referenced_keys`] and [`qml_referenced_keys`] both
+//! returned an empty set — there was nothing yet to check against a
+//! baseline that did not exist yet either (task 11 not landed). This was a
+//! true, honest green, not a gate that had been disabled or special-cased
+//! for "not implemented yet" — [`missing_keys`] is deliberately vacuous
+//! when nothing is referenced (see its own doc), which is what made that
+//! honesty possible.
+//!
+//! **Since task 8**, this is no longer the vacuous case: the error mapper
+//! (`crate::i18n::error_mapping`) contributes a third, always-non-empty
+//! source into `referenced` (see the "Forward obligations" section's Task 8
+//! entry below), and task 8 also seeded `resources/i18n/en.ftl` — this gate
+//! reads a real, present baseline file today, not a not-yet-existing one.
+//! [`missing_keys`]'s vacuous-empty-set path remains reachable only in a
+//! hypothetical build with the error mapper removed; it is exercised
+//! directly by this file's own unit tests below, not by the crate's real
+//! tree. As tasks 6 and 10 land further real `tr(...)`/`resolve(...)` call
+//! sites, this same test keeps enforcing them automatically — no rewiring
+//! required.
 //!
 //! ## Extraction mechanism and its static reach
 //!
@@ -145,38 +157,53 @@
 //!   here. Do not assemble the key from a JS expression at the call site
 //!   (e.g. `tr(baseKey + suffix)`); that becomes invisible to this gate's
 //!   static reach (see above).
-//! - **Task 8** (error-code → message-key mapper): for this gate to see an
-//!   `error-*` key, the literal must appear directly as the key-position
-//!   argument of an actual `resolve(...)`/`tr(...)` call — e.g. a `match`
-//!   arm whose body *is*
-//!   `resolver.resolve(&registry, active, "error-connection-refused", None)`.
-//!   A mapper shaped as a pure lookup function that only *returns* a
-//!   `&'static str` key — consumed elsewhere through a variable — is
-//!   invisible to this gate exactly like any other computed-key call; if
-//!   task 8 prefers that shape (e.g. for its own unit-testability), it must
-//!   still route the literal through a direct `resolve`/`tr` call
-//!   somewhere this gate can see it, or accept revisiting this file's
-//!   extraction pattern in that same task.
+//! - **Task 8** (error-code → message-key mapper, landed): the mapper
+//!   (`crate::i18n::error_mapping`) is shaped exactly as the pure lookup
+//!   function this note anticipated — every key returns through a
+//!   variable, invisible to the two literal-scanning extractors above.
+//!   Task 8 took this note's "accept revisiting this file's extraction
+//!   pattern" branch:
+//!   [`every_referenced_key_exists_in_the_english_baseline_catalog`] now
+//!   folds a third source into `referenced` — `error_mapping::all_message_keys()`,
+//!   an exhaustive enumeration (compile-checked per variant via
+//!   `error_mapping`'s own per-type `match` blocks; see that module's own
+//!   doc for exactly what is, and is not, compiler-enforced) rather than a
+//!   literal call site. No change was needed to
+//!   [`rust_referenced_keys`]/[`qml_referenced_keys`] themselves.
 //! - **Task 10** (migrate connection-management QML/dialogs to catalog
 //!   keys): the same literal-argument rule above applies to every call site
-//!   it introduces, in both QML and Rust.
+//!   it introduces, in both QML and Rust. Task 10 also owns closing
+//!   plan.md's "unmapped code renders generic message with visible code"
+//!   clause end to end: `error_mapping::generic_error_message_key` (task 8)
+//!   only returns the `error-generic` key and ERROR-logs the code — it
+//!   builds no `FluentArgs` and calls no `Resolver`/bridge method. Whoever
+//!   first renders `error-generic` must pass a `code` interpolation
+//!   argument carrying the unmapped error's identifying string (the
+//!   catalog entry's own `{ $code }` placeholder, `resources/i18n/en.ftl`),
+//!   or the rendered text shows a literal, uninterpolated `{ $code }`
+//!   instead of the promised visible code. Recorded here, not only in a
+//!   commit message, per cascade stage-2's forward-obligation-durability
+//!   ruling (i18n task 8 cascade, F3).
 //! - **Task 11** (resources: baseline catalog): ship `en.ftl`'s source at
 //!   `crates/ui/resources/i18n/en.ftl` (see above).
 //!
 //! ## A sequencing note for cascade review
 //!
-//! `specs/i18n/tasks.md` orders task 8 (error mapper — the first task that
-//! introduces real `error-*` key references, per its own line: "gate
-//! coverage") *before* task 11 (the first task that ships the baseline
-//! catalog this gate reads). Per this gate's own design above, once task 8
-//! lands a real `resolve(..., "error-...", ...)` call site, this test
-//! starts failing (`missing_keys`' "referenced but no baseline present"
-//! case) until task 11 ships `en.ftl` — a real, intended red window between
-//! those two tasks' commits, not a defect in this gate. Flagged for cascade
-//! rather than fixed here: fixing it would mean either editing
-//! `specs/i18n/tasks.md` (out of scope for this task) or pre-empting task
-//! 11's own scope by shipping a stopgap baseline now, neither of which this
-//! task is authorized to decide.
+//! `specs/i18n/tasks.md` orders task 8 (error mapper) *before* task 11 (the
+//! task originally expected to ship the baseline catalog this gate reads).
+//! This note originally flagged an intended red window between those two
+//! tasks' commits, once task 8 landed a real key-referencing call site with
+//! no baseline yet to check it against. Task 8 closed that window instead
+//! of leaving it open, per its own binding cascade obligation (recorded in
+//! commits 6bf897b and a0808dd): it seeds `resources/i18n/en.ftl` with
+//! `catalog-language-name` plus exactly the `error-*` keys (and the
+//! `error-generic` fallback key) `error_mapping::all_message_keys()`
+//! references — nothing more — so this gate stays green through task 8's
+//! own landing. Task 11 still owns growing that same file into the full
+//! English baseline (every `settings-`/`connection-`/... UI-surface key
+//! task 10's migration and this crate's other surfaces will reference); it
+//! inherits an already-present, already-valid file rather than an empty
+//! one.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -185,6 +212,7 @@ use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 use syn::{Attribute, Expr, ExprLit, ExprMethodCall, File, Item, ItemFn, ItemMod, Lit};
 use ui::i18n::catalog::{CatalogBundle, CatalogRegistry, ShippedCatalogSource};
+use ui::i18n::error_mapping;
 
 /// Canonical, relative-to-crate-root location of the shipped English
 /// baseline catalog's `.ftl` source. See the module documentation's
@@ -200,6 +228,12 @@ fn every_referenced_key_exists_in_the_english_baseline_catalog() {
     let ui_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut referenced = rust_referenced_keys(&ui_root.join("src"));
     referenced.extend(qml_referenced_keys(&ui_root.join("qml")));
+    // Task 8's error mapper returns every key through a variable, invisible
+    // to the two literal-scanning extractors above — see this file's own
+    // "Task 8" forward-obligation note and `error_mapping`'s own module doc
+    // ("Gate coverage") for why this exhaustive enumeration is the chosen
+    // option (a) plug-in point instead.
+    referenced.extend(error_mapping::all_message_keys().map(str::to_string));
 
     let baseline_path = ui_root.join(ENGLISH_BASELINE_RELATIVE_PATH);
     match missing_keys(&referenced, &baseline_path) {

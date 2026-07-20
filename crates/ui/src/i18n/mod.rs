@@ -28,6 +28,15 @@
 //!   fallback/missing-everywhere reporting, raw-key last resort, and
 //!   interpolation-error safety.
 //!
+//! - [`error_mapping`] — the error-code → message-key mapper (task 8 of
+//!   `specs/i18n/tasks.md`): turns each of `crates/core`'s typed error
+//!   enums into an `error-*` message key, plus the unmapped-code generic
+//!   fallback path (spec.md's "Core error mapping" FR and exception). No
+//!   `cxx-qt`/`cxx` dependency of its own, exactly like [`catalog`],
+//!   [`resolver`], and [`selector`] above — read that module's own doc for
+//!   the full mapping list and its i18n-completeness-gate coverage
+//!   mechanism.
+//!
 //! The completeness gate (task 5) lives in `crates/ui/tests/`, not here (an
 //! integration test over this whole crate's `src`/`qml` trees, per its own
 //! module doc). Task 6 adds [`bridge_state`] below plus two flat, top-level
@@ -56,5 +65,6 @@
 
 pub mod bridge_state;
 pub mod catalog;
+pub mod error_mapping;
 pub mod resolver;
 pub mod selector;
