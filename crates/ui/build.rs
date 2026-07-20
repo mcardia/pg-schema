@@ -36,7 +36,12 @@ fn main() {
     // recognize the flag (older GCC, Clang, MSVC).
     unsafe {
         CxxQtBuilder::new_qml_module(qml_module)
-            .files(["src/definitions_model.rs", "src/connection_manager.rs"])
+            .files([
+                "src/definitions_model.rs",
+                "src/connection_manager.rs",
+                "src/i18n_bridge.rs",
+                "src/i18n_system_locale.rs",
+            ])
             .cc_builder(|cc| {
                 cc.flag_if_supported("-Wno-sfinae-incomplete");
             })

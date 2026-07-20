@@ -5,110 +5,216 @@ skinparam packageStyle rectangle
 
 title C4 • Code - Internationalization (i18n module)
 
-package "crates/ui :: i18n" {
+package "crates/ui :: i18n::catalog" {
 
-  class LanguageId <<newtype>> {
-    +parse(String): Result<LanguageId, ParseError>
-  }
-  class MessageKey <<newtype>> {
-    ' stable, hierarchical identifier
-  }
-
-  enum LanguageOverride {
-    System
-    Specific(LanguageId)
+  class ShippedCatalogSource {
+    +identifier: String
+    +source: String
   }
 
   class Catalog {
-    +language: LanguageId
-    +display_name: String
-    -bundle: FluentBundle
+    -identifier: String
+    -display_name: String
+    -bundle: CatalogBundle
+    +identifier(): &str
+    +display_name(): &str
+    +bundle(): &CatalogBundle
   }
 
-  enum CatalogError {
-    Malformed(path, position, reason)
-    Unreadable(path)
+  enum CatalogIssueKind {
+    InvalidSyntax(line, column, reason)
+    MissingLanguageName
+    DuplicateKey(keys, reason)
   }
 
-  class LoadReport {
-    +registered: Vec<LanguageId>
-    +errors: Vec<CatalogError>
-    +overrides: Vec<LanguageId>
+  class CatalogIssue {
+    +identifier: String
+    +path: String
+    +kind: CatalogIssueKind
+  }
+
+  class OverrideNotice {
+    +identifier: String
+    +path: String
   }
 
   class CatalogRegistry {
-    -catalogs: Map<LanguageId, Catalog>
-    +load(resources: &Resources, user_dir: &Path): LoadReport
-    +get(&LanguageId): Option<&Catalog>
-    +available(): Vec<(LanguageId, String)>
+    -catalogs: BTreeMap<String, Catalog>
+    -issues: Vec<CatalogIssue>
+    -notices: Vec<OverrideNotice>
+    +discover(shipped: &[ShippedCatalogSource], drop_in_dir: Option<&Path>): CatalogRegistry
+    +discover_from_xdg(shipped: &[ShippedCatalogSource]): CatalogRegistry
+    +catalog(identifier: &str): Option<&Catalog>
+    +languages(): impl Iterator<Item = &str>
+    +issues(): &[CatalogIssue]
+    +notices(): &[OverrideNotice]
+  }
+}
+
+package "crates/ui :: i18n::selector" {
+
+  enum LanguageOverride {
+    System
+    Specific(String)
   }
 
-  class LanguageSelector {
-    +resolve(ov: &LanguageOverride, system: Option<LanguageId>, reg: &CatalogRegistry): LanguageId
+  enum ResolutionReason {
+    SpecificOverride
+    ExactMatch
+    ClosestMatch
+    UndetectableLocale
+    NoMatch
   }
 
-  enum Resolution {
-    Found
-    FellBackToEnglish
+  class ResolvedLanguage {
+    +identifier: String
+    +reason: ResolutionReason
+    +stale_override: Option<String>
+  }
+
+  class "selector (free fns)" as SelectorFns <<fn>> {
+    +ENGLISH: &str = "en"
+    +resolve_active_language(ov: &LanguageOverride, detected: Option<&str>, reg: &CatalogRegistry): ResolvedLanguage
+  }
+}
+
+package "crates/ui :: i18n::resolver" {
+
+  enum ReportKind {
+    Fallback
     MissingEverywhere
-    InterpolationError
   }
 
   class Resolver {
-    -active: Catalog
-    -baseline: Catalog
-    -reported: Set<MessageKey>
-    +resolve(key: &MessageKey, args: &FluentArgs): String
-    +set_active(Catalog)
-    -report_once(&MessageKey, Resolution)
-  }
-
-  interface Translation <<trait>> {
-    +tr(key: &MessageKey): String
-    +tr_args(key: &MessageKey, args: &FluentArgs): String
-    +set_language(LanguageId)
-  }
-
-  class TranslationBridge <<QObject singleton>> {
-    +revision: u64
-    +tr(key: QString): QString
-    +tr(key: QString, args: QVariantMap): QString
-    -bump_revision()
-  }
-
-  class ErrorMapper {
-    +key_for(code: &ErrorCode): MessageKey
-    ' unmapped code → generic key with visible code
+    -reported: Mutex<HashMap<String, ReportKind>>
+    -interpolation_errors: Mutex<usize>
+    +new(): Resolver
+    +resolve(reg: &CatalogRegistry, active_identifier: &str, key: &str, args: Option<&FluentArgs>): String
+    +reported_kind(key: &str): Option<ReportKind>
+    +reported_count(): usize
+    +interpolation_error_count(): usize
   }
 }
 
-package "crates/core :: error" {
-  enum ErrorCode {
+package "crates/ui :: i18n::bridge_state" {
+
+  class TranslationBridgeState {
+    -registry: Arc<CatalogRegistry>
+    -resolver: Arc<Resolver>
+    -override_: LanguageOverride
+    -detected_locale: Option<String>
+    -resolved: ResolvedLanguage
+    +new(Arc<CatalogRegistry>, Arc<Resolver>, LanguageOverride, Option<String>): TranslationBridgeState
+    +tr(key: &str): String
+    +tr_with_args(key: &str, args: &FluentArgs): String
+    +set_override(LanguageOverride): bool
+    +set_detected_locale(Option<String>): bool
+    +active_identifier(): &str
+  }
+}
+
+package "crates/ui :: i18n_bridge (cxx-qt)" {
+
+  class TranslationBridge <<QObject, qml_element>> {
+    +revision: i32 <<qproperty>>
+    +tr(key: &QString): QString
+    +trWithArgs(key: &QString, args: &QMap_QString_QVariant): QString
+    +setLanguageOverrideSystem(): bool
+    +setLanguageOverrideSpecific(identifier: &QString): bool
+    +refreshSystemLocale(): bool
+    +configure(Arc<CatalogRegistry>, Arc<Resolver>, LanguageOverride, Option<String>)
+  }
+
+  class TranslationBridgeRust {
+    -state: Option<TranslationBridgeState>
+    -revision: i32
+  }
+}
+
+package "crates/ui :: i18n_system_locale (cxx-qt)" {
+
+  class "system locale (free fns)" as SystemLocaleFns <<fn>> {
+    +detect_system_locale(): Option<String>
+    +normalize_detected_locale(raw: &str): Option<String>
+  }
+
+  interface "i18n_system_locale.h" as LocaleHelper <<C++ helper>> {
+    +systemLocaleBcp47Name(): QString
+  }
+}
+
+package "crates/ui :: error mapping" <<design target>> {
+
+  class ErrorMapper <<design target>> {
+    +key_for(code: &ErrorCode): String
+    ' unmapped code → generic key with the visible code
+  }
+}
+
+package "crates/core :: error" <<design target>> {
+
+  enum ErrorCode <<design target>> {
     ' typed codes with parameters
-    ' never user-visible text (ADR-003)
+    ' never user-visible text
   }
 }
 
-Catalog *-- LanguageId
-LanguageOverride ..> LanguageId
-CatalogRegistry o-- Catalog
-LoadReport *-- CatalogError
-CatalogRegistry ..> LoadReport : produces
+CatalogRegistry o-- Catalog : keyed by identifier
+CatalogRegistry *-- CatalogIssue : records excluded candidates
+CatalogRegistry *-- OverrideNotice : records shadowed shipped catalogs
+CatalogIssue *-- CatalogIssueKind
+CatalogRegistry ..> ShippedCatalogSource : discovers from
 
-LanguageSelector ..> LanguageOverride : reads
-LanguageSelector ..> CatalogRegistry : queries
-LanguageSelector ..> LanguageId : returns
+SelectorFns ..> LanguageOverride : reads
+SelectorFns ..> CatalogRegistry : queries
+SelectorFns ..> ResolvedLanguage : returns
+ResolvedLanguage *-- ResolutionReason
 
-Resolver o-- Catalog : active + baseline
-Resolver ..> MessageKey : resolves
-Resolver ..> Resolution : reports
+Resolver ..> CatalogRegistry : looks up active + English catalog
+Resolver ..> ReportKind : dedups reports by
 
-Translation ..> MessageKey : resolves
-TranslationBridge ..|> Translation : implements
-TranslationBridge ..> Resolver : delegates lookups
-TranslationBridge ..> LanguageSelector : set_language
+TranslationBridgeState o-- CatalogRegistry : Arc, shared per process
+TranslationBridgeState o-- Resolver : Arc, shared per process
+TranslationBridgeState *-- LanguageOverride
+TranslationBridgeState *-- ResolvedLanguage
+TranslationBridgeState ..> SelectorFns : re-resolves via resolve_active_language
+TranslationBridgeState ..> Resolver : resolve()
+
+TranslationBridge *-- TranslationBridgeRust : backing struct
+TranslationBridgeRust o-- TranslationBridgeState : Option, None until configure
+TranslationBridge ..> SystemLocaleFns : refreshSystemLocale reads
+SystemLocaleFns ..> LocaleHelper : detect_system_locale calls
 
 ErrorMapper ..> ErrorCode : reads
-ErrorMapper ..> MessageKey : produces
+ErrorMapper ..> Resolver : resolves the mapped key
+
+note bottom of CatalogRegistry
+  • Discovery runs once, at startup; drop-ins under catalogdir override shipped catalogs
+  • Three validation-failure modes: InvalidSyntax (with position), MissingLanguageName, DuplicateKey
+  • CatalogBundle = FluentBundle<FluentResource> (fluent-rs), referenced, not redefined
+end note
+
+note bottom of Resolver
+  • Active-then-English; once-per-key fallback / missing-everywhere reporting for the session
+  • Missing everywhere → raw key rendered; interpolation error → English, never a panic
+  • Carries no lifetime and no stored registry: the registry is borrowed per resolve() call
+end note
+
+note bottom of TranslationBridge
+  • Thin cxx-qt glue: converts QString / QVariantMap, delegates to the state layer
+  • Bumps revision through the generated setter only when the active identifier changes
+  • Flat at crates/ui/src with the crate's other bridges (single-directory QmlModule constraint)
+end note
+
+note bottom of TranslationBridgeState
+  • Exactly one Arc<CatalogRegistry> and one Arc<Resolver> per process, never rebuilt on a switch
+  • Resolver dedup bookkeeping survives every live language switch
+  • Each mutator returns whether the resolved active identifier actually changed
+end note
+
+note bottom of ErrorMapper
+  • Design target: the core stays free of user-visible text; the mapper turns each code into a key
+  • The mapped key resolves through Resolver like any other key, covered by the completeness gate
+end note
 
 @enduml

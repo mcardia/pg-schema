@@ -9,13 +9,15 @@ title C3 • Component - Internationalization (i18n)
 Person(user, "User", "DBA or backend developer on a KDE or GNOME Wayland desktop")
 Person_Ext(contributors, "Translation Contributors", "Humans or AIs authoring or fixing .ftl catalog files")
 
-Container(app, "App", "Rust — crates/app", "Composition root; loads the persisted override and initializes the registry and selector before the first window")
+Container(app, "App", "Rust — crates/app", "Composition root; discovers catalogs, loads the persisted override, detects the initial locale and configures the bridge before the first window")
 
 Container_Boundary(ui, "UI") {
-  Component(catalogregistry, "Catalog Registry", "Rust, fluent-rs (crates/ui)", "Discovers shipped catalogs from app resources plus drop-ins from the user catalog directory; validates each on load and registers it by language identifier; drop-ins override shipped languages")
-  Component(languageselector, "Language Selector", "Rust, cxx-qt (crates/ui)", "Combines the persisted override with the detected QLocale::system locale and resolves the effective language to the closest registered catalog")
-  Component(resolver, "Resolver", "Rust, fluent-rs (crates/ui)", "Holds the active FluentBundle and the English baseline; resolves active-then-English, reports once per session, renders the raw key as last resort")
-  Component(bridge, "Translation Bridge", "Rust QObject singleton (cxx-qt)", "Exposes tr(key) and tr(key, args) invokables and a revision property; bumping revision on a language change re-evaluates every text binding")
+  Component(catalogregistry, "Catalog Registry", "Rust, fluent-rs (crates/ui)", "Pure Rust; discovers shipped catalogs plus drop-ins from the user catalog directory, validates each on load and registers it by language identifier; a drop-in overrides a shipped language")
+  Component(languageselector, "Language Selector", "Rust (crates/ui)", "Pure Rust resolution function; combines the persisted override with an already-detected system locale and resolves the effective language to the closest registered catalog")
+  Component(resolver, "Resolver", "Rust, fluent-rs (crates/ui)", "Pure Rust; resolves active-then-English against the registry, reports each fallback once per session, renders the raw key as last resort, never panics on interpolation errors")
+  Component(bridgestate, "Translation Bridge State", "Rust (crates/ui)", "Pure Rust composition/state layer; owns the shared Catalog Registry and Resolver plus the current override, detected locale and resolved language; drives live-switchable tr(key) / tr(key, args) lookups")
+  Component(bridge, "Translation Bridge", "Rust QObject, cxx-qt (crates/ui)", "Thin QML-facing glue over the state layer; exposes tr / trWithArgs / setLanguageOverrideSystem / setLanguageOverrideSpecific / refreshSystemLocale and a revision property whose bump re-evaluates every text binding")
+  Component(systemlocale, "System Locale Seam", "Rust + C++ helper, cxx-qt (crates/ui)", "Wraps QLocale::system().bcp47Name() (cxx-qt-lib ships no QLocale binding); normalizes the reading to a BCP 47 tag or none")
   Component(errormapper, "Error Mapper", "Rust (crates/ui)", "Maps each typed core error code to a message key; an unmapped code renders a generic message with the visible code")
   Component(langpicker, "Settings Language Picker", "QML (settings dialog)", "Lists system plus every registered catalog by its self-declared name; applies the choice immediately and persists it")
   Component(textsurfaces, "QML Text Surfaces", "QML custom items", "Every UI surface binds visible text through tr(key) against the revision property; no literal user-facing strings (QT-QML.md)")
@@ -24,38 +26,40 @@ Container_Boundary(ui, "UI") {
 Container_Ext(core, "Domain Core", "Rust — crates/core", "Emits typed error codes with parameters, never user-visible text (ADR-003)")
 Container_Ext(configadapter, "App Config Adapter", "Rust — crates/adapter-config", "Persists the language override in its own key/file in the app-level config area; corrupt value falls back to system")
 
-System_Ext(catalogdir, "User Catalog Directory", "XDG directory holding drop-in .ftl catalogs")
+System_Ext(catalogdir, "User Catalog Directory", "XDG data directory holding drop-in .ftl catalogs")
 System_Ext(configdir, "App Config Directory", "XDG config directory (~/.config/pg-schema/) for app-level state")
 
 Rel(user, langpicker, "Selects the interface language", "Wayland")
 Rel(user, textsurfaces, "Reads the translated interface", "Wayland")
 Rel(contributors, catalogdir, "Drop in or edit .ftl catalog files")
 
-Rel(app, catalogregistry, "Initializes at startup", "in-process")
-Rel(app, languageselector, "Loads the override and resolves the language before the first window", "in-process")
+Rel(app, catalogregistry, "Discovers shipped and drop-in catalogs at startup", "in-process")
+Rel(app, systemlocale, "Detects the initial system locale", "in-process")
+Rel(app, configadapter, "Loads the persisted override before the first window", "port call")
+Rel(app, bridge, "Configures the singleton with the shared registry, resolver, override and locale", "in-process")
 
-Rel(langpicker, languageselector, "Sets the override", "QML invokable")
-Rel(languageselector, configadapter, "Loads and persists the override", "port call")
-Rel(languageselector, catalogregistry, "Queries the registered catalogs", "in-process")
-Rel(languageselector, resolver, "Sets the active bundle on language change", "in-process")
-Rel(languageselector, bridge, "Bumps revision on language change", "in-process")
+Rel(bridge, bridgestate, "Delegates tr and override/locale changes; bumps its own revision when the active identifier changes", "in-process")
+Rel(bridge, systemlocale, "refreshSystemLocale re-reads the detected locale", "in-process")
+Rel(bridgestate, languageselector, "Re-resolves the active language on each override or locale change", "in-process")
+Rel(bridgestate, resolver, "Resolves keys through the shared Resolver", "Arc")
+Rel(bridgestate, catalogregistry, "Holds the shared registry; supplies the active catalog for lookups", "Arc")
+Rel(languageselector, catalogregistry, "Queries registered catalogs for the closest match", "in-process")
+Rel(catalogregistry, catalogdir, "Scans for drop-in catalogs at startup", "file read")
 
-Rel(catalogregistry, catalogdir, "Scans for drop-in catalogs", "file read")
-Rel(catalogregistry, resolver, "Provides the active bundle and the English baseline", "in-process")
-
-Rel(bridge, resolver, "Looks up keys, reports fallbacks once per session", "in-process")
-Rel(textsurfaces, bridge, "Resolves keys and rebinds on revision", "QML")
+Rel(langpicker, bridge, "Sets the override via setLanguageOverrideSystem/Specific", "QML invokable")
+Rel(langpicker, configadapter, "Persists the chosen override", "port call")
 Rel(langpicker, catalogregistry, "Lists registered catalog names", "QML property")
+Rel(textsurfaces, bridge, "Resolves keys via tr and rebinds on revision", "QML")
 
 Rel(core, errormapper, "Emits typed error codes", "domain result")
-Rel(errormapper, bridge, "Maps codes to message keys for lookup", "in-process")
+Rel(errormapper, resolver, "Resolves mapped message keys", "in-process")
 
 Rel(configadapter, configdir, "Reads and writes the override", "serde_json")
 
 note right of languageselector
   Effective-language resolution
-  • System mode → closest catalog to QLocale::system
-  • Specific override → the selected catalog directly
+  • Specific override to a live catalog → used directly
+  • System or stale override → closest catalog to the detected locale
   • No match, stale override or undetectable locale → English
 end note
 
@@ -72,6 +76,13 @@ note left of catalogregistry
   • Shipped catalogs from app resources, drop-ins from the user directory
   • Malformed catalog → reported (file, position, reason) and excluded
   • Drop-in for a shipped language overrides it, reported as a notice
+end note
+
+note right of bridge
+  Live retranslate
+  • Thin cxx-qt glue over the pure state layer
+  • revision bumps only when the active identifier changes
+  • One QML module URI for the whole crate (single-directory constraint)
 end note
 
 SHOW_LEGEND()

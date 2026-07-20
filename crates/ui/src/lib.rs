@@ -12,6 +12,15 @@
 //!   [`view_model`] above — see that module's own doc tree for the
 //!   catalog registry (task 2 of `specs/i18n/tasks.md`) and the tasks
 //!   still to come on top of it.
+//! - `i18n_bridge` / `i18n_system_locale` — the i18n translation-bridge
+//!   singleton's `cxx-qt` bridge (task 6 of `specs/i18n/tasks.md`) and its
+//!   real `QLocale::system` detection seam. Sit flat here, at this crate's
+//!   root, rather than nested inside [`i18n`]: `cxx-qt-build`'s `QmlModule`
+//!   requires every `.rs` file it registers to live in one directory (a
+//!   documented limitation working around a Qt bug,
+//!   <https://bugreports.qt.io/browse/QTBUG-93443>), the same one
+//!   `definitions_model`/`connection_manager` already occupy — see
+//!   `i18n_bridge`'s own module doc for the full rationale.
 //! - `definitions_model` — the `cxx-qt` bridge exposing
 //!   `qobject::DefinitionsModel` (a `QAbstractListModel`) with the CRUD
 //!   invokables, thinly delegating to [`view_model::DefinitionsModelState`].
@@ -62,6 +71,8 @@
 pub mod connection_manager;
 pub mod definitions_model;
 pub mod i18n;
+pub mod i18n_bridge;
+pub mod i18n_system_locale;
 #[cfg(test)]
 mod test_support;
 pub mod view_model;
