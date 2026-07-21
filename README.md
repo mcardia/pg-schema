@@ -30,7 +30,7 @@ next time the app starts, with no rebuild or reinstall required.
 
 **Planned next**, in implementation order:
 
-1. Undo and redo across editing sessions
+1. Undoing and redoing changes made during an editing session
 2. Reverse-engineering an existing database into a diagrammed model
 3. Automatic, congestion-minimized diagram layout
 4. Saving and loading projects

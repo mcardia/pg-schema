@@ -62,6 +62,47 @@
 //!    `load()`, guarded by the `objectCreated` signal so a failed QML load
 //!    exits nonzero instead of running a windowless event loop → `exec()`.
 //!    Wayland-only (ADR-013): no platform override is ever set here.
+//!
+//! ## Deferred: the undo-history bridge (`specs/undo-history/tasks.md` task 7)
+//!
+//! `ui::undo_bridge::qobject::UndoHistoryBridge` (task 5) is deliberately
+//! **not** constructed here yet, unlike the three QObjects in step 5 above.
+//! It differs from them in two ways: it needs no adapter injected at all —
+//! `UndoHistoryBridgeRust` derives `Default` and is immediately usable the
+//! moment `new()` returns (`crates/ui/src/undo_bridge.rs`'s own "No
+//! `configure()` step" section), so there is no `composition::assemble`
+//! dependency to thread through it — and, more to the point, it has no
+//! consumer today: `main.qml` is the connection-management shell (no Edit
+//! menu, no workspace shell), `UndoRedoController.qml` (task 6) is a
+//! self-contained component its own task line leaves unmounted "until the
+//! workspace shell lands" with reverse-engineering, and no feature yet
+//! produces a `pg_schema_core::workspace_state::WorkspaceState` to hand its
+//! `commit`. Constructing the QObject here with nothing to pass it to or
+//! read it back from would be dead weight — a `required property` on
+//! `main.qml` that nothing binds — so this task records the integration
+//! point instead of inventing a consumer for it.
+//!
+//! When reverse-engineering's workspace shell lands, its composition root
+//! must: construct `UndoHistoryBridge::new()` here, alongside the three
+//! QObjects above; hand it to the workspace shell's root QML via a new
+//! `required property`, through `set_initial_properties` exactly like the
+//! three above; and hand that *same* instance to whichever composition wires
+//! model-editing's per-edit `commit`, diagram-layout's move/arrangement-reset
+//! `commit`, and live-sync's post-apply `reset_to_baseline` (ADR-011).
+//!
+//! Every one of those calls **must run on the Qt thread**: `commit` and
+//! `reset_to_baseline` are plain Rust methods, not `#[qinvokable]`s
+//! (`crates/ui/src/undo_bridge.rs`'s own doc), and both mutate the bridge's
+//! `#[qproperty]`s directly — docs/standards/CXX-QT.md's "Threading" rule
+//! ("A QObject is touched only from the Qt thread. No exceptions.") applies
+//! to them exactly as it does to every other QObject mutation in this crate.
+//! A caller whose own completion runs on a background thread — live-sync's
+//! tokio-runtime apply result is the concrete case (ADR-006) — must marshal
+//! onto the Qt thread first via the `Threading` trait's `self.qt_thread()` /
+//! `CxxQtThread::queue(...)`, the same pattern
+//! `crates/ui/src/connection_manager.rs`'s own "Thread marshaling" section
+//! already establishes for `DbGateway` completions, before calling either
+//! method: calling them directly from a background thread is not safe.
 
 mod composition;
 mod i18n_wiring;
