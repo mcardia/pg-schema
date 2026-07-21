@@ -377,10 +377,10 @@ is a `Table` entry like any other, distinguished by its partition fields.
 | `rowSecurityEnabled` | boolean | yes | `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`. |
 | `rowSecurityForced` | boolean | yes | `ALTER TABLE ... FORCE ROW LEVEL SECURITY`. |
 | `rlsPolicies` | array of RLS policy | yes | May be empty; meaningful even when `rowSecurityEnabled` is `false` (a policy can exist before RLS is switched on). |
-| `partitionStrategy` | string enum, nullable | yes | `"range"`, `"list"`, or `"hash"` for a partitioned parent; `null` for an unpartitioned table or a partition itself. |
+| `partitionStrategy` | string enum, nullable | yes | `"range"`, `"list"`, or `"hash"` for a partitioned parent; `null` for an unpartitioned table, and for a partition that is not itself further sub-partitioned. |
 | `partitionKey` | array of string, nullable | yes | Partition key columns/expressions, in order; `null` unless `partitionStrategy` is set. |
 | `partitionOf` | reference, nullable | yes | The parent table, for a partition; `null` for anything else. |
-| `partitionBound` | string, nullable | yes | The raw `FOR VALUES ...` clause; `null` unless `partitionOf` is set. |
+| `partitionBound` | string, nullable | yes | The raw `FOR VALUES ...` clause, or the literal `DEFAULT` for the partition created with `PARTITION OF ... DEFAULT`; `null` unless `partitionOf` is set. |
 | `isDefaultPartition` | boolean | yes | `true` only for the partition created with `PARTITION OF ... DEFAULT`. |
 
 ```json

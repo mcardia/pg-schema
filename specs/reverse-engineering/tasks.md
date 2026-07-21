@@ -8,7 +8,7 @@ audience: [engineering, AI agents]
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
 - [x] 1. Author `docs/reference/model-files.md` — the ADR-007 model shape for all coverage entity types
-- [ ] 2. `core`: model entities — tables (incl. partitioning), columns, data types (enums, domains, composites) + validation + unit tests
+- [x] 2. `core`: model entities — tables (incl. partitioning), columns, data types (enums, domains, composites) + validation + unit tests
 - [ ] 3. `core`: model entities — constraints and indexes (partial/expression, operator classes) + unit tests
 - [ ] 4. `core`: model entities — views, materialized views, functions, procedures, triggers, sequences, extensions, RLS policies + unit tests
 - [ ] 5. `core`: cross-reference graph (FKs, trigger→function, index→columns, partition→parent, view dependencies; external-reference notices) + unit tests
