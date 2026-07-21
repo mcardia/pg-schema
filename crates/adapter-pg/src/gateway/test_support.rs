@@ -269,19 +269,52 @@ pub(crate) fn spawn_server_hanging_after_handshake(
 
 /// Spawns a background thread that completes
 /// [`complete_passwordless_handshake`] reporting `server_version` as
-/// `reported_version`, then immediately closes its own side of the
-/// connection -- simulating a genuine server-initiated ("unsolicited")
-/// disconnect, unlike every other fixture in this module, which instead
-/// waits for the *client* to close first. Exists to exercise
+/// `reported_version`, then **holds the connection open** until the caller
+/// sends on the returned `mpsc::Sender`, at which point it closes its own
+/// side of the connection -- simulating a genuine server-initiated
+/// ("unsolicited") disconnect, unlike every other fixture in this module,
+/// which instead waits for the *client* to close first. Exists to exercise
 /// `gateway::session::PgSession`'s own unsolicited-disconnect detection
 /// hermetically, without a real PostgreSQL server (spec: "a connection
 /// dropped mid-session changes state to disconnected with a notice").
+///
+/// The hold-then-signal handshake is deliberate, not incidental, and must
+/// not be "simplified" back into an immediate close. `PgSession::establish`
+/// spawns its connection-driving task the instant it is called, and that
+/// task can observe the connection ending as early as its very first poll
+/// -- there is no `await` point forcing it to wait for anything else. If
+/// this fixture closed its socket right after the handshake (as an earlier
+/// version of it did), the driver task can race the calling test's own
+/// very next statement: whichever one reaches `PgSession`'s shared lock
+/// first decides the outcome. When the driver task wins, it finds no
+/// listener yet registered (`session.rs`'s module doc names this exact
+/// window as a deliberately unhandled, "at most once, never at least
+/// once" edge of the port's contract -- not a bug to paper over here), and
+/// the test's subsequent `on_unsolicited_disconnect` call then finds the
+/// session already marked closed and drops the very listener it was about
+/// to store, without ever calling it. That is a genuine, reproducible
+/// flake (confirmed by deliberately widening the window with a short
+/// sleep between `establish` and registration, which fails the test
+/// reliably) -- not a timing curiosity to wait out with a longer timeout
+/// or a retry.
+///
+/// Holding the socket open removes the race structurally rather than just
+/// narrowing it: nothing on the wire changes, so the driver task's
+/// connection future stays pending, no matter how the OS schedules either
+/// thread, until *this* fixture actually shuts its socket down -- which
+/// only happens after the caller has sent on the returned channel. Callers
+/// must therefore register their `on_unsolicited_disconnect` listener
+/// first and only send afterward (see `session.rs`'s
+/// `a_server_initiated_disconnect_fires_the_listener_exactly_once`), which
+/// makes "registration happens-before disconnect" a program-order
+/// guarantee instead of a scheduler-dependent probability.
 pub(crate) fn spawn_server_that_disconnects_after_handshake(
     reported_version: &str,
-) -> (u16, thread::JoinHandle<()>) {
+) -> (u16, mpsc::Sender<()>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
     let port = listener.local_addr().unwrap().port();
     let reported_version = reported_version.to_string();
+    let (disconnect_tx, disconnect_rx) = mpsc::channel();
 
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener
@@ -289,12 +322,14 @@ pub(crate) fn spawn_server_that_disconnects_after_handshake(
             .expect("accept the one expected connection");
         complete_passwordless_handshake(&mut stream, &reported_version);
 
-        // Close this end immediately -- the server-initiated disconnect
-        // this fixture exists to simulate.
+        // Hold this end open -- deliberately, see the doc comment above --
+        // until the caller says it is safe to simulate the disconnect.
+        let _ = disconnect_rx.recv();
+
         let _ = stream.shutdown(std::net::Shutdown::Both);
     });
 
-    (port, handle)
+    (port, disconnect_tx, handle)
 }
 
 /// Spawns a background thread that answers the `SSLRequest` handshake

@@ -285,7 +285,8 @@ mod tests {
     #[test]
     fn a_server_initiated_disconnect_fires_the_listener_exactly_once() {
         let rt = runtime();
-        let (port, server) = test_support::spawn_server_that_disconnects_after_handshake("17.5");
+        let (port, disconnect, server) =
+            test_support::spawn_server_that_disconnects_after_handshake("17.5");
         let (client, connection) = connect(&rt, port);
 
         let (tx, rx) = mpsc::channel();
@@ -297,6 +298,16 @@ mod tests {
             }));
             session
         };
+
+        // Only now -- after the listener is registered -- tell the fixture
+        // it may simulate the server-initiated disconnect. This makes
+        // "registration happens-before disconnect" a program-order
+        // guarantee instead of a race against `PgSession`'s own driver
+        // task (see `test_support::spawn_server_that_disconnects_after_handshake`'s
+        // doc comment for the full rationale).
+        disconnect
+            .send(())
+            .expect("the fixture thread is still waiting on this signal");
 
         rx.recv_timeout(TEST_BOUND)
             .expect("a server-initiated disconnect must fire the unsolicited-disconnect listener");
