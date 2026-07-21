@@ -28,6 +28,18 @@
 //!   `qobject::ConnectionManagerBridge` with the test-connection/connect/
 //!   disconnect invokables and their async result signals, thinly delegating
 //!   to [`view_model::ConnectionOpsState`].
+//! - [`undo_state`] — pure Rust, no `cxx-qt`/Qt dependency: wraps
+//!   `pg_schema_core::history::History<WorkspaceState>` and decides when an
+//!   undo/redo move needs a stamp-diff change-emission (ADR-011,
+//!   `specs/undo-history/tasks.md` task 5). Read this module first, exactly
+//!   like [`view_model`] above.
+//! - `undo_bridge` — the `cxx-qt` bridge exposing
+//!   `qobject::UndoHistoryBridge`: `canUndo`/`canRedo` properties,
+//!   `undo`/`redo`/`resetToBaseline` invokables, and the `restored`
+//!   stamp-diff signal, thinly delegating to [`undo_state::UndoHistoryState`].
+//!   Sits flat here, at this crate's root, for the same `cxx-qt-build`
+//!   `QmlModule` single-directory reason as `i18n_bridge`/`i18n_system_locale`
+//!   above (see that module's own doc for the full rationale).
 //! - `qml/` — the `PgSchema.ConnectionManagement` QML module's `.qml` sources
 //!   (registered in `build.rs`'s `QmlModule`, compiled into the binary via
 //!   the Qt Resource System, never loaded loose from disk per
@@ -89,4 +101,6 @@ pub mod qml_smoke_probe;
 pub mod qml_test_qobject_variant;
 #[cfg(test)]
 mod test_support;
+pub mod undo_bridge;
+pub mod undo_state;
 pub mod view_model;

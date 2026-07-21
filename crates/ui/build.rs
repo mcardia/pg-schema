@@ -38,6 +38,7 @@ fn main() {
         "src/connection_manager.rs",
         "src/i18n_bridge.rs",
         "src/i18n_system_locale.rs",
+        "src/undo_bridge.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`
