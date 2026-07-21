@@ -61,7 +61,13 @@
 //!   behind the `test-support` Cargo feature (cascade finding F1,
 //!   `Cargo.toml`'s own `[features]` doc has the full rationale) — absent
 //!   from both this crate's own default build and from `crates/app`'s
-//!   normal, feature-less dependency on it.
+//!   normal, feature-less dependency on it. `qml_test_qobject_variant` also
+//!   carries task 6's (`specs/undo-history/tasks.md`) real key-injection
+//!   helpers (`show_window_for_key_injection`/`send_undo_shortcut`/
+//!   `send_redo_shortcut`, built on the public `QTest::keyClick`, linked
+//!   only for this same `test-support` build) backing
+//!   `crates/ui/tests/undo_redo_shortcuts_qml.rs` — see that file's own
+//!   module doc for the full rationale.
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!

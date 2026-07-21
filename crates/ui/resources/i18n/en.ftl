@@ -108,3 +108,11 @@ connection-password-dialog-save-checkbox = Save this password to the keyring
 
 connection-duplicate-dialog-title = Duplicate connection
 connection-duplicate-dialog-placeholder = New connection name
+
+## undo-* — the Edit-menu Undo/Redo component's own namespace (docs/reference/
+## translations.md's suggested "Undo/redo" -> `undo` namespace prefix): the
+## two catalog labels crates/ui/qml/UndoRedoController.qml's `undoAction`/
+## `redoAction` render (specs/undo-history/tasks.md task 6).
+
+undo-menu-undo-label = Undo
+undo-menu-redo-label = Redo

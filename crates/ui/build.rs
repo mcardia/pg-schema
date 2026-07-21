@@ -30,6 +30,7 @@ fn main() {
         "qml/DuplicateConnectionDialog.qml",
         "qml/ConnectPasswordDialog.qml",
         "qml/SettingsDialog.qml",
+        "qml/UndoRedoController.qml",
         "qml/main.qml",
     ]);
 
@@ -56,9 +57,27 @@ fn main() {
     // release binary. `Cargo.toml`'s own `[dev-dependencies]` self-reference
     // is the only thing that turns this feature on, and only for this
     // crate's own test targets.
-    if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
+    let test_support = std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some();
+    if test_support {
         files.push("src/qml_smoke_probe.rs");
         files.push("src/qml_test_qobject_variant.rs");
+    }
+
+    let mut builder = CxxQtBuilder::new_qml_module(qml_module).files(files);
+    if test_support {
+        // Links Qt::Test (`Qt6Test`) so `qml_test_qobject_variant.h`'s task-6
+        // key-injection helpers (`sendUndoShortcut`/`sendRedoShortcut`,
+        // `crates/ui/tests/undo_redo_shortcuts_qml.rs`) can call the public,
+        // documented `QTest::keyClick` — the same low-level entry point
+        // `QtTest`'s own `TestCase.keyClick` QML type uses, exercising Qt's
+        // real two-phase key dispatch (`ShortcutOverride`, then the shortcut
+        // map, then a plain key event) rather than a hand-rolled
+        // approximation of it. Gated the exact same way as
+        // `qml_smoke_probe.rs`/`qml_test_qobject_variant.rs` themselves
+        // above, so a normal, feature-less build of this crate
+        // (`crates/app`'s own dependency on it) never links the QtTest
+        // module at all.
+        builder = builder.qt_module("Test");
     }
 
     // Qt 6's own headers (e.g. qchar.h) trip GCC 16's new `-Wsfinae-incomplete`
@@ -67,8 +86,7 @@ fn main() {
     // fixed; `flag_if_supported` keeps this a no-op on compilers that do not
     // recognize the flag (older GCC, Clang, MSVC).
     unsafe {
-        CxxQtBuilder::new_qml_module(qml_module)
-            .files(files)
+        builder
             .cc_builder(|cc| {
                 cc.flag_if_supported("-Wno-sfinae-incomplete");
             })

@@ -92,3 +92,8 @@ connection-password-dialog-save-checkbox = Salvar esta senha no chaveiro
 
 connection-duplicate-dialog-title = Duplicar conexão
 connection-duplicate-dialog-placeholder = Nome da nova conexão
+
+## undo-* — mirrors en.ftl's Edit-menu Undo/Redo namespace.
+
+undo-menu-undo-label = Desfazer
+undo-menu-redo-label = Refazer
