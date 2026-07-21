@@ -115,6 +115,18 @@
 //! genuine field-list gap this task found in model-files.md's
 //! `foreignKey` kind (missing `notValid`, unlike `check`), flagged
 //! rather than silently added.
+//!
+//! A catalog-surface fidelity audit (the documentation-amendment stage
+//! between `specs/reverse-engineering/tasks.md` tasks 3 and 4) applied the
+//! same principle twice more: [`column::IdentitySequence`] is folded into
+//! [`column::ColumnGenerationRule::Identity`] rather than added as a
+//! sibling `Option` on [`column::Column`] (`column.rs`'s module docs), and
+//! [`operator_class::OperatorClass`] groups an operator class's bare name
+//! with its PostgreSQL 13+ parameters — PostgreSQL's own grammar rejects
+//! parameters without a preceding class name — shared by
+//! [`index::IndexColumn`] and [`constraint::ExclusionElement`] rather than
+//! duplicated (`operator_class.rs`'s module docs), mirroring
+//! `ColumnOrExpression` above.
 
 mod access_method;
 mod column;
@@ -127,16 +139,17 @@ mod enum_type;
 mod identity;
 mod index;
 mod name;
+mod operator_class;
 mod reference;
 mod table;
 
 pub use access_method::{AccessMethod, AccessMethodError};
-pub use column::{Column, ColumnGenerationRule, IdentityGeneration};
+pub use column::{Column, ColumnGenerationRule, IdentityGeneration, IdentitySequence};
 pub use column_or_expression::ColumnOrExpression;
 pub use composite_type::{CompositeAttribute, CompositeType};
 pub use constraint::{
     CheckConstraintDetails, CheckConstraintDetailsError, Constraint, ConstraintKind, Deferrability,
-    ExclusionElement, MatchType, ReferentialAction,
+    DeleteAction, ExclusionElement, MatchType, ReferentialAction,
 };
 pub use data_type::{DataType, DataTypeError};
 pub use domain_type::{DomainCheckConstraint, DomainType};
@@ -144,6 +157,7 @@ pub use enum_type::EnumType;
 pub use identity::{EntityId, IdentityError};
 pub use index::{Index, IndexColumn, NullsOrder, SortOrder};
 pub use name::{ObjectName, ObjectNameError};
+pub use operator_class::OperatorClass;
 pub use reference::{Reference, ReferenceError};
 pub use table::{PartitionMembership, PartitionStrategy, Partitioning, Table};
 

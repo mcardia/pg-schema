@@ -5,8 +5,20 @@
 //! deciding which `pg_index` rows qualify for this array versus a
 //! constraint's own fields is an introspection-time concern,
 //! `specs/reverse-engineering/tasks.md` task 12, not this module's).
+//!
+//! A catalog-surface fidelity audit (the documentation-amendment stage
+//! between `specs/reverse-engineering/tasks.md` tasks 3 and 4) added
+//! operator-class parameters (PG 13+, e.g. `gist_trgm_ops(siglen=32)`) —
+//! task 3's own module docs (`constraint.rs`) explicitly scoped this out
+//! to a later pass rather than adding it unverified. [`IndexColumn::operator_class`]
+//! is now backed by [`super::OperatorClass`] instead of a bare `String`
+//! (`operator_class.rs`'s module docs explain the grouping); the public
+//! accessor's return type is unchanged, so this is additive from a
+//! caller's perspective — only construction call sites that name an
+//! explicit operator class need updating.
 
-use super::{AccessMethod, ColumnOrExpression, EntityId, ObjectName};
+use super::{AccessMethod, ColumnOrExpression, EntityId, ObjectName, OperatorClass};
+use std::collections::BTreeMap;
 
 /// Ascending/descending column order (`sortOrder`). A closed set — every
 /// variant is always valid, so no runtime validation applies to this
@@ -38,7 +50,7 @@ pub enum NullsOrder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexColumn {
     target: ColumnOrExpression,
-    operator_class: Option<String>,
+    operator_class: Option<OperatorClass>,
     sort_order: Option<SortOrder>,
     nulls_order: Option<NullsOrder>,
     collation: Option<String>,
@@ -47,7 +59,7 @@ pub struct IndexColumn {
 impl IndexColumn {
     pub fn new(
         target: ColumnOrExpression,
-        operator_class: Option<String>,
+        operator_class: Option<OperatorClass>,
         sort_order: Option<SortOrder>,
         nulls_order: Option<NullsOrder>,
         collation: Option<String>,
@@ -65,8 +77,20 @@ impl IndexColumn {
         &self.target
     }
 
+    /// The bare operator class name (model-files.md's `operatorClass`).
     pub fn operator_class(&self) -> Option<&str> {
-        self.operator_class.as_deref()
+        self.operator_class.as_ref().map(OperatorClass::name)
+    }
+
+    /// The operator class's own PostgreSQL 13+ parameters
+    /// (model-files.md's `operatorClassParameters`) — `null` when there
+    /// is no explicit operator class, or the class takes no parameters
+    /// (`operator_class.rs`'s module docs).
+    pub fn operator_class_parameters(&self) -> Option<&BTreeMap<String, String>> {
+        self.operator_class
+            .as_ref()
+            .map(OperatorClass::parameters)
+            .filter(|parameters| !parameters.is_empty())
     }
 
     pub fn sort_order(&self) -> Option<SortOrder> {
@@ -301,15 +325,41 @@ mod tests {
     fn builds_an_index_column_with_an_operator_class_and_explicit_ordering() {
         let column = IndexColumn::new(
             ColumnOrExpression::Column("last_name".to_string()),
-            Some("text_pattern_ops".to_string()),
+            Some(OperatorClass::new("text_pattern_ops", BTreeMap::new())),
             Some(SortOrder::Desc),
             Some(NullsOrder::First),
             None,
         );
 
         assert_eq!(column.operator_class(), Some("text_pattern_ops"));
+        assert_eq!(column.operator_class_parameters(), None);
         assert_eq!(column.sort_order(), Some(SortOrder::Desc));
         assert_eq!(column.nulls_order(), Some(NullsOrder::First));
+    }
+
+    #[test]
+    fn builds_an_index_column_with_operator_class_parameters() {
+        // CREATE INDEX ... USING gist (title gist_trgm_ops(siglen=32)) —
+        // confirmed live: indclass resolves to the bare class name,
+        // {siglen=32} lives in the index relation's own
+        // pg_attribute.attoptions.
+        let mut parameters = BTreeMap::new();
+        parameters.insert("siglen".to_string(), "32".to_string());
+        let column = IndexColumn::new(
+            ColumnOrExpression::Column("title".to_string()),
+            Some(OperatorClass::new("gist_trgm_ops", parameters)),
+            None,
+            None,
+            None,
+        );
+
+        assert_eq!(column.operator_class(), Some("gist_trgm_ops"));
+        assert_eq!(
+            column
+                .operator_class_parameters()
+                .and_then(|p| p.get("siglen")),
+            Some(&"32".to_string())
+        );
     }
 
     #[test]
@@ -317,6 +367,7 @@ mod tests {
         let column = plain_column("sku");
 
         assert_eq!(column.operator_class(), None);
+        assert_eq!(column.operator_class_parameters(), None);
         assert_eq!(column.sort_order(), None);
         assert_eq!(column.nulls_order(), None);
         assert_eq!(column.collation(), None);

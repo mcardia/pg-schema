@@ -91,17 +91,36 @@
 //! and index storage parameters/tablespace were checked, found real, and
 //! explicitly scoped out to a later catalog-surface-fidelity audit rather
 //! than added here.
+//!
+//! ## Follow-up: operator-class parameters, closed
+//!
+//! That later audit (the documentation-amendment stage between
+//! `specs/reverse-engineering/tasks.md` tasks 3 and 4) closed the item
+//! flagged above: [`ExclusionElement::operator_class`] is now backed by
+//! [`super::OperatorClass`] instead of a bare `String`
+//! (`operator_class.rs`'s module docs explain the grouping, shared
+//! verbatim with [`super::IndexColumn`]) — confirmed live with `EXCLUDE
+//! USING gist (title gist_trgm_ops(siglen=32) WITH =)`, which round-trips
+//! through `pg_get_constraintdef` in full and reads back with `indclass`
+//! resolving to the bare `gist_trgm_ops` name plus `{siglen=32}` in the
+//! backing index's own `pg_attribute.attoptions`. The public accessor's
+//! return type is unchanged, so this is additive from a caller's
+//! perspective — only construction call sites that name an explicit
+//! operator class need updating.
 
 use super::{
-    AccessMethod, ColumnOrExpression, EntityId, NullsOrder, ObjectName, Reference, SortOrder,
-    is_blank,
+    AccessMethod, ColumnOrExpression, EntityId, NullsOrder, ObjectName, OperatorClass, Reference,
+    SortOrder, is_blank,
 };
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// `ON DELETE` / `ON UPDATE` action for a foreign key (model-files.md:
 /// `onDelete`, whose docs also cover `onUpdate` — "same value set"). A
 /// closed set — every variant is always valid, so no runtime validation
-/// applies to this field beyond the type system.
+/// applies to this field beyond the type system. Used as-is for
+/// `onUpdate`, which can never carry the column-list refinement
+/// [`DeleteAction`] adds for `onDelete` (module docs on [`DeleteAction`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferentialAction {
     NoAction,
@@ -109,6 +128,67 @@ pub enum ReferentialAction {
     Cascade,
     SetNull,
     SetDefault,
+}
+
+/// A foreign key's `ON DELETE` action (`onDelete`), plus the optional
+/// column-list refinement PostgreSQL 15+ allows on `SET NULL`/`SET
+/// DEFAULT` only (`ON DELETE SET NULL (col, ...)`,
+/// `pg_constraint.confdelsetcols`) — never on `NO ACTION`/`RESTRICT`/
+/// `CASCADE`, and never at all on `ON UPDATE`. A cascade review of the
+/// documentation-amendment stage (between
+/// `specs/reverse-engineering/tasks.md` tasks 3 and 4) found this gap:
+/// confirmed live, `ON DELETE CASCADE (col)` and `ON UPDATE SET NULL
+/// (col)` are both syntax errors (`ERROR: syntax error at or near "("`),
+/// the same grammar-level-illegal shape `Deferrability` already models
+/// for `deferrable`/`initiallyDeferred` — so the column list is folded
+/// into exactly the two variants that accept it (ADR-003: illegal states
+/// unrepresentable), rather than kept as an independent field that could
+/// misrepresent, say, `NoAction` with a column list attached.
+/// [`DeleteAction::action`]/[`DeleteAction::set_columns`] project back
+/// onto model-files.md's flat `onDelete`/`onDeleteSetColumns` fields, the
+/// same technique [`Deferrability`]'s own accessors use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    /// `SET NULL`, optionally narrowed to specific referencing columns
+    /// (PostgreSQL 15+). `None` sets every referencing column — ordinary,
+    /// pre-15 behavior; `pg_constraint.confdelsetcols` is SQL `NULL` in
+    /// that case too, confirmed live against `fixtures/acme.sql`'s own
+    /// `departments_head_fk` (a bare `ON DELETE SET NULL`).
+    SetNull {
+        columns: Option<Vec<String>>,
+    },
+    /// `SET DEFAULT`, same column-list refinement as `SetNull` — confirmed
+    /// live, `ON DELETE SET DEFAULT (col)` populates `confdelsetcols`
+    /// identically to `SET NULL (col)`.
+    SetDefault {
+        columns: Option<Vec<String>>,
+    },
+}
+
+impl DeleteAction {
+    /// Projects onto model-files.md's flat `onDelete` field.
+    pub fn action(&self) -> ReferentialAction {
+        match self {
+            Self::NoAction => ReferentialAction::NoAction,
+            Self::Restrict => ReferentialAction::Restrict,
+            Self::Cascade => ReferentialAction::Cascade,
+            Self::SetNull { .. } => ReferentialAction::SetNull,
+            Self::SetDefault { .. } => ReferentialAction::SetDefault,
+        }
+    }
+
+    /// Projects onto model-files.md's flat `onDeleteSetColumns` field —
+    /// `None` when this isn't `SetNull`/`SetDefault`, or is but applies to
+    /// every referencing column (module docs above).
+    pub fn set_columns(&self) -> Option<&[String]> {
+        match self {
+            Self::SetNull { columns } | Self::SetDefault { columns } => columns.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// A foreign key's `MATCH` type (`matchType`). Same rationale as
@@ -163,7 +243,7 @@ impl Deferrability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionElement {
     target: ColumnOrExpression,
-    operator_class: Option<String>,
+    operator_class: Option<OperatorClass>,
     sort_order: Option<SortOrder>,
     nulls_order: Option<NullsOrder>,
     collation: Option<String>,
@@ -173,7 +253,7 @@ pub struct ExclusionElement {
 impl ExclusionElement {
     pub fn new(
         target: ColumnOrExpression,
-        operator_class: Option<String>,
+        operator_class: Option<OperatorClass>,
         sort_order: Option<SortOrder>,
         nulls_order: Option<NullsOrder>,
         collation: Option<String>,
@@ -193,8 +273,20 @@ impl ExclusionElement {
         &self.target
     }
 
+    /// The bare operator class name (model-files.md's `operatorClass`).
     pub fn operator_class(&self) -> Option<&str> {
-        self.operator_class.as_deref()
+        self.operator_class.as_ref().map(OperatorClass::name)
+    }
+
+    /// The operator class's own PostgreSQL 13+ parameters
+    /// (model-files.md's `operatorClassParameters`) — `null` when there
+    /// is no explicit operator class, or the class takes no parameters
+    /// (`operator_class.rs`'s module docs).
+    pub fn operator_class_parameters(&self) -> Option<&BTreeMap<String, String>> {
+        self.operator_class
+            .as_ref()
+            .map(OperatorClass::parameters)
+            .filter(|parameters| !parameters.is_empty())
     }
 
     pub fn sort_order(&self) -> Option<SortOrder> {
@@ -310,7 +402,9 @@ pub enum ConstraintKind {
         referenced_table: Reference,
         /// Referenced columns, same order as `columns`.
         referenced_columns: Vec<String>,
-        on_delete: ReferentialAction,
+        /// `onDelete` plus its optional column-list refinement
+        /// ([`DeleteAction`]'s module docs).
+        on_delete: DeleteAction,
         on_update: ReferentialAction,
         match_type: MatchType,
         deferrability: Deferrability,
@@ -565,6 +659,9 @@ mod tests {
 
     #[test]
     fn builds_a_foreign_key_constraint() {
+        // fixtures/acme.sql's own departments_head_fk: a bare `ON DELETE
+        // SET NULL` (no column list) — confirmed live,
+        // pg_constraint.confdelsetcols is SQL NULL for it.
         let constraint = Constraint::new(
             id("con_fk"),
             name("departments_head_fk"),
@@ -572,7 +669,7 @@ mod tests {
                 columns: vec!["head_id".to_string()],
                 referenced_table: Reference::new("hr.employees", false).unwrap(),
                 referenced_columns: vec!["employee_id".to_string()],
-                on_delete: ReferentialAction::SetNull,
+                on_delete: DeleteAction::SetNull { columns: None },
                 on_update: ReferentialAction::NoAction,
                 match_type: MatchType::Simple,
                 deferrability: Deferrability::NotDeferrable,
@@ -594,7 +691,8 @@ mod tests {
                 assert_eq!(columns, &["head_id".to_string()]);
                 assert_eq!(referenced_table.qualified_name(), "hr.employees");
                 assert_eq!(referenced_columns, &["employee_id".to_string()]);
-                assert_eq!(*on_delete, ReferentialAction::SetNull);
+                assert_eq!(on_delete.action(), ReferentialAction::SetNull);
+                assert_eq!(on_delete.set_columns(), None);
                 assert_eq!(*on_update, ReferentialAction::NoAction);
                 assert_eq!(*match_type, MatchType::Simple);
                 assert!(!deferrability.deferrable());
@@ -603,6 +701,58 @@ mod tests {
             }
             _ => panic!("expected ForeignKey"),
         }
+    }
+
+    #[test]
+    fn builds_a_foreign_key_with_a_set_null_column_list() {
+        // FOREIGN KEY (x, y) REFERENCES parent(a, b) ON DELETE SET NULL
+        // (y) — confirmed live: pg_constraint.confdelsetcols = {2},
+        // narrower than the full `columns` list; a naive round trip
+        // assuming plain SET NULL would widen the action to every
+        // referencing column instead of just `y`.
+        let constraint = Constraint::new(
+            id("con_fk_setnull_cols"),
+            name("probe_setnull_cols_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["x".to_string(), "y".to_string()],
+                referenced_table: Reference::new("probe.parent", false).unwrap(),
+                referenced_columns: vec!["a".to_string(), "b".to_string()],
+                on_delete: DeleteAction::SetNull {
+                    columns: Some(vec!["y".to_string()]),
+                },
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+
+        match constraint.kind() {
+            ConstraintKind::ForeignKey { on_delete, .. } => {
+                assert_eq!(on_delete.action(), ReferentialAction::SetNull);
+                assert_eq!(on_delete.set_columns(), Some(&["y".to_string()][..]));
+            }
+            _ => panic!("expected ForeignKey"),
+        }
+    }
+
+    #[test]
+    fn builds_a_foreign_key_with_a_set_default_column_list() {
+        // ON DELETE SET DEFAULT (y) — confirmed live: the same
+        // confdelsetcols mechanism as SET NULL's column list.
+        let action = DeleteAction::SetDefault {
+            columns: Some(vec!["y".to_string()]),
+        };
+
+        assert_eq!(action.action(), ReferentialAction::SetDefault);
+        assert_eq!(action.set_columns(), Some(&["y".to_string()][..]));
+    }
+
+    #[test]
+    fn a_delete_action_without_set_null_or_set_default_carries_no_set_columns() {
+        assert_eq!(DeleteAction::NoAction.set_columns(), None);
+        assert_eq!(DeleteAction::Restrict.set_columns(), None);
+        assert_eq!(DeleteAction::Cascade.set_columns(), None);
     }
 
     #[test]
@@ -617,7 +767,7 @@ mod tests {
                 columns: vec!["parent_id".to_string()],
                 referenced_table: Reference::new("public.probe_parent", false).unwrap(),
                 referenced_columns: vec!["id".to_string()],
-                on_delete: ReferentialAction::NoAction,
+                on_delete: DeleteAction::NoAction,
                 on_update: ReferentialAction::NoAction,
                 match_type: MatchType::Simple,
                 deferrability: Deferrability::NotDeferrable,
@@ -644,7 +794,7 @@ mod tests {
                 columns: vec!["order_id".to_string(), "order_date".to_string()],
                 referenced_table: Reference::new("sales.orders", false).unwrap(),
                 referenced_columns: vec!["order_id".to_string(), "order_date".to_string()],
-                on_delete: ReferentialAction::Cascade,
+                on_delete: DeleteAction::Cascade,
                 on_update: ReferentialAction::NoAction,
                 match_type: MatchType::Simple,
                 deferrability: Deferrability::NotDeferrable,
@@ -814,7 +964,7 @@ mod tests {
         // NULLS FIRST would have been silently elided, masking the gap).
         let element = ExclusionElement::new(
             ColumnOrExpression::Column("val".to_string()),
-            Some("text_pattern_ops".to_string()),
+            Some(OperatorClass::new("text_pattern_ops", BTreeMap::new())),
             Some(SortOrder::Desc),
             Some(NullsOrder::Last),
             None,
@@ -822,9 +972,36 @@ mod tests {
         );
 
         assert_eq!(element.operator_class(), Some("text_pattern_ops"));
+        assert_eq!(element.operator_class_parameters(), None);
         assert_eq!(element.sort_order(), Some(SortOrder::Desc));
         assert_eq!(element.nulls_order(), Some(NullsOrder::Last));
         assert_eq!(element.operator(), "=");
+    }
+
+    #[test]
+    fn builds_an_exclusion_element_with_operator_class_parameters() {
+        // EXCLUDE USING gist (title gist_trgm_ops(siglen=32) WITH =) —
+        // confirmed live: round-trips through pg_get_constraintdef in
+        // full; indclass resolves to the bare class name, {siglen=32}
+        // lives in the backing index's own pg_attribute.attoptions.
+        let mut parameters = BTreeMap::new();
+        parameters.insert("siglen".to_string(), "32".to_string());
+        let element = ExclusionElement::new(
+            ColumnOrExpression::Column("title".to_string()),
+            Some(OperatorClass::new("gist_trgm_ops", parameters)),
+            None,
+            None,
+            None,
+            "=",
+        );
+
+        assert_eq!(element.operator_class(), Some("gist_trgm_ops"));
+        assert_eq!(
+            element
+                .operator_class_parameters()
+                .and_then(|p| p.get("siglen")),
+            Some(&"32".to_string())
+        );
     }
 
     #[test]
@@ -857,6 +1034,7 @@ mod tests {
         );
 
         assert_eq!(element.operator_class(), None);
+        assert_eq!(element.operator_class_parameters(), None);
         assert_eq!(element.sort_order(), None);
         assert_eq!(element.nulls_order(), None);
         assert_eq!(element.collation(), None);

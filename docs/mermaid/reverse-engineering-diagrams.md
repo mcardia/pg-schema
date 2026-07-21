@@ -276,14 +276,20 @@ import.
 
 This class diagram captures the entity coverage the import must produce and the
 cross-references it preserves. A Model groups Schemas, each owning the full set of
-entity types verified against the reference database. Relationships shown are the
-essential ones the acceptance criteria call out: partition-to-parent, index-to-
-columns, foreign-key constraints, trigger-to-function, and view dependencies. The
-shape itself is canonically defined in the model-files reference doc.
+entity types verified against the reference database. Extension is a Model-level
+child, not a Schema-level one: extensions are database-scoped (one `pg_extension`
+row per installed extension, independent of which schemas are selected) and are
+recorded in the project manifest, not in any per-schema model file — the
+model-files reference doc's Extension section explains why. Relationships shown
+are the essential ones the acceptance criteria call out: partition-to-parent,
+index-to-columns, foreign-key constraints, trigger-to-function, and view
+dependencies. The shape itself is canonically defined in the model-files
+reference doc.
 
 ```mermaid
 classDiagram
     Model "1" --> "*" Schema
+    Model "1" --> "*" Extension
     Schema "1" --> "*" Table
     Schema "1" --> "*" DataType
     Schema "1" --> "*" View
@@ -291,7 +297,6 @@ classDiagram
     Schema "1" --> "*" Function
     Schema "1" --> "*" Procedure
     Schema "1" --> "*" Sequence
-    Schema "1" --> "*" Extension
     Schema "1" --> "*" RlsPolicy
 
     Table "1" --> "*" Column

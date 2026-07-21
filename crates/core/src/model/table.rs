@@ -106,8 +106,8 @@ impl PartitionMembership {
     }
 }
 
-/// A PostgreSQL table: `id`, `name`, `comment`, its `columns` in
-/// PostgreSQL's own order, its `constraints` and `indexes`, and its
+/// A PostgreSQL table: `id`, `name`, `comment`, `unlogged`, its `columns`
+/// in PostgreSQL's own order, its `constraints` and `indexes`, and its
 /// partitioning facets (module docs above). See the module docs for the
 /// fields task 4 adds later.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +115,7 @@ pub struct Table {
     id: EntityId,
     name: ObjectName,
     comment: Option<String>,
+    unlogged: bool,
     columns: Vec<Column>,
     constraints: Vec<Constraint>,
     indexes: Vec<Index>,
@@ -147,6 +148,7 @@ impl Table {
         id: EntityId,
         name: ObjectName,
         comment: Option<String>,
+        unlogged: bool,
         columns: Vec<Column>,
         constraints: Vec<Constraint>,
         indexes: Vec<Index>,
@@ -157,6 +159,7 @@ impl Table {
             id,
             name,
             comment,
+            unlogged,
             columns,
             constraints,
             indexes,
@@ -175,6 +178,13 @@ impl Table {
 
     pub fn comment(&self) -> Option<&str> {
         self.comment.as_deref()
+    }
+
+    /// `CREATE UNLOGGED TABLE` / `relpersistence = 'u'` — the physical-
+    /// storage carve-out model-files.md's What this shape deliberately
+    /// does not carry section states explicitly.
+    pub fn unlogged(&self) -> bool {
+        self.unlogged
     }
 
     /// Columns exactly as PostgreSQL's own column order (`attnum`,
@@ -269,6 +279,7 @@ mod tests {
             id(id_value),
             name(name_value),
             DataType::new("integer").unwrap(),
+            None,
             true,
             ColumnGenerationRule::None,
             None,
@@ -281,6 +292,7 @@ mod tests {
             id("tbl_x"),
             name("x"),
             None,
+            false,
             vec![
                 a_column_named("col_first", "first"),
                 a_column_named("col_second", "second"),
@@ -310,6 +322,7 @@ mod tests {
             id("tbl_sales_orders"),
             name("orders"),
             None,
+            false,
             vec![],
             vec![],
             vec![],
@@ -336,6 +349,7 @@ mod tests {
             id("tbl_sales_orders_2024"),
             name("orders_2024"),
             None,
+            false,
             vec![],
             vec![],
             vec![],
@@ -365,6 +379,7 @@ mod tests {
             id("tbl_sales_orders_default"),
             name("orders_default"),
             None,
+            false,
             vec![],
             vec![],
             vec![],
@@ -390,6 +405,7 @@ mod tests {
             id("tbl_sales_orders_2024"),
             name("orders_2024"),
             None,
+            false,
             vec![],
             vec![],
             vec![],
@@ -419,6 +435,7 @@ mod tests {
             id("tbl_x"),
             name("x"),
             None,
+            false,
             vec![],
             vec![],
             vec![],
@@ -485,6 +502,7 @@ mod tests {
             id("tbl_order_items"),
             name("order_items"),
             None,
+            false,
             vec![],
             vec![pkey, check],
             vec![expr_index, partial_index],
@@ -509,5 +527,42 @@ mod tests {
             index_names,
             ["products_name_lower_idx", "products_active_idx"]
         );
+    }
+
+    #[test]
+    fn an_ordinary_table_is_not_unlogged() {
+        let table = Table::new(
+            id("tbl_x"),
+            name("x"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+
+        assert!(!table.unlogged());
+    }
+
+    #[test]
+    fn builds_an_unlogged_table() {
+        // CREATE UNLOGGED TABLE — confirmed live: relpersistence = 'u',
+        // the physical-storage carve-out (What this shape deliberately
+        // does not carry, model-files.md).
+        let table = Table::new(
+            id("tbl_x"),
+            name("x"),
+            None,
+            true,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+
+        assert!(table.unlogged());
     }
 }
