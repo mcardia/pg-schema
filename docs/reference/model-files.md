@@ -473,11 +473,24 @@ depend on it.
 | `name` | string, non-blank | yes | Constraint name. |
 | `kind` | string enum | yes | `"primaryKey"`, `"unique"`, `"foreignKey"`, `"check"`, or `"exclusion"`. |
 
-**`primaryKey` / `unique`** add:
+**`primaryKey`** adds:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `columns` | array of string | yes | Column names, in constraint-declared order. |
+| `include` | array of string | yes | `INCLUDE` columns — covering-index payload carried by the backing index but not part of the key itself (PostgreSQL 11+; Modeling conventions: One object, one place — without this field the backing index's `INCLUDE` list would be dropped, not folded). Declaration order; may be empty. |
+| `deferrable` | boolean | yes | `DEFERRABLE`. |
+| `initiallyDeferred` | boolean | yes | `INITIALLY DEFERRED`; meaningful only when `deferrable` is `true`. |
+
+**`unique`** adds:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `columns` | array of string | yes | Column names, in constraint-declared order. |
+| `include` | array of string | yes | `INCLUDE` columns, same rationale as `primaryKey` above. Declaration order; may be empty. |
+| `nullsNotDistinct` | boolean | yes | `UNIQUE NULLS NOT DISTINCT` — changes uniqueness semantics so that multiple `NULL`s in the constrained columns violate the constraint (ordinarily, `NULL`s are never considered duplicates). PostgreSQL 15+ only; `false` on PostgreSQL 14, where the syntax does not exist (ADR-008's version-compatibility layer, `specs/reverse-engineering/tasks.md` task 9). |
+| `deferrable` | boolean | yes | `DEFERRABLE`. |
+| `initiallyDeferred` | boolean | yes | `INITIALLY DEFERRED`; meaningful only when `deferrable` is `true`. |
 
 **`foreignKey`** adds:
 
@@ -491,6 +504,7 @@ depend on it.
 | `matchType` | string enum | yes | `"simple"`, `"full"`, or `"partial"`. |
 | `deferrable` | boolean | yes | `DEFERRABLE`. |
 | `initiallyDeferred` | boolean | yes | `INITIALLY DEFERRED`; meaningful only when `deferrable` is `true`. |
+| `notValid` | boolean | yes | `NOT VALID` — the same ADR-009 hard case as `check`'s `notValid` below (round-trip fidelity for a constraint that is declared but not yet enforced against existing rows); PostgreSQL accepts `NOT VALID` on a foreign key exactly as it does on a check constraint, including with a pre-existing orphan row. |
 
 **`check`** adds:
 
@@ -498,14 +512,18 @@ depend on it.
 |---|---|---|---|
 | `expression` | string, non-blank | yes | Raw `CHECK` expression. |
 | `notValid` | boolean | yes | `NOT VALID` — an explicit ADR-009 hard case (round-trip fidelity for a constraint that is declared but not yet enforced against existing rows). |
+| `noInherit` | boolean | yes | `NO INHERIT` — the check is not propagated to child tables in an inheritance hierarchy. |
 
 **`exclusion`** adds:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `using` | string, non-blank | yes | Index access method (`gist`, `btree`, …). |
-| `elements` | array of `{ "column": string or null, "expression": string or null, "operator": string }` | yes | Exactly one of `column`/`expression` is non-null per element. |
+| `elements` | array of `{ "column": string or null, "expression": string or null, "operatorClass": string or null, "sortOrder": "asc" or "desc" or null, "nullsOrder": "first" or "last" or null, "collation": string or null, "operator": string }` | yes | Exactly one of `column`/`expression` is non-null per element — the identical per-element shape as Index's `columns` entry below, plus `operator`; an exclusion constraint is backed by the same index machinery `CREATE INDEX` uses, so its elements admit the same per-element operator class, ordering, and collation override. |
 | `predicate` | string, nullable | yes | Partial-exclusion `WHERE` clause, or `null`. |
+| `include` | array of string | yes | `INCLUDE` columns, same rationale as `primaryKey` above. Declaration order; may be empty. |
+| `deferrable` | boolean | yes | `DEFERRABLE`. |
+| `initiallyDeferred` | boolean | yes | `INITIALLY DEFERRED`; meaningful only when `deferrable` is `true`. |
 
 ```json
 {
@@ -519,7 +537,8 @@ depend on it.
   "onUpdate": "noAction",
   "matchType": "simple",
   "deferrable": false,
-  "initiallyDeferred": false
+  "initiallyDeferred": false,
+  "notValid": false
 }
 ```
 
@@ -529,7 +548,8 @@ depend on it.
   "name": "customers_credit_limit_cap",
   "kind": "check",
   "expression": "credit_limit <= 1000000",
-  "notValid": true
+  "notValid": true,
+  "noInherit": false
 }
 ```
 
@@ -540,10 +560,13 @@ depend on it.
   "kind": "exclusion",
   "using": "gist",
   "elements": [
-    { "column": "product_id", "expression": null, "operator": "=" },
-    { "column": "during", "expression": null, "operator": "&&" }
+    { "column": "product_id", "expression": null, "operatorClass": null, "sortOrder": null, "nullsOrder": null, "collation": null, "operator": "=" },
+    { "column": "during", "expression": null, "operatorClass": null, "sortOrder": null, "nullsOrder": null, "collation": null, "operator": "&&" }
   ],
-  "predicate": null
+  "predicate": null,
+  "include": [],
+  "deferrable": false,
+  "initiallyDeferred": false
 }
 ```
 
@@ -557,7 +580,9 @@ Indexes not backing a constraint (One object, one place above).
 | `name` | string, non-blank | yes | Index name. |
 | `unique` | boolean | yes | `CREATE UNIQUE INDEX`. |
 | `method` | string, non-blank | yes | Access method (`btree`, `gin`, `gist`, …). |
-| `columns` | array of `{ "column": string or null, "expression": string or null, "operatorClass": string or null, "sortOrder": "asc" or "desc" or null, "nullsOrder": "first" or "last" or null }` | yes | Exactly one of `column`/`expression` is non-null per entry. |
+| `columns` | array of `{ "column": string or null, "expression": string or null, "operatorClass": string or null, "sortOrder": "asc" or "desc" or null, "nullsOrder": "first" or "last" or null, "collation": string or null }` | yes | Exactly one of `column`/`expression` is non-null per entry. `collation` is the index column's own collation override (`CREATE INDEX ... (col COLLATE "...")`), independent of the underlying column's collation; `null` when not overridden. |
+| `include` | array of string | yes | `INCLUDE` columns (covering-index payload, not part of the key; PostgreSQL 11+), in declaration order. May be empty. |
+| `nullsNotDistinct` | boolean | yes | `NULLS NOT DISTINCT` — changes uniqueness semantics the same way as the `unique` constraint kind's field of the same name; meaningful only when `unique` is `true`, though PostgreSQL accepts (and this field therefore represents) the flag on a non-unique index too, where it has no effect. PostgreSQL 15+ only; `false` on PostgreSQL 14 (ADR-008's version-compatibility layer). |
 | `predicate` | string, nullable | yes | Partial-index `WHERE` clause, or `null`. |
 
 ```json
@@ -567,8 +592,10 @@ Indexes not backing a constraint (One object, one place above).
   "unique": false,
   "method": "btree",
   "columns": [
-    { "column": "last_name", "expression": null, "operatorClass": "text_pattern_ops", "sortOrder": "asc", "nullsOrder": null }
+    { "column": "last_name", "expression": null, "operatorClass": "text_pattern_ops", "sortOrder": "asc", "nullsOrder": null, "collation": null }
   ],
+  "include": [],
+  "nullsNotDistinct": false,
   "predicate": null
 }
 ```
@@ -580,8 +607,10 @@ Indexes not backing a constraint (One object, one place above).
   "unique": false,
   "method": "btree",
   "columns": [
-    { "column": null, "expression": "lower(name)", "operatorClass": null, "sortOrder": "asc", "nullsOrder": null }
+    { "column": null, "expression": "lower(name)", "operatorClass": null, "sortOrder": "asc", "nullsOrder": null, "collation": null }
   ],
+  "include": [],
+  "nullsNotDistinct": false,
   "predicate": null
 }
 ```
@@ -593,8 +622,10 @@ Indexes not backing a constraint (One object, one place above).
   "unique": false,
   "method": "btree",
   "columns": [
-    { "column": "sku", "expression": null, "operatorClass": null, "sortOrder": "asc", "nullsOrder": null }
+    { "column": "sku", "expression": null, "operatorClass": null, "sortOrder": "asc", "nullsOrder": null, "collation": null }
   ],
+  "include": [],
+  "nullsNotDistinct": false,
   "predicate": "active"
 }
 ```

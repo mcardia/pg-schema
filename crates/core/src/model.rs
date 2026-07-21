@@ -1,20 +1,23 @@
 //! `model/` — the pure-Rust domain types for every PostgreSQL entity type
 //! `docs/reference/model-files.md` defines (ADR-007's per-schema model
 //! file), populated incrementally across `specs/reverse-engineering/`
-//! tasks 2-5. This task (2) provides tables (including partitioning),
-//! columns, and the three data-type kinds (enums, domains, composites).
-//! Constraints and indexes (task 3), views/materialized
+//! tasks 2-5. Task 2 provided tables (including partitioning), columns,
+//! and the three data-type kinds (enums, domains, composites). This task
+//! (3) adds constraints ([`Constraint`], primary key/unique/foreign
+//! key/check/exclusion) and indexes ([`Index`], including partial,
+//! expression, and operator-class forms), wired into [`table::Table`]'s
+//! `constraints`/`indexes` fields. Views/materialized
 //! views/functions/procedures/triggers/sequences/extensions/RLS policies
-//! (task 4), and the cross-reference graph (task 5) land in later
+//! (task 4) and the cross-reference graph (task 5) land in later
 //! commits — [`table::Table`] therefore does not yet carry the
-//! `constraints`, `indexes`, `triggers`, `rowSecurityEnabled`,
-//! `rowSecurityForced`, or `rlsPolicies` fields model-files.md's Table
-//! shape ultimately defines; those fields are added when their owning
-//! task lands. The per-schema model file's own top-level aggregate
-//! (`formatVersion`, `id`, `name`, `comment`, plus every entity-array
-//! field) is likewise not built here — it needs entity types (views,
-//! functions, sequences, extensions, …) this task does not own, so its
-//! assembly is deferred to whichever later task first needs it.
+//! `triggers`, `rowSecurityEnabled`, `rowSecurityForced`, or
+//! `rlsPolicies` fields model-files.md's Table shape ultimately defines;
+//! those fields are added when task 4 lands. The per-schema model file's
+//! own top-level aggregate (`formatVersion`, `id`, `name`, `comment`,
+//! plus every entity-array field) is likewise not built here — it needs
+//! entity types (views, functions, sequences, extensions, …) this task
+//! does not own, so its assembly is deferred to whichever later task
+//! first needs it.
 //!
 //! Every type below follows model-files.md's Modeling conventions.
 //! `dataType` fields are PostgreSQL's own canonical type string, carried
@@ -94,23 +97,52 @@
 //! document specifies — the grouping is an internal representation
 //! choice a consumer of this module never has to know about, not a
 //! deviation from the document's observable shape.
+//!
+//! [`constraint::Constraint`] applies the same "illegal states
+//! unrepresentable" principle to its own `deferrable`/`initiallyDeferred`
+//! pair ([`constraint::Deferrability`] — PostgreSQL itself rejects `NOT
+//! DEFERRABLE INITIALLY DEFERRED` at DDL time) and, jointly with
+//! [`index::Index`], to the "exactly one of column/expression"
+//! constraint an index column entry and an exclusion element both carry
+//! ([`column_or_expression::ColumnOrExpression`], shared by both rather
+//! than duplicated). Unlike `Column`/`Table` above, `Constraint`'s
+//! `kind`-dependent fields are **not** flattened onto one struct:
+//! model-files.md documents `Constraint` as one shape whose fields beyond
+//! `id`/`name`/`kind` genuinely differ *by key presence*, not by
+//! nullability, so [`constraint::ConstraintKind`]'s enum-of-variants is
+//! the literal shape, not an internal simplification of a flatter one —
+//! see [`constraint::Constraint`]'s module docs, which also record a
+//! genuine field-list gap this task found in model-files.md's
+//! `foreignKey` kind (missing `notValid`, unlike `check`), flagged
+//! rather than silently added.
 
+mod access_method;
 mod column;
+mod column_or_expression;
 mod composite_type;
+mod constraint;
 mod data_type;
 mod domain_type;
 mod enum_type;
 mod identity;
+mod index;
 mod name;
 mod reference;
 mod table;
 
+pub use access_method::{AccessMethod, AccessMethodError};
 pub use column::{Column, ColumnGenerationRule, IdentityGeneration};
+pub use column_or_expression::ColumnOrExpression;
 pub use composite_type::{CompositeAttribute, CompositeType};
+pub use constraint::{
+    CheckConstraintDetails, CheckConstraintDetailsError, Constraint, ConstraintKind, Deferrability,
+    ExclusionElement, MatchType, ReferentialAction,
+};
 pub use data_type::{DataType, DataTypeError};
 pub use domain_type::{DomainCheckConstraint, DomainType};
 pub use enum_type::EnumType;
 pub use identity::{EntityId, IdentityError};
+pub use index::{Index, IndexColumn, NullsOrder, SortOrder};
 pub use name::{ObjectName, ObjectNameError};
 pub use reference::{Reference, ReferenceError};
 pub use table::{PartitionMembership, PartitionStrategy, Partitioning, Table};

@@ -1,10 +1,10 @@
 //! [`Table`]: `docs/reference/model-files.md`'s Table shape — covers
-//! ordinary, partitioned, and partition tables uniformly. This task (2)
-//! provides `id`, `name`, `comment`, `columns`, and the partition fields;
-//! `constraints`/`indexes` (task 3) and `triggers`/`rowSecurityEnabled`/
-//! `rowSecurityForced`/`rlsPolicies` (task 4) are added to this struct
-//! when their owning task lands (`specs/reverse-engineering/tasks.md`'s
-//! explicit task boundaries).
+//! ordinary, partitioned, and partition tables uniformly. Task 2
+//! provided `id`, `name`, `comment`, `columns`, and the partition fields;
+//! this task (3) adds `constraints` and `indexes`.
+//! `triggers`/`rowSecurityEnabled`/`rowSecurityForced`/`rlsPolicies`
+//! (task 4) are added to this struct when that task lands
+//! (`specs/reverse-engineering/tasks.md`'s explicit task boundaries).
 //!
 //! ## Partitioning: two independent optional facets, not one enum
 //!
@@ -30,7 +30,7 @@
 //! the document's shape — field types and nullability — is unaffected and
 //! is implemented as documented.**
 
-use super::{Column, EntityId, ObjectName, Reference};
+use super::{Column, Constraint, EntityId, Index, ObjectName, Reference};
 
 /// A partitioned parent's own partitioning declaration (`PARTITION BY
 /// RANGE/LIST/HASH (...)`), model-files.md's `"range"`/`"list"`/`"hash"`
@@ -107,25 +107,49 @@ impl PartitionMembership {
 }
 
 /// A PostgreSQL table: `id`, `name`, `comment`, its `columns` in
-/// PostgreSQL's own order, and its partitioning facets (module docs
-/// above). See the module docs for the fields task 3 and task 4 add
-/// later.
+/// PostgreSQL's own order, its `constraints` and `indexes`, and its
+/// partitioning facets (module docs above). See the module docs for the
+/// fields task 4 adds later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     id: EntityId,
     name: ObjectName,
     comment: Option<String>,
     columns: Vec<Column>,
+    constraints: Vec<Constraint>,
+    indexes: Vec<Index>,
     partitioning: Option<Partitioning>,
     partition_membership: Option<PartitionMembership>,
 }
 
 impl Table {
+    // `Table` is a flat record whose fields are each independently
+    // required or independently optional (module docs above) — there is
+    // no cross-field relationship to group away, unlike
+    // `ColumnGenerationRule`/`Partitioning` (`crate::model`'s module
+    // docs), so the extra parameter count is accepted here rather than
+    // introducing a builder for its own sake.
+    //
+    // Task 4 handoff (cascade review of task 3,
+    // tmp/cascade/re-task3-{findings,validation}.md, Finding 4): task 4
+    // adds `triggers`, `row_security_enabled`, `row_security_forced`,
+    // and `rls_policies` to this constructor. The two RLS booleans are
+    // adjacent and identically typed — exactly the kind of pair a
+    // positional constructor cannot protect against, unlike this task's
+    // own `Vec<Constraint>` vs `Vec<Index>` addition, which the compiler
+    // catches on any swap. Do not add them as two more bare `bool`
+    // parameters; group them into a `RowSecurity { enabled, forced }`
+    // type, mirroring `Partitioning`/`PartitionMembership` in this same
+    // file. Do not create that type now — it would be speculative
+    // structure for fields that do not yet exist on `Table` (YAGNI).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: EntityId,
         name: ObjectName,
         comment: Option<String>,
         columns: Vec<Column>,
+        constraints: Vec<Constraint>,
+        indexes: Vec<Index>,
         partitioning: Option<Partitioning>,
         partition_membership: Option<PartitionMembership>,
     ) -> Self {
@@ -134,6 +158,8 @@ impl Table {
             name,
             comment,
             columns,
+            constraints,
+            indexes,
             partitioning,
             partition_membership,
         }
@@ -155,6 +181,18 @@ impl Table {
     /// dropped columns excluded) gives them.
     pub fn columns(&self) -> &[Column] {
         &self.columns
+    }
+
+    /// Primary key, unique, foreign key, check, and exclusion
+    /// constraints (model-files.md: Table's `constraints`).
+    pub fn constraints(&self) -> &[Constraint] {
+        &self.constraints
+    }
+
+    /// Indexes not backing a constraint (model-files.md: Table's
+    /// `indexes`; Modeling conventions: One object, one place).
+    pub fn indexes(&self) -> &[Index] {
+        &self.indexes
     }
 
     /// This table's own partitioning declaration, if it is a partitioned
@@ -212,7 +250,10 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ColumnGenerationRule, DataType};
+    use super::super::{
+        AccessMethod, CheckConstraintDetails, ColumnGenerationRule, ColumnOrExpression,
+        ConstraintKind, DataType, Deferrability, IndexColumn,
+    };
     use super::*;
 
     fn id(value: &str) -> EntityId {
@@ -244,6 +285,8 @@ mod tests {
                 a_column_named("col_first", "first"),
                 a_column_named("col_second", "second"),
             ],
+            vec![],
+            vec![],
             None,
             None,
         );
@@ -268,6 +311,8 @@ mod tests {
             name("orders"),
             None,
             vec![],
+            vec![],
+            vec![],
             Some(Partitioning::new(
                 PartitionStrategy::Range,
                 vec!["region".to_string(), "order_date".to_string()],
@@ -291,6 +336,8 @@ mod tests {
             id("tbl_sales_orders_2024"),
             name("orders_2024"),
             None,
+            vec![],
+            vec![],
             vec![],
             None,
             Some(PartitionMembership::new(
@@ -319,6 +366,8 @@ mod tests {
             name("orders_default"),
             None,
             vec![],
+            vec![],
+            vec![],
             None,
             Some(PartitionMembership::new(
                 Reference::new("sales.orders", false).unwrap(),
@@ -342,6 +391,8 @@ mod tests {
             name("orders_2024"),
             None,
             vec![],
+            vec![],
+            vec![],
             Some(Partitioning::new(
                 PartitionStrategy::List,
                 vec!["region".to_string()],
@@ -359,6 +410,104 @@ mod tests {
         assert_eq!(
             table.partition_of().map(Reference::qualified_name),
             Some("sales.orders")
+        );
+    }
+
+    #[test]
+    fn a_freshly_built_table_has_no_constraints_or_indexes() {
+        let table = Table::new(
+            id("tbl_x"),
+            name("x"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+
+        assert!(table.constraints().is_empty());
+        assert!(table.indexes().is_empty());
+    }
+
+    #[test]
+    fn carries_its_constraints_and_indexes_and_preserves_their_order() {
+        let pkey = Constraint::new(
+            id("con_pkey"),
+            name("order_items_pkey"),
+            ConstraintKind::PrimaryKey {
+                columns: vec!["product_id".to_string(), "warehouse_id".to_string()],
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let check = Constraint::new(
+            id("con_check"),
+            name("stock_quantity_non_negative"),
+            ConstraintKind::Check(
+                CheckConstraintDetails::new("quantity >= 0", false, false).unwrap(),
+            ),
+        );
+        let expr_index = Index::new(
+            id("idx_lower_name"),
+            name("products_name_lower_idx"),
+            false,
+            AccessMethod::new("btree").unwrap(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Expression("lower(name)".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )],
+            vec![],
+            false,
+            None,
+        );
+        let partial_index = Index::new(
+            id("idx_active"),
+            name("products_active_idx"),
+            false,
+            AccessMethod::new("btree").unwrap(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Column("sku".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )],
+            vec![],
+            false,
+            Some("active".to_string()),
+        );
+
+        let table = Table::new(
+            id("tbl_order_items"),
+            name("order_items"),
+            None,
+            vec![],
+            vec![pkey, check],
+            vec![expr_index, partial_index],
+            None,
+            None,
+        );
+
+        // Declared order must be preserved exactly, not merely counted
+        // or reachable by lookup.
+        let constraint_names: Vec<&str> = table
+            .constraints()
+            .iter()
+            .map(|c| c.name().as_str())
+            .collect();
+        assert_eq!(
+            constraint_names,
+            ["order_items_pkey", "stock_quantity_non_negative"]
+        );
+
+        let index_names: Vec<&str> = table.indexes().iter().map(|i| i.name().as_str()).collect();
+        assert_eq!(
+            index_names,
+            ["products_name_lower_idx", "products_active_idx"]
         );
     }
 }
