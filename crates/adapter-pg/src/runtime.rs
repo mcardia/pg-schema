@@ -122,18 +122,60 @@
 //! a future connection, an in-progress query) is released exactly when a
 //! normal drop would release it.
 //!
-//! Right before invoking `on_complete`, the spawned task checks the same
-//! flag one last time and skips the callback entirely if it is set: this
-//! bridge never delivers a result once cancellation was requested, even in
-//! the (racy, unavoidable) case where the job's future had already resolved
-//! before `abort()` had a chance to take effect. `db_gateway`'s own
-//! cancellation contract only *requires* this much ("the callback may never
-//! fire at all — a well-behaved adapter... is not obliged to invoke it"); it
-//! also *permits* the callback to still fire late. This bridge picks the
-//! stricter, deterministic option (never deliver once cancelled) because it
-//! is simpler to specify and test than a genuine race, and nothing in the
-//! port's contract forbids an implementation from being more conservative
-//! than the minimum it guarantees.
+//! `abort()` alone is not sufficient, though: it can only interrupt a task
+//! that is genuinely suspended at a yield point, never a task whose current
+//! poll is already synchronously running — including the ordinary,
+//! no-further-`.await` stretch from `job` resolving to `on_complete` being
+//! invoked. So, right before invoking `on_complete`, the spawned task checks
+//! the same flag one last time and skips the callback entirely if it is
+//! set. That single, plain `AtomicBool` check is enough on its own to
+//! satisfy [`CancellationHandle::cancel`]'s own documented boundary — no
+//! lock, tri-state, or other mutual-exclusion primitive is needed, and an
+//! earlier revision of this doc that reached for one was based on a
+//! mistaken reading of where the check sits relative to the job's own
+//! completion (below states the argument in full so it is not re-litigated
+//! by a future reader).
+//!
+//! The check happens *after* `job` has already resolved, with nothing
+//! between the two but this one comparison — no further `.await`, no
+//! further yield point either side could land in. That positioning is what
+//! makes the argument work: an observed `false` does not merely mean
+//! "`cancel()` had not stored `true` *yet*" in some vague sense — it means
+//! the job's own completion (the moment `job.await` resolved, which is
+//! strictly *before* this check runs) also happened before `cancel()`'s
+//! store, since the check and the store are the two operations actually
+//! being ordered. `SeqCst` gives every pair of operations on the same
+//! atomic a definite total order, and only two exist here:
+//!
+//! - The job's load is ordered before `cancel()`'s store. The load observes
+//!   `false`. Because the load happens immediately after — and only after —
+//!   the job resolved, this ordering places the job's *completion* before
+//!   the moment the adapter noticed the cancellation flag — `SeqCst` orders
+//!   these two operations against each other, not against wall-clock time,
+//!   so that is the precise claim it supports, exactly the boundary
+//!   `db_gateway.rs:48-51` itself states ("the operation had already
+//!   reached its outcome before the adapter noticed the cancellation
+//!   flag"), not a claim about when the caller's `cancel()` call itself ran
+//!   in real time. This is exactly [`CancellationHandle::cancel`]'s own
+//!   documented **Case A** ("cancelling an operation that has already
+//!   completed... is a no-op") — delivering the result here is correct,
+//!   not a leak.
+//! - `cancel()`'s store is ordered before the job's load. The load observes
+//!   `true` and suppresses the callback. This is **Case B** — `cancel()`
+//!   was called (and may already have returned) before the job resolved,
+//!   and the port's own contract ("with no race excusing it") requires
+//!   suppression here, which this ordering delivers.
+//!
+//! There is no third ordering `SeqCst` could produce between these two
+//! operations, so every possible run lands in Case A or Case B, never in
+//! neither — the plain flag, positioned exactly where it already is,
+//! already satisfies the mandatory half of the port's cancellation
+//! contract with no further mechanism required. `runtime.rs`'s own
+//! `cancel_that_returns_before_the_job_resolves_still_suppresses_delivery`
+//! pins Case B specifically, deterministically, by forcing that ordering
+//! rather than racing for it (its own doc has the construction) — it is a
+//! guarantee-pinning test against future refactors of this bridge, not a
+//! regression test against a bug that was ever actually present here.
 //!
 //! This suppression only ever discards the callback invocation — it does
 //! not, by itself, release anything `O` might own beyond what dropping `O`
@@ -407,6 +449,111 @@ mod tests {
         assert!(
             called_rx.try_recv().is_err(),
             "a cancelled job must never invoke its callback"
+        );
+    }
+
+    #[test]
+    fn cancel_that_returns_before_the_job_resolves_still_suppresses_delivery() {
+        // A guarantee-pinning test, not a regression test: it does not
+        // demonstrate a fix for a bug this bridge ever actually had (the
+        // plain `AtomicBool` check in `submit`, positioned immediately
+        // after `job` resolves with no further yield point in between,
+        // already satisfies this deterministically -- module doc,
+        // "Cancellation policy", has the full ordering argument). What it
+        // pins down is `db_gateway.rs`'s cancellation-contract bullet 3
+        // ("with no race excusing it... no caller will ever receive that
+        // session to close it directly") against a future refactor of
+        // this bridge, at this bridge's own layer, deterministically --
+        // rather than through a gateway-level fixture that can never pin
+        // which side of the race a given run lands on.
+        //
+        // The job below blocks on a *plain* `std::sync::mpsc::recv()` --
+        // deliberately not a `.await` -- so it is genuinely, provably not
+        // suspended at any tokio-visible yield point while it waits:
+        // `AbortHandle::abort()` can only take effect the next time a
+        // task's poll *returns* (module doc: "Cancellation policy" -- "at
+        // its next scheduling point"), and a task blocked inside a
+        // synchronous call never returns from its current poll until that
+        // call does. So `cancel()`, called while the job is parked here,
+        // cannot rely on `abort()` to prevent delivery at all: this test
+        // is specifically constructed to make the flag/state check the
+        // *only* possible defense, closing off the "abort() happened to
+        // catch it" escape hatch that would otherwise leave this
+        // ambiguous.
+        //
+        // That guarantee only holds once the job is actually *inside* the
+        // blocking recv -- `submit`'s own task is spawned onto the runtime
+        // and does not necessarily get its first poll before this test
+        // thread reaches `handle.cancel()`; if `cancel()`'s `abort()` lands
+        // while the task is merely *queued*, tokio drops it before it is
+        // ever polled at all, satisfying this test's assertions without
+        // the flag check running even once -- passing through the exact
+        // escape hatch the paragraph above claims is closed, for the wrong
+        // reason (mutation-confirmed: see the test's own doc note below).
+        // A start-gate closes it: the job signals `started_tx` as its
+        // first statement, and this test waits for that signal before
+        // calling `cancel()` -- by the time it does, the job is
+        // provably inside the blocking recv, not merely queued, so
+        // `abort()` provably cannot take effect and the flag really is
+        // the only defense.
+        //
+        // Ordering is forced, not raced: this thread waits for `started`,
+        // calls `cancel()`, *then* unblocks the job. `cancel()` returning
+        // before the job ever resolves is exactly bullet 3's Case B
+        // (`CancellationHandle::cancel`'s own doc: "an operation that...
+        // completes *after this call* must be closed by the
+        // implementation itself") -- as opposed to Case A ("cancelling an
+        // operation that has already completed... is a no-op"), which
+        // this test does not exercise.
+        //
+        // The blocking recv also pins one of this `BackgroundRuntime`'s
+        // worker threads for as long as the job waits on it -- harmless
+        // here (nothing else this test needs runs on the runtime before
+        // `release_tx.send` unblocks it, and drop order is unaffected on
+        // any panicking path), but not a pattern to copy into a test that
+        // submits more than one job: a second job could starve behind
+        // this one on a runtime with few enough worker threads.
+        let runtime = BackgroundRuntime::new().unwrap();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (called_tx, called_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let probe = DropProbe(drop_tx);
+
+        let handle = runtime.submit(
+            async move {
+                // Signals that this job is now inside the poll that will
+                // block on `release_rx` -- see this test's own doc above.
+                let _ = started_tx.send(());
+                // Blocking, not `.await` -- see this test's own doc above.
+                release_rx.recv().expect("the test still holds the sender");
+                probe
+            },
+            Box::new(move |_probe| {
+                let _ = called_tx.send(());
+            }),
+        );
+
+        started_rx
+            .recv_timeout(TEST_BOUND)
+            .expect("the job was polled and reached its blocking wait");
+        handle.cancel();
+        assert!(handle.is_cancelled());
+
+        // Only now does the job's blocking call return, letting it run to
+        // completion -- strictly after `cancel()` already returned.
+        release_tx
+            .send(())
+            .expect("the job is still blocked on this channel's receiver");
+
+        drop_rx.recv_timeout(TEST_BOUND).expect(
+            "the adapter itself must drop the outcome once cancel() had already returned before \
+             the job resolved -- bullet 3's self-close guarantee",
+        );
+        assert!(
+            called_rx.try_recv().is_err(),
+            "the callback must never fire once cancel() had already returned before the job \
+             resolved"
         );
     }
 

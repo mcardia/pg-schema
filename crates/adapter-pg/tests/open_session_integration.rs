@@ -45,8 +45,8 @@
 //!   tears down the real, server-side connection (`pg_stat_activity` drops
 //!   back to the baseline), not just the local `Client` handle.
 //! - `cancelling_open_session_never_leaks_the_connection`: a best-effort,
-//!   real-server companion to `src/gateway.rs`'s own deterministic hermetic
-//!   proof (`cancelling_after_the_handshake_completes_tears_down_the_detached_driver`)
+//!   real-server companion to `src/gateway.rs`'s own hermetic proof
+//!   (`cancelling_after_the_handshake_completes_tears_down_the_detached_driver`)
 //!   of the port's cancellation contract's "post-cancel self-close"
 //!   guarantee -- whichever side of the connect race cancellation lands on
 //!   against a real, fast local container, the server-side connection count
@@ -277,7 +277,7 @@ fn disconnect_closes_the_server_side_connection() {
 #[test]
 fn cancelling_open_session_never_leaks_the_connection() {
     // A best-effort, real-server companion to `src/gateway.rs`'s own
-    // deterministic hermetic proof of the same guarantee
+    // hermetic proof of the same guarantee
     // (`cancelling_after_the_handshake_completes_tears_down_the_detached_driver`):
     // against a real, fast local container there is no hang point to force
     // "cancel after connect resolves" deterministically, so this simply

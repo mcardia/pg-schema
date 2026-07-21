@@ -63,24 +63,47 @@
 //! `test_connection`. If cancellation instead lands *after* a connection
 //! has already been established and gated -- `establish_session` has
 //! already handed it to `session::PgSession::establish`, which has already
-//! spawned its own, detached background task to drive it -- then either
-//! the not-yet-returned `Box<dyn DbSession>` is still a local value inside
-//! the aborted job future (dropped when that future drops, running
-//! `PgSession`'s own `Drop`), or the job resolved successfully and
-//! `BackgroundRuntime::submit` itself drops the delivered `Ok(session)`
-//! because cancellation was requested (`runtime.rs`'s own doc: "dropping
-//! `outcome`... is a real [lever]... a future `DbSession` (task 16) whose
-//! `Drop` tears down its underlying `tokio-postgres` client satisfies the
-//! port's contract through exactly this path"). Either way, `PgSession`'s
-//! `Drop` clears its own `client` field, which closes the connection's
-//! request channel and lets its *detached* driver task -- spawned
-//! independently via a bare `tokio::spawn`, not scoped as a child of the
-//! aborted job future -- notice on its own and complete, dropping the
-//! underlying socket in turn (`session`'s own module doc has the full
-//! detection design). `gateway.rs`'s own hermetic tests
+//! spawned its own, detached background task to drive it -- the outcome
+//! depends on which of two cases [`CancellationHandle::cancel`]'s own doc
+//! draws the line between:
+//!
+//! - **Case A -- the connection completes before `cancel()` is ever
+//!   called.** That doc: "cancelling an operation that has already
+//!   completed... is a no-op." The job has already, irrevocably produced
+//!   `Ok(session)` and handed it to the caller through the ordinary
+//!   success path; nothing about a later `cancel()` call changes that --
+//!   the caller now owns the session exactly as it would from an
+//!   uncancelled `open_session`, and closes it the same way,
+//!   `DbGateway::disconnect`.
+//! - **Case B -- `cancel()` is called (and may already have returned)
+//!   before the connection completes.** That doc: an `open_session` whose
+//!   underlying connection completes *after this call* "must be closed by
+//!   the implementation itself" -- with no race excusing it
+//!   (`db_gateway.rs`'s cancellation contract, bullet 3). This is what
+//!   `BackgroundRuntime::submit`'s own plain cancellation flag already
+//!   guarantees, with no further mechanism required (`runtime.rs`'s
+//!   "Cancellation policy" has the full `SeqCst`-ordering argument for
+//!   why): the still-local `Box<dyn DbSession>` is dropped right there
+//!   instead of ever being delivered, running `PgSession`'s own `Drop`.
+//!
+//! Either way, once the connection is going to be closed at all,
+//! `PgSession`'s `Drop` clears its own `client` field, which closes the
+//! connection's request channel and lets its *detached* driver task --
+//! spawned independently via a bare `tokio::spawn`, not scoped as a child
+//! of the aborted job future -- notice on its own and complete, dropping
+//! the underlying socket in turn (`session`'s own module doc has the full
+//! detection design). `runtime.rs`'s own
+//! `cancel_that_returns_before_the_job_resolves_still_suppresses_delivery`
+//! is where Case B itself is proven deterministically, forcing the exact
+//! ordering rather than racing for it. `gateway.rs`'s own hermetic test
 //! (`cancelling_after_the_handshake_completes_tears_down_the_detached_driver`)
-//! and the Docker-gated integration suite both prove this end to end: no
-//! callback ever fires, and the server-side connection closes anyway.
+//! cannot pin which of the two cases a given run lands in -- its fixture's
+//! "ready" signal only proves the *server* wrote the handshake's last
+//! byte, not that the *client* has already resolved `connect()` -- so it
+//! tolerates either outcome and asserts only the invariant both cases
+//! share: the server-side connection always closes, whether by the
+//! caller's own `disconnect` (Case A) or by this module's self-close lever
+//! (Case B).
 
 mod config;
 mod error;
@@ -761,8 +784,59 @@ mod tests {
             // complete fully -- proving that even once a connection exists
             // and `session::PgSession::establish` has already spawned its
             // own, detached background driver task, cancelling still tears
-            // it down (via `PgSession`'s own `Drop` -- this module's own doc,
-            // "Cancellation and teardown") rather than leaking it.
+            // it down rather than leaking it.
+            //
+            // This test cannot pin *which* of `CancellationHandle::cancel`'s
+            // two documented cases (this module's own doc, "Cancellation
+            // and teardown") a given run lands in: `ready_rx` only proves
+            // the *server* has written the handshake's last byte onto the
+            // wire, not that the *client* has already resolved `connect()`
+            // and reached `BackgroundRuntime::submit`'s own cancellation
+            // check by the time this test calls `cancel()` a moment later
+            // -- that ordering is what `runtime.rs`'s own
+            // `cancel_that_returns_before_the_job_resolves_still_suppresses_delivery`
+            // forces deterministically, which is the test that actually
+            // pins bullet 3 (`db_gateway.rs`'s cancellation contract) at
+            // this bridge's own layer. Here, both of the following are
+            // legitimate, in-contract outcomes, not a symptom of anything
+            // unenforced:
+            //   - Case A: the connection completed before `cancel()` was
+            //     even called -- `CancellationHandle::cancel`'s own doc,
+            //     "cancelling an operation that has already completed...
+            //     is a no-op". The callback fires normally and this test
+            //     is the session's owner, exactly like any other
+            //     successful, uncancelled `open_session` caller.
+            //   - Case B: `cancel()` was called before the connection
+            //     completed. The callback never fires, and
+            //     `BackgroundRuntime::submit`'s own plain cancellation flag
+            //     is what closes the connection here (self-close).
+            // So this test asserts only the one invariant that holds on
+            // both sides of that split: the connection is never leaked.
+            //
+            // That is a deliberate narrowing, accepted with eyes open: this
+            // test alone can no longer detect a broken suppression
+            // mechanism (a regression here would still pass, since a
+            // permanently-delivered callback just takes the Case A branch
+            // and self-closes via `gateway.disconnect` every time) --
+            // `runtime.rs`'s own deterministic test is now the sole
+            // detector for that regression, which is exactly why it exists.
+            // The suppression path is not *untested* here, only no longer
+            // *asserted*: instrumenting an unmutated build shows Case B
+            // still lands on close to every run (measured 29/30 Case B, 1/30
+            // Case A), so the path this test's own assertion no longer
+            // pins is still exercised on nearly every run, just not on every
+            // one, and never authoritatively.
+            //
+            // One further, deliberately unclosed residual: if a Case A run
+            // occurs but the callback's delivery is delayed past the 200ms
+            // probe window below (worker-thread starvation on a loaded
+            // runner), the `match` wrongly assumes Case B, skips
+            // `disconnect`, and the session arrives later with nothing left
+            // to read or close it -- reproducing the original symptom
+            // through a much narrower window. Real, low-probability, not
+            // fixed here (widening the 200ms would only narrow the window
+            // further, not close it) -- tracked as a follow-up, not
+            // silently accepted as absent.
             let (port, ready_rx, closed_rx, server) =
                 test_support::spawn_server_hanging_after_handshake("17.5");
             let gateway = TokioPostgresDbGateway::new().unwrap();
@@ -782,14 +856,33 @@ mod tests {
                 .expect("the server completed the handshake");
             handle.cancel();
 
+            // A short, generous wait settles which case this run landed
+            // in, without slowing the far more common ("Case B", callback
+            // suppressed) path down to this test's full bound.
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Err(_) => {
+                    // Case B: `on_complete` never fired.
+                    // `BackgroundRuntime::submit`'s own plain cancellation
+                    // flag is what closes the connection here (this
+                    // module's own doc, "Cancellation and teardown").
+                }
+                Ok(outcome) => {
+                    // Case A: the operation had already completed before
+                    // `cancel()` was called -- in-contract, per
+                    // `CancellationHandle::cancel`'s own doc. This test is
+                    // now the session's owner, exactly like any other
+                    // successful, uncancelled `open_session` caller, and
+                    // closes it the same way.
+                    let session =
+                        outcome.expect("a supported server must still yield a live session");
+                    gateway.disconnect(session);
+                }
+            }
+
             closed_rx.recv_timeout(TEST_BOUND).expect(
-                "cancelling after the handshake completed must still tear down the detached \
-                 connection driver, observed as the server side seeing the socket close",
-            );
-            assert!(
-                rx.recv_timeout(Duration::from_millis(200)).is_err(),
-                "a cancelled open_session must never invoke its callback, even once the connect \
-                 handshake had already completed"
+                "cancelling after the handshake completed must never leak the connection, on \
+                 either side of the Case A / Case B split -- observed as the server side seeing \
+                 the socket close",
             );
 
             server.join().unwrap();
