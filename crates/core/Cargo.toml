@@ -9,3 +9,10 @@ description = "Schema model, diff/DDL engine, layout and orthogonal-routing engi
 
 [dependencies]
 thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "clone_vs_im"
+harness = false
