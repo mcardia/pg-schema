@@ -2,22 +2,23 @@
 //! `docs/reference/model-files.md` defines (ADR-007's per-schema model
 //! file), populated incrementally across `specs/reverse-engineering/`
 //! tasks 2-5. Task 2 provided tables (including partitioning), columns,
-//! and the three data-type kinds (enums, domains, composites). This task
-//! (3) adds constraints ([`Constraint`], primary key/unique/foreign
+//! and the three data-type kinds (enums, domains, composites). Task 3
+//! added constraints ([`Constraint`], primary key/unique/foreign
 //! key/check/exclusion) and indexes ([`Index`], including partial,
 //! expression, and operator-class forms), wired into [`table::Table`]'s
-//! `constraints`/`indexes` fields. Views/materialized
-//! views/functions/procedures/triggers/sequences/extensions/RLS policies
-//! (task 4) and the cross-reference graph (task 5) land in later
-//! commits — [`table::Table`] therefore does not yet carry the
-//! `triggers`, `rowSecurityEnabled`, `rowSecurityForced`, or
-//! `rlsPolicies` fields model-files.md's Table shape ultimately defines;
-//! those fields are added when task 4 lands. The per-schema model file's
-//! own top-level aggregate (`formatVersion`, `id`, `name`, `comment`,
-//! plus every entity-array field) is likewise not built here — it needs
-//! entity types (views, functions, sequences, extensions, …) this task
-//! does not own, so its assembly is deferred to whichever later task
-//! first needs it.
+//! `constraints`/`indexes` fields. This task (4) adds views, materialized
+//! views, functions, procedures, triggers, sequences, and RLS policies —
+//! [`table::Table`] now carries the `triggers`, [`table::RowSecurity`],
+//! and `rlsPolicies` fields model-files.md's Table shape defines.
+//! Extensions are *not* added here: model-files.md hoists them to the
+//! manifest (database-scoped, not schema-scoped — its own Extension
+//! section explains why), owned by `specs/project-save-load/` task 1, so
+//! this module has no `Extension` type at all. The cross-reference graph
+//! (task 5) and the per-schema model file's own top-level aggregate
+//! (`formatVersion`, `id`, `name`, `comment`, plus every entity-array
+//! field) still land in later commits — the aggregate needs assembly
+//! logic this module does not own, so its construction is deferred to
+//! whichever later task first needs it.
 //!
 //! Every type below follows model-files.md's Modeling conventions.
 //! `dataType` fields are PostgreSQL's own canonical type string, carried
@@ -127,6 +128,13 @@
 //! [`index::IndexColumn`] and [`constraint::ExclusionElement`] rather than
 //! duplicated (`operator_class.rs`'s module docs), mirroring
 //! `ColumnOrExpression` above.
+//!
+//! Task 4 applies the same principle twice more still:
+//! [`table::RowSecurity`] groups [`table::Table`]'s two adjacent RLS
+//! booleans (`table.rs`'s module docs), and [`trigger::ConstraintTriggerDetails`]
+//! groups [`trigger::Trigger`]'s `isConstraintTrigger`/`deferrable`/
+//! `initiallyDeferred`/`constraintTable` fields, reusing
+//! [`constraint::Deferrability`] as-is (`trigger.rs`'s module docs).
 
 mod access_method;
 mod column;
@@ -136,12 +144,20 @@ mod constraint;
 mod data_type;
 mod domain_type;
 mod enum_type;
+mod function;
 mod identity;
 mod index;
+mod materialized_view;
 mod name;
 mod operator_class;
+mod procedure;
 mod reference;
+mod rls_policy;
+mod routine;
+mod sequence;
 mod table;
+mod trigger;
+mod view;
 
 pub use access_method::{AccessMethod, AccessMethodError};
 pub use column::{Column, ColumnGenerationRule, IdentityGeneration, IdentitySequence};
@@ -154,12 +170,22 @@ pub use constraint::{
 pub use data_type::{DataType, DataTypeError};
 pub use domain_type::{DomainCheckConstraint, DomainType};
 pub use enum_type::EnumType;
+pub use function::{Function, ParallelSafety, Volatility};
 pub use identity::{EntityId, IdentityError};
 pub use index::{Index, IndexColumn, NullsOrder, SortOrder};
+pub use materialized_view::MaterializedView;
 pub use name::{ObjectName, ObjectNameError};
 pub use operator_class::OperatorClass;
+pub use procedure::Procedure;
 pub use reference::{Reference, ReferenceError};
-pub use table::{PartitionMembership, PartitionStrategy, Partitioning, Table};
+pub use rls_policy::{PolicyCommand, RlsPolicy};
+pub use routine::{
+    Argument, ArgumentMode, Language, LanguageError, RoutineSecurity, SourceCode, SourceCodeError,
+};
+pub use sequence::Sequence;
+pub use table::{PartitionMembership, PartitionStrategy, Partitioning, RowSecurity, Table};
+pub use trigger::{ConstraintTriggerDetails, Trigger, TriggerEvent, TriggerLevel, TriggerTiming};
+pub use view::{CheckOption, Definition, DefinitionError, View, ViewColumn};
 
 /// Shared blank-check for every non-blank string field this module
 /// validates: blank means "empty once surrounding whitespace is

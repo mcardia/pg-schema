@@ -1,10 +1,9 @@
 //! [`Table`]: `docs/reference/model-files.md`'s Table shape — covers
-//! ordinary, partitioned, and partition tables uniformly. Task 2
-//! provided `id`, `name`, `comment`, `columns`, and the partition fields;
-//! this task (3) adds `constraints` and `indexes`.
-//! `triggers`/`rowSecurityEnabled`/`rowSecurityForced`/`rlsPolicies`
-//! (task 4) are added to this struct when that task lands
-//! (`specs/reverse-engineering/tasks.md`'s explicit task boundaries).
+//! ordinary, partitioned, and partition tables uniformly. Task 2 provided
+//! `id`, `name`, `comment`, `columns`, and the partition fields; task 3
+//! added `constraints` and `indexes`. This task (4) adds `triggers`,
+//! [`RowSecurity`] (`rowSecurityEnabled`/`rowSecurityForced`), and
+//! `rlsPolicies` — the last fields model-files.md's Table shape defines.
 //!
 //! ## Partitioning: two independent optional facets, not one enum
 //!
@@ -29,8 +28,28 @@
 //! model-files.md's prose, flagged rather than silently worked around;
 //! the document's shape — field types and nullability — is unaffected and
 //! is implemented as documented.**
+//!
+//! ## `rowSecurityEnabled`/`rowSecurityForced` grouped into [`RowSecurity`]
+//!
+//! Task 3's cascade review flagged these two adjacent, identically typed
+//! booleans as exactly the kind of pair a positional constructor cannot
+//! protect against (a caller swapping them compiles cleanly and silently
+//! flips RLS enforcement). [`RowSecurity`] groups them, mirroring
+//! [`Partitioning`]/[`PartitionMembership`] in this same file. Unlike
+//! those two, `RowSecurity` is not `Option`-wrapped on [`Table`]: both
+//! flags are always-present, non-nullable booleans on every table
+//! (model-files.md), not a facet that is sometimes absent — grouping here
+//! only solves the positional-parameter-confusion problem, not an
+//! optionality one. The two fields also stay independent `bool`s inside
+//! `RowSecurity` rather than folding further into an enum
+//! (`RowSecurity::new`'s doc comment: confirmed live, `FORCE ROW LEVEL
+//! SECURITY` with RLS itself not enabled is legal PostgreSQL state,
+//! `relrowsecurity = f, relforcerowsecurity = t`) — the same "two
+//! independently observable bools, not one enum" precedent
+//! [`super::Index`]'s own module docs already establish for
+//! `unique`/`nulls_not_distinct`.
 
-use super::{Column, Constraint, EntityId, Index, ObjectName, Reference};
+use super::{Column, Constraint, EntityId, Index, ObjectName, Reference, RlsPolicy, Trigger};
 
 /// A partitioned parent's own partitioning declaration (`PARTITION BY
 /// RANGE/LIST/HASH (...)`), model-files.md's `"range"`/`"list"`/`"hash"`
@@ -106,10 +125,50 @@ impl PartitionMembership {
     }
 }
 
+/// A table's row-level security posture: `ALTER TABLE ... ENABLE ROW
+/// LEVEL SECURITY` plus `FORCE ROW LEVEL SECURITY` (model-files.md's
+/// `rowSecurityEnabled`/`rowSecurityForced`), grouped only to protect
+/// [`Table::new`]'s two adjacent, identically typed positional
+/// parameters (module docs above) — not to forbid any state.
+///
+/// Do not fold `enabled`/`forced` into an enum (e.g. a `Forced` variant
+/// implying `Enabled`) without re-running this probe: confirmed live,
+/// `ALTER TABLE ... FORCE ROW LEVEL SECURITY` on a table that never ran
+/// `ENABLE ROW LEVEL SECURITY` is accepted and leaves `relrowsecurity =
+/// f, relforcerowsecurity = t` — a real, catalog-observed combination an
+/// enum collapsing the two would make unrepresentable, the same failure
+/// mode [`super::Index`]'s own `unique`/`nulls_not_distinct` module docs
+/// warn against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSecurity {
+    enabled: bool,
+    forced: bool,
+}
+
+impl RowSecurity {
+    pub fn new(enabled: bool, forced: bool) -> Self {
+        Self { enabled, forced }
+    }
+
+    /// `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// `ALTER TABLE ... FORCE ROW LEVEL SECURITY` — independent of
+    /// `enabled` (module docs above: a real, legal combination even when
+    /// `false`).
+    pub fn forced(&self) -> bool {
+        self.forced
+    }
+}
+
 /// A PostgreSQL table: `id`, `name`, `comment`, `unlogged`, its `columns`
-/// in PostgreSQL's own order, its `constraints` and `indexes`, and its
-/// partitioning facets (module docs above). See the module docs for the
-/// fields task 4 adds later.
+/// in PostgreSQL's own order, its `constraints`, `indexes`, and
+/// `triggers`, its row-level-security posture and `rlsPolicies`, and its
+/// partitioning facets (module docs above). See the module docs for why
+/// `RowSecurity` groups `rowSecurityEnabled`/`rowSecurityForced` rather
+/// than carrying them as two more positional `bool`s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     id: EntityId,
@@ -119,6 +178,9 @@ pub struct Table {
     columns: Vec<Column>,
     constraints: Vec<Constraint>,
     indexes: Vec<Index>,
+    triggers: Vec<Trigger>,
+    row_security: RowSecurity,
+    rls_policies: Vec<RlsPolicy>,
     partitioning: Option<Partitioning>,
     partition_membership: Option<PartitionMembership>,
 }
@@ -126,23 +188,17 @@ pub struct Table {
 impl Table {
     // `Table` is a flat record whose fields are each independently
     // required or independently optional (module docs above) — there is
-    // no cross-field relationship to group away, unlike
-    // `ColumnGenerationRule`/`Partitioning` (`crate::model`'s module
-    // docs), so the extra parameter count is accepted here rather than
-    // introducing a builder for its own sake.
-    //
-    // Task 4 handoff (cascade review of task 3,
-    // tmp/cascade/re-task3-{findings,validation}.md, Finding 4): task 4
-    // adds `triggers`, `row_security_enabled`, `row_security_forced`,
-    // and `rls_policies` to this constructor. The two RLS booleans are
-    // adjacent and identically typed — exactly the kind of pair a
-    // positional constructor cannot protect against, unlike this task's
-    // own `Vec<Constraint>` vs `Vec<Index>` addition, which the compiler
-    // catches on any swap. Do not add them as two more bare `bool`
-    // parameters; group them into a `RowSecurity { enabled, forced }`
-    // type, mirroring `Partitioning`/`PartitionMembership` in this same
-    // file. Do not create that type now — it would be speculative
-    // structure for fields that do not yet exist on `Table` (YAGNI).
+    // no cross-field relationship left to group away beyond what
+    // `RowSecurity`/`Partitioning`/`PartitionMembership` already fold in
+    // (`triggers` and `rls_policies` are each independent of every other
+    // field, including each other and `row_security`), so the extra
+    // parameter count is accepted here rather than introducing a builder
+    // for its own sake — reconsidered at this task's own field count (12
+    // parameters, up from 9) and still the smallest honest option: a
+    // builder would trade one clippy `#[allow]` for boilerplate this
+    // module has no other instance of, for a type whose fields are all
+    // still independently well-typed (no adjacent-and-confusable pair
+    // remains ungrouped after `RowSecurity`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: EntityId,
@@ -152,6 +208,9 @@ impl Table {
         columns: Vec<Column>,
         constraints: Vec<Constraint>,
         indexes: Vec<Index>,
+        triggers: Vec<Trigger>,
+        row_security: RowSecurity,
+        rls_policies: Vec<RlsPolicy>,
         partitioning: Option<Partitioning>,
         partition_membership: Option<PartitionMembership>,
     ) -> Self {
@@ -163,6 +222,9 @@ impl Table {
             columns,
             constraints,
             indexes,
+            triggers,
+            row_security,
+            rls_policies,
             partitioning,
             partition_membership,
         }
@@ -203,6 +265,23 @@ impl Table {
     /// `indexes`; Modeling conventions: One object, one place).
     pub fn indexes(&self) -> &[Index] {
         &self.indexes
+    }
+
+    /// This table's triggers (model-files.md: Table's `triggers`).
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
+    /// This table's row-level-security posture (module docs above).
+    pub fn row_security(&self) -> RowSecurity {
+        self.row_security
+    }
+
+    /// This table's RLS policies — meaningful even when
+    /// `row_security().enabled()` is `false` (model-files.md: a policy
+    /// can exist before RLS is switched on).
+    pub fn rls_policies(&self) -> &[RlsPolicy] {
+        &self.rls_policies
     }
 
     /// This table's own partitioning declaration, if it is a partitioned
@@ -262,7 +341,8 @@ impl Table {
 mod tests {
     use super::super::{
         AccessMethod, CheckConstraintDetails, ColumnGenerationRule, ColumnOrExpression,
-        ConstraintKind, DataType, Deferrability, IndexColumn,
+        ConstraintKind, DataType, Deferrability, IndexColumn, PolicyCommand, TriggerEvent,
+        TriggerLevel, TriggerTiming,
     };
     use super::*;
 
@@ -286,6 +366,10 @@ mod tests {
         )
     }
 
+    fn no_row_security() -> RowSecurity {
+        RowSecurity::new(false, false)
+    }
+
     #[test]
     fn builds_an_ordinary_unpartitioned_table() {
         let table = Table::new(
@@ -298,6 +382,9 @@ mod tests {
                 a_column_named("col_second", "second"),
             ],
             vec![],
+            vec![],
+            vec![],
+            no_row_security(),
             vec![],
             None,
             None,
@@ -326,6 +413,9 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
+            no_row_security(),
+            vec![],
             Some(Partitioning::new(
                 PartitionStrategy::Range,
                 vec!["region".to_string(), "order_date".to_string()],
@@ -352,6 +442,9 @@ mod tests {
             false,
             vec![],
             vec![],
+            vec![],
+            vec![],
+            no_row_security(),
             vec![],
             None,
             Some(PartitionMembership::new(
@@ -383,6 +476,9 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
+            no_row_security(),
+            vec![],
             None,
             Some(PartitionMembership::new(
                 Reference::new("sales.orders", false).unwrap(),
@@ -408,6 +504,9 @@ mod tests {
             false,
             vec![],
             vec![],
+            vec![],
+            vec![],
+            no_row_security(),
             vec![],
             Some(Partitioning::new(
                 PartitionStrategy::List,
@@ -438,6 +537,9 @@ mod tests {
             false,
             vec![],
             vec![],
+            vec![],
+            vec![],
+            no_row_security(),
             vec![],
             None,
             None,
@@ -506,6 +608,9 @@ mod tests {
             vec![],
             vec![pkey, check],
             vec![expr_index, partial_index],
+            vec![],
+            no_row_security(),
+            vec![],
             None,
             None,
         );
@@ -539,6 +644,9 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
+            no_row_security(),
+            vec![],
             None,
             None,
         );
@@ -559,10 +667,221 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
+            no_row_security(),
+            vec![],
             None,
             None,
         );
 
         assert!(table.unlogged());
+    }
+
+    fn a_trigger_named(id_value: &str, name_value: &str) -> Trigger {
+        Trigger::new(
+            id(id_value),
+            name(name_value),
+            TriggerTiming::After,
+            vec![TriggerEvent::Update],
+            TriggerLevel::Row,
+            Reference::new("audit.log_change", false).unwrap(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_freshly_built_table_has_no_triggers_or_rls_policies() {
+        let table = Table::new(
+            id("tbl_x"),
+            name("x"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            no_row_security(),
+            vec![],
+            None,
+            None,
+        );
+
+        assert!(table.triggers().is_empty());
+        assert!(table.rls_policies().is_empty());
+        assert!(!table.row_security().enabled());
+        assert!(!table.row_security().forced());
+    }
+
+    #[test]
+    fn carries_its_triggers_and_preserves_their_order() {
+        // fixtures/acme.sql's sales.customers carries both
+        // customers_touch_updated and customers_audit, in that
+        // declaration order.
+        let table = Table::new(
+            id("tbl_sales_customers"),
+            name("customers"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![
+                a_trigger_named("trg_touch", "customers_touch_updated"),
+                a_trigger_named("trg_audit", "customers_audit"),
+            ],
+            no_row_security(),
+            vec![],
+            None,
+            None,
+        );
+
+        let trigger_names: Vec<&str> = table.triggers().iter().map(|t| t.name().as_str()).collect();
+        assert_eq!(
+            trigger_names,
+            ["customers_touch_updated", "customers_audit"],
+            "trigger order must be preserved exactly, not merely counted"
+        );
+    }
+
+    #[test]
+    fn row_level_security_can_be_enabled_and_forced_together() {
+        // fixtures/acme.sql's own sales.customers: ENABLE ROW LEVEL
+        // SECURITY followed by FORCE ROW LEVEL SECURITY.
+        let table = Table::new(
+            id("tbl_sales_customers"),
+            name("customers"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(true, true),
+            vec![],
+            None,
+            None,
+        );
+
+        assert!(table.row_security().enabled());
+        assert!(table.row_security().forced());
+    }
+
+    #[test]
+    fn row_level_security_can_be_forced_while_not_enabled() {
+        // ALTER TABLE ... FORCE ROW LEVEL SECURITY without a prior ENABLE
+        // — confirmed live: relrowsecurity = f, relforcerowsecurity = t.
+        // A real PostgreSQL state RowSecurity must keep representable
+        // (module docs above).
+        let row_security = RowSecurity::new(false, true);
+
+        assert!(!row_security.enabled());
+        assert!(row_security.forced());
+    }
+
+    #[test]
+    fn rls_policies_are_meaningful_even_when_row_security_is_disabled() {
+        // model-files.md: "meaningful even when rowSecurityEnabled is
+        // false (a policy can exist before RLS is switched on)".
+        let policy = RlsPolicy::new(
+            id("pol_x"),
+            name("orders_sales_read"),
+            true,
+            PolicyCommand::Select,
+            vec!["acme_sales".to_string()],
+            Some("status <> 'cancelled'".to_string()),
+            None,
+            None,
+        );
+        let table = Table::new(
+            id("tbl_sales_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            no_row_security(),
+            vec![policy],
+            None,
+            None,
+        );
+
+        assert!(!table.row_security().enabled());
+        assert_eq!(table.rls_policies().len(), 1);
+    }
+
+    #[test]
+    fn carries_its_rls_policies_and_preserves_their_order() {
+        // fixtures/acme.sql's sales.customers carries three policies in
+        // declaration order: customers_sales_read, customers_admin_all,
+        // customers_credit_guard.
+        let read = RlsPolicy::new(
+            id("pol_read"),
+            name("customers_sales_read"),
+            true,
+            PolicyCommand::Select,
+            vec!["acme_sales".to_string()],
+            Some("account_manager IS NOT NULL".to_string()),
+            None,
+            None,
+        );
+        let admin_all = RlsPolicy::new(
+            id("pol_admin"),
+            name("customers_admin_all"),
+            true,
+            PolicyCommand::All,
+            vec!["acme_admin".to_string()],
+            Some("true".to_string()),
+            Some("true".to_string()),
+            None,
+        );
+        let credit_guard = RlsPolicy::new(
+            id("pol_guard"),
+            name("customers_credit_guard"),
+            false,
+            PolicyCommand::Update,
+            vec!["acme_sales".to_string()],
+            Some("credit_limit <= 100000".to_string()),
+            None,
+            None,
+        );
+
+        let table = Table::new(
+            id("tbl_sales_customers"),
+            name("customers"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(true, true),
+            vec![read, admin_all, credit_guard],
+            None,
+            None,
+        );
+
+        let policy_names: Vec<&str> = table
+            .rls_policies()
+            .iter()
+            .map(|p| p.name().as_str())
+            .collect();
+        assert_eq!(
+            policy_names,
+            [
+                "customers_sales_read",
+                "customers_admin_all",
+                "customers_credit_guard"
+            ],
+            "RLS policy order must be preserved exactly, not merely counted"
+        );
     }
 }
