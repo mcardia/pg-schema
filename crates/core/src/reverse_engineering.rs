@@ -1,14 +1,17 @@
 //! `reverse_engineering` — the domain service that imports an existing
 //! PostgreSQL database into an ADR-007 model (plan.md's touchpoints:
 //! "`reverse_engineering/` domain service (import orchestration, merge
-//! service, identity rules), new `Introspector` port"). This task
-//! (`specs/reverse-engineering/tasks.md` task 6) adds only the
+//! service, identity rules), new `Introspector` port"). Task 6
+//! (`specs/reverse-engineering/tasks.md`) added the
 //! [`introspector::Introspector`] port itself and the value types its
 //! operations produce and consume — progress, degraded-path warnings,
-//! and the extraction outcome. The orchestration service that drives it
-//! (selection → extraction → assembly → atomic commit) is task 7; the
-//! merge/identity rules that assign each extracted entity's `EntityId`
-//! on re-import are task 8. Neither exists in this module yet.
+//! and the extraction outcome. This task (7) adds
+//! [`orchestrator::ImportOrchestrator`] — the service that drives it
+//! (selection → extraction → assembly → atomic commit; see that module's
+//! own docs for exactly what "assembly" and "atomic commit" mean at this
+//! layer, and for the documented seam it leaves for task 8). The
+//! merge/identity rules that reconcile a fresh import against an
+//! *existing* model on re-import are task 8's own job, not built here.
 //!
 //! ## Why this is a separate module from `crate::model`
 //!
@@ -43,9 +46,11 @@
 #[cfg(test)]
 pub(crate) mod fakes;
 mod introspector;
+mod orchestrator;
 
 pub use introspector::{
     ExtractedSchema, ExtractionCallbacks, ExtractionOutcome, ExtractionOutcomeCallback,
     ExtractionPhase, ExtractionProgress, ExtractionProgressCallback, ExtractionWarningCallback,
     ImportWarning, IntrospectionFailure, Introspector, SchemaDiscoveryCallback,
 };
+pub use orchestrator::{ImportCallbacks, ImportOrchestrator, ImportOutcome, ImportOutcomeCallback};

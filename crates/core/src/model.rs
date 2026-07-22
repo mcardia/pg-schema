@@ -25,12 +25,20 @@
 //! Entity extraction exception made concrete. It adds no field to any
 //! entity and no new top-level array to the per-schema JSON shape
 //! (`cross_reference`'s own module docs explain why, against
-//! model-files.md's Coverage checklist section). The per-schema model
-//! file's own top-level aggregate (`formatVersion`, `id`, `name`,
-//! `comment`, plus every entity-array field) still lands in a later
-//! commit — the aggregate needs assembly logic this module does not own,
-//! so its construction is deferred to whichever later task first needs
-//! it.
+//! model-files.md's Coverage checklist section).
+//!
+//! Task 7 (`reverse_engineering::orchestrator`) adds
+//! [`schema_model::SchemaModel`] — the per-schema model file's own
+//! top-level aggregate (`formatVersion`, `id`, `name`, `comment`, plus
+//! every entity-array field), which every prior task in this module left
+//! unbuilt pending "assembly logic this module does not own." That
+//! assembly logic (turning one extracted schema's entities, plus a
+//! [`cross_reference::CrossReferenceGraph`] built over every schema an
+//! import selection assembled, into one [`SchemaModel`] and its external-
+//! reference notices) lives in `reverse_engineering::orchestrator`, not
+//! here — this module still only fixes the aggregate's *shape*
+//! ([`schema_model`]'s own module docs explain why `id` stays a plain
+//! constructor input rather than something this type mints itself).
 //!
 //! Every type below follows model-files.md's Modeling conventions.
 //! `dataType` fields are PostgreSQL's own canonical type string, carried
@@ -167,6 +175,7 @@ mod procedure;
 mod reference;
 mod rls_policy;
 mod routine;
+mod schema_model;
 mod sequence;
 mod table;
 mod trigger;
@@ -199,6 +208,7 @@ pub use rls_policy::{PolicyCommand, RlsPolicy};
 pub use routine::{
     Argument, ArgumentMode, Language, LanguageError, RoutineSecurity, SourceCode, SourceCodeError,
 };
+pub use schema_model::SchemaModel;
 pub use sequence::Sequence;
 pub use table::{PartitionMembership, PartitionStrategy, Partitioning, RowSecurity, Table};
 pub use trigger::{ConstraintTriggerDetails, Trigger, TriggerEvent, TriggerLevel, TriggerTiming};

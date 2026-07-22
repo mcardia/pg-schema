@@ -52,6 +52,20 @@ impl Reference {
     pub fn external(&self) -> bool {
         self.external
     }
+
+    /// Returns a copy of this reference with `external` replaced,
+    /// `qualified_name` unchanged — the narrow transform import assembly
+    /// (`specs/reverse-engineering/tasks.md` task 7's
+    /// `reverse_engineering::orchestrator`) uses to fold
+    /// [`super::CrossReferenceGraph`]'s resolved `external` value back
+    /// into an entity's own stored `Reference` field, without a general
+    /// setter this type's immutable-value-type style otherwise avoids.
+    pub fn with_external(&self, external: bool) -> Self {
+        Self {
+            qualified_name: self.qualified_name.clone(),
+            external,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -91,5 +105,24 @@ mod tests {
     fn preserves_surrounding_whitespace_verbatim_once_accepted() {
         let r = Reference::new("  padded_but_meaningful  ", false).unwrap();
         assert_eq!(r.qualified_name(), "  padded_but_meaningful  ");
+    }
+
+    #[test]
+    fn with_external_replaces_only_the_external_flag() {
+        let r = Reference::new("sales.orders", false).unwrap();
+        let corrected = r.with_external(true);
+        assert_eq!(corrected.qualified_name(), "sales.orders");
+        assert!(corrected.external());
+        // `with_external` returns a new value rather than mutating in
+        // place (this codebase's immutable-value-type style) — the
+        // original is left untouched.
+        assert!(!r.external());
+    }
+
+    #[test]
+    fn with_external_is_a_no_op_when_the_flag_already_matches() {
+        let r = Reference::new("other_app.legacy_customers", true).unwrap();
+        let corrected = r.with_external(true);
+        assert_eq!(corrected, r);
     }
 }
