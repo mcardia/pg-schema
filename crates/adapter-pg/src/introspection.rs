@@ -135,6 +135,7 @@ mod schemas;
 // unused-in-crate `pub` item is exempt from the `dead_code` lint only
 // when every module on its path to the crate root is `pub` too.
 pub mod composite_types;
+pub mod constraints_and_indexes;
 pub mod domain_types;
 pub mod enum_types;
 mod paren_text;
