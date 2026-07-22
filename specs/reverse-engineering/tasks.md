@@ -14,7 +14,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 5. `core`: cross-reference graph (FKs, trigger→function, index→columns, partition→parent, view dependencies; external-reference notices) + unit tests
 - [x] 6. `core`: `Introspector` port + progress/cancellation/warning/notice types
 - [x] 7. `core`: import orchestration service (selection → extraction → assembly → atomic commit; abort paths) + unit tests against a mock port
-- [ ] 8. `core`: merge service with identity rules (OID-anchored; rename → drop+add notice) + unit tests
+- [x] 8. `core`: merge service with identity rules (OID-anchored; rename → drop+add notice) + unit tests
 - [ ] 9. `adapter-pg`: server version detection + PG 14–17 version-layer scaffold (unsupported-version refusal) + tests
 - [ ] 10. `adapter-pg`: schema discovery query (non-system, privilege-aware) + Docker integration test
 - [ ] 11. `adapter-pg`: tables/columns/types introspection + integration tests vs the reference database

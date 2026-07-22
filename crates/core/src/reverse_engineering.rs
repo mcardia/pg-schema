@@ -9,9 +9,13 @@
 //! [`orchestrator::ImportOrchestrator`] — the service that drives it
 //! (selection → extraction → assembly → atomic commit; see that module's
 //! own docs for exactly what "assembly" and "atomic commit" mean at this
-//! layer, and for the documented seam it leaves for task 8). The
-//! merge/identity rules that reconcile a fresh import against an
-//! *existing* model on re-import are task 8's own job, not built here.
+//! layer, and for the documented seam it leaves for task 8). Task 8 adds
+//! [`merge::merge_schemas`] — the merge/identity-rules service that
+//! reconciles a fresh import against an *existing* model on re-import,
+//! superseding [`orchestrator::fresh_schema_id`]'s own minimal seam once
+//! there is a prior model to reconcile against (see `merge`'s own module
+//! docs for the identity rules, the rename-vs-drop+add exception, and why
+//! no raw-OID field was added anywhere in this crate to build it).
 //!
 //! ## Why this is a separate module from `crate::model`
 //!
@@ -46,6 +50,7 @@
 #[cfg(test)]
 pub(crate) mod fakes;
 mod introspector;
+mod merge;
 mod orchestrator;
 
 pub use introspector::{
@@ -53,4 +58,5 @@ pub use introspector::{
     ExtractionPhase, ExtractionProgress, ExtractionProgressCallback, ExtractionWarningCallback,
     ImportWarning, IntrospectionFailure, Introspector, SchemaDiscoveryCallback,
 };
+pub use merge::{MergeEntityKind, MergeNotice, MergeOutcome, merge_schemas};
 pub use orchestrator::{ImportCallbacks, ImportOrchestrator, ImportOutcome, ImportOutcomeCallback};
