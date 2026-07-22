@@ -19,7 +19,17 @@
 //! yet, inherent or trait: see "Inherent method now, `impl Introspector`
 //! later" below for why `extract` itself does not exist as any callable
 //! method until the task that lands its last remaining phase's own
-//! queries (tasks 12-14).
+//! queries (tasks 12-14). Task 12 (`tasks.md:21`) added
+//! `constraints_and_indexes`, folding constraints and standalone indexes
+//! into `tables`' own output. This task (13, `tasks.md:22`) adds `views`
+//! (views and materialized views, including view-on-view/cross-schema
+//! `dependencies` derived from `pg_depend`/`pg_rewrite`, and a
+//! materialized view's own indexes) and `routines` (ordinary functions
+//! and procedures, `prokind IN ('f', 'p')`, full argument lists including
+//! defaults) -- the last remaining phase is triggers/sequences/
+//! extensions/RLS policies, task 14's own scope, per this module's own
+//! "the task that lands the last of them adds `impl Introspector for
+//! PgIntrospector`" rule below.
 //!
 //! Every entity kind versus every PG 14-17 catalog-surface difference
 //! this task's own coverage touches was checked against
@@ -139,8 +149,10 @@ pub mod constraints_and_indexes;
 pub mod domain_types;
 pub mod enum_types;
 mod paren_text;
+pub mod routines;
 pub mod tables;
 pub mod version;
+pub mod views;
 
 use pg_schema_core::ports::{CancellationHandle, DbSession};
 use pg_schema_core::reverse_engineering::{IntrospectionFailure, SchemaDiscoveryCallback};

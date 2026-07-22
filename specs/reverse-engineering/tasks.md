@@ -19,7 +19,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 10. `adapter-pg`: schema discovery query (non-system, privilege-aware) + Docker integration test
 - [x] 11. `adapter-pg`: tables/columns/types introspection + integration tests vs the reference database
 - [x] 12. `adapter-pg`: constraints/indexes introspection + integration tests
-- [ ] 13. `adapter-pg`: views, materialized views, functions and procedures introspection + integration tests
+- [x] 13. `adapter-pg`: views, materialized views, functions and procedures introspection + integration tests
 - [ ] 14. `adapter-pg`: triggers, sequences, extensions, RLS-policies introspection + integration tests
 - [ ] 15. `adapter-pg`: degraded paths — privilege skips as warnings, single retry on transient errors, connection-loss abort + integration tests
 - [ ] 16. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
