@@ -6,19 +6,31 @@
 //! added constraints ([`Constraint`], primary key/unique/foreign
 //! key/check/exclusion) and indexes ([`Index`], including partial,
 //! expression, and operator-class forms), wired into [`table::Table`]'s
-//! `constraints`/`indexes` fields. This task (4) adds views, materialized
+//! `constraints`/`indexes` fields. Task 4 added views, materialized
 //! views, functions, procedures, triggers, sequences, and RLS policies —
 //! [`table::Table`] now carries the `triggers`, [`table::RowSecurity`],
 //! and `rlsPolicies` fields model-files.md's Table shape defines.
 //! Extensions are *not* added here: model-files.md hoists them to the
 //! manifest (database-scoped, not schema-scoped — its own Extension
 //! section explains why), owned by `specs/project-save-load/` task 1, so
-//! this module has no `Extension` type at all. The cross-reference graph
-//! (task 5) and the per-schema model file's own top-level aggregate
-//! (`formatVersion`, `id`, `name`, `comment`, plus every entity-array
-//! field) still land in later commits — the aggregate needs assembly
-//! logic this module does not own, so its construction is deferred to
-//! whichever later task first needs it.
+//! this module has no `Extension` type at all.
+//!
+//! This task (5) adds [`cross_reference::CrossReferenceGraph`] — the
+//! runtime mechanism that resolves a [`Reference`]'s `external` flag
+//! against the entities an import selection actually assembled, instead
+//! of a caller-picked literal (every [`Reference`] this module's own
+//! prior tasks' tests built used a hand-set `bool`), and the "what
+//! references X"/"what does X reference" lookups over the resolved
+//! edges — plus [`cross_reference::ExternalReferenceNotice`], spec.md's
+//! Entity extraction exception made concrete. It adds no field to any
+//! entity and no new top-level array to the per-schema JSON shape
+//! (`cross_reference`'s own module docs explain why, against
+//! model-files.md's Coverage checklist section). The per-schema model
+//! file's own top-level aggregate (`formatVersion`, `id`, `name`,
+//! `comment`, plus every entity-array field) still lands in a later
+//! commit — the aggregate needs assembly logic this module does not own,
+//! so its construction is deferred to whichever later task first needs
+//! it.
 //!
 //! Every type below follows model-files.md's Modeling conventions.
 //! `dataType` fields are PostgreSQL's own canonical type string, carried
@@ -141,6 +153,7 @@ mod column;
 mod column_or_expression;
 mod composite_type;
 mod constraint;
+mod cross_reference;
 mod data_type;
 mod domain_type;
 mod enum_type;
@@ -166,6 +179,10 @@ pub use composite_type::{CompositeAttribute, CompositeType};
 pub use constraint::{
     CheckConstraintDetails, CheckConstraintDetailsError, Constraint, ConstraintKind, Deferrability,
     DeleteAction, ExclusionElement, MatchType, ReferentialAction,
+};
+pub use cross_reference::{
+    CrossReferenceError, CrossReferenceGraph, CrossReferenceKind, EntityNamespace,
+    ExternalReferenceNotice, ResolvedReference,
 };
 pub use data_type::{DataType, DataTypeError};
 pub use domain_type::{DomainCheckConstraint, DomainType};
