@@ -105,9 +105,56 @@
 //! signature) registered by task 8's session registry
 //! (`crate::session::SessionRegistry`) right after a session is handed to
 //! it, and invoked by whichever adapter thread first notices the drop.
+//!
+//! ## Recovering a concrete session (reverse-engineering task 10)
+//!
+//! `crate::reverse_engineering::Introspector`'s operations take the exact
+//! same opaque `&dyn DbSession` this port's own callers already hold
+//! (`reverse_engineering`'s own module doc: "the same session type the
+//! caller ... already holds via this port, so no second
+//! session-establishment step exists"), and that same doc names the open
+//! question this section settles: "How a concrete `Introspector`
+//! implementation recovers a queryable connection from that opaque
+//! reference ... is left to whichever adapter-pg task first implements
+//! this port."
+//!
+//! [`DbSession`]'s supertrait bound is `Send + std::any::Any` rather than
+//! plain `Send` for exactly this: Rust's stable trait-upcasting coercion
+//! (stabilized 1.86, well below this workspace's pinned toolchain) lets
+//! any caller holding a `&dyn DbSession` coerce it straight to `&dyn
+//! std::any::Any` (`session as &dyn std::any::Any`) and then
+//! `downcast_ref::<ConcreteSession>()` it — with **zero code required at
+//! any `impl DbSession` site**, existing or future: the standard
+//! library's blanket `impl<T: 'static> Any for T` already covers every
+//! implementor, since every one of them is already `'static` (`Box<dyn
+//! DbSession>`'s elided lifetime already defaults to `'static`
+//! everywhere this port is used). This was chosen deliberately over the
+//! more familiar `fn as_any(&self) -> &dyn Any` accessor method: that
+//! shape would force every current and future `impl DbSession` (five
+//! across three crates as of this task, `crate::ports::fakes`,
+//! `crate::reverse_engineering::{orchestrator,fakes}`'s test fakes,
+//! `crates/adapter-pg`'s real `PgSession`, `crates/ui`'s test fake) to
+//! carry an identical one-line `{ self }` body, which the supertrait
+//! makes structurally unnecessary — DRY, and a strictly smaller diff for
+//! this additive trait extension (same "additive, non-breaking" shape as
+//! `on_unsolicited_disconnect` above).
+//!
+//! This keeps `core` exactly as pure as before: `std::any::Any` is a
+//! standard-library trait, not an adapter or `tokio` type, so the ADR-003
+//! pure-core guard (docs/standards/TESTING.md) still holds — `core` gains
+//! a downcast *mechanism*, never a dependency on any adapter's concrete
+//! session type. The adapter that actually performs the downcast
+//! (`crates/adapter-pg`'s own `gateway::recover_client`, recovering its
+//! own concrete `PgSession`) lives entirely on the adapter side of this
+//! boundary, as the pure-core guard requires.
+//!
+//! `Introspector::extract` (a later task) needs the exact same recovery,
+//! reusing this same mechanism — nothing about it is specific to
+//! `discover_schemas`.
 
 use super::secret::Secret;
 use crate::connection::{ConnectionDefinition, ConnectionFailure, TestOutcome};
+use std::any::Any;
 
 /// The completion callback `test_connection` invokes with its outcome,
 /// unless cancellation suppressed it (see the module's cancellation
@@ -156,7 +203,13 @@ pub trait CancellationHandle: Send {
 /// (reverse-engineering, data-browsing) extend this port with the
 /// operations they need; this connection-management feature only owns
 /// opening, holding, and closing it — plus surfacing an unsolicited drop.
-pub trait DbSession: Send {
+///
+/// `Send + Any`, not just `Send`: the module's "Recovering a concrete
+/// session" section above is the full rationale for the `Any` supertrait
+/// — it lets a same-crate adapter recover its own concrete session type
+/// from a `&dyn DbSession` via stable trait-upcasting, with no accessor
+/// method required on this trait.
+pub trait DbSession: Send + Any {
     /// Registers `listener` to be invoked at most once if this session's
     /// underlying connection drops unexpectedly, without an explicit
     /// `DbGateway::disconnect` call closing it first (spec: "A connection

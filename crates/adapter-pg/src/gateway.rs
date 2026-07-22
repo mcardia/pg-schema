@@ -107,13 +107,23 @@
 
 mod config;
 mod error;
-mod panic_safe;
+// `pub(crate)`, not `mod`: task 10's amendment (cascade finding F2)
+// reuses this exact wrapper from `crate::introspection`, a sibling module
+// of `gateway`, not a descendant of it -- a plain private `mod` here is
+// visible only within `gateway` and its own descendants, so
+// `introspection::PgIntrospector::discover_schemas` could not otherwise
+// reach `panic_safe::panic_safe` at all. The function itself was already
+// `pub(crate)`; only the module declaration needed widening.
+pub(crate) mod panic_safe;
 mod session;
 mod tls;
 mod version;
 
 #[cfg(test)]
 mod test_support;
+
+use std::any::Any;
+use std::sync::Arc;
 
 use pg_schema_core::connection::{ConnectionDefinition, ConnectionFailure, TestOutcome, TlsMode};
 use pg_schema_core::ports::{
@@ -467,6 +477,40 @@ where
     Ok(session::PgSession::establish(client, connection))
 }
 
+/// Recovers a queryable [`tokio_postgres::Client`] handle from an opaque
+/// `&dyn DbSession` -- the seam `pg_schema_core::reverse_engineering`'s
+/// own module doc anticipated ("How a concrete `Introspector`
+/// implementation recovers a queryable connection from that opaque
+/// reference ... is left to whichever adapter-pg task first implements
+/// this port"; `pg_schema_core::ports::db_gateway`'s own "Recovering a
+/// concrete session" section has the full mechanism rationale).
+///
+/// `DbSession: Send + std::any::Any` makes `session as &dyn Any` a plain,
+/// stable trait-upcasting coercion, so this is nothing more than an
+/// ordinary `downcast_ref` plus [`session::PgSession::client_handle`]'s
+/// own brief lock-and-clone. `None` covers two different cases, neither
+/// of which this function distinguishes for its caller (task 10's
+/// `introspection` module maps both to
+/// `IntrospectionFailure::ConnectionLost` uniformly -- see that module's
+/// own doc for why one failure variant is enough):
+///
+/// - `session` is not actually a [`session::PgSession`] at all. Never
+///   true in production -- this crate's `open_session` is the only place
+///   in the whole application that ever constructs a `Box<dyn DbSession>`
+///   trait object, and it always constructs a `PgSession` -- so this
+///   shape can only be reached by a test double standing in for a
+///   `DbSession`, which is a caller/test-setup mistake, not a domain
+///   failure worth a panic here.
+/// - `session` *is* a `PgSession`, but its connection has already closed
+///   (`PgSession::client_handle`'s own doc has the three ways that
+///   happens) -- a genuine, in-production "nothing left to query"
+///   outcome.
+pub(crate) fn recover_client(session: &dyn DbSession) -> Option<Arc<Client>> {
+    (session as &dyn Any)
+        .downcast_ref::<session::PgSession>()
+        .and_then(session::PgSession::client_handle)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -476,9 +520,9 @@ mod tests {
         ConnectionDefinition, ConnectionFailure, ConnectionName, DatabaseName, Host, Port, TlsMode,
         Username,
     };
-    use pg_schema_core::ports::{DbGateway, Secret};
+    use pg_schema_core::ports::{DbGateway, DbSession, DisconnectNotice, Secret};
 
-    use super::{TokioPostgresDbGateway, test_support};
+    use super::{TokioPostgresDbGateway, recover_client, test_support};
 
     const TEST_BOUND: Duration = Duration::from_secs(5);
 
@@ -886,6 +930,67 @@ mod tests {
             );
 
             server.join().unwrap();
+        }
+    }
+
+    mod recover_client_tests {
+        // Task 10's own downcast mechanism (`recover_client`,
+        // `pg_schema_core::ports::db_gateway`'s "Recovering a concrete
+        // session" section has the full rationale) proven at the
+        // fastest layer that can prove it -- no Docker container
+        // needed, since this is purely about the `&dyn DbSession` ->
+        // `&dyn Any` -> `PgSession` recovery path, not about catalog
+        // query correctness (the Docker-backed
+        // `tests/discover_schemas_integration.rs` covers that).
+        use super::*;
+
+        #[test]
+        fn returns_a_working_handle_for_a_live_pg_session() {
+            let (port, ready_rx, closed_rx, server) =
+                test_support::spawn_server_hanging_after_handshake("17.5");
+            let gateway = TokioPostgresDbGateway::new().unwrap();
+            let definition = definition_at(port, TlsMode::Disable);
+            let (tx, rx) = mpsc::channel();
+
+            let _handle = gateway.open_session(
+                &definition,
+                None,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            ready_rx
+                .recv_timeout(TEST_BOUND)
+                .expect("the fixture completes the handshake");
+            let session = rx
+                .recv_timeout(TEST_BOUND)
+                .unwrap()
+                .expect("a supported server must yield a live session");
+
+            assert!(
+                recover_client(session.as_ref()).is_some(),
+                "a live PgSession must recover a working client handle"
+            );
+
+            gateway.disconnect(session);
+            closed_rx
+                .recv_timeout(TEST_BOUND)
+                .expect("disconnect must promptly close the connection");
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn returns_none_for_a_session_that_is_not_a_pg_session() {
+            // A minimal `DbSession` double that is deliberately *not* a
+            // `PgSession` -- the "test/caller mistake, not a domain
+            // failure" shape `recover_client`'s own doc names.
+            struct NotAPgSession;
+            impl DbSession for NotAPgSession {
+                fn on_unsolicited_disconnect(&self, _listener: DisconnectNotice) {}
+            }
+
+            assert!(recover_client(&NotAPgSession).is_none());
         }
     }
 }

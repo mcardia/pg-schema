@@ -25,4 +25,5 @@ pub mod introspection;
 mod runtime;
 
 pub use gateway::TokioPostgresDbGateway;
+pub use introspection::PgIntrospector;
 pub use runtime::BackgroundRuntime;

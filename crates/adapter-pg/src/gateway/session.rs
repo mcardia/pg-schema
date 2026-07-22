@@ -79,8 +79,21 @@ use tokio_postgres::{Client, Connection, Socket};
 /// detection" section. `client` doubles as the "is this session still
 /// open" signal: `Some` while open, `None` once closed by either path --
 /// there is no separate flag to fall out of sync with it.
+///
+/// `Arc<Client>`, not a bare `Client` -- [`PgSession::client_handle`]
+/// needs to hand a `'static`, independently-owned copy of the query
+/// surface out to a caller (reverse-engineering task 10's
+/// `crate::gateway::recover_client`) that runs it on a wholly different
+/// async task/runtime than this one, well after the synchronous call that
+/// obtained it has returned; `tokio_postgres::Client` itself is not
+/// `Clone` (its query methods take `&self`, so a shared `Arc` is the only
+/// way to hand out an owned, cheaply-cloneable reference to it). Wrapping
+/// it here, once, is simpler than the alternative of holding this
+/// `Mutex`'s guard across an `.await` in every future caller, which would
+/// be both a lock-across-await hazard and impossible in practice for a
+/// `std::sync::Mutex` guard inside a `Send` future in the first place.
 struct Inner {
-    client: Option<Client>,
+    client: Option<Arc<Client>>,
     listener: Option<DisconnectNotice>,
 }
 
@@ -108,7 +121,7 @@ impl PgSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let inner = Arc::new(Mutex::new(Inner {
-            client: Some(client),
+            client: Some(Arc::new(client)),
             listener: None,
         }));
         let inner_for_task = Arc::clone(&inner);
@@ -146,6 +159,25 @@ where
     );
     if let Some(listener) = listener {
         listener();
+    }
+}
+
+impl PgSession {
+    /// Returns a cheap, independently-owned clone of the live query
+    /// handle -- `None` once this session has already closed, by any of
+    /// the three paths that clear `Inner::client` (`Drop`, an explicit
+    /// `DbGateway::disconnect`, or an already-fired unsolicited
+    /// disconnect). `crate::gateway::recover_client` is this method's one
+    /// caller -- see that function's own doc for why this is `pub(crate)`
+    /// rather than exposed through the `DbSession` port itself.
+    ///
+    /// Locks only long enough to clone the `Arc` and immediately releases
+    /// -- the query a caller goes on to run with the returned handle
+    /// happens entirely outside this lock, on whatever async task the
+    /// caller itself is running on, never while this session's own
+    /// `Mutex` is held.
+    pub(crate) fn client_handle(&self) -> Option<Arc<Client>> {
+        self.inner.lock().unwrap().client.clone()
     }
 }
 
