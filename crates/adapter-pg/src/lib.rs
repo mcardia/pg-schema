@@ -13,6 +13,15 @@
 //! ownership and unsolicited-disconnect design.
 
 mod gateway;
+// `pub mod`, not `mod`: task 9's version-compatibility layer has no
+// consumer inside this crate yet (tasks 10-16 add the first one), and an
+// unused-in-crate `pub` item is exempt from the `dead_code` lint only
+// when every module on its path to the crate root is `pub` too --
+// `crates/ui/src/qml_smoke_probe.rs`'s own module doc states the same
+// rule and reasoning ("a downstream crate might call it"), which holds
+// here for the same reason: `adapter-pg` is a library crate, not a
+// binary one.
+pub mod introspection;
 mod runtime;
 
 pub use gateway::TokioPostgresDbGateway;

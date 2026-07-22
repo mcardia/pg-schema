@@ -30,6 +30,7 @@ dependencies = [
  "rustls-native-certs",
  "testcontainers",
  "testcontainers-modules",
+ "thiserror 2.0.19",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",

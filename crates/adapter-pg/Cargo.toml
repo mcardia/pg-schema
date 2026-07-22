@@ -21,6 +21,12 @@ postgres-integration-tests = []
 
 [dependencies]
 pg-schema-core = { path = "../core" }
+# The introspection version-compatibility layer's own local error type
+# (task 9, `introspection::version::UnsupportedCatalogVersion`) -- this
+# crate's error types were, until now, always `pg_schema_core` types
+# reused as-is (`gateway::error::map_connect_error`), never a
+# `thiserror`-derived enum of its own.
+thiserror = { workspace = true }
 tracing = { workspace = true }
 # "rt-multi-thread" (task 13: the background runtime's own scheduler) plus,
 # as of this task, "net" and "time": `tokio-postgres`'s own default
