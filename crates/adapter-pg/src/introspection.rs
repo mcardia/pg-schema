@@ -8,7 +8,36 @@
 //! (10, `tasks.md:19`) adds [`PgIntrospector`] -- the first concrete
 //! `Introspector` implementation this module hosts -- and its first
 //! operation, [`PgIntrospector::discover_schemas`], plus the `schemas`
-//! submodule that owns the query itself.
+//! submodule that owns the query itself. This task (11, `tasks.md:20`)
+//! adds the `pg_catalog` query modules for four of `extract`'s nine
+//! phases -- `tables` (tables, columns, and identity columns' own
+//! backing sequences), `enum_types`, `domain_types`, and
+//! `composite_types` -- plus `paren_text`, the small shared text
+//! primitive `tables`/`domain_types` both need to decompose a piece of
+//! `pg_catalog` deparser output further than the deparser itself
+//! produces. None of the four is wired into any `PgIntrospector` method
+//! yet, inherent or trait: see "Inherent method now, `impl Introspector`
+//! later" below for why `extract` itself does not exist as any callable
+//! method until the task that lands its last remaining phase's own
+//! queries (tasks 12-14).
+//!
+//! Every entity kind versus every PG 14-17 catalog-surface difference
+//! this task's own coverage touches was checked against
+//! `introspection::version`'s own PG 14-17 scope and found to need no
+//! version-specific query variant: `pg_attribute.attidentity`/
+//! `attgenerated` (PG 10/12), `pg_partitioned_table`/
+//! `relispartition`/`pg_get_partkeydef` (partitioning, PG 10),
+//! `pg_constraint.convalidated` (PG 12), and `format_type`/
+//! `pg_get_expr`/the domain-collation-override subquery (long-stable) are
+//! all already present, with identical behavior, on every PG
+//! 14-17 major this project supports -- unlike, for instance,
+//! model-files.md's own `nullsNotDistinct`/`onDeleteSetColumns` fields
+//! (PG 15+ syntax, task 12's own scope), nothing this task's own four
+//! query modules read was ever added or changed within the PG 14-17
+//! window itself. A genuine omission would be a task 9-scaffold finding
+//! worth flagging (this task's own brief allows for one); this is
+//! instead a checked, negative finding, recorded here rather than left
+//! for a later reader to re-derive.
 //!
 //! ## Recovering a queryable connection (task 10's own architectural seam)
 //!
@@ -93,6 +122,23 @@
 //! not yet known, not a way to paper over one that is.
 
 mod schemas;
+// `pub mod`, not `mod`: task 11 lands the pg_catalog query modules for
+// four of `extract`'s nine phases (tables/columns/identity sequences,
+// enum types, domain types, composite types) with no `extract` caller
+// yet -- `extract` itself is not implemented, as any method (inherent or
+// trait), until the task that lands the last remaining phase's own
+// queries (this module's own doc: "the task that lands the last of them
+// adds `impl Introspector for PgIntrospector`"). Each module is `pub`,
+// down to its own `discover` function, for the identical reason
+// `version` already is (comment on that line, repeated here rather than
+// cross-referenced, since both now apply independently): an
+// unused-in-crate `pub` item is exempt from the `dead_code` lint only
+// when every module on its path to the crate root is `pub` too.
+pub mod composite_types;
+pub mod domain_types;
+pub mod enum_types;
+mod paren_text;
+pub mod tables;
 pub mod version;
 
 use pg_schema_core::ports::{CancellationHandle, DbSession};

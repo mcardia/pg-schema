@@ -17,7 +17,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 8. `core`: merge service with identity rules (OID-anchored; rename → drop+add notice) + unit tests
 - [x] 9. `adapter-pg`: server version detection + PG 14–17 version-layer scaffold (unsupported-version refusal) + tests
 - [x] 10. `adapter-pg`: schema discovery query (non-system, privilege-aware) + Docker integration test
-- [ ] 11. `adapter-pg`: tables/columns/types introspection + integration tests vs the reference database
+- [x] 11. `adapter-pg`: tables/columns/types introspection + integration tests vs the reference database
 - [ ] 12. `adapter-pg`: constraints/indexes introspection + integration tests
 - [ ] 13. `adapter-pg`: views, materialized views, functions and procedures introspection + integration tests
 - [ ] 14. `adapter-pg`: triggers, sequences, extensions, RLS-policies introspection + integration tests
