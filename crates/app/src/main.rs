@@ -13,8 +13,12 @@
 //!    order), then the two `PgSchema.ConnectionManagement` QObjects
 //!    (`ui::definitions_model::qobject::DefinitionsModel`,
 //!    `ui::connection_manager::qobject::ConnectionManagerBridge`) are
-//!    constructed and `configure`d over the composition above.
-//!    `DefinitionsModel::load` seeds the collection from disk; any
+//!    constructed and `configure`d over the composition above, and the
+//!    undo-history bridge (`ui::undo_bridge::qobject::UndoHistoryBridge`,
+//!    `specs/reverse-engineering/tasks.md` task 20) is constructed with no
+//!    `configure` call of its own — see this file's own "The undo-history
+//!    bridge" section further below. `DefinitionsModel::load` seeds the
+//!    collection from disk; any
 //!    corrupt-file recovery warning it finds (docs/reference/app-config.md)
 //!    is read exactly once, later, by `ConnectionManager.qml`'s
 //!    `Component.onCompleted` — `main()` itself never drains it (a prior
@@ -56,41 +60,40 @@
 //!    change is the operator's manual walkthrough (this task's own
 //!    manual-validation checklist), which this session cannot verify
 //!    end-to-end.
-//! 5. The three QObjects are handed to `main.qml`'s required properties via
+//! 5. The four QObjects are handed to `main.qml`'s required properties via
 //!    `set_initial_properties` (extended by the one FFI primitive the
 //!    recipe does not provide out of the box — `qobject_variant`) →
 //!    `load()`, guarded by the `objectCreated` signal so a failed QML load
 //!    exits nonzero instead of running a windowless event loop → `exec()`.
 //!    Wayland-only (ADR-013): no platform override is ever set here.
 //!
-//! ## Deferred: the undo-history bridge (`specs/undo-history/tasks.md` task 7)
+//! ## The undo-history bridge (`specs/reverse-engineering/tasks.md` task 20)
 //!
-//! `ui::undo_bridge::qobject::UndoHistoryBridge` (task 5) is deliberately
-//! **not** constructed here yet, unlike the three QObjects in step 5 above.
-//! It differs from them in two ways: it needs no adapter injected at all —
+//! `ui::undo_bridge::qobject::UndoHistoryBridge` (`specs/undo-history/tasks.md`
+//! task 5) is constructed alongside the three QObjects in step 5 above, with
+//! no `configure` call: it needs no adapter injected at all —
 //! `UndoHistoryBridgeRust` derives `Default` and is immediately usable the
 //! moment `new()` returns (`crates/ui/src/undo_bridge.rs`'s own "No
 //! `configure()` step" section), so there is no `composition::assemble`
-//! dependency to thread through it — and, more to the point, it has no
-//! consumer today: `main.qml` is the connection-management shell (no Edit
-//! menu, no workspace shell), `UndoRedoController.qml` (task 6) is a
-//! self-contained component its own task line leaves unmounted "until the
-//! workspace shell lands" with reverse-engineering, and no feature yet
-//! produces a `pg_schema_core::workspace_state::WorkspaceState` to hand its
-//! `commit`. Constructing the QObject here with nothing to pass it to or
-//! read it back from would be dead weight — a `required property` on
-//! `main.qml` that nothing binds — so this task records the integration
-//! point instead of inventing a consumer for it.
+//! dependency to thread through it. It is handed to `main.qml`'s
+//! `undoHistoryBridge` required property exactly like the three QObjects
+//! above, where the workspace shell (`specs/reverse-engineering/tasks.md`
+//! task 20) mounts `UndoRedoController.qml` over it, registering the Edit
+//! menu's undo/redo entries and their Ctrl+Z / Ctrl+Shift+Z shortcuts — the
+//! mount point `UndoRedoController.qml`'s own module doc names explicitly
+//! ("not yet mounted anywhere ... ready for that later mount point").
 //!
-//! When reverse-engineering's workspace shell lands, its composition root
-//! must: construct `UndoHistoryBridge::new()` here, alongside the three
-//! QObjects above; hand it to the workspace shell's root QML via a new
-//! `required property`, through `set_initial_properties` exactly like the
-//! three above; and hand that *same* instance to whichever composition wires
-//! model-editing's per-edit `commit`, diagram-layout's move/arrangement-reset
-//! `commit`, and live-sync's post-apply `reset_to_baseline` (ADR-011).
+//! Still open: nothing in this process calls `commit`/`reset_to_baseline`
+//! yet — no feature landed so far produces a
+//! `pg_schema_core::workspace_state::WorkspaceState` to hand `commit`, and
+//! no successful sync exists yet to trigger `reset_to_baseline`
+//! (ADR-011). Whichever composition wires model-editing's per-edit
+//! `commit`, diagram-layout's move/arrangement-reset `commit`, and
+//! live-sync's post-apply `reset_to_baseline` must reuse this *same*
+//! `undo_history_bridge` instance (constructed once, here), not a second
+//! one.
 //!
-//! Every one of those calls **must run on the Qt thread**: `commit` and
+//! Every one of those future calls **must run on the Qt thread**: `commit` and
 //! `reset_to_baseline` are plain Rust methods, not `#[qinvokable]`s
 //! (`crates/ui/src/undo_bridge.rs`'s own doc), and both mutate the bridge's
 //! `#[qproperty]`s directly — docs/standards/CXX-QT.md's "Threading" rule
@@ -126,6 +129,7 @@ use ui::i18n::bridge_state::LanguageOverridePersister;
 use ui::i18n::catalog::CatalogRegistry;
 use ui::i18n::resolver::Resolver;
 use ui::i18n_bridge::qobject::TranslationBridge;
+use ui::undo_bridge::qobject::UndoHistoryBridge;
 
 /// The application's root QML document: `crates/ui/qml/main.qml`, compiled
 /// into the `PgSchema.ConnectionManagement` module's Qt-resource bundle by
@@ -213,6 +217,13 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&composition.secrets),
     );
 
+    // The undo-history bridge (`specs/reverse-engineering/tasks.md` task
+    // 20): no `configure` call, no adapter — see this file's own module doc,
+    // "The undo-history bridge" section, for why. The workspace shell
+    // (`crates/ui/qml/main.qml`) mounts `UndoRedoController.qml` over this
+    // same instance via its `undoHistoryBridge` required property below.
+    let mut undo_history_bridge = UndoHistoryBridge::new();
+
     // The real system locale (`QLocale::system().bcp47Name()`) is read only
     // now, after `QGuiApplication::new()` above has run — every other
     // Qt-touching step in this function waits for the application object
@@ -251,6 +262,10 @@ fn main() -> anyhow::Result<()> {
     initial_properties.insert(
         QString::from("translationBridge"),
         qobject_variant::qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("undoHistoryBridge"),
+        qobject_variant::qobject_to_qvariant(undo_history_bridge.pin_mut().upcast_pin()),
     );
     // `set_initial_properties`/`load` both take `self: Pin<&mut Self>` by
     // value — `Pin::as_mut` reborrows rather than moving `engine` out from

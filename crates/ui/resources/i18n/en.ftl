@@ -116,3 +116,23 @@ connection-duplicate-dialog-placeholder = New connection name
 
 undo-menu-undo-label = Undo
 undo-menu-redo-label = Redo
+
+## workspace-* — the workspace shell's own namespace (docs/reference/
+## translations.md): the main window's menu bar and pre-import empty state
+## (specs/reverse-engineering/tasks.md task 20). Only entries for the
+## features actually landed at this point in AGENTS.md's execution order
+## exist here — see crates/ui/qml/main.qml's own module doc for the
+## menu-by-menu reasoning.
+
+workspace-menu-project = Project
+workspace-menu-project-quit = Quit
+workspace-menu-edit = Edit
+workspace-menu-database = Database
+workspace-menu-database-connections = Connections…
+
+workspace-connections-dialog-title = Connections
+
+workspace-empty-state-guidance = No project is open yet. Manage your database connections, import a database to reverse engineer, or open an existing project to get started.
+workspace-empty-state-manage-connections-button = Manage connections
+workspace-empty-state-import-button = Import a database
+workspace-empty-state-open-project-button = Open a project

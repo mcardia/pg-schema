@@ -97,3 +97,18 @@ connection-duplicate-dialog-placeholder = Nome da nova conexão
 
 undo-menu-undo-label = Desfazer
 undo-menu-redo-label = Refazer
+
+## workspace-* — mirrors en.ftl's workspace shell namespace.
+
+workspace-menu-project = Projeto
+workspace-menu-project-quit = Sair
+workspace-menu-edit = Editar
+workspace-menu-database = Banco de dados
+workspace-menu-database-connections = Conexões…
+
+workspace-connections-dialog-title = Conexões
+
+workspace-empty-state-guidance = Nenhum projeto está aberto ainda. Gerencie suas conexões de banco de dados, importe um banco de dados para fazer engenharia reversa, ou abra um projeto existente para começar.
+workspace-empty-state-manage-connections-button = Gerenciar conexões
+workspace-empty-state-import-button = Importar um banco de dados
+workspace-empty-state-open-project-button = Abrir um projeto

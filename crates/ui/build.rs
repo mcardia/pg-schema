@@ -15,11 +15,17 @@
 // Resource System, ahead-of-time compiled via `qmlcachegen` — task 19's
 // test-connection/connect surface (`ConnectPasswordDialog.qml`) lands in this
 // same list, and so does the i18n settings dialog (`SettingsDialog.qml`,
-// `specs/i18n/tasks.md` task 9). `qml/main.qml` (task 20) is the application's
-// root document — lowercase, so it is bundled as a plain resource rather than
-// registered as a reusable `qmldir` component (`QmlModule::qml_file`'s own
-// doc: "If the Qml file starts is uppercase, it will be treated as a QML
-// component").
+// `specs/i18n/tasks.md` task 9), the undo-history Edit-menu component
+// (`UndoRedoController.qml`, `specs/undo-history/tasks.md` task 6), and the
+// workspace shell's own re-hosted Connections dialog and pre-import empty
+// state (`ConnectionsDialog.qml`, `WorkspaceEmptyState.qml`,
+// `specs/reverse-engineering/tasks.md` task 20). `qml/main.qml` (task 20 of
+// `specs/connection-management/tasks.md`, later extended into the workspace
+// shell by task 20 of `specs/reverse-engineering/tasks.md`) is the
+// application's root document — lowercase, so it is bundled as a plain
+// resource rather than registered as a reusable `qmldir` component
+// (`QmlModule::qml_file`'s own doc: "If the Qml file starts is uppercase, it
+// will be treated as a QML component").
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
@@ -31,6 +37,8 @@ fn main() {
         "qml/ConnectPasswordDialog.qml",
         "qml/SettingsDialog.qml",
         "qml/UndoRedoController.qml",
+        "qml/ConnectionsDialog.qml",
+        "qml/WorkspaceEmptyState.qml",
         "qml/main.qml",
     ]);
 
