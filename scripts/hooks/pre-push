@@ -59,7 +59,7 @@ fi
 step "Gate 5: dependency currency"
 scripts/check-deps-currency.sh
 
-step "Gate 5a: docs lint"
-scripts/check-docs.sh
+step "Gate 5a: docs lint (full, including PlantUML deep-syntax check)"
+scripts/check-docs.sh --full
 
 printf '\nAll local pre-push gates passed.\n'

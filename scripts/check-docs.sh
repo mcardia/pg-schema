@@ -5,10 +5,28 @@
 # traceability coverage. Gate in docs/standards/CI.md; run by the pre-push hook
 # and by the amendment protocol (AGENTS.md, Documents lifecycle).
 #
-# Exit 0 = clean; exit 1 = findings printed as <file>:<line>: <message>.
+# Default mode skips the PlantUML deep-syntax check (JVM startup cost paid on
+# every invocation for a check whose payoff is real but infrequent); pass
+# -f/--full to also run it. Per-task/per-stage runs during a feature's
+# implementation should use the default mode; run --full once after a
+# feature's last tasks.md task, before closing out that spec (CI.md gate 5a).
+#
+# Exit 0 = clean; exit 1 = findings printed as <file>:<line>: <message>;
+# exit 2 = unrecognized argument.
 
 set -u
 cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"
+
+FULL=0
+for arg in "$@"; do
+  case "$arg" in
+    -f|--full) FULL=1 ;;
+    *)
+      printf 'check-docs: unknown argument: %s (usage: check-docs.sh [-f|--full])\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 FAIL=0
 fail() { printf '%s\n' "$1"; FAIL=1; }
@@ -118,21 +136,25 @@ for f in docs/mermaid/*.md; do
 done
 
 # ---------------------------------------------------------------------------
-# 8. PlantUML structure: @startuml/@enduml pairing; full syntax check when
-#    a free/OSS plantuml binary is available (optional, per Dev Tooling Policy).
+# 8. PlantUML structure: @startuml/@enduml pairing (always, cheap, no JVM
+#    cost). Full syntax check via the plantuml binary only in --full mode
+#    (optional, per Dev Tooling Policy) -- opt-in because of its JVM startup
+#    cost; see the header comment for when to pass -f/--full.
 # ---------------------------------------------------------------------------
 for f in docs/c4/*.puml docs/c4/platform/*.puml; do
   [ -e "$f" ] || continue
   s=$(grep -c '@startuml' "$f"); e=$(grep -c '@enduml' "$f")
   [ "$s" -eq 1 ] && [ "$e" -eq 1 ] || fail "$f:1: expected exactly one @startuml/@enduml pair (got $s/$e)"
 done
-PUML_FILES=()
-for f in docs/c4/*.puml docs/c4/platform/*.puml; do [ -e "$f" ] && PUML_FILES+=("$f"); done
-if command -v plantuml >/dev/null 2>&1 && [ "${#PUML_FILES[@]}" -gt 0 ]; then
-  plantuml -checkonly "${PUML_FILES[@]}" >/dev/null 2>&1 \
-    || fail "docs/c4:1: plantuml -checkonly reported syntax errors (run it directly for detail)"
-elif ! command -v plantuml >/dev/null 2>&1; then
-  printf 'note: plantuml not installed - .puml deep syntax check skipped\n'
+if [ "$FULL" -eq 1 ]; then
+  PUML_FILES=()
+  for f in docs/c4/*.puml docs/c4/platform/*.puml; do [ -e "$f" ] && PUML_FILES+=("$f"); done
+  if command -v plantuml >/dev/null 2>&1 && [ "${#PUML_FILES[@]}" -gt 0 ]; then
+    plantuml -checkonly "${PUML_FILES[@]}" >/dev/null 2>&1 \
+      || fail "docs/c4:1: plantuml -checkonly reported syntax errors (run it directly for detail)"
+  elif ! command -v plantuml >/dev/null 2>&1; then
+    printf 'note: plantuml not installed - .puml deep syntax check skipped\n'
+  fi
 fi
 
 # ---------------------------------------------------------------------------
