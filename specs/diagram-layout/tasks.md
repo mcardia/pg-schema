@@ -7,7 +7,7 @@ audience: [engineering, AI agents]
 
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
-- [ ] 1. Register the layout-data section in `docs/reference/model-files.md` (positions, user-owned markers, per-model mode flag)
+- [x] 1. Register the layout-data section in `docs/reference/model-files.md` (positions, user-owned markers, per-model mode flag)
 - [ ] 2. `core/layout`: graph types + quality-metrics module (crossing count, bend count, path length) + unit tests
 - [ ] 3. `core/layout`: placement — layering phase (Sugiyama) + tests
 - [ ] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests

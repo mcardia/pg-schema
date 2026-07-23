@@ -35,10 +35,12 @@ A pg-schema project directory (ADR-007) holds three JSON file kinds:
    procedure, trigger, sequence, extension, and RLS policy that schema
    contains, plus the cross-references between them.
 3. **A separate layout file** — diagram positions, user-owned markers, and
-   the per-model layout mode flag (ADR-010). Shape reserved for
-   diagram-layout task 1 and completed by project-save-load task 1 (Reserved
-   sections below); model and layout change at different rhythms (ADR-007's
-   Context), which is exactly why they are different files.
+   the per-model layout mode flag (ADR-010; shape fixed by Layout data
+   below, `specs/diagram-layout/` task 1). The file itself — name,
+   top-level structure, versioning — is completed by project-save-load task
+   1 (Reserved sections below); model and layout change at different
+   rhythms (ADR-007's Context), which is exactly why they are different
+   files.
 
 The exact file names, directory layout, and how the manifest cross-references
 the other two file kinds are manifest concerns, not fixed here. What this
@@ -1182,6 +1184,90 @@ such reference is already a field of the entity that owns it.
 
 ---
 
+## Layout data
+
+The per-schema model file (above) never carries diagram state — table/view
+positions on the canvas, which of them the user has manually placed, or the
+project's layout-mode choice. That state lives in the separate **layout
+file** ADR-007 names (Project directory overview above). This section fixes
+the *data* that file carries — every field diagram-layout's placement engine
+and `LayoutStore` produce and consume (`specs/diagram-layout/` task 1;
+ADR-010) — not the file itself: its name, top-level structure, and
+versioning are project-save-load task 1's to define (Reserved sections
+below), the same way the Extension section above fixes facts the manifest
+later wraps in its own shape.
+
+Two kinds of layout state exist, at different granularities:
+
+- **Node positions**, one per table, view, or materialized view — the only
+  entities diagram-layout independently places on a schema diagram
+  ("diagram-layout's node set", Identity above) — grouped per schema, the
+  same split as the per-schema model file itself (Per-schema model file
+  above). The exact grouping mechanism (an array per schema, a map keyed by
+  schema id, …) is an envelope decision left to project-save-load task 1,
+  along with everything else in Reserved sections below.
+- **The layout-mode flag**, exactly one per model, governing every schema
+  diagram in the project — never one per schema (spec.md's Layout-mode flag
+  functional requirement: "one flag per model, stored with the model").
+
+Only node positions and the mode flag persist. The routing engine's computed
+connector paths never do: `core/layout`'s routing phase (tasks 7–10)
+recomputes them locally around whatever positions and obstacles it finds on
+load, per ADR-010's incremental-recompute design, so a saved path would only
+be extra state to invalidate on the next change. Pan and zoom are view
+state, not model state, and are likewise never persisted here.
+
+This data is tolerant of unknown fields, strict on known fields, the same
+posture as the rest of this document (Modeling conventions above; the full
+versioning-policy text is project-save-load's, Reserved sections below) —
+with one addition specific to layout, which spec.md's Layout persistence
+functional requirement names outright: "Missing or corrupt layout data:
+automatic layout with a warning — never a crash." A reader that cannot make
+sense of the layout file — absent, unparsable, or failing validation —
+discards it and runs the placement engine (`core/layout`, tasks 2–6) as if
+for a freshly imported model, rather than failing to open the project; this
+is `LayoutStore`'s corrupt-data fallback (`specs/diagram-layout/tasks.md`
+task 11).
+
+### Node position
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `nodeId` | string, non-blank | yes | The `id` of the table, view, or materialized view this position belongs to (Identity above; diagram-layout's node set) — never a `qualifiedName` reference, so a saved position stays attached to its entity across a rename the same way re-import's identity-preserving merge does. |
+| `x` | number | yes | The node's horizontal placement in the schema diagram's own local coordinate space (logical units, not screen pixels). |
+| `y` | number | yes | The node's vertical placement, same coordinate space as `x`. |
+| `userOwned` | boolean | yes | `true` once the user has dragged this node (spec.md's acceptance criterion: "those positions become user-owned"); `false` for a position the placement engine computed and the user has never touched. In *preserve* mode (Layout-mode flag below), the engine never moves a `true` entry; a `false` entry may be freely recomputed. |
+
+A node with no entry yet — a table the placement engine has not positioned,
+including every node right after a fresh import — is not an error: the
+placement engine computes and adds one on the next layout pass, matching the
+incremental-placement functional requirement (`specs/diagram-layout/tasks.md`
+task 6). Node-position data may therefore be empty or partial; it never
+needs to cover every node in the model to be valid.
+
+```json
+{
+  "nodeId": "tbl_sales_orders",
+  "x": 240.0,
+  "y": 96.0,
+  "userOwned": true
+}
+```
+
+### Layout-mode flag
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `layoutMode` | string enum | yes | `"preserve"` (*preserve my layout*) or `"automatic"` (*accept automatic changes*), per spec.md's Layout-mode flag functional requirement. One value for the whole model — every schema diagram shares it — never a per-schema setting. A newly created project starts at `"preserve"`, the stated default; switching the value never moves a node by itself — the policy applies starting from the model's next change (spec.md's Layout-mode flag exception). |
+
+```json
+{
+  "layoutMode": "preserve"
+}
+```
+
+---
+
 ## Reserved sections (registered by later features)
 
 These file kinds and sections are committed by name in ADR-007 and the
@@ -1195,8 +1281,10 @@ pattern (owning feature, shape table, invariants, example):
   commits to (name, version, relocatability, install-target schema,
   comment) — extensions are not a per-schema array in this document
   (Extension above explains why).
-- **Layout file** — owned by `specs/diagram-layout/` (task 1: positions,
-  user-owned markers, per-model layout-mode flag) and completed by
+- **Layout file** — the data it carries (node positions and user-owned
+  markers grouped per schema, and the per-model layout-mode flag) is fixed
+  by Layout data above (`specs/diagram-layout/` task 1; ADR-010). The file
+  itself — name, top-level structure, and versioning — remains reserved for
   `specs/project-save-load/` (task 1: field-by-field reference alongside
   the manifest and this document).
 - **Full versioning-policy text** (migration on load, the precise
@@ -1208,11 +1296,12 @@ pattern (owning feature, shape table, invariants, example):
   for every file kind at once, once the sections above exist (Project
   directory overview above explains why not sooner).
 
-None of these four items' shapes, file names, or starting `formatVersion`
-are decided by this document. A feature adding one of them appends a new
-section here, in the same style as Entity type reference above, rather than
-defining it in its own spec or plan (AGENTS.md: reference docs own file/data
-shapes).
+None of these four items' file names or starting `formatVersion` are
+decided by this document, and — except where Layout data above already
+fixes the layout file's own content — neither is any other shape. A
+feature adding or completing one of them appends a new section here, in the
+same style as Entity type reference above, rather than defining it in its
+own spec or plan (AGENTS.md: reference docs own file/data shapes).
 
 ---
 
@@ -1229,8 +1318,9 @@ shapes).
   columns as explicit hard cases, reflected in Constraint's `notValid` field
   and Column's `identityGeneration` field.
 - ADR-010 — In-house layout engine: why layout data is a separate file from
-  the model (different rhythms of change), referenced by Project directory
-  overview and Reserved sections above.
+  the model (different rhythms of change) and the incremental-recompute
+  design behind Layout data's routing-path exclusion, referenced by Project
+  directory overview, Layout data, and Reserved sections above.
 - ADR-008 — pg_catalog-only introspection: the PostgreSQL 14–17
   version-compatibility layer backing every field marked "PostgreSQL 15+
   only" above (`nullsNotDistinct`, `securityInvoker`), and the source of
@@ -1242,6 +1332,8 @@ shapes).
   serve.
 - `specs/reverse-engineering/plan.md` — registers this document as this
   feature's touchpoint and contract.
+- `specs/diagram-layout/spec.md` — the Layout persistence and Layout-mode
+  flag functional requirements Layout data above fixes the shape for.
 - `fixtures/acme.sql` — the reference database every worked example in
   Entity type reference above is drawn from.
 - `docs/reference/app-config.md` — the camelCase field-naming and
