@@ -1,0 +1,10 @@
+[package]
+name = "fixtures-generator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Deterministic generator for fixtures/large.sql, the PRD's ~200-table reverse-engineering acceptance database"
+
+[dependencies]

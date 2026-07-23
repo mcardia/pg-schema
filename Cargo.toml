@@ -8,6 +8,7 @@ members = [
     "crates/adapter-config",
     "crates/ui",
     "crates/app",
+    "fixtures/generator",
 ]
 
 [workspace.package]
