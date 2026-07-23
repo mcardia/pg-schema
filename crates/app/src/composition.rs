@@ -9,16 +9,26 @@
 //! constructs a real `#[qobject]` instance in a `#[test]`, deferring that to
 //! the Qt Quick Test harness — `crates/ui/src/definitions_model.rs`'s own
 //! module doc) keeps real QObject construction out of the fast, headless
-//! unit tier `assemble`'s own tests belong to. The one exception is this
-//! module's `definitions_model_surfaces_the_recovery_warning_to_its_first_caller_only`
-//! test, which deliberately *does* construct the real `DefinitionsModel`
-//! QObject — a regression fence for a bug the cascade review caught: an
-//! earlier revision of `main()` called `take_recovery_warning()` itself
-//! right after `load()`, which silently drained the one-shot warning
-//! before `ConnectionManager.qml`'s `Component.onCompleted` ever got a
-//! turn to read it. `DefinitionsModelState`-level testing alone cannot
-//! catch that regression, since the bug is specifically about *which
-//! caller* (bridge vs. QML) reads the bridge invokable first.
+//! unit tier `assemble`'s own tests belong to. The exception is this
+//! module's own recovery-warning tests, which deliberately *do* construct
+//! the real `DefinitionsModel` QObject:
+//!
+//! - `definitions_model_surfaces_the_recovery_warning_to_its_first_caller_only`
+//!   is a regression fence for a bug the cascade review caught: an earlier
+//!   revision of `main()` called `take_recovery_warning()` itself right
+//!   after `load()`, which silently drained the one-shot warning before
+//!   `ConnectionManager.qml`'s `Component.onCompleted` ever got a turn to
+//!   read it. `DefinitionsModelState`-level testing alone cannot catch
+//!   that regression, since the bug is specifically about *which caller*
+//!   (bridge vs. QML) reads the bridge invokable first.
+//! - `has_recovery_warning_on_an_unconfigured_definitions_model_is_false_not_a_panic`
+//!   and `has_recovery_warning_peeks_the_real_adapters_without_draining`
+//!   are a later, cross-feature regression fix's own fence (`main.qml`'s
+//!   new `hasRecoveryWarning` startup peek, added to auto-open the
+//!   Connections dialog when a corrupt-file recovery is pending): the
+//!   safe-on-unconfigured and never-drains properties both need a real
+//!   `DefinitionsModel` QObject to prove, for the same "which caller/which
+//!   invokable" reason as the test above.
 //!
 //! ## Startup sequence
 //!
@@ -191,6 +201,68 @@ mod tests {
         assert!(
             second_read.is_empty(),
             "take_recovery_warning is one-shot: a second read must be empty"
+        );
+    }
+
+    /// `hasRecoveryWarning` is `main.qml`'s own new startup-time peek (the
+    /// cross-feature fix for the regression `specs/reverse-engineering/
+    /// tasks.md` task 20 introduced: re-hosting `ConnectionManager.qml`
+    /// behind a lazily-instantiated Connections dialog meant its
+    /// `Component.onCompleted`/`takeRecoveryWarning` read only ran if the
+    /// user happened to open the dialog). This proves it is safe to call
+    /// on a real `DefinitionsModel` QObject that was never `configure`d at
+    /// all — `crates/ui/tests/workspace_shell_qml.rs`'s own wrapper
+    /// document calls `main.qml`'s `Component.onCompleted` unconditionally
+    /// against exactly such an unconfigured instance, and must not panic.
+    #[test]
+    fn has_recovery_warning_on_an_unconfigured_definitions_model_is_false_not_a_panic() {
+        let definitions_model = ui::definitions_model::qobject::DefinitionsModel::new();
+
+        assert!(
+            !definitions_model.has_recovery_warning(),
+            "an unconfigured model has nothing pending, and must not panic"
+        );
+    }
+
+    /// `hasRecoveryWarning` must never drain the warning `takeRecoveryWarning`
+    /// drains: peeking is how `main.qml`'s own top level decides whether to
+    /// auto-open the Connections dialog, and `ConnectionManager.qml`'s own
+    /// `Component.onCompleted` must still find the warning there to
+    /// actually display it once that dialog opens. Proves the property
+    /// holds end to end, through the real adapters `assemble` builds (not
+    /// just `DefinitionsModelState` — this module's own doc explains why a
+    /// real QObject is this file's one exception to `ui`'s "no real
+    /// QObject in a `#[test]`" precedent).
+    #[test]
+    fn has_recovery_warning_peeks_the_real_adapters_without_draining() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("connections.json"), b"not valid json").unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+
+        let composition = super::assemble(store).unwrap();
+
+        let mut definitions_model = ui::definitions_model::qobject::DefinitionsModel::new();
+        definitions_model.pin_mut().configure(
+            composition.secrets,
+            composition.definitions_store,
+            composition.definitions,
+        );
+        definitions_model.pin_mut().load();
+
+        assert!(definitions_model.has_recovery_warning());
+        assert!(
+            definitions_model.has_recovery_warning(),
+            "peeking must be repeatable -- it must never drain the warning"
+        );
+
+        let taken = definitions_model.pin_mut().take_recovery_warning();
+        assert!(
+            !taken.is_empty(),
+            "the real, one-shot reader must still see the warning after any number of peeks"
+        );
+        assert!(
+            !definitions_model.has_recovery_warning(),
+            "once take_recovery_warning drains it, the peek must reflect that too"
         );
     }
 }

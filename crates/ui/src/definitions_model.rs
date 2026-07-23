@@ -75,7 +75,10 @@
 //! rows. Every other invokable below panics if called first — a
 //! programming error caught immediately in development, never a state a
 //! correctly wired app reaches (docs/standards/logging-errors.md's
-//! `expect`-for-true-invariants exception).
+//! `expect`-for-true-invariants exception) — **except**
+//! [`qobject::DefinitionsModel::has_recovery_warning`], which is safe to
+//! call unconditionally; see that invokable's own doc for why it needs to
+//! be.
 
 // `add`/`edit` take one argument per connection-definition field; a cxx-qt
 // bridge invokable's parameter list must be individually cxx-representable
@@ -184,6 +187,32 @@ pub mod qobject {
         #[cxx_name = "takeRecoveryWarning"]
         #[qinvokable]
         fn take_recovery_warning(self: Pin<&mut DefinitionsModel>) -> QString;
+
+        /// Non-consuming peek at whether a `takeRecoveryWarning` call would
+        /// currently return a pending warning — never drains it. Backs the
+        /// cross-feature fix for the regression `specs/reverse-engineering/
+        /// tasks.md` task 20 introduced: re-hosting `ConnectionManager.qml`
+        /// (and its `Component.onCompleted`/`takeRecoveryWarning` read)
+        /// behind a lazily-instantiated `ConnectionsDialog` meant a corrupt-
+        /// file warning was only ever shown if the user happened to open
+        /// Database > Connections. `main.qml`'s own top level calls this
+        /// once, at startup, to decide whether to auto-open that dialog so
+        /// the warning still reaches the user without a manual click —
+        /// `ConnectionManager.qml`'s own `takeRecoveryWarning` read remains
+        /// the sole, one-shot drain-and-display site, completely unchanged.
+        ///
+        /// Safe to call on an unconfigured `DefinitionsModel` — unlike
+        /// every other invokable here, which panics via `state()`'s own
+        /// `.expect(...)` ("Configuring before use", this module's own
+        /// doc). `main.qml`'s `Component.onCompleted` runs unconditionally,
+        /// including in `crates/ui/tests/workspace_shell_qml.rs`'s own
+        /// deliberately unconfigured `DefinitionsModel` (that file's own
+        /// module doc explains why it stays unconfigured): an unconfigured
+        /// model has nothing pending, so this returns `false` rather than
+        /// panicking.
+        #[cxx_name = "hasRecoveryWarning"]
+        #[qinvokable]
+        fn has_recovery_warning(self: &DefinitionsModel) -> bool;
     }
 
     #[namespace = "rust::cxxqtlib1"]
@@ -547,6 +576,18 @@ impl qobject::DefinitionsModel {
             Some(reason) => QString::from(&reason),
             None => QString::default(),
         }
+    }
+
+    /// Deliberately does **not** call [`Self::state`]: that helper panics
+    /// on an unconfigured instance by design, but this invokable must stay
+    /// safe to call unconditionally (this module's own doc, on
+    /// `has_recovery_warning`, explains why). Reads the `Option` directly
+    /// instead — `None` (unconfigured) folds to `false`, exactly like a
+    /// configured instance with nothing pending.
+    pub fn has_recovery_warning(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(DefinitionsModelState::has_recovery_warning)
     }
 
     fn state(&self) -> &DefinitionsModelState {

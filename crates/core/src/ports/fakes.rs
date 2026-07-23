@@ -154,6 +154,14 @@ impl DefinitionStore for FakeDefinitionStore {
     fn take_recovery_warning(&self) -> Option<String> {
         self.recovery_warning.lock().unwrap().take()
     }
+
+    /// Mirrors the real adapter's peek: reads the same slot
+    /// `take_recovery_warning` drains, without draining it — a scripted
+    /// warning stays visible to `has_recovery_warning` across any number of
+    /// calls until something actually calls `take_recovery_warning`.
+    fn has_recovery_warning(&self) -> bool {
+        self.recovery_warning.lock().unwrap().is_some()
+    }
 }
 
 /// How a fake `DbGateway` operation delivers its scripted outcome.
@@ -631,6 +639,35 @@ mod tests {
                 store.take_recovery_warning(),
                 None,
                 "a taken warning must not be reported again"
+            );
+        }
+
+        #[test]
+        fn a_fresh_store_has_no_pending_recovery_warning() {
+            let store = FakeDefinitionStore::new();
+
+            assert!(!store.has_recovery_warning());
+        }
+
+        #[test]
+        fn has_recovery_warning_peeks_without_draining() {
+            let store = FakeDefinitionStore::new();
+            store.simulate_recovery_warning("connections.json was corrupt");
+
+            assert!(store.has_recovery_warning());
+            assert!(
+                store.has_recovery_warning(),
+                "peeking must be repeatable -- it must never drain the warning"
+            );
+
+            assert_eq!(
+                store.take_recovery_warning(),
+                Some("connections.json was corrupt".to_string()),
+                "the warning must still be there for the real, one-shot reader"
+            );
+            assert!(
+                !store.has_recovery_warning(),
+                "once taken, the peek must reflect that nothing is pending anymore"
             );
         }
     }

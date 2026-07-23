@@ -132,4 +132,12 @@ impl DefinitionStore for FakeDefinitionStore {
     fn take_recovery_warning(&self) -> Option<String> {
         self.recovery_warning.lock().unwrap().take()
     }
+
+    /// Mirrors `pg_schema_core::ports::fakes::FakeDefinitionStore`'s own
+    /// `has_recovery_warning`: peeks the same slot `take_recovery_warning`
+    /// drains, without draining it — backs `DefinitionsModelState::
+    /// has_recovery_warning`'s own delegation test.
+    fn has_recovery_warning(&self) -> bool {
+        self.recovery_warning.lock().unwrap().is_some()
+    }
 }

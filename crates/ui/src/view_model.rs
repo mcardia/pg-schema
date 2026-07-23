@@ -203,6 +203,21 @@ impl DefinitionsModelState {
         self.store.take_recovery_warning()
     }
 
+    /// Non-consuming peek at whether a corrupt-file recovery warning is
+    /// currently pending — never drains it, unlike
+    /// [`Self::take_recovery_warning`]. Backs `DefinitionsModel::
+    /// hasRecoveryWarning`, which `main.qml`'s own top level calls at
+    /// startup to decide whether to auto-open the re-hosted Connections
+    /// dialog so the corrupt-file warning reaches the user without a
+    /// manual "open Connections" click — `ConnectionManager.qml`'s own
+    /// `Component.onCompleted` remains the sole, one-shot
+    /// `take_recovery_warning` reader, unchanged; this method exists so
+    /// deciding *whether* to open that dialog never has to be the moment
+    /// the warning is consumed.
+    pub fn has_recovery_warning(&self) -> bool {
+        self.store.has_recovery_warning()
+    }
+
     /// The ADR-004 degradation state — `StoreAvailability::SessionOnly`
     /// drives the UI's "why persistence is off" notice (deferred to task
     /// 19's QML surface; this is the Rust-side signal it reads).
@@ -1229,6 +1244,32 @@ mod tests {
             state.take_recovery_warning(),
             None,
             "take_recovery_warning is one-shot"
+        );
+    }
+
+    #[test]
+    fn has_recovery_warning_delegates_and_never_drains() {
+        let (state, store) = model_state();
+        assert!(
+            !state.has_recovery_warning(),
+            "a fresh store reports no recovery warning"
+        );
+
+        store.simulate_recovery_warning("connections.json was corrupt");
+
+        assert!(state.has_recovery_warning());
+        assert!(
+            state.has_recovery_warning(),
+            "peeking must be repeatable -- it must never drain the warning"
+        );
+        assert_eq!(
+            state.take_recovery_warning(),
+            Some("connections.json was corrupt".to_string()),
+            "the real, one-shot reader must still see the warning after any number of peeks"
+        );
+        assert!(
+            !state.has_recovery_warning(),
+            "once take_recovery_warning drains it, the peek must reflect that too"
         );
     }
 

@@ -46,3 +46,10 @@ cxx-qt-build = { workspace = true }
 ui = { path = ".", features = ["test-support"] }
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3.27.0"
+# Dev-only, integration-test-only: `tests/workspace_recovery_warning_qml.rs`
+# needs a real `DefinitionStore` (corrupt-file recovery is `adapter-config`'s
+# own behavior, not something this crate's fakes reproduce) to prove the
+# recovery-warning auto-open fix end to end against the real, shipped
+# `main.qml`. `adapter-config` depends only on `pg-schema-core` (its own
+# `Cargo.toml`), so this creates no dependency cycle back into `ui`.
+adapter-config = { path = "../adapter-config" }

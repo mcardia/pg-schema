@@ -85,6 +85,21 @@ import PgSchema.ConnectionManagement 1.0
 // is plain, declarative QML composition over the bridges each landed
 // feature already exposes — no runtime "menu registration" mechanism was
 // invented for this.
+//
+// ## Auto-opening the Connections dialog on a pending recovery warning
+//
+// A later, cross-feature regression fix (ordered directly by the operator,
+// not one of this feature's own `tasks.md` items — see `ApplicationWindow`'s
+// own `Component.onCompleted` below for the full rationale) adds exactly
+// one thing to the picture above: a startup-time, non-consuming peek at
+// `definitionsModel.hasRecoveryWarning()` that auto-opens
+// `connectionsDialog` when a corrupt-`connections.json` recovery is
+// pending, so spec.md's "a corrupt definitions file starts the app with an
+// empty list plus a warning" reaches the user without requiring a manual
+// Database > Connections click first. This adds one small piece of bridge
+// surface (`DefinitionsModel::hasRecoveryWarning`,
+// `crates/ui/src/definitions_model.rs`) but changes no menu entry's
+// existence or wiring above.
 ApplicationWindow {
     id: appWindow
 
@@ -92,6 +107,67 @@ ApplicationWindow {
     required property ConnectionManagerBridge connectionManagerBridge
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
+
+    // Exposes the re-hosted Connections dialog's open state as a plain,
+    // public property, so `crates/ui/tests/` can observe whether the
+    // auto-open below actually happened without an `objectName`-based
+    // lookup (this project never uses those, per
+    // `crates/ui/tests/i18n_qml_smoke.rs`'s own module doc). Unlike
+    // `UndoRedoController.qml`'s `undoAction`/`redoAction` (consumed by
+    // this file's own Edit menu below) or `WorkspaceEmptyState.qml`'s
+    // `manageConnectionsAction` (consumed by that component's own Button),
+    // this alias has no production consumer of its own — it is this
+    // codebase's first property exposed purely for test observability
+    // rather than mirroring an existing load-bearing production-API
+    // precedent (crates/ui/tests/workspace_empty_state_qml.rs's own
+    // module doc: "This is what makes them reachable here without
+    // `objectName`" — describing that precedent, not this one).
+    readonly property alias connectionsDialogVisible: connectionsDialog.visible
+
+    // Cross-feature regression fix, ordered directly by the operator (not
+    // one of this feature's own `tasks.md` items): `specs/reverse-
+    // engineering/tasks.md` task 20 re-hosted `ConnectionManager.qml`
+    // (previously this file's own, always-mounted content) behind
+    // `ConnectionsDialog.qml`'s `Loader { active: root.visible }`, so its
+    // `Component.onCompleted`/`takeRecoveryWarning` read — the corrupt-
+    // `connections.json` warning's sole, one-shot display site
+    // (spec.md's own persistence exception; docs/reference/app-config.md's
+    // shared corrupt-file-recovery rule) — only ever ran once the user
+    // manually opened Database > Connections. A user who never did, in a
+    // given session, never saw the warning, even though the underlying
+    // event was still logged once at the handling site
+    // (`crates/app/src/main.rs`, docs/standards/logging-errors.md's "log
+    // once at the handling site" convention) — only its UI-level startup
+    // surfacing was gated behind a manual click.
+    //
+    // The fix: this top level peeks, once at startup, via
+    // `DefinitionsModel::hasRecoveryWarning` — a non-consuming read
+    // (`crates/ui/src/definitions_model.rs`'s own doc on that invokable) —
+    // and auto-opens `connectionsDialog` if a warning is pending, so the
+    // user sees it without a manual click. `hasRecoveryWarning` never
+    // drains the warning, so `ConnectionManager.qml`'s own
+    // `Component.onCompleted`/`takeRecoveryWarning` read remains
+    // completely unchanged and still is the warning's actual,
+    // one-shot drain-and-display site: opening the dialog here only makes
+    // `ConnectionsDialog.qml`'s own `Loader` active, which synchronously
+    // instantiates `ConnectionManager` (`Loader.sourceComponent` is an
+    // already-compiled inline `Component`, not a URL, so instantiation is
+    // synchronous by default — no `asynchronous: true` anywhere in that
+    // chain) — so by the time this handler returns, the real read and the
+    // real display have already happened, exactly as they always have.
+    //
+    // Safe to call unconditionally, including against the deliberately
+    // unconfigured `DefinitionsModel` `crates/ui/tests/workspace_shell_qml.rs`
+    // supplies its own wrapper document (that file's own module doc
+    // explains why it stays unconfigured): `hasRecoveryWarning` returns
+    // `false` rather than panicking on an unconfigured instance, so that
+    // test's own "the Connections dialog must start closed" assertion
+    // still holds unchanged.
+    Component.onCompleted: {
+        if (appWindow.definitionsModel.hasRecoveryWarning()) {
+            connectionsDialog.open();
+        }
+    }
 
     visible: true
     width: 1024

@@ -165,6 +165,15 @@ impl DefinitionStore for JsonDefinitionStore {
     fn take_recovery_warning(&self) -> Option<String> {
         self.recovery_warning.lock().unwrap().take()
     }
+
+    /// Non-consuming peek over the exact same slot `take_recovery_warning`
+    /// drains — a caller that only needs to know *whether* to react (e.g.
+    /// auto-surfacing the UI that will display the warning) can check this
+    /// any number of times without pre-empting whichever caller is the
+    /// warning's actual, one-shot-draining first reader.
+    fn has_recovery_warning(&self) -> bool {
+        self.recovery_warning.lock().unwrap().is_some()
+    }
 }
 
 impl JsonDefinitionStore {
@@ -1309,6 +1318,40 @@ mod tests {
         assert_ne!(
             first, second,
             "the two backups land at different paths, so their reasons must differ"
+        );
+    }
+
+    /// `has_recovery_warning` must never drain the same slot
+    /// `take_recovery_warning` does: a corrupt-file recovery must stay
+    /// peekable across any number of `has_recovery_warning` calls, and only
+    /// `take_recovery_warning` actually clears it.
+    #[test]
+    fn has_recovery_warning_peeks_the_real_store_without_draining_it() {
+        let dir = tempdir().unwrap();
+        let store = JsonDefinitionStore::new(dir.path());
+
+        assert!(
+            !store.has_recovery_warning(),
+            "a fresh store with no file has nothing pending"
+        );
+
+        write_raw(dir.path(), "not json at all");
+        store.load().unwrap();
+
+        assert!(store.has_recovery_warning());
+        assert!(
+            store.has_recovery_warning(),
+            "peeking is repeatable -- it must never drain the warning"
+        );
+
+        let taken = store.take_recovery_warning();
+        assert!(
+            taken.is_some(),
+            "the real, one-shot reader must still see the warning after any number of peeks"
+        );
+        assert!(
+            !store.has_recovery_warning(),
+            "once take_recovery_warning drains it, the peek must reflect that too"
         );
     }
 

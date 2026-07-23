@@ -68,4 +68,23 @@ pub trait DefinitionStore: Send + Sync {
     fn take_recovery_warning(&self) -> Option<String> {
         None
     }
+
+    /// Non-consuming peek at whether a corrupt-file recovery warning is
+    /// currently pending — never drains it, unlike
+    /// [`Self::take_recovery_warning`]. Exists for a caller that needs to
+    /// *decide whether to react* to a pending warning (e.g. auto-surfacing
+    /// the UI that will display it) without itself becoming the warning's
+    /// one-shot reader: the actual drain-and-display still happens wherever
+    /// [`Self::take_recovery_warning`] was already the designated first
+    /// caller. A caller that peeks true and then never triggers the real
+    /// reader would still silently lose the warning — this method only
+    /// answers "is one pending", it does not discharge the obligation to
+    /// eventually call [`Self::take_recovery_warning`] somewhere.
+    ///
+    /// Defaults to `false`, matching [`Self::take_recovery_warning`]'s own
+    /// default of `None` for implementations that never recover from a
+    /// corrupt file.
+    fn has_recovery_warning(&self) -> bool {
+        false
+    }
 }
