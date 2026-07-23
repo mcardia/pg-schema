@@ -28,17 +28,25 @@ translation. Translators — human or AI — can drop a new language's catalog
 file into the app's data directory and it appears in the language picker the
 next time the app starts, with no rebuild or reinstall required.
 
+**Reverse engineering is implemented.** Users can:
+
+- Pick a saved, connected database and import its structure through a wizard: every non-system schema is pre-selected and deselectable, progress is visible phase by phase, the import can be cancelled at any point, and a result screen reports the imported schemas together with any external-reference notices and warnings
+- Import every PostgreSQL entity type — tables (including partitioned tables and partitions), columns, every data type (enums, domains, composites), constraints and indexes (including partial/expression indexes and operator classes), views, materialized views, functions, procedures, triggers, sequences, extensions (tracked once per database, not per schema), and row-level security policies
+- Get identical results whether the target server runs PostgreSQL 14, 15, 16, or 17, and import a database of around 200 tables in well under a second — comfortably inside the PRD's 30-second target
+- Trust that a dropped connection or a privilege revoked mid-import aborts cleanly with a clear message, leaving any existing model untouched
+- Launch into a main window with a menu bar (Project, Edit, Database) that fills in as each feature lands, and a startup screen offering to manage connections or import a database — reached well under two seconds after a cold start
+- See a completed import laid out as one tab per schema, with a single tree on the left, collapsible per schema, listing every imported object grouped by kind; the diagram canvas itself is a later feature, not yet built
+
 **Planned next**, in implementation order:
 
 1. Undoing and redoing changes made during an editing session
-2. Reverse-engineering an existing database into a diagrammed model
-3. Automatic, congestion-minimized diagram layout
-4. Saving and loading projects
-5. Visual editing of every PostgreSQL entity type, including row-level security policies
-6. DDL generation from the model
-7. Live synchronization to a connected database, with drift detection
-8. Read-only, paged data browsing
-9. Theming that follows the desktop's dark/light preference, with manual override
+2. Automatic, congestion-minimized diagram layout
+3. Saving and loading projects
+4. Visual editing of every PostgreSQL entity type, including row-level security policies
+5. DDL generation from the model
+6. Live synchronization to a connected database, with drift detection
+7. Read-only, paged data browsing
+8. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 
