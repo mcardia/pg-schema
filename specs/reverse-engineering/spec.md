@@ -39,7 +39,7 @@ Non-goals
 ## Acceptance criteria
 
 - Given a live session to a PG 14–17 database, when the user starts an import, then the app lists non-system schemas for selection (all pre-selected by default; system catalogs excluded).
-- Given selected schemas, when the import runs, then every entity type present is imported: tables (incl. partitioned tables and partitions), columns, data types (enums, domains, composites), constraints, indexes (incl. partial/expression, operator classes), views, materialized views, functions, procedures, triggers, sequences, extensions, and RLS policies — verified against the PRD's reference database with 100% of entities in the model.
+- Given selected schemas, when the import runs, then every entity type present is imported: tables (incl. partitioned tables and partitions), columns, data types (enums, domains, composites), constraints, indexes (incl. partial/expression, operator classes), views, materialized views, functions, procedures, triggers, sequences, extensions (manifest-scoped, tracked separately), and RLS policies — verified against the PRD's reference database with 100% of entities in the model.
 - Given a ~200-table database, when the import runs, then it completes in under 30 s (PRD target) with visible progress throughout.
 - Given an import in progress, when the user cancels, then it aborts cleanly and any pre-existing model is left untouched.
 - Given a privilege revoked on a pg_catalog relation the import needs mid-import, then the import aborts with a clear message and no corrupt/half-populated model.

@@ -172,9 +172,7 @@ downstream of this flow and only receive the committed model.
 This state diagram models the background import job and its terminal outcomes. The
 happy path advances through discovery, introspection, assembly, merge, and an
 atomic commit before handing off to layout. Cancellation and connection loss divert
-to terminal states that guarantee any pre-existing model stays intact. A partial
-completion is still a successful terminal state that carries skipped-object
-warnings.
+to terminal states that guarantee any pre-existing model stays intact.
 
 ```mermaid
 stateDiagram-v2
@@ -186,7 +184,6 @@ stateDiagram-v2
     Merging --> Committing: Reconciled
     Committing --> HandingOff: Commit atomic
     HandingOff --> Completed: Layout received
-    Completed --> PartialCompleted: With warnings
 
     Introspecting --> Cancelled: User cancels
     Assembling --> Cancelled: User cancels
@@ -198,7 +195,6 @@ stateDiagram-v2
     Aborted --> [*]
     RolledBack --> [*]
     Completed --> [*]
-    PartialCompleted --> [*]
 ```
 
 Notes: Blocked is the zero-visible-schemas outcome (insufficient privileges). Cancel

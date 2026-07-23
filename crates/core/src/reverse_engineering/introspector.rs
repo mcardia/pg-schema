@@ -57,20 +57,26 @@
 //!
 //! ## Warnings vs. the model's own external-reference notices
 //!
-//! [`ImportWarning`] covers exactly spec.md's Degraded-path handling
-//! functional requirement: an object skipped for lack of privilege, or
-//! because a transient catalog-query error was retried once and still
-//! failed. It is a distinct concept from
-//! [`crate::model::ExternalReferenceNotice`] (task 5): a warning means
-//! data is *missing* from the model (an object this session could not
-//! read at all); an external-reference notice means every object *is*
-//! present — one of them just points outside the selected schemas,
-//! informational, nothing lost. Producing external-reference notices
-//! needs a fully assembled [`crate::model::CrossReferenceGraph`] over
-//! everything a selection extracted, which only exists once task 7's
-//! assembly step has registered every [`ExtractedSchema`]'s entities
-//! into one — so this port never produces one itself; `extract`'s own
-//! outcome carries [`ImportWarning`]s only.
+//! [`ImportWarning`] is `core`'s port-level type designed for
+//! object-level degradation reporting: one entry per object skipped for
+//! lack of privilege, or because a transient catalog-query error was
+//! retried once and still failed. It is not, in practice, what satisfies
+//! spec.md's Degraded-path handling functional requirement today: per
+//! `adapter-pg`'s own module doc
+//! (`crates/adapter-pg/src/introspection.rs:179`), that requirement is
+//! met by a uniform whole-operation abort — the same disposition as
+//! connection loss — not by per-object warnings. It is a distinct
+//! concept from [`crate::model::ExternalReferenceNotice`] (task 5): a
+//! warning means data is *missing* from the model (an object this
+//! session could not read at all); an external-reference notice means
+//! every object *is* present — one of them just points outside the
+//! selected schemas, informational, nothing lost. Producing
+//! external-reference notices needs a fully assembled
+//! [`crate::model::CrossReferenceGraph`] over everything a selection
+//! extracted, which only exists once task 7's assembly step has
+//! registered every [`ExtractedSchema`]'s entities into one — so this
+//! port never produces one itself; `extract`'s own outcome carries
+//! [`ImportWarning`]s only.
 
 use crate::model::{
     CompositeType, DomainType, EnumType, Function, MaterializedView, ObjectName, Procedure,
@@ -113,16 +119,23 @@ pub enum ExtractionProgress {
     },
 }
 
-/// spec.md's Degraded-path handling functional requirement, made
-/// concrete: one entry per object [`Introspector::extract`] could not
-/// read, with enough context to report it (module docs above: distinct
-/// from [`crate::model::ExternalReferenceNotice`]).
+/// `core`'s port-level type for object-level degradation reporting: one
+/// entry per object [`Introspector::extract`] could not read, with
+/// enough context to report it (module docs above: distinct from
+/// [`crate::model::ExternalReferenceNotice`], and not, in practice, what
+/// currently satisfies spec.md's Degraded-path handling functional
+/// requirement — see the module docs above).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportWarning {
-    /// The connected role lacks the privilege to read this object via
-    /// `pg_catalog` (spec: "objects the user lacks privileges for ...
-    /// import completes partially and lists each skipped object as a
-    /// warning").
+    /// The general case, at this port's level, of an object this session
+    /// could not read for lack of privilege on the `pg_catalog` relation
+    /// backing it. `core` defines this variant for that general case;
+    /// whether any given `Introspector` implementation can actually
+    /// construct one depends on the adapter. Per `adapter-pg`'s own
+    /// module doc (`crates/adapter-pg/src/introspection.rs:179`,
+    /// "Degraded paths: retried once, then a uniform whole-operation
+    /// abort"), no `Introspector` implementation in this crate today has
+    /// a reachable path to construct one outside tests.
     PrivilegeDenied {
         phase: ExtractionPhase,
         qualified_name: String,
