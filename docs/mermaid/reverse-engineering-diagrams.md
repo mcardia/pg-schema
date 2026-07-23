@@ -31,14 +31,14 @@ Adapter, PostgreSQL Server).
 - Sibling features register their menu entries into the shared shell structure.
 - Schema discovery over pg_catalog with a PG 14–17 version layer.
 - Entity extraction into domain objects, preserving cross-references.
-- Per-object transient retry, privilege skip, and connection-loss abort.
+- Per-object transient retry, with privilege denial and connection loss both aborting the import.
 - Identity-preserving merge against any pre-existing model, OID-anchored.
 - Atomic model commit, then handoff to the in-house layout engine.
 
 ### Behavior Variations
 - Empty state versus loaded workspace depending on whether a model is present.
 - Menu entries for features not yet landed are absent, not disabled.
-- Full import versus partial import when privilege-denied objects are skipped.
+- Clean abort when a pg_catalog relation privilege is denied mid-import.
 - Clean cancellation leaving any pre-existing model untouched.
 - Connection loss mid-import aborting with no partial model mutation.
 - Re-import merge: new added, changed updated, dropped removed, no duplicates.
@@ -211,31 +211,30 @@ model. Aborted and RolledBack both leave any pre-existing model untouched.
 
 This flowchart clarifies the non-obvious error policy applied while extracting each
 object. A transient catalog error is retried once before it is classified. A
-privilege denial becomes a skip plus a warning and the import continues. Connection
-loss aborts the whole import with no model mutation, while a reference outside the
-selected schemas is recorded as external and merely noticed.
+privilege denial aborts the whole import, the same as connection loss, with no
+model mutation, while a reference outside the selected schemas is recorded as
+external and merely noticed.
 
 ```mermaid
 flowchart TD
     A[Extract object] --> B{Result}
     B -->|Success| C[Add to model]
-    B -->|Privilege denied| D[Skip and warn]
+    B -->|Privilege denied| F[Abort import]
     B -->|External reference| E[Record external notice]
-    B -->|Connection lost| F[Abort import]
+    B -->|Connection lost| F
     B -->|Transient error| G{Retried once}
     G -->|No| A
     G -->|Yes still failing| H{Cause}
-    H -->|Privilege| D
+    H -->|Privilege| F
     H -->|Connection| F
     C --> I[Continue]
-    D --> I
     E --> I
     F --> J[No model mutation]
 ```
 
-Notes: Warnings for skipped objects are surfaced in the wizard's report. External
-references are informational, not errors. Abort guarantees no corrupt or
-half-populated model.
+Notes: A privilege denial aborts the import with no partial model and no per-object
+warning list, the same disposition as connection loss. External references are
+informational, not errors. Abort guarantees no corrupt or half-populated model.
 
 ---
 

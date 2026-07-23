@@ -29,10 +29,13 @@
 //! their `external` bool cannot be correct yet at extraction time: a
 //! single schema's own extraction has no way to know whether a
 //! cross-schema target is really part of the whole selection, nor whether
-//! a nominally-in-selection target was actually assembled at all (it may
-//! have been skipped as a [`super::ImportWarning::PrivilegeDenied`]
-//! warning, task 6) — only assembly, once every schema's outcome is
-//! known, can tell "the target's schema was selected" apart from "the
+//! a nominally-in-selection target was actually assembled at all (a
+//! target this session genuinely could not read would simply be
+//! missing here; [`super::ImportWarning::PrivilegeDenied`] exists for
+//! that case, task 6, though its own docs show this is not a reachable
+//! outcome of this crate's actual query design today) — only assembly,
+//! once every schema's outcome is known, can tell "the target's schema
+//! was selected" apart from "the
 //! target itself has its own entry in what was actually assembled"
 //! (model-files.md's `external` row: `false` only when the target "has
 //! its own entry somewhere in this project"). This module therefore does

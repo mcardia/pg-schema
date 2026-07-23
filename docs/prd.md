@@ -104,11 +104,11 @@ The app imports the full structure of a connected PostgreSQL database into a mod
 
 **Alternate flows and exceptions**
 - Re-import against an existing model refreshes it (merge, not duplicate)
-- Objects the user lacks privileges for are skipped and listed as warnings (partial import)
+- Privilege denial blocks the affected scope: no visible schemas blocks the import at schema selection, and a catalog-relation privilege revoked mid-import aborts the whole import
 
 **Expected errors**
 - Connection lost mid-import — import aborts cleanly, no corrupt model
-- Insufficient privileges — partial import with an explicit warning list
+- Insufficient privileges — import blocked (no visible schemas) or aborted cleanly (catalog access revoked mid-import), no corrupt model
 
 **Priority:** high
 

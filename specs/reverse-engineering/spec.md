@@ -42,7 +42,7 @@ Non-goals
 - Given selected schemas, when the import runs, then every entity type present is imported: tables (incl. partitioned tables and partitions), columns, data types (enums, domains, composites), constraints, indexes (incl. partial/expression, operator classes), views, materialized views, functions, procedures, triggers, sequences, extensions, and RLS policies — verified against the PRD's reference database with 100% of entities in the model.
 - Given a ~200-table database, when the import runs, then it completes in under 30 s (PRD target) with visible progress throughout.
 - Given an import in progress, when the user cancels, then it aborts cleanly and any pre-existing model is left untouched.
-- Given objects the user lacks privileges for, then the import completes partially and lists each skipped object as a warning.
+- Given a privilege revoked on a pg_catalog relation the import needs mid-import, then the import aborts with a clear message and no corrupt/half-populated model.
 - Given a connection lost mid-import, then the import aborts with a clear message and no corrupt/half-populated model.
 - Given an existing model, when the user re-imports, then changes merge — new objects appear, changed update, dropped are removed, surviving objects keep identity (saved layout positions remain attachable) — no duplicates.
 - Given the same reference database on PG 14, 15, 16, 17, then import results are equivalent (ADR-008 version layer).
@@ -86,7 +86,7 @@ The import runs on the background runtime and emits granular progress (per phase
 - Cancel during the final model-commit step: the commit either completes atomically or rolls back — never a partial model.
 
 ### Degraded-path handling
-Privilege-denied objects are skipped and reported as warnings; connection loss aborts the import with a clear error and no partial model mutation.
+A privilege denial on a pg_catalog relation the import needs aborts the import with a clear error and no partial model mutation, the same disposition as connection loss.
 
 **Exceptions**
 - Transient errors on individual catalog queries: retried once before being treated as a skip or abort.

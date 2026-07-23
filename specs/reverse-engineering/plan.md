@@ -45,7 +45,7 @@ Schema changes needed, registered against the reference docs (defined there, not
 |---|---|---|
 | `core` model + merge (domain) | Unit tests: entity assembly, cross-references, merge identity rules, model validation | Criteria 2 (assembly), 7 (merge, no duplicates), 9 (valid model) |
 | `adapter-pg` introspector | Integration tests against real PostgreSQL in Docker, PG 14/15/16/17 matrix, using the PRD reference database | Criteria 1 (schema discovery), 2 (100% coverage), 8 (version equivalence) |
-| `adapter-pg` degraded paths | Integration tests: restricted-privilege role, forced connection drop mid-import | Criteria 5 (partial + warnings), 6 (clean abort) |
+| `adapter-pg` degraded paths | Integration tests: restricted-privilege role, forced connection drop mid-import | Criteria 5 (privilege-revoked abort), 6 (clean abort) |
 | Background job (runtime) | Async tests: progress event stream, cancellation token, atomic commit/rollback | Criteria 3 (visible progress), 4 (clean cancel) |
 | Performance | Timed integration run on a ~200-table generated database | Criterion 3 (< 30 s) |
 | `ui` bridge + QML | Bridge unit tests for view-model state (tabs list, tree structure, warnings); smoke test for wizard flow | Criterion 10 (tab per schema, single collapsible tree) |
