@@ -13,12 +13,18 @@
 //!    order), then the `PgSchema.ConnectionManagement` QObjects
 //!    (`ui::definitions_model::qobject::DefinitionsModel`,
 //!    `ui::connection_manager::qobject::ConnectionManagerBridge`) are
-//!    constructed and `configure`d over the composition above; the import
-//!    wizard bridge (`ui::import_wizard::qobject::ImportWizardBridge`,
+//!    constructed and `configure`d over the composition above; the schema
+//!    tabs + entity tree bridge (`ui::workspace_model::qobject::WorkspaceModel`,
+//!    `specs/reverse-engineering/tasks.md` task 22) is constructed next,
+//!    with no `configure` call of its own (mirrors the undo-history
+//!    bridge's own shape, below); the import wizard bridge
+//!    (`ui::import_wizard::qobject::ImportWizardBridge`,
 //!    `specs/reverse-engineering/tasks.md` task 21) is constructed and
 //!    `configure`d right after, reusing
 //!    `ConnectionManagerBridge::session_registry()`'s own `SessionRegistry`
-//!    instance; and the undo-history bridge
+//!    instance *and* `workspace_model`'s own `qt_thread()` handle — the
+//!    hand-off `ui::import_wizard`'s own module doc names ("The genuine gap
+//!    this task (22) closes"); and the undo-history bridge
 //!    (`ui::undo_bridge::qobject::UndoHistoryBridge`,
 //!    `specs/reverse-engineering/tasks.md` task 20) is constructed with no
 //!    `configure` call of its own — see this file's own "The undo-history
@@ -122,6 +128,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
+use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
     QGuiApplication, QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString, QUrl,
@@ -136,6 +143,7 @@ use ui::i18n::resolver::Resolver;
 use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
+use ui::workspace_model::qobject::WorkspaceModel;
 
 /// The application's root QML document: `crates/ui/qml/main.qml`, compiled
 /// into the `PgSchema.ConnectionManagement` module's Qt-resource bundle by
@@ -223,16 +231,28 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&composition.secrets),
     );
 
+    // The schema tabs + entity tree bridge (`specs/reverse-engineering/
+    // tasks.md` task 22): constructed before `import_wizard_bridge` below,
+    // so its own `qt_thread()` handle already exists to hand over. No
+    // `configure()` call — `ui::workspace_model`'s own "No `configure()`
+    // step" doc.
+    let mut workspace_model = WorkspaceModel::new();
+
     // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
     // 21): reuses the exact `SessionRegistry` instance
     // `connection_manager_bridge` itself connects sessions into
     // (`ConnectionManagerBridge::session_registry`'s own doc) — constructed
     // only after the call above, so that registry already exists to hand
     // over. No second, parallel session-tracking mechanism is created.
+    // `workspace_model.qt_thread()` (task 22) is what lets a successful
+    // import's real model reach the sibling `WorkspaceModel` bridge —
+    // `ui::import_wizard`'s own module doc, "The genuine gap this task
+    // (22) closes."
     let mut import_wizard_bridge = ImportWizardBridge::new();
     import_wizard_bridge.pin_mut().configure(
         Arc::clone(&composition.introspector),
         connection_manager_bridge.session_registry(),
+        workspace_model.pin_mut().qt_thread(),
     );
 
     // The undo-history bridge (`specs/reverse-engineering/tasks.md` task
@@ -288,6 +308,10 @@ fn main() -> anyhow::Result<()> {
     initial_properties.insert(
         QString::from("importWizardBridge"),
         qobject_variant::qobject_to_qvariant(import_wizard_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("workspaceModel"),
+        qobject_variant::qobject_to_qvariant(workspace_model.pin_mut().upcast_pin()),
     );
     // `set_initial_properties`/`load` both take `self: Pin<&mut Self>` by
     // value — `Pin::as_mut` reborrows rather than moving `engine` out from

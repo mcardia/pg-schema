@@ -43,6 +43,7 @@ fn main() {
         "qml/WorkspaceEmptyState.qml",
         "qml/ImportWizard.qml",
         "qml/ImportWizardDialog.qml",
+        "qml/SchemaWorkspace.qml",
         "qml/main.qml",
     ]);
 
@@ -53,6 +54,7 @@ fn main() {
         "src/i18n_system_locale.rs",
         "src/undo_bridge.rs",
         "src/import_wizard.rs",
+        "src/workspace_model.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`

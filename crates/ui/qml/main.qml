@@ -102,6 +102,7 @@ ApplicationWindow {
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
     required property ImportWizardBridge importWizardBridge
+    required property WorkspaceModel workspaceModel
 
     // Exposes the re-hosted Connections dialog's open state as a plain,
     // public property, so `crates/ui/tests/` can observe whether the
@@ -123,6 +124,16 @@ ApplicationWindow {
     // above, for the import wizard dialog (`specs/reverse-engineering/
     // tasks.md` task 21).
     readonly property alias importWizardDialogVisible: importWizardDialog.visible
+
+    // Same test-observability rationale as `connectionsDialogVisible`
+    // above, for the loaded-workspace surface
+    // (`specs/reverse-engineering/tasks.md` task 22): both this and
+    // `WorkspaceEmptyState`'s own visibility (below) are driven by the
+    // exact same `workspaceModel.hasModel` binding, so proving one proves
+    // the other by construction — this alias is what makes that binding's
+    // *actual, live result* observable from a test, not merely its own
+    // input property in isolation.
+    readonly property alias schemaWorkspaceVisible: schemaWorkspace.visible
 
     // Cross-feature regression fix, ordered directly by the operator (not
     // one of this feature's own `tasks.md` items): `specs/reverse-
@@ -279,11 +290,37 @@ ApplicationWindow {
         translationBridge: appWindow.translationBridge
     }
 
+    // Empty-state-versus-loaded-workspace switch (`specs/reverse-engineering/
+    // tasks.md` task 22, spec.md's Model handoff FR): both surfaces are
+    // eagerly mounted, side by side, and toggled purely by a declarative
+    // `visible:` binding against `workspaceModel.hasModel` — no `Loader`,
+    // matching `WorkspaceEmptyState`'s own pre-existing, always-mounted
+    // shape (task 20) rather than the lazy-`Loader` pattern
+    // `ConnectionsDialog`/`ImportWizardDialog` use for their own, different
+    // reason (deferring an *unconfigured*-port panic risk that neither
+    // `WorkspaceEmptyState` nor `SchemaWorkspace` carries —
+    // `SchemaWorkspace.qml`'s own module doc). `workspaceModel.hasModel`
+    // starts `false` and flips `true` exactly once `crate::import_wizard`'s
+    // own `on_complete` hand-off calls `WorkspaceModel::set_model` after a
+    // successful import (`crate::workspace_model`'s own module doc has the
+    // full mechanism) — a real `#[qproperty]` with its own `NOTIFY` signal,
+    // so both bindings below re-evaluate live, with no polling and no new
+    // "workspace registration" mechanism.
     WorkspaceEmptyState {
         anchors.fill: parent
+        visible: !appWindow.workspaceModel.hasModel
         translationBridge: appWindow.translationBridge
         onManageConnectionsRequested: connectionsDialog.open()
         onImportRequested: importWizardDialog.open()
+    }
+
+    SchemaWorkspace {
+        id: schemaWorkspace
+
+        anchors.fill: parent
+        visible: appWindow.workspaceModel.hasModel
+        workspaceModel: appWindow.workspaceModel
+        translationBridge: appWindow.translationBridge
     }
 
     ConnectionsDialog {

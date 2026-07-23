@@ -68,6 +68,17 @@
 //!   only for this same `test-support` build) backing
 //!   `crates/ui/tests/undo_redo_shortcuts_qml.rs` — see that file's own
 //!   module doc for the full rationale.
+//! - [`workspace_model_state`] — pure Rust, no `cxx-qt`/Qt dependency: the
+//!   retained "current workspace model" (`specs/reverse-engineering/tasks.md`
+//!   task 22) and its flattened entity-tree row shape. Read this module
+//!   first, exactly like [`view_model`]/[`undo_state`] above.
+//! - `workspace_model` — the `cxx-qt` bridge exposing
+//!   `qobject::WorkspaceModel` (a `QAbstractListModel`): the schema tabs'
+//!   `schemaNames`/`hasModel` qproperties and the flattened entity tree's
+//!   row data, thinly delegating to
+//!   [`workspace_model_state::WorkspaceModelState`]. `crate::import_wizard`'s
+//!   own `on_complete` hand-off is this bridge's one real writer — see its
+//!   module doc's "The hand-off" section.
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!
@@ -112,3 +123,5 @@ mod test_support;
 pub mod undo_bridge;
 pub mod undo_state;
 pub mod view_model;
+pub mod workspace_model;
+pub mod workspace_model_state;

@@ -57,6 +57,23 @@
 //! `Component.onCompleted`/`secretStorePersistent` calls, both of which
 //! panic on an unconfigured `DefinitionsModel` — `crates/ui/src/
 //! definitions_model.rs`'s own `state()` `.expect(...)`).
+//!
+//! ## The empty-state-versus-loaded-workspace switch (task 22)
+//!
+//! `main.qml`'s own `schemaWorkspaceVisible` alias (`crates/ui/qml/main.qml`'s
+//! own doc has the full switch mechanism) is read straight off the loaded
+//! `main.qml` instance, once right after load and again through a change
+//! handler wired to its own auto-generated `schemaWorkspaceVisibleChanged`
+//! signal — the same "connect once, record on every change" idiom this
+//! file's own `undoItem.enabledChanged.connect(...)` above already
+//! establishes for a different bridge. Proves the real, shipped `visible:`
+//! binding against `workspaceModel.hasModel` actually flips, live, once
+//! this test calls the exact same `WorkspaceModel::set_model` method
+//! `crate::import_wizard`'s own successful-import hand-off calls (that
+//! hand-off itself is proven end to end by `crates/ui/tests/
+//! import_wizard_qml.rs`'s own `scenario_success`) — this test's own
+//! concern is only that the shell's own switch correctly reacts to the
+//! bridge state, whatever populates it.
 
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +83,7 @@ use cxx_qt_lib::{
     QUrl,
 };
 
+use pg_schema_core::model::{EntityId, ObjectName, SchemaModel};
 use pg_schema_core::workspace_state::{
     AggregateId, LayoutVersion, ModelVersion, Stamp, WorkspaceState,
 };
@@ -80,6 +98,7 @@ use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
+use ui::workspace_model::qobject::WorkspaceModel;
 
 /// A no-op sink — mirrors `crates/ui/tests/i18n_qml_smoke.rs`'s own
 /// identically-named/identically-justified fixture: this test never drives a
@@ -142,6 +161,7 @@ Item {
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
     required property ImportWizardBridge importWizardBridge
+    required property WorkspaceModel workspaceModel
     required property QmlSmokeProbe probe
 
     Loader {
@@ -187,6 +207,11 @@ Item {
             root.probe.record("connections-text", connectionsItem.text);
             const importItem = databaseMenu.itemAt(1);
             root.probe.record("import-text", importItem.text);
+
+            root.probe.record("schema-workspace-visible", window.schemaWorkspaceVisible ? "true" : "false");
+            window.schemaWorkspaceVisibleChanged.connect(function () {
+                root.probe.record("schema-workspace-visible", window.schemaWorkspaceVisible ? "true" : "false");
+            });
         }
     }
 
@@ -206,7 +231,8 @@ Item {
             "connectionManagerBridge": root.connectionManagerBridge,
             "translationBridge": root.translationBridge,
             "undoHistoryBridge": root.undoHistoryBridge,
-            "importWizardBridge": root.importWizardBridge
+            "importWizardBridge": root.importWizardBridge,
+            "workspaceModel": root.workspaceModel
         });
     }
 }
@@ -242,6 +268,11 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     // needs `importWizardDialog.open()` to run, never any invokable that
     // would panic on an unconfigured `ImportWizardBridge`.
     let mut import_wizard_bridge = ImportWizardBridge::new();
+    // Real, and (unlike the bridges above) needs no `configure()` step at
+    // all (`crate::workspace_model`'s own "No `configure()` step" doc) —
+    // this test mutates it directly below to prove the switch, mirroring
+    // how it already mutates `undo_bridge` directly further down.
+    let mut workspace_model = WorkspaceModel::new();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -275,6 +306,10 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     initial_properties.insert(
         QString::from("importWizardBridge"),
         qobject_to_qvariant(import_wizard_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("workspaceModel"),
+        qobject_to_qvariant(workspace_model.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -420,5 +455,36 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
             .pin_mut()
             .tr(&QString::from("workspace-menu-database-import"))
             .to_string()
+    );
+
+    // --- Empty-state-versus-loaded-workspace switch (task 22): starts
+    // closed against a fresh, never-populated WorkspaceModel, then flips
+    // live once the exact same bridge instance handed to main.qml is
+    // populated -- mirrors the Edit-menu proof above, over a different
+    // bridge (module doc's own "The empty-state-versus-loaded-workspace
+    // switch" section) -----------------------------------------------------
+    assert_eq!(
+        recorded(&mut probe, "schema-workspace-visible"),
+        "false",
+        "the loaded-workspace surface must start hidden behind the pre-import empty state"
+    );
+    workspace_model.pin_mut().set_model(vec![SchemaModel::new(
+        EntityId::new("sch_hr").unwrap(),
+        ObjectName::new("hr").unwrap(),
+        None,
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    )]);
+    assert_eq!(
+        recorded(&mut probe, "schema-workspace-visible"),
+        "true",
+        "the mounted switch must reflect the same, real WorkspaceModel instance, live"
     );
 }

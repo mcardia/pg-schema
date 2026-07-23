@@ -104,6 +104,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
     QByteArray, QGuiApplication, QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString,
@@ -135,6 +136,7 @@ use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
+use ui::workspace_model::qobject::WorkspaceModel;
 
 // ---------------------------------------------------------------------------
 // Fakes -- duplicated rather than shared across the crate boundary, the
@@ -420,6 +422,14 @@ struct Harness {
     connection_manager_bridge: cxx::UniquePtr<ConnectionManagerBridge>,
     import_wizard_bridge: cxx::UniquePtr<ImportWizardBridge>,
     translation_bridge: cxx::UniquePtr<TranslationBridge>,
+    /// Reverse-engineering task 22's own hand-off target — a real,
+    /// sibling `WorkspaceModel` bridge, wired into `import_wizard_bridge`'s
+    /// own `configure` exactly as `crates/app/src/main.rs`'s real
+    /// composition root does. `scenario_success` (below) is this harness's
+    /// one direct proof that a successful import's real model actually
+    /// reaches it — closing the "genuine gap"
+    /// `crate::import_wizard`'s own module doc names.
+    workspace_model: cxx::UniquePtr<WorkspaceModel>,
 }
 
 /// Shared builder behind `build_harness`/`build_harness_disconnected` --
@@ -455,10 +465,13 @@ fn build_harness_impl(
             .expect("a fresh registry always accepts the first connect for a given id");
     }
 
+    let mut workspace_model = WorkspaceModel::new();
     let mut import_wizard_bridge = ImportWizardBridge::new();
-    import_wizard_bridge
-        .pin_mut()
-        .configure(introspector, session_registry);
+    import_wizard_bridge.pin_mut().configure(
+        introspector,
+        session_registry,
+        workspace_model.pin_mut().qt_thread(),
+    );
 
     let translation_bridge = configured_translation_bridge();
 
@@ -468,6 +481,7 @@ fn build_harness_impl(
         connection_manager_bridge,
         import_wizard_bridge,
         translation_bridge,
+        workspace_model,
     }
 }
 
@@ -752,6 +766,26 @@ fn scenario_success(app: Pin<&mut QGuiApplication>) {
     assert_eq!(recorded(&mut probe, "result-notice-count"), "0");
     assert_eq!(recorded(&mut probe, "result-warning-count"), "0");
     assert_eq!(recorded(&mut probe, "phases-completed"), "1");
+
+    // The genuine gap task 22 closes (`crate::import_wizard`'s own module
+    // doc): a successful import's real model must reach the sibling
+    // `WorkspaceModel` bridge, not just the three summary counts already
+    // asserted above.
+    assert!(
+        harness.workspace_model.has_model(),
+        "a successful import must hand its real model to the sibling WorkspaceModel bridge"
+    );
+    let schema_names: Vec<String> = harness
+        .workspace_model
+        .schema_names()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        schema_names,
+        vec!["public".to_string()],
+        "the retained model's own schema names must match the real ImportOutcome, not be re-derived"
+    );
 }
 
 /// Scenario 2: the zero-visible-schemas exception. Not its own `#[test]` —
@@ -790,6 +824,11 @@ fn scenario_blocked(app: Pin<&mut QGuiApplication>) {
         "1",
         "zero visible schemas blocks the import at the schema-selection step, per spec.md's \
          exception -- it does not advance to progress"
+    );
+    assert!(
+        !harness.workspace_model.has_model(),
+        "the blocked exception never reaches start_import at all, so the retained workspace \
+         model must stay untouched"
     );
 }
 
@@ -875,6 +914,11 @@ fn scenario_cancel(app: Pin<&mut QGuiApplication>) {
         "cancelled",
         "a late outcome delivered after cancelImport() must never overwrite the cancelled \
          result -- ImportWizardState's own per-attempt token must have dropped it"
+    );
+    assert!(
+        !harness.workspace_model.has_model(),
+        "a cancelled import's late outcome must never reach the retained workspace model \
+         either -- the same per-attempt token that suppresses resultKind must suppress this too"
     );
 }
 

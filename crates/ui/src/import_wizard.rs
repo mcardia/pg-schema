@@ -17,6 +17,31 @@
 //! same discipline for every one of their (potentially many) calls, not
 //! just the final one.
 //!
+//! ## The genuine gap this task (22) closes: retaining a successful
+//! import's real model
+//!
+//! Before task 22, `start_import`'s `on_complete` closure extracted only
+//! three summary counts (`schema_count`/`external_reference_notice_count`/
+//! `warning_count`) from the assembled
+//! `pg_schema_core::reverse_engineering::ImportOutcome` and let `outcome`
+//! itself — including its real `Vec<pg_schema_core::model::SchemaModel>` —
+//! drop, with nothing anywhere retaining an imported model past the
+//! wizard's own result screen. `configure` now additionally takes a
+//! `CxxQtThread<crate::workspace_model::qobject::WorkspaceModel>` (obtained
+//! once, at composition-root construction time, from that sibling bridge's
+//! own `qt_thread()`), stored on [`ImportWizardBridgeRust`] as
+//! `workspace_model_thread`. On a successful outcome only, `on_complete`
+//! `queue(...)`s a call into that bridge's own
+//! [`crate::workspace_model::qobject::WorkspaceModel::set_model`] with the
+//! outcome's real `schemas` — see that method's own module doc for why this
+//! is the ordinary, safe `cxx-qt` mechanism for one `#[qobject]`'s own code
+//! to reach a different `#[qobject]` instance, and
+//! `crate::workspace_model_state`'s own module doc for the tabs/tree
+//! data-shape this hand-off ultimately feeds. A failed or cancelled import
+//! never calls `set_model` — spec.md's "any pre-existing model is left
+//! untouched" — so the workspace's retained model only ever changes on a
+//! genuine success.
+//!
 //! ## Session lookup: "no live session" is a synchronous rejection, not an
 //! async result
 //!
@@ -196,7 +221,7 @@ pub mod qobject {
     }
 }
 
-use cxx_qt::{CxxQtType, Threading};
+use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
 use pg_schema_core::connection::DefinitionId;
@@ -209,17 +234,35 @@ use crate::i18n::error_mapping::{introspection_failure_message_key, session_regi
 use crate::import_wizard_state::{
     DiscoverSchemasOutcome, ImportWizardState, SessionLookupError, extraction_phase_message_key,
 };
+use crate::workspace_model::qobject::WorkspaceModel;
 
 /// The backing Rust struct for [`qobject::ImportWizardBridge`]. `state` is
 /// `None` until [`qobject::ImportWizardBridge::configure`] runs — mirrors
 /// `crate::connection_manager::ConnectionManagerBridgeRust`'s identical
 /// pattern. The two handles let `cancelDiscoverSchemas`/`cancelImport`
-/// reach the most recently started attempt of each kind.
+/// reach the most recently started attempt of each kind. `workspace_model_thread`
+/// is `None` under the same "unconfigured" precondition as `state` — module
+/// doc's "The genuine gap this task (22) closes" section has the full
+/// hand-off rationale. Boxed, unlike every other field here: a bare
+/// `CxxQtThread<WorkspaceModel>` field would make this whole struct `!Unpin`
+/// (`cxx-qt`'s generated QObject wrapper types are deliberately `!Unpin` by
+/// construction — the entire reason every mutation everywhere in this crate
+/// goes through `Pin<&mut Self>` in the first place — and that
+/// non-`Unpin`-ness propagates through `PhantomData<WorkspaceModel>` inside
+/// `CxxQtThread` itself, confirmed live by the compiler's own error when
+/// this field was first added unboxed), which would break every other
+/// direct field mutation in this file (`rust_mut().state = ...`, `..
+/// .discover_handle = ...`, etc. — all of which require
+/// `ImportWizardBridgeRust: Unpin` for `Pin<&mut Self>`'s `DerefMut`).
+/// `Box<T>` is unconditionally `Unpin` regardless of `T` (the box's own
+/// pointer is what actually lives inline; moving a `Box` never moves its
+/// pointee), so boxing this one field is the minimal fix.
 #[derive(Default)]
 pub struct ImportWizardBridgeRust {
     state: Option<ImportWizardState>,
     discover_handle: Option<Box<dyn CancellationHandle>>,
     import_handle: Option<Box<dyn CancellationHandle>>,
+    workspace_model_thread: Option<Box<CxxQtThread<WorkspaceModel>>>,
 }
 
 /// Builds the "no live session" rejection's `(message_key, detail)` pair —
@@ -243,20 +286,27 @@ impl qobject::ImportWizardBridge {
 
     /// Wires this controller to `introspector` (schema discovery, and the
     /// `ImportOrchestrator` `crate::import_wizard_state::ImportWizardState::new`
-    /// builds around it for `startImport`) and `sessions` — the *same*
+    /// builds around it for `startImport`), `sessions` — the *same*
     /// [`SessionRegistry`] instance
     /// `crate::connection_manager::qobject::ConnectionManagerBridge::session_registry`
     /// exposes, never a second, independent one (that accessor's own doc;
     /// `crate::import_wizard_state`'s own module doc has the full
-    /// rationale). Plain Rust method, never exposed to QML — see
-    /// `crate::definitions_model`'s "Configuring before use" section; the
-    /// same rationale applies here.
+    /// rationale) — and `workspace_model_thread`, the sibling
+    /// `crate::workspace_model::qobject::WorkspaceModel` bridge's own
+    /// `CxxQtThread` handle (module doc's "The genuine gap this task (22)
+    /// closes" section: `start_import`'s `on_complete` uses this to hand a
+    /// successful outcome's real model over). Plain Rust method, never
+    /// exposed to QML — see `crate::definitions_model`'s "Configuring
+    /// before use" section; the same rationale applies here.
     pub fn configure(
         self: Pin<&mut Self>,
         introspector: Arc<dyn Introspector>,
         sessions: Arc<SessionRegistry>,
+        workspace_model_thread: CxxQtThread<WorkspaceModel>,
     ) {
-        self.rust_mut().state = Some(ImportWizardState::new(introspector, sessions));
+        let mut rust_mut = self.rust_mut();
+        rust_mut.state = Some(ImportWizardState::new(introspector, sessions));
+        rust_mut.workspace_model_thread = Some(Box::new(workspace_model_thread));
     }
 
     fn state(&self) -> &ImportWizardState {
@@ -341,6 +391,14 @@ impl qobject::ImportWizardBridge {
             return false;
         }
 
+        // Cloned out now, moved into `on_complete` below — module doc's
+        // "The genuine gap this task (22) closes" section: this is what
+        // lets a successful outcome's real model reach the sibling
+        // `WorkspaceModel` bridge, regardless of how many imports this
+        // `ImportWizardBridge` instance ends up running over its lifetime
+        // (a `.take()` here would only work for the first one).
+        let workspace_model_thread = self.workspace_model_thread.clone();
+
         let warning_count = Arc::new(AtomicI32::new(0));
         let warning_count_for_warning = Arc::clone(&warning_count);
         let warning_count_for_complete = Arc::clone(&warning_count);
@@ -381,6 +439,22 @@ impl qobject::ImportWizardBridge {
                             let schema_count = outcome.schemas().len() as i32;
                             let notice_count = outcome.external_reference_notices().len() as i32;
                             let warnings = warning_count_for_complete.load(Ordering::SeqCst);
+                            // The hand-off (module doc's "The genuine gap
+                            // this task (22) closes" section): only on a
+                            // real success, and only when this bridge was
+                            // configured with a sibling `WorkspaceModel`
+                            // thread handle at all (defensive — every real
+                            // `configure` call always supplies one;
+                            // `crates/ui/src/import_wizard_state.rs`'s own
+                            // tests exercise `ImportWizardState` directly,
+                            // never through this bridge).
+                            if let Some(thread) = &workspace_model_thread {
+                                let schemas = outcome.schemas().to_vec();
+                                let _ =
+                                    thread.queue(move |mut workspace: Pin<&mut WorkspaceModel>| {
+                                        workspace.as_mut().set_model(schemas);
+                                    });
+                            }
                             bridge
                                 .as_mut()
                                 .import_succeeded(schema_count, notice_count, warnings);

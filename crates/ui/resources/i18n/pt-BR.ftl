@@ -156,3 +156,18 @@ import-wizard-phase-views = Visões
 import-wizard-phase-materialized-views = Visões materializadas
 import-wizard-phase-functions = Funções
 import-wizard-phase-procedures = Procedimentos
+
+## workspace-tree-* / workspace-schema-tab-* — mirrors en.ftl's loaded
+## workspace content namespace.
+
+workspace-tree-group-sequences = Sequências
+workspace-tree-group-enum-types = Tipos enumerados
+workspace-tree-group-domain-types = Tipos de domínio
+workspace-tree-group-composite-types = Tipos compostos
+workspace-tree-group-tables = Tabelas
+workspace-tree-group-views = Visões
+workspace-tree-group-materialized-views = Visões materializadas
+workspace-tree-group-functions = Funções
+workspace-tree-group-procedures = Procedimentos
+
+workspace-schema-tab-placeholder = A renderização do diagrama para { $schemaName } é fornecida por um recurso futuro.

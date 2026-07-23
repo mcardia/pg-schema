@@ -187,3 +187,24 @@ import-wizard-phase-views = Views
 import-wizard-phase-materialized-views = Materialized views
 import-wizard-phase-functions = Functions
 import-wizard-phase-procedures = Procedures
+
+## workspace-tree-* / workspace-schema-tab-* — the loaded workspace's own
+## content namespace (specs/reverse-engineering/tasks.md task 22): the
+## schema tabs and single collapsible entity tree, over WorkspaceModel
+## (crates/ui/src/workspace_model.rs). The entity tree's group labels mirror
+## import-wizard-phase-* wording where the underlying entity kind is the
+## same nine-way classification (crate::workspace_model_state's own doc),
+## but live under their own namespace since they name a static tree group,
+## not a progress phase.
+
+workspace-tree-group-sequences = Sequences
+workspace-tree-group-enum-types = Enum types
+workspace-tree-group-domain-types = Domain types
+workspace-tree-group-composite-types = Composite types
+workspace-tree-group-tables = Tables
+workspace-tree-group-views = Views
+workspace-tree-group-materialized-views = Materialized views
+workspace-tree-group-functions = Functions
+workspace-tree-group-procedures = Procedures
+
+workspace-schema-tab-placeholder = Diagram rendering for { $schemaName } is provided by a later feature.

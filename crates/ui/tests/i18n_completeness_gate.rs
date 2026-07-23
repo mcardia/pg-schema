@@ -231,6 +231,7 @@ use syn::{Attribute, Expr, ExprLit, ExprMethodCall, File, Item, ItemFn, ItemMod,
 use ui::i18n::catalog::{CatalogBundle, CatalogRegistry, ShippedCatalogSource};
 use ui::i18n::error_mapping;
 use ui::import_wizard_state;
+use ui::workspace_model_state;
 
 /// Canonical, relative-to-crate-root location of the shipped English
 /// baseline catalog's `.ftl` source. See the module documentation's
@@ -261,6 +262,14 @@ fn every_referenced_key_exists_in_the_english_baseline_catalog() {
     // for. `import_wizard_state::all_phase_message_keys` is that same
     // option (a), applied to this module's own small, pure enumeration.
     referenced.extend(import_wizard_state::all_phase_message_keys().map(str::to_string));
+    // Reverse-engineering task 22's entity tree: `SchemaWorkspace.qml`
+    // resolves each group header's label via
+    // `root.tr(treeDelegateRoot.model.groupKey)` — a computed key sourced
+    // from a Rust bridge role value
+    // (`crate::workspace_model_state::group_message_key`), the identical
+    // "returns a key through a variable" shape task 8's/task 21's own gate
+    // enumeration plug-in points already established.
+    referenced.extend(workspace_model_state::all_group_message_keys().map(str::to_string));
 
     let baseline_path = ui_root.join(ENGLISH_BASELINE_RELATIVE_PATH);
     match missing_keys(&referenced, &baseline_path) {

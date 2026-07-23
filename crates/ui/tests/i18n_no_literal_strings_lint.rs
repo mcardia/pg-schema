@@ -111,10 +111,23 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   PostgreSQL schema name straight from `Introspector::discover_schemas`
 ///   — a database-given identifier, not app-authored prose, the same
 ///   "user data, not translatable text" category as the connection row.
+/// - `SchemaWorkspace.qml`'s tab-bar delegate text
+///   (`specs/reverse-engineering/tasks.md` task 22): `TabButton { text:
+///   modelData }` renders one imported schema's own name, straight from
+///   `WorkspaceModel::schemaNames` — the exact same "raw catalog data, not
+///   app-authored prose" category as `ImportWizard.qml`'s schema-picker row
+///   above (a fresh occurrence of the identical pattern). The same file's
+///   entity-tree delegate and tab-content placeholder both already route
+///   their own real prose (entity-kind group labels, the "diagram
+///   rendering ... later feature" note) through `tr(...)` regardless of
+///   this blanket, file-scoped allowlist entry — the allowlist only ever
+///   widens what this heuristic tolerates, never what this file's own code
+///   actually does.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
     ("ImportWizard.qml", "text"),
+    ("SchemaWorkspace.qml", "text"),
 ];
 
 #[test]
