@@ -73,7 +73,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
   11. `theming` — final styling pass over all existing surfaces
 - Execute each feature's `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
 - Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md`.
-- Workspace layout planned by the specs — canonical crate map: `crates/core` (pure domain), `crates/adapter-pg` (PostgreSQL: introspection, DDL apply, browsing), `crates/adapter-fs` (JSON project-directory storage), `crates/adapter-secrets` (Secret Service / portal), `crates/adapter-config` (app-level XDG config), `crates/ui` (cxx-qt + QML), `crates/app` (binary). These names are authoritative; specs and diagrams use them verbatim.
+- Workspace layout planned by the specs — canonical crate map: `crates/core` (pure domain), `crates/adapter-pg` (PostgreSQL: introspection, DDL apply, browsing), `crates/adapter-fs` (JSON project-directory storage), `crates/adapter-secrets` (Secret Service / portal), `crates/adapter-config` (app-level XDG config), `crates/ui` (cxx-qt + QML), `crates/app` (binary, over its own `bootstrap` library seam — `specs/reverse-engineering/tasks.md` task 23). These names are authoritative; specs and diagrams use them verbatim.
 - Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
 
 ## Session workflow

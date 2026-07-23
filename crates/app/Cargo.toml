@@ -21,8 +21,36 @@ adapter-secrets = { path = "../adapter-secrets" }
 adapter-pg = { path = "../adapter-pg" }
 ui = { path = "../ui" }
 
+[features]
+# CI-optional: gates `tests/end_to_end_smoke_integration.rs`, which spins up
+# a disposable `postgres:17` container via `testcontainers` +
+# `testcontainers-modules` (docs/standards/TESTING.md's sanctioned tool for
+# "containerized PostgreSQL" integration families) -- mirrors
+# `crates/adapter-pg/Cargo.toml`'s own `postgres-integration-tests` feature
+# name and rationale exactly (task-12 naming precedent, restated once per
+# crate that needs it). Off by default so `cargo nextest run --workspace`
+# never needs Docker; a developer opts in with
+# `--features postgres-integration-tests` on a machine with a reachable
+# Docker daemon (docs/development-environment.md's container-image
+# checklist).
+postgres-integration-tests = []
+
 [build-dependencies]
 cxx-qt-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The Docker-gated smoke test's own "control connection" idiom (applying
+# `fixtures/acme.sql` before the real import runs) -- mirrors
+# `crates/adapter-pg/tests/import_orchestrator_integration.rs`'s identical
+# `Control` helper and its identical, minimal feature set (no "macros": this
+# crate's own test is a plain, synchronous `#[test]` too, never
+# `#[tokio::test]`, for the same reason that file's own module doc gives).
+tokio = { version = "1.53.0", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+] }
+tokio-postgres = "0.7.18"
+testcontainers = { version = "0.27.3", features = ["blocking"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres"] }

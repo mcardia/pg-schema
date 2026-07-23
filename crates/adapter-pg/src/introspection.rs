@@ -283,11 +283,19 @@
 //! struct's own runtime against a `Client` whose driving task lives on
 //! the gateway's runtime works correctly regardless. Sharing a single
 //! instance (via an `Arc<BackgroundRuntime>` threaded into both structs'
-//! constructors) is a legitimate future refactor once app-level wiring
-//! (task 23) has a concrete reason to avoid the second worker-thread
-//! pool; nothing at this task's scope needs it decided now (YAGNI), and
-//! the doc comment above states the trade-off explicitly rather than
-//! leaving it to be rediscovered.
+//! constructors) was a candidate future refactor pending a concrete reason
+//! to avoid the second worker-thread pool; app-level wiring
+//! (`specs/reverse-engineering/tasks.md` task 23) has since investigated
+//! and settled the question with a live measurement rather than leaving it
+//! open — two full `BackgroundRuntime` constructions cost on the order of
+//! 2-4 ms total against task 23's own 2 s cold-start budget (roughly
+//! 0.1-0.2% of it), so sharing a single instance was judged not worth the
+//! constructor-signature/lifetime churn across two adapters for a YAGNI
+//! concern that never materialized. **Decision: the two-runtime design
+//! stays as documented here — no sharing refactor was performed.** See
+//! `crates/app/tests/cold_start_integration.rs`'s own "Live investigation:
+//! does the second `BackgroundRuntime` worker-thread pool matter to cold
+//! start?" module-doc section for the full measurement and reasoning.
 //!
 //! `pub`, all the way down to `version`'s own items: this crate's own
 //! `qml_smoke_probe`-precedent rule (`lib.rs`'s own comment on this

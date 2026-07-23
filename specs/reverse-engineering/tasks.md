@@ -29,5 +29,5 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 20. `ui`: workspace shell — main window, menu bar (Project / Edit / Database), standard shortcuts, pre-import empty state; connection manager re-hosted as the Connections dialog; undo-history's Edit-menu component mounted — QML tests
 - [x] 21. `ui`: import wizard — schema selection, progress, cancel, warnings report
 - [x] 22. `ui`: schema tabs + single collapsible entity tree (view-model, QML, bridge tests)
-- [ ] 23. `app`: wiring + end-to-end smoke — import reference DB → tabs and tree populated; cold-start measurement: launch → pre-import empty state in under 2 s (PRD target, owned here)
+- [x] 23. `app`: wiring + end-to-end smoke — import reference DB → tabs and tree populated; cold-start measurement: launch → pre-import empty state in under 2 s (PRD target, owned here)
 - [ ] 24. `README.md` feature summary update
