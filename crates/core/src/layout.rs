@@ -1,0 +1,30 @@
+//! `layout` — the diagram-layout domain: the placement (Sugiyama-style
+//! layered placement, `specs/diagram-layout/tasks.md` tasks 3-6) and
+//! orthogonal-routing (visibility/grid graph + A* + nudging, tasks 7-10)
+//! engines ADR-010 decided to build in-house, plus the model aspect that
+//! persists their output (`LayoutStore`, task 11) and the policy service
+//! that governs when they run (task 12). This task (2) lays the
+//! foundation both engines and the regression harness (tasks 15-16) build
+//! on: [`graph::LayoutGraph`] — the topology vocabulary — and
+//! [`metrics`] — the crossing-count/bend-count/path-length quality
+//! measurements spec.md's acceptance criterion names, independently
+//! testable ahead of either algorithm (ADR-010: "unusually
+//! TDD-compatible for a hard problem").
+//!
+//! See [`graph`]'s own module docs for why [`graph::LayoutGraph`] is a
+//! purpose-built topology type rather than a direct reuse of
+//! [`super::model::CrossReferenceGraph`], and for how
+//! [`graph::LayoutGraph::from_cross_references`] nonetheless reuses that
+//! graph as the source of which FK edges exist. See [`metrics`]'s own
+//! module docs for why the metric functions operate on routed connector
+//! geometry alone, independent of [`graph::LayoutGraph`] or node
+//! positions.
+
+mod graph;
+mod metrics;
+
+pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
+pub use metrics::{
+    ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
+    total_bend_count, total_path_length,
+};

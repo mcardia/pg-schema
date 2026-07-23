@@ -6,16 +6,19 @@
 //! instantiates it (per-aggregate version stamps and the stamp
 //! convention), the `model` domain — the ADR-007 model-file entity types
 //! reverse engineering populates incrementally (`model`'s own docs
-//! detail which entity types have landed so far) — and
-//! `reverse_engineering`, the domain service that imports a live
-//! database into that model (`reverse_engineering`'s own docs detail how
-//! far that service has landed so far). Zero Qt and zero tokio
+//! detail which entity types have landed so far) — `reverse_engineering`,
+//! the domain service that imports a live database into that model
+//! (`reverse_engineering`'s own docs detail how far that service has
+//! landed so far) — and `layout`, the ADR-010 in-house diagram-layout
+//! domain (placement, orthogonal routing, quality metrics; `layout`'s own
+//! docs detail how far it has landed so far). Zero Qt and zero tokio
 //! dependencies — the ADR-003 pure-core guard (docs/standards/TESTING.md)
 //! fails the build otherwise.
 
 pub mod connection;
 pub mod credentials;
 pub mod history;
+pub mod layout;
 pub mod model;
 pub mod ports;
 pub mod reverse_engineering;
