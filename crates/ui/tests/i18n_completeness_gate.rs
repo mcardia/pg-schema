@@ -230,6 +230,7 @@ use syn::visit::Visit;
 use syn::{Attribute, Expr, ExprLit, ExprMethodCall, File, Item, ItemFn, ItemMod, Lit};
 use ui::i18n::catalog::{CatalogBundle, CatalogRegistry, ShippedCatalogSource};
 use ui::i18n::error_mapping;
+use ui::import_wizard_state;
 
 /// Canonical, relative-to-crate-root location of the shipped English
 /// baseline catalog's `.ftl` source. See the module documentation's
@@ -251,6 +252,15 @@ fn every_referenced_key_exists_in_the_english_baseline_catalog() {
     // ("Gate coverage") for why this exhaustive enumeration is the chosen
     // option (a) plug-in point instead.
     referenced.extend(error_mapping::all_message_keys().map(str::to_string));
+    // Reverse-engineering task 21's import wizard: `ImportWizard.qml`
+    // resolves its current-phase label via `root.tr(root.currentPhaseKey)`
+    // — a computed key sourced from a Rust signal argument
+    // (`crate::import_wizard_state::extraction_phase_message_key`), the
+    // exact same "returns a key through a variable" shape task 8's error
+    // mapper already established this gate's own enumeration plug-in point
+    // for. `import_wizard_state::all_phase_message_keys` is that same
+    // option (a), applied to this module's own small, pure enumeration.
+    referenced.extend(import_wizard_state::all_phase_message_keys().map(str::to_string));
 
     let baseline_path = ui_root.join(ENGLISH_BASELINE_RELATIVE_PATH);
     match missing_keys(&referenced, &baseline_path) {

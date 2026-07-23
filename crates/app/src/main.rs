@@ -5,16 +5,21 @@
 //!
 //! 1. [`telemetry::init`] — `tracing` subscriber and panic hook first, so
 //!    every step below can log.
-//! 2. [`composition::assemble`] — the concrete `SecretStore`/`DbGateway`
-//!    adapters plus the shared, empty `DefinitionsCollection`; the config
-//!    store itself is built here, from the real XDG directory.
+//! 2. [`composition::assemble`] — the concrete `SecretStore`/`DbGateway`/
+//!    `Introspector` adapters plus the shared, empty `DefinitionsCollection`;
+//!    the config store itself is built here, from the real XDG directory.
 //! 3. `QGuiApplication` → `QQmlApplicationEngine` are constructed next
 //!    (`docs/standards/CXX-QT.md`'s "Application entry" recipe, literal
-//!    order), then the two `PgSchema.ConnectionManagement` QObjects
+//!    order), then the `PgSchema.ConnectionManagement` QObjects
 //!    (`ui::definitions_model::qobject::DefinitionsModel`,
 //!    `ui::connection_manager::qobject::ConnectionManagerBridge`) are
-//!    constructed and `configure`d over the composition above, and the
-//!    undo-history bridge (`ui::undo_bridge::qobject::UndoHistoryBridge`,
+//!    constructed and `configure`d over the composition above; the import
+//!    wizard bridge (`ui::import_wizard::qobject::ImportWizardBridge`,
+//!    `specs/reverse-engineering/tasks.md` task 21) is constructed and
+//!    `configure`d right after, reusing
+//!    `ConnectionManagerBridge::session_registry()`'s own `SessionRegistry`
+//!    instance; and the undo-history bridge
+//!    (`ui::undo_bridge::qobject::UndoHistoryBridge`,
 //!    `specs/reverse-engineering/tasks.md` task 20) is constructed with no
 //!    `configure` call of its own — see this file's own "The undo-history
 //!    bridge" section further below. `DefinitionsModel::load` seeds the
@@ -129,6 +134,7 @@ use ui::i18n::bridge_state::LanguageOverridePersister;
 use ui::i18n::catalog::CatalogRegistry;
 use ui::i18n::resolver::Resolver;
 use ui::i18n_bridge::qobject::TranslationBridge;
+use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
 
 /// The application's root QML document: `crates/ui/qml/main.qml`, compiled
@@ -217,6 +223,18 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&composition.secrets),
     );
 
+    // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
+    // 21): reuses the exact `SessionRegistry` instance
+    // `connection_manager_bridge` itself connects sessions into
+    // (`ConnectionManagerBridge::session_registry`'s own doc) — constructed
+    // only after the call above, so that registry already exists to hand
+    // over. No second, parallel session-tracking mechanism is created.
+    let mut import_wizard_bridge = ImportWizardBridge::new();
+    import_wizard_bridge.pin_mut().configure(
+        Arc::clone(&composition.introspector),
+        connection_manager_bridge.session_registry(),
+    );
+
     // The undo-history bridge (`specs/reverse-engineering/tasks.md` task
     // 20): no `configure` call, no adapter — see this file's own module doc,
     // "The undo-history bridge" section, for why. The workspace shell
@@ -266,6 +284,10 @@ fn main() -> anyhow::Result<()> {
     initial_properties.insert(
         QString::from("undoHistoryBridge"),
         qobject_variant::qobject_to_qvariant(undo_history_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("importWizardBridge"),
+        qobject_variant::qobject_to_qvariant(import_wizard_bridge.pin_mut().upcast_pin()),
     );
     // `set_initial_properties`/`load` both take `self: Pin<&mut Self>` by
     // value — `Pin::as_mut` reborrows rather than moving `engine` out from

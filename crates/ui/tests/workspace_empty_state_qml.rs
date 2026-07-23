@@ -18,6 +18,12 @@
 //! here without `objectName`: the two internal, un-actioned `Button`s this
 //! component wraps them in have no such public surface, but the `Action`s
 //! themselves are the component's own declared, public API.
+//!
+//! `importAction` was disabled at task 20's landing (the wizard it would
+//! open did not exist yet); `specs/reverse-engineering/tasks.md` task 21
+//! wires it for real (`importRequested`, mirroring `manageConnectionsRequested`
+//! exactly) once `ImportWizardDialog.qml` exists to open — this file's own
+//! assertions below were updated in that same task.
 
 use std::sync::{Arc, Mutex};
 
@@ -82,6 +88,7 @@ Window {
     required property QmlSmokeProbe probe
 
     property int manageConnectionsRequestedCount: 0
+    property int importRequestedCount: 0
 
     WorkspaceEmptyState {
         id: emptyState
@@ -90,6 +97,10 @@ Window {
         onManageConnectionsRequested: {
             root.manageConnectionsRequestedCount += 1;
             root.probe.record("manage-connections-requested-count", root.manageConnectionsRequestedCount.toString());
+        }
+        onImportRequested: {
+            root.importRequestedCount += 1;
+            root.probe.record("import-requested-count", root.importRequestedCount.toString());
         }
     }
 
@@ -101,13 +112,16 @@ Window {
         root.probe.record("open-project-text", emptyState.openProjectAction.text);
         root.probe.record("open-project-enabled", emptyState.openProjectAction.enabled ? "true" : "false");
         root.probe.record("manage-connections-requested-count", root.manageConnectionsRequestedCount.toString());
+        root.probe.record("import-requested-count", root.importRequestedCount.toString());
 
         // Proves the click path all the way through: `Action.trigger()` is
         // the same documented entry point a bound `Button { action: ... }`'s
         // own click ultimately calls internally, so this exercises the real
-        // `onTriggered: root.manageConnectionsRequested()` handler declared
-        // inside the real, shipped `WorkspaceEmptyState.qml`.
+        // `onTriggered: root.manageConnectionsRequested()`/
+        // `onTriggered: root.importRequested()` handlers declared inside the
+        // real, shipped `WorkspaceEmptyState.qml`.
         emptyState.manageConnectionsAction.trigger();
+        emptyState.importAction.trigger();
     }
 }
 "#;
@@ -122,7 +136,8 @@ fn recorded(probe: &mut cxx::UniquePtr<QmlSmokeProbe>, key: &str) -> String {
 }
 
 #[test]
-fn the_empty_state_offers_exactly_the_three_entry_actions_with_only_manage_connections_wired() {
+fn the_empty_state_offers_exactly_the_three_entry_actions_with_manage_connections_and_import_wired()
+{
     // SAFETY: see `crates/ui/tests/i18n_qml_smoke.rs`'s own identical
     // `QT_QPA_PLATFORM` note — one `#[test]` in this file, one process under
     // `cargo-nextest` (TESTING.md's primary runner) regardless.
@@ -197,17 +212,17 @@ fn the_empty_state_offers_exactly_the_three_entry_actions_with_only_manage_conne
             .to_string()
     );
 
-    // --- Only "manage connections" is actionable -- the import wizard
-    // (task 21) and project open (specs/project-save-load/) do not exist
-    // yet, so both stay present but disabled -------------------------------
+    // --- "Manage connections" and "Import" are both actionable -- task 21
+    // lands the import wizard; project open (specs/project-save-load/) does
+    // not exist yet, so it alone stays present but disabled ----------------
     assert_eq!(recorded(&mut probe, "manage-connections-enabled"), "true");
-    assert_eq!(recorded(&mut probe, "import-enabled"), "false");
+    assert_eq!(recorded(&mut probe, "import-enabled"), "true");
     assert_eq!(recorded(&mut probe, "open-project-enabled"), "false");
 
-    // --- Triggering the manage-connections action fires
-    // manageConnectionsRequested exactly once -------------------------------
+    // --- Triggering each action fires its own signal exactly once ---------
     assert_eq!(
         recorded(&mut probe, "manage-connections-requested-count"),
         "1"
     );
+    assert_eq!(recorded(&mut probe, "import-requested-count"), "1");
 }

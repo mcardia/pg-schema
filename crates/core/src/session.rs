@@ -273,6 +273,47 @@ impl SessionRegistry {
             SessionState::Disconnected
         }
     }
+
+    /// Looks up the live session registered for `id` and, if one exists,
+    /// calls `f` with a borrowed `&dyn DbSession` reference to it, returning
+    /// `Some(f`'s result`)`; `None` if no session is registered for `id`.
+    ///
+    /// This is how a later port consumer (reverse-engineering's
+    /// `Introspector`, `specs/reverse-engineering/tasks.md` task 21) reaches
+    /// an already-connected session by definition id — every operation on
+    /// [`crate::ports::Introspector`]-shaped ports (`Introspector::
+    /// discover_schemas`/`extract`, `ImportOrchestrator::import`) is
+    /// itself fire-and-forget: it only needs the `&dyn DbSession` borrow for
+    /// the instant of the call that kicks the operation off (queuing work on
+    /// the adapter's own background runtime and returning a
+    /// [`crate::ports::CancellationHandle`] immediately), never across the
+    /// operation's full lifetime — so a callback-scoped borrow, rather than
+    /// a longer-lived handle this registry would otherwise have to hand out
+    /// unsafely, is enough. `f`'s own return value (typically a
+    /// `Box<dyn CancellationHandle>`) escapes this call by ordinary value,
+    /// not by reference, so nothing here outlives the lock.
+    ///
+    /// Holds the `entries` lock for `f`'s entire duration — safe by the same
+    /// reasoning the module's "Thread safety" section already establishes
+    /// for `connect`'s own `on_unsolicited_disconnect` registration: `f` is
+    /// expected to do nothing but kick off a fire-and-forget port call (no
+    /// blocking, no I/O, no re-entry into this registry), so the lock is
+    /// held only as long as that call itself takes to return, matching
+    /// every other short critical section in this type. A port
+    /// implementation whose `discover_schemas`/`extract`/`import` call
+    /// happens to deliver its result *synchronously* from within this same
+    /// call (a test double scripted for immediate delivery, for instance)
+    /// is still safe: the completion closure such a call invokes never
+    /// calls back into this registry either, so no reentrant lock
+    /// acquisition is possible either way.
+    pub fn with_session<R>(
+        &self,
+        id: DefinitionId,
+        f: impl FnOnce(&dyn DbSession) -> R,
+    ) -> Option<R> {
+        let entries = self.entries.lock().unwrap();
+        entries.get(&id).map(|entry| f(entry.session.as_ref()))
+    }
 }
 
 #[cfg(test)]
@@ -529,5 +570,44 @@ mod tests {
         // and route through the gateway exactly once more.
         registry.disconnect(id).unwrap();
         assert_eq!(gateway.disconnect_call_count(), 2);
+    }
+
+    #[test]
+    fn with_session_is_none_for_an_unregistered_definition() {
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
+
+        let result = registry.with_session(DefinitionId::new(1), |_session| "called");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn with_session_calls_f_with_the_registered_session_and_returns_its_result() {
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
+        let id = DefinitionId::new(1);
+        let session = open_fake_session(&gateway, "prod");
+        let (_fired, notice) = notice();
+        registry.connect(id, session, notice).unwrap();
+
+        let result = registry.with_session(id, |_session| 42);
+
+        assert_eq!(result, Some(42));
+    }
+
+    #[test]
+    fn with_session_never_reaches_a_session_disconnected_in_the_meantime() {
+        let gateway = Arc::new(FakeDbGateway::new());
+        let registry = SessionRegistry::new(Arc::clone(&gateway) as Arc<dyn DbGateway>);
+        let id = DefinitionId::new(1);
+        let session = open_fake_session(&gateway, "prod");
+        let (_fired, notice) = notice();
+        registry.connect(id, session, notice).unwrap();
+        registry.disconnect(id).unwrap();
+
+        let result = registry.with_session(id, |_session| "called");
+
+        assert_eq!(result, None);
     }
 }

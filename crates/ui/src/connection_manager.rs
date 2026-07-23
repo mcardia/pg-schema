@@ -141,6 +141,16 @@ pub mod qobject {
         #[cxx_name = "isConnected"]
         #[qinvokable]
         fn is_connected(self: &ConnectionManagerBridge, id: i64) -> bool;
+
+        /// How many saved definitions currently have a live session
+        /// registered — reverse engineering's import wizard step (`specs/
+        /// reverse-engineering/tasks.md` task 21) uses this for its own
+        /// step-0 fallback affordance (`crates/ui/qml/ImportWizard.qml`'s
+        /// own doc): whether anything is actually selectable right now,
+        /// not merely how many definitions are saved.
+        #[cxx_name = "connectedDefinitionCount"]
+        #[qinvokable]
+        fn connected_definition_count(self: &ConnectionManagerBridge) -> i32;
     }
 
     unsafe extern "RustQt" {
@@ -306,6 +316,19 @@ impl qobject::ConnectionManagerBridge {
         self.state
             .as_ref()
             .expect("ConnectionManagerBridge::configure must be called before use")
+    }
+
+    /// Hands back the exact [`pg_schema_core::session::SessionRegistry`]
+    /// this bridge's connect/disconnect invokables populate — see
+    /// `ConnectionOpsState::session_registry`'s own doc for the full
+    /// rationale. Plain Rust method, never exposed to QML: the composition
+    /// root is this accessor's one real caller, reading it once, after
+    /// `configure`, to wire the import wizard's own bridge
+    /// (`crate::import_wizard`, `specs/reverse-engineering/tasks.md` task
+    /// 21) to the very same registry this bridge itself connects sessions
+    /// into.
+    pub fn session_registry(&self) -> Arc<pg_schema_core::session::SessionRegistry> {
+        self.state().session_registry()
     }
 
     pub fn test_connection_with_values(
@@ -499,5 +522,9 @@ impl qobject::ConnectionManagerBridge {
     pub fn is_connected(&self, id: i64) -> bool {
         let definition_id = DefinitionId::new(id as u64);
         self.state().state(definition_id) == SessionState::Connected
+    }
+
+    pub fn connected_definition_count(&self) -> i32 {
+        self.state().connected_definition_count() as i32
     }
 }

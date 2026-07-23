@@ -19,7 +19,9 @@
 // (`UndoRedoController.qml`, `specs/undo-history/tasks.md` task 6), and the
 // workspace shell's own re-hosted Connections dialog and pre-import empty
 // state (`ConnectionsDialog.qml`, `WorkspaceEmptyState.qml`,
-// `specs/reverse-engineering/tasks.md` task 20). `qml/main.qml` (task 20 of
+// `specs/reverse-engineering/tasks.md` task 20), and the import wizard
+// (`ImportWizard.qml`, `ImportWizardDialog.qml`, task 21). `qml/main.qml`
+// (task 20 of
 // `specs/connection-management/tasks.md`, later extended into the workspace
 // shell by task 20 of `specs/reverse-engineering/tasks.md`) is the
 // application's root document — lowercase, so it is bundled as a plain
@@ -39,6 +41,8 @@ fn main() {
         "qml/UndoRedoController.qml",
         "qml/ConnectionsDialog.qml",
         "qml/WorkspaceEmptyState.qml",
+        "qml/ImportWizard.qml",
+        "qml/ImportWizardDialog.qml",
         "qml/main.qml",
     ]);
 
@@ -48,6 +52,7 @@ fn main() {
         "src/i18n_bridge.rs",
         "src/i18n_system_locale.rs",
         "src/undo_bridge.rs",
+        "src/import_wizard.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`

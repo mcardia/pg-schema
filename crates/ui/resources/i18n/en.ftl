@@ -38,6 +38,7 @@ error-definitions-load-failed = Failed to load the connection definitions.
 error-definitions-save-failed = Failed to save the connection definitions.
 error-session-already-connected = A session is already connected for this definition.
 error-session-not-connected = No session is connected for this definition.
+error-import-connection-lost = The import was aborted: the connection was lost, or a required privilege was revoked mid-import.
 
 ## The unmapped-code generic path (spec.md's "Core error mapping"
 ## exception): renders when a core error code has no dedicated error-*
@@ -129,10 +130,60 @@ workspace-menu-project-quit = Quit
 workspace-menu-edit = Edit
 workspace-menu-database = Database
 workspace-menu-database-connections = Connections…
+workspace-menu-database-import = Import…
 
 workspace-connections-dialog-title = Connections
+workspace-import-dialog-title = Import a database
 
 workspace-empty-state-guidance = No project is open yet. Manage your database connections, import a database to reverse engineer, or open an existing project to get started.
 workspace-empty-state-manage-connections-button = Manage connections
 workspace-empty-state-import-button = Import a database
 workspace-empty-state-open-project-button = Open a project
+
+## import-wizard-* — the import wizard's own content namespace
+## (specs/reverse-engineering/tasks.md task 21): schema selection,
+## progress, cancel, and result, over ImportWizardBridge
+## (crates/ui/src/import_wizard.rs). The dialog shell's own title lives
+## under workspace-* above (mirrors workspace-connections-dialog-title:
+## the dialog is owned by the workspace shell; its internal content is
+## this namespace, mirroring how connection-* is ConnectionManager's own
+## internal-content namespace).
+
+import-wizard-step-connection-guidance = Pick a database you are currently connected to, then continue.
+import-wizard-no-connections = No saved connection is currently connected. Open Connections and connect to one first.
+import-wizard-open-connections-button = Open Connections…
+import-wizard-next-button = Next
+import-wizard-close-button = Close
+
+import-wizard-discovering = Listing schemas…
+import-wizard-blocked-message = No schemas are visible with this connection's privileges. The import cannot proceed.
+import-wizard-cancel-button = Cancel
+import-wizard-start-button = Start import
+
+import-wizard-step-progress-title = Importing…
+import-wizard-preparing = Preparing…
+
+import-wizard-succeeded = Import completed: { $schemaCount ->
+    [one] 1 schema imported.
+   *[other] { $schemaCount } schemas imported.
+}
+import-wizard-external-notices = { $noticeCount ->
+    [one] 1 reference points outside the imported schemas (informational).
+   *[other] { $noticeCount } references point outside the imported schemas (informational).
+}
+import-wizard-warnings = { $warningCount ->
+    [one] 1 object was skipped due to a degraded catalog read.
+   *[other] { $warningCount } objects were skipped due to a degraded catalog read.
+}
+import-wizard-cancelled = Import cancelled. No changes were made.
+import-wizard-new-import-button = New import
+
+import-wizard-phase-sequences = Sequences
+import-wizard-phase-enum-types = Enum types
+import-wizard-phase-domain-types = Domain types
+import-wizard-phase-composite-types = Composite types
+import-wizard-phase-tables = Tables
+import-wizard-phase-views = Views
+import-wizard-phase-materialized-views = Materialized views
+import-wizard-phase-functions = Functions
+import-wizard-phase-procedures = Procedures

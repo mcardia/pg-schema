@@ -76,6 +76,7 @@ use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
 use ui::i18n::resolver::Resolver;
 use ui::i18n::selector::LanguageOverride;
 use ui::i18n_bridge::qobject::TranslationBridge;
+use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
@@ -140,6 +141,7 @@ Item {
     required property ConnectionManagerBridge connectionManagerBridge
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
+    required property ImportWizardBridge importWizardBridge
     required property QmlSmokeProbe probe
 
     Loader {
@@ -183,6 +185,8 @@ Item {
             root.probe.record("database-menu-count", databaseMenu.count.toString());
             const connectionsItem = databaseMenu.itemAt(0);
             root.probe.record("connections-text", connectionsItem.text);
+            const importItem = databaseMenu.itemAt(1);
+            root.probe.record("import-text", importItem.text);
         }
     }
 
@@ -201,7 +205,8 @@ Item {
             "definitionsModel": root.definitionsModel,
             "connectionManagerBridge": root.connectionManagerBridge,
             "translationBridge": root.translationBridge,
-            "undoHistoryBridge": root.undoHistoryBridge
+            "undoHistoryBridge": root.undoHistoryBridge,
+            "importWizardBridge": root.importWizardBridge
         });
     }
 }
@@ -230,6 +235,13 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     let mut undo_bridge = UndoHistoryBridge::new();
     let mut definitions_model = DefinitionsModel::new();
     let mut connection_manager_bridge = ConnectionManagerBridge::new();
+    // Deliberately unconfigured, mirroring `definitions_model`/
+    // `connection_manager_bridge` above (this file's own module doc): this
+    // test's concern is the shell's structure, not the import wizard's own
+    // already-tested behavior, and the Database menu's "Import…" entry only
+    // needs `importWizardDialog.open()` to run, never any invokable that
+    // would panic on an unconfigured `ImportWizardBridge`.
+    let mut import_wizard_bridge = ImportWizardBridge::new();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -259,6 +271,10 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     initial_properties.insert(
         QString::from("undoHistoryBridge"),
         qobject_to_qvariant(undo_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("importWizardBridge"),
+        qobject_to_qvariant(import_wizard_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -383,19 +399,26 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     );
     assert_eq!(recorded(&mut probe, "redo-enabled"), "false");
 
-    // --- Database: only Connections... -- import/reverse-engineer (task 21,
-    // not yet executed) and generate-DDL/sync/drift-check (ddl-generation/
-    // live-sync, not started) are all absent ------------------------------
+    // --- Database: Connections... and Import... -- task 21 lands the
+    // latter; generate-DDL/sync/drift-check (ddl-generation/live-sync, not
+    // started) are still absent --------------------------------------------
     assert_eq!(
         recorded(&mut probe, "database-menu-count"),
-        "1",
-        "only Connections... -- the import wizard (task 21) has not landed yet"
+        "2",
+        "Connections... and Import... -- ddl-generation/live-sync have not landed yet"
     );
     assert_eq!(
         recorded(&mut probe, "connections-text"),
         translation_bridge
             .pin_mut()
             .tr(&QString::from("workspace-menu-database-connections"))
+            .to_string()
+    );
+    assert_eq!(
+        recorded(&mut probe, "import-text"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-database-import"))
             .to_string()
     );
 }

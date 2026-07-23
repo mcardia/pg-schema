@@ -9,10 +9,10 @@
 //!
 //! ## What is mapped
 //!
-//! Every `thiserror`-derived error enum `crates/core` defines today, as of
-//! the connection-management feature (verified by inspection: `grep -rn
-//! "thiserror::Error" crates/core/src`) — six enums, eighteen variants,
-//! eighteen `error-*` keys, one per variant:
+//! Every `thiserror`-derived error enum `crates/core` defines as of
+//! reverse-engineering task 21 (verified by inspection: `grep -rn
+//! "thiserror::Error" crates/core/src`) — seven enums, nineteen variants,
+//! nineteen `error-*` keys, one per variant:
 //!
 //! - [`ConnectionDefinitionError`]: `EmptyName`, `EmptyHost`, `InvalidPort`,
 //!   `EmptyDatabase`, `EmptyUser`
@@ -22,6 +22,15 @@
 //! - [`SecretStoreError`]: `Unavailable`, `AccessDenied`
 //! - [`DefinitionStoreError`]: `LoadFailed`, `SaveFailed`
 //! - [`SessionRegistryError`]: `AlreadyConnected`, `NotConnected`
+//! - [`IntrospectionFailure`] (`specs/reverse-engineering/tasks.md` task
+//!   21): `ConnectionLost` — the one whole-operation failure
+//!   `Introspector::discover_schemas`/`extract`/`ImportOrchestrator::import`
+//!   can report; `crates/adapter-pg/src/introspection.rs`'s own "Degraded
+//!   paths" module doc records that a privilege revocation surfaces through
+//!   this exact same variant, "the same disposition as connection loss" —
+//!   so `error-import-connection-lost`'s own catalog text below covers both
+//!   of spec.md's mid-import abort exceptions at once, honestly, rather
+//!   than implying a distinction this port cannot actually draw.
 //!
 //! `pg_schema_core::credentials::CredentialOutcome` is deliberately **not**
 //! mapped here: it is not itself a `thiserror` error type — a plain outcome
@@ -33,7 +42,7 @@
 //! is an exhaustive `match` with no wildcard arm: the compiler, not a
 //! human, is what actually enforces "an error type without a mapped key is
 //! a defect" (`docs/standards/logging-errors.md`) — adding a new variant to
-//! any of the six enums above breaks this crate's build until a key is
+//! any of the seven enums above breaks this crate's build until a key is
 //! added for it here.
 //!
 //! ## The unmapped-code generic path
@@ -90,7 +99,7 @@
 //! independently compiler-checked against each enum's variant count —
 //! forgetting to add a new variant's sample here would not itself fail to
 //! compile. This residual risk is accepted and documented rather than
-//! solved with an enum-iteration crate (e.g. `strum`): six enums, eighteen
+//! solved with an enum-iteration crate (e.g. `strum`): seven enums, nineteen
 //! variants total, all payload-irrelevant to key selection, is well within
 //! what a same-function, colocated array and its own pinned unit test
 //! (`all_message_keys_enumerates_every_mapped_key_plus_the_generic_fallback`)
@@ -102,6 +111,7 @@ use pg_schema_core::connection::{
     ConnectionDefinitionError, ConnectionFailure, ConnectionName, DefinitionId, DefinitionsError,
 };
 use pg_schema_core::ports::{DefinitionStoreError, SecretStoreError};
+use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use pg_schema_core::session::SessionRegistryError;
 
 /// The `error-` namespace's fallback key (`docs/reference/translations.md`):
@@ -172,6 +182,16 @@ pub fn session_registry_message_key(error: &SessionRegistryError) -> &'static st
     match error {
         SessionRegistryError::AlreadyConnected(_) => "error-session-already-connected",
         SessionRegistryError::NotConnected(_) => "error-session-not-connected",
+    }
+}
+
+/// Maps every [`IntrospectionFailure`] variant to its `error-*` key.
+/// Exhaustive — see [`connection_definition_message_key`]'s doc; see the
+/// module documentation's "What is mapped" section for why one key covers
+/// both of spec.md's mid-import abort exceptions.
+pub fn introspection_failure_message_key(failure: &IntrospectionFailure) -> &'static str {
+    match failure {
+        IntrospectionFailure::ConnectionLost => "error-import-connection-lost",
     }
 }
 
@@ -246,6 +266,11 @@ fn session_registry_samples() -> [SessionRegistryError; 2] {
     ]
 }
 
+/// One representative instance of every [`IntrospectionFailure`] variant.
+fn introspection_failure_samples() -> [IntrospectionFailure; 1] {
+    [IntrospectionFailure::ConnectionLost]
+}
+
 /// Every message key this mapper can produce: one per real core error
 /// variant (18 today), plus [`GENERIC_ERROR_KEY`] — the i18n completeness
 /// gate's (`crates/ui/tests/i18n_completeness_gate.rs`) option (a) plug-in
@@ -279,6 +304,11 @@ pub fn all_message_keys() -> impl Iterator<Item = &'static str> {
             session_registry_samples()
                 .into_iter()
                 .map(|error| session_registry_message_key(&error)),
+        )
+        .chain(
+            introspection_failure_samples()
+                .into_iter()
+                .map(|error| introspection_failure_message_key(&error)),
         )
         .chain(std::iter::once(GENERIC_ERROR_KEY))
 }
@@ -395,6 +425,14 @@ mod tests {
     }
 
     #[test]
+    fn introspection_failure_variants_each_map_to_their_own_key() {
+        assert_eq!(
+            introspection_failure_message_key(&IntrospectionFailure::ConnectionLost),
+            "error-import-connection-lost"
+        );
+    }
+
+    #[test]
     fn an_unmapped_code_renders_the_generic_key() {
         assert_eq!(
             generic_error_message_key("some-future-core-error-not-yet-mapped"),
@@ -425,14 +463,15 @@ mod tests {
             "error-definitions-save-failed",
             "error-session-already-connected",
             "error-session-not-connected",
+            "error-import-connection-lost",
             "error-generic",
         ]);
 
         assert_eq!(keys, expected);
         assert_eq!(
             keys.len(),
-            19,
-            "18 mapped core-error keys plus the generic fallback"
+            20,
+            "19 mapped core-error keys plus the generic fallback"
         );
     }
 }

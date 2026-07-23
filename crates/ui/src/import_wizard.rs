@@ -1,0 +1,426 @@
+//! The `cxx-qt` bridge for the import wizard controller
+//! (`specs/reverse-engineering/tasks.md` task 21): schema discovery and
+//! import orchestration over `pg_schema_core::reverse_engineering`'s
+//! `Introspector`/`ImportOrchestrator` ports, plus their cancellation. See
+//! `crate::import_wizard_state` (this file's own logic layer) for the full
+//! design rationale — this file only converts boundary types and marshals
+//! results onto the Qt thread, exactly like
+//! `crate::connection_manager::qobject::ConnectionManagerBridge`'s own
+//! module doc describes for its own operations. Read that file's "Thread
+//! marshaling" section first; it applies here unchanged:
+//! `discoverSchemas`/`startImport` are fire-and-forget, so every completion
+//! closure below is built around a `CxxQtThread` obtained *before* the
+//! fire-and-forget call is made, and does nothing off the Qt thread but
+//! `qt_thread.queue(...)` — no property mutation, no signal emission
+//! happens directly on whatever thread a closure itself runs on.
+//! `startImport`'s `on_progress`/`on_warning` additionally follow the exact
+//! same discipline for every one of their (potentially many) calls, not
+//! just the final one.
+//!
+//! ## Session lookup: "no live session" is a synchronous rejection, not an
+//! async result
+//!
+//! [`crate::import_wizard_state::SessionLookupError::NoLiveSession`] is
+//! discovered synchronously, on the Qt thread, inside the invokable itself
+//! (before any fire-and-forget call is even made) — so, unlike a real
+//! `IntrospectionFailure`, it is reported by calling
+//! `schemaDiscoveryFailed`/`importFailed` directly, with no
+//! `qt_thread.queue(...)` needed (mirrors
+//! `ConnectionManagerBridge::connect_session`'s own synchronous
+//! `ConnectRequestError::NotFound` rejection). It reuses
+//! `pg_schema_core::session::SessionRegistryError::NotConnected`'s own
+//! catalog key (`error-session-not-connected`) through
+//! `crate::i18n::error_mapping::session_registry_message_key` — the same
+//! "reuse the existing key rather than mint a parallel one" call
+//! `ConnectionManagerBridge::connect_session`'s own doc already makes for
+//! `DefinitionsError::NotFound`.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+
+        include!("cxx-qt-lib/core/qlist/qlist_QString.h");
+        type QList_QString = cxx_qt_lib::QList<QString>;
+    }
+
+    extern "RustQt" {
+        /// The import wizard controller: schema discovery and import
+        /// orchestration, plus their cancellation. See the module doc for
+        /// the full contract.
+        #[qobject]
+        #[qml_element]
+        type ImportWizardBridge = super::ImportWizardBridgeRust;
+
+        /// Lists every non-system schema visible through the live session
+        /// registered for `connection_id` (spec: "list all non-system
+        /// schemas ... all pre-selected"). The outcome arrives later via
+        /// `schemasDiscovered`, `schemasBlocked` (spec's zero-visible-
+        /// schemas exception), or `schemaDiscoveryFailed` — never as this
+        /// call's return value. Returns `false` immediately, emitting
+        /// `schemaDiscoveryFailed` with no fire-and-forget call ever made,
+        /// if `connection_id` has no live session registered right now
+        /// (module doc's "Session lookup" section).
+        #[cxx_name = "discoverSchemas"]
+        #[qinvokable]
+        fn discover_schemas(self: Pin<&mut ImportWizardBridge>, connection_id: i64) -> bool;
+
+        /// Cancels the most recently started `discoverSchemas`, if it has
+        /// not already completed — best-effort, per
+        /// `pg_schema_core::ports::db_gateway`'s cancellation contract (the
+        /// result signal may still fire, unless suppressed by this
+        /// bridge's own per-attempt token —
+        /// `crate::import_wizard_state`'s own doc).
+        #[cxx_name = "cancelDiscoverSchemas"]
+        #[qinvokable]
+        fn cancel_discover_schemas(self: Pin<&mut ImportWizardBridge>);
+
+        /// Runs the import for `schemas` (each a schema name from a prior
+        /// `schemasDiscovered` signal) over the live session registered for
+        /// `connection_id`. Progress streams via `importPhaseStarted`/
+        /// `importPhaseCompleted`; the final outcome arrives via
+        /// `importSucceeded` or `importFailed`, never as this call's return
+        /// value. Returns `false` immediately — with no fire-and-forget
+        /// call ever made — if `connection_id` has no live session
+        /// registered right now, or if `schemas` is empty.
+        #[cxx_name = "startImport"]
+        #[qinvokable]
+        fn start_import(
+            self: Pin<&mut ImportWizardBridge>,
+            connection_id: i64,
+            schemas: &QList_QString,
+        ) -> bool;
+
+        /// Cancels the most recently started `startImport`, if it has not
+        /// already completed (same best-effort contract as
+        /// `cancelDiscoverSchemas`).
+        #[cxx_name = "cancelImport"]
+        #[qinvokable]
+        fn cancel_import(self: Pin<&mut ImportWizardBridge>);
+    }
+
+    unsafe extern "RustQt" {
+        /// `discoverSchemas` succeeded with at least one visible schema.
+        #[qsignal]
+        #[cxx_name = "schemasDiscovered"]
+        fn schemas_discovered(self: Pin<&mut ImportWizardBridge>, schemas: &QList_QString);
+
+        /// `discoverSchemas` succeeded but found zero visible schemas —
+        /// spec's "insufficient privileges: clear message, import blocked"
+        /// exception.
+        #[qsignal]
+        #[cxx_name = "schemasBlocked"]
+        fn schemas_blocked(self: Pin<&mut ImportWizardBridge>);
+
+        /// `discoverSchemas` failed outright (connection lost, or a
+        /// required privilege was revoked — see
+        /// `crate::i18n::error_mapping`'s own "What is mapped" section for
+        /// why one key covers both), or could not even start because no
+        /// live session was registered for the requested connection.
+        /// `message_key` is the i18n catalog key to resolve via
+        /// `translationBridge.tr(...)`; `detail` stays a log-only
+        /// description, never shown verbatim to the user
+        /// (docs/standards/logging-errors.md).
+        #[qsignal]
+        #[cxx_name = "schemaDiscoveryFailed"]
+        fn schema_discovery_failed(
+            self: Pin<&mut ImportWizardBridge>,
+            message_key: &QString,
+            detail: &QString,
+        );
+
+        /// One extraction phase's catalog query has started;
+        /// `phase_key` is `crate::import_wizard_state::extraction_phase_message_key`'s
+        /// own output for it, ready to resolve via
+        /// `translationBridge.tr(...)`.
+        #[qsignal]
+        #[cxx_name = "importPhaseStarted"]
+        fn import_phase_started(self: Pin<&mut ImportWizardBridge>, phase_key: &QString);
+
+        /// One extraction phase's catalog query returned; `object_count` is
+        /// how many objects of that kind were found.
+        #[qsignal]
+        #[cxx_name = "importPhaseCompleted"]
+        fn import_phase_completed(
+            self: Pin<&mut ImportWizardBridge>,
+            phase_key: &QString,
+            object_count: i32,
+        );
+
+        /// `startImport` completed successfully: `schema_count` schemas
+        /// were assembled, `external_reference_notice_count` references
+        /// point outside the imported selection (informational, spec's
+        /// Entity extraction exception), and `warning_count` objects were
+        /// reported via the port's own `on_warning` callback
+        /// (`crate::import_wizard_state`'s own doc: real, wired, and — per
+        /// this codebase's own live-verified finding — never actually
+        /// nonzero against any `Introspector` this crate ships today).
+        #[qsignal]
+        #[cxx_name = "importSucceeded"]
+        fn import_succeeded(
+            self: Pin<&mut ImportWizardBridge>,
+            schema_count: i32,
+            external_reference_notice_count: i32,
+            warning_count: i32,
+        );
+
+        /// `startImport` failed outright, or could not even start — same
+        /// `message_key`/`detail` shape as `schemaDiscoveryFailed`.
+        #[qsignal]
+        #[cxx_name = "importFailed"]
+        fn import_failed(
+            self: Pin<&mut ImportWizardBridge>,
+            message_key: &QString,
+            detail: &QString,
+        );
+    }
+
+    // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` — see the
+    // module doc's "Thread marshaling" section.
+    impl cxx_qt::Threading for ImportWizardBridge {}
+
+    #[namespace = "rust::cxxqtlib1"]
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/common.h");
+
+        /// Constructs a new, unconfigured `ImportWizardBridge` on the heap
+        /// — see `crate::definitions_model`'s identical
+        /// `definitions_model_new` for the full rationale.
+        #[cxx_name = "make_unique"]
+        fn import_wizard_bridge_new() -> UniquePtr<ImportWizardBridge>;
+    }
+}
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::QString;
+
+use pg_schema_core::connection::DefinitionId;
+use pg_schema_core::model::ObjectName;
+use pg_schema_core::ports::CancellationHandle;
+use pg_schema_core::reverse_engineering::{ExtractionProgress, ImportOutcome, Introspector};
+use pg_schema_core::session::{SessionRegistry, SessionRegistryError};
+
+use crate::i18n::error_mapping::{introspection_failure_message_key, session_registry_message_key};
+use crate::import_wizard_state::{
+    DiscoverSchemasOutcome, ImportWizardState, SessionLookupError, extraction_phase_message_key,
+};
+
+/// The backing Rust struct for [`qobject::ImportWizardBridge`]. `state` is
+/// `None` until [`qobject::ImportWizardBridge::configure`] runs — mirrors
+/// `crate::connection_manager::ConnectionManagerBridgeRust`'s identical
+/// pattern. The two handles let `cancelDiscoverSchemas`/`cancelImport`
+/// reach the most recently started attempt of each kind.
+#[derive(Default)]
+pub struct ImportWizardBridgeRust {
+    state: Option<ImportWizardState>,
+    discover_handle: Option<Box<dyn CancellationHandle>>,
+    import_handle: Option<Box<dyn CancellationHandle>>,
+}
+
+/// Builds the "no live session" rejection's `(message_key, detail)` pair —
+/// shared by `discover_schemas`/`start_import` (module doc's "Session
+/// lookup" section).
+fn no_live_session_message(connection_id: DefinitionId) -> (QString, QString) {
+    let key = QString::from(session_registry_message_key(
+        &SessionRegistryError::NotConnected(connection_id),
+    ));
+    let detail = QString::from("no live session is currently registered for this connection id");
+    (key, detail)
+}
+
+impl qobject::ImportWizardBridge {
+    /// Constructs a new, unconfigured instance on the heap — see
+    /// `crate::definitions_model::qobject::DefinitionsModel::new`'s
+    /// identical doc for the full rationale.
+    pub fn new() -> cxx::UniquePtr<Self> {
+        qobject::import_wizard_bridge_new()
+    }
+
+    /// Wires this controller to `introspector` (schema discovery, and the
+    /// `ImportOrchestrator` `crate::import_wizard_state::ImportWizardState::new`
+    /// builds around it for `startImport`) and `sessions` — the *same*
+    /// [`SessionRegistry`] instance
+    /// `crate::connection_manager::qobject::ConnectionManagerBridge::session_registry`
+    /// exposes, never a second, independent one (that accessor's own doc;
+    /// `crate::import_wizard_state`'s own module doc has the full
+    /// rationale). Plain Rust method, never exposed to QML — see
+    /// `crate::definitions_model`'s "Configuring before use" section; the
+    /// same rationale applies here.
+    pub fn configure(
+        self: Pin<&mut Self>,
+        introspector: Arc<dyn Introspector>,
+        sessions: Arc<SessionRegistry>,
+    ) {
+        self.rust_mut().state = Some(ImportWizardState::new(introspector, sessions));
+    }
+
+    fn state(&self) -> &ImportWizardState {
+        self.state
+            .as_ref()
+            .expect("ImportWizardBridge::configure must be called before use")
+    }
+
+    pub fn discover_schemas(mut self: Pin<&mut Self>, connection_id: i64) -> bool {
+        let definition_id = DefinitionId::new(connection_id as u64);
+        let qt_thread = self.as_mut().qt_thread();
+
+        let outcome = self
+            .as_ref()
+            .state()
+            .discover_schemas(definition_id, move |result| {
+                let _ =
+                    qt_thread.queue(move |mut bridge: Pin<&mut qobject::ImportWizardBridge>| {
+                        bridge.as_mut().rust_mut().discover_handle = None;
+                        match result {
+                            Ok(DiscoverSchemasOutcome::Discovered(schemas)) => {
+                                let list: qobject::QList_QString = schemas
+                                    .iter()
+                                    .map(|schema| QString::from(schema.as_str()))
+                                    .collect();
+                                bridge.as_mut().schemas_discovered(&list);
+                            }
+                            Ok(DiscoverSchemasOutcome::Blocked) => {
+                                bridge.as_mut().schemas_blocked();
+                            }
+                            Err(failure) => {
+                                let key =
+                                    QString::from(introspection_failure_message_key(&failure));
+                                let detail = QString::from(&failure.to_string());
+                                bridge.as_mut().schema_discovery_failed(&key, &detail);
+                            }
+                        }
+                    });
+            });
+
+        match outcome {
+            Ok(handle) => {
+                self.as_mut().rust_mut().discover_handle = Some(handle);
+                true
+            }
+            Err(SessionLookupError::NoLiveSession) => {
+                let (key, detail) = no_live_session_message(definition_id);
+                self.as_mut().schema_discovery_failed(&key, &detail);
+                false
+            }
+        }
+    }
+
+    pub fn cancel_discover_schemas(mut self: Pin<&mut Self>) {
+        // See `ConnectionManagerBridge::cancel_test_connection`'s identical
+        // rationale: the token invalidation is what actually guarantees a
+        // late result never overwrites state this cancel just asked for;
+        // the handle's `cancel()` is a courtesy to the adapter.
+        self.as_ref().state().invalidate_discover_attempt();
+        if let Some(handle) = self.as_mut().rust_mut().discover_handle.take() {
+            handle.cancel();
+        }
+    }
+
+    pub fn start_import(
+        mut self: Pin<&mut Self>,
+        connection_id: i64,
+        schemas: &qobject::QList_QString,
+    ) -> bool {
+        let definition_id = DefinitionId::new(connection_id as u64);
+        let schema_names: Vec<ObjectName> = schemas
+            .iter()
+            .filter_map(|schema| match ObjectName::new(schema.to_string()) {
+                Ok(name) => Some(name),
+                Err(error) => {
+                    tracing::warn!(%error, "startImport: dropping a schema name that failed validation");
+                    None
+                }
+            })
+            .collect();
+        if schema_names.is_empty() {
+            return false;
+        }
+
+        let warning_count = Arc::new(AtomicI32::new(0));
+        let warning_count_for_warning = Arc::clone(&warning_count);
+        let warning_count_for_complete = Arc::clone(&warning_count);
+
+        let qt_thread_progress = self.as_mut().qt_thread();
+        let qt_thread_complete = self.as_mut().qt_thread();
+
+        let on_progress = move |progress: ExtractionProgress| {
+            let _ = qt_thread_progress.queue(
+                move |mut bridge: Pin<&mut qobject::ImportWizardBridge>| match progress {
+                    ExtractionProgress::PhaseStarted(phase) => {
+                        let key = QString::from(extraction_phase_message_key(phase));
+                        bridge.as_mut().import_phase_started(&key);
+                    }
+                    ExtractionProgress::PhaseCompleted {
+                        phase,
+                        object_count,
+                    } => {
+                        let key = QString::from(extraction_phase_message_key(phase));
+                        bridge
+                            .as_mut()
+                            .import_phase_completed(&key, object_count as i32);
+                    }
+                },
+            );
+        };
+
+        let on_warning = move |_warning| {
+            warning_count_for_warning.fetch_add(1, Ordering::SeqCst);
+        };
+
+        let on_complete = move |result: Result<ImportOutcome, _>| {
+            let _ = qt_thread_complete.queue(
+                move |mut bridge: Pin<&mut qobject::ImportWizardBridge>| {
+                    bridge.as_mut().rust_mut().import_handle = None;
+                    match result {
+                        Ok(outcome) => {
+                            let schema_count = outcome.schemas().len() as i32;
+                            let notice_count = outcome.external_reference_notices().len() as i32;
+                            let warnings = warning_count_for_complete.load(Ordering::SeqCst);
+                            bridge
+                                .as_mut()
+                                .import_succeeded(schema_count, notice_count, warnings);
+                        }
+                        Err(failure) => {
+                            let key = QString::from(introspection_failure_message_key(&failure));
+                            let detail = QString::from(&failure.to_string());
+                            bridge.as_mut().import_failed(&key, &detail);
+                        }
+                    }
+                },
+            );
+        };
+
+        let outcome = self.as_ref().state().start_import(
+            definition_id,
+            schema_names,
+            on_progress,
+            on_warning,
+            on_complete,
+        );
+
+        match outcome {
+            Ok(handle) => {
+                self.as_mut().rust_mut().import_handle = Some(handle);
+                true
+            }
+            Err(SessionLookupError::NoLiveSession) => {
+                let (key, detail) = no_live_session_message(definition_id);
+                self.as_mut().import_failed(&key, &detail);
+                false
+            }
+        }
+    }
+
+    pub fn cancel_import(mut self: Pin<&mut Self>) {
+        // See `cancel_discover_schemas`'s identical rationale.
+        self.as_ref().state().invalidate_import_attempt();
+        if let Some(handle) = self.as_mut().rust_mut().import_handle.take() {
+            handle.cancel();
+        }
+    }
+}

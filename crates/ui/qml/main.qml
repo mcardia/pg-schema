@@ -65,17 +65,11 @@ import PgSchema.ConnectionManagement 1.0
 //   separate wiring.
 // - **Database**: `connection-management` (position 1) is complete, so
 //   "Connections…" is present, opening `ConnectionsDialog.qml` — the
-//   re-host spec.md's own line requires. "Import/reverse engineer" is deliberately
-//   **absent**, not merely disabled: its own concrete surface is the import
-//   wizard, `specs/reverse-engineering/tasks.md` task 21, itself still
-//   unexecuted (this task, 20, only lands the shell) — there is no dialog
-//   this entry could open yet, exactly the "shell never shows dead entries"
-//   case the exception names, evaluated at the granularity of the actual
-//   surface a click needs (the wizard), not the coarser "is
-//   reverse-engineering as a whole in progress" question (this shell itself
-//   is also part of that same feature, and obviously must exist before its
-//   own task finishes). Task 21 adds this entry alongside the wizard it
-//   opens. "Generate DDL" / "Sync" / "Drift check" belong to
+//   re-host spec.md's own line requires. "Import…" is present too, as of
+//   task 21 (`specs/reverse-engineering/tasks.md`), opening
+//   `ImportWizardDialog.qml` — the concrete surface task 20's own comment
+//   here named as the reason this entry stayed absent until now.
+//   "Generate DDL" / "Sync" / "Drift check" belong to
 //   `ddl-generation`/`live-sync` (positions 8-9), not started — absent.
 //
 // No new bridge/state was added for any of this: which entries exist is a
@@ -107,6 +101,7 @@ ApplicationWindow {
     required property ConnectionManagerBridge connectionManagerBridge
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
+    required property ImportWizardBridge importWizardBridge
 
     // Exposes the re-hosted Connections dialog's open state as a plain,
     // public property, so `crates/ui/tests/` can observe whether the
@@ -123,6 +118,11 @@ ApplicationWindow {
     // module doc: "This is what makes them reachable here without
     // `objectName`" — describing that precedent, not this one).
     readonly property alias connectionsDialogVisible: connectionsDialog.visible
+
+    // Same test-observability rationale as `connectionsDialogVisible`
+    // above, for the import wizard dialog (`specs/reverse-engineering/
+    // tasks.md` task 21).
+    readonly property alias importWizardDialogVisible: importWizardDialog.visible
 
     // Cross-feature regression fix, ordered directly by the operator (not
     // one of this feature's own `tasks.md` items): `specs/reverse-
@@ -216,6 +216,13 @@ ApplicationWindow {
                 }
                 onTriggered: connectionsDialog.open()
             }
+            MenuItem {
+                text: {
+                    appWindow.translationBridge.revision;
+                    return appWindow.translationBridge.tr("workspace-menu-database-import");
+                }
+                onTriggered: importWizardDialog.open()
+            }
         }
     }
 
@@ -276,6 +283,7 @@ ApplicationWindow {
         anchors.fill: parent
         translationBridge: appWindow.translationBridge
         onManageConnectionsRequested: connectionsDialog.open()
+        onImportRequested: importWizardDialog.open()
     }
 
     ConnectionsDialog {
@@ -284,6 +292,22 @@ ApplicationWindow {
         definitionsModel: appWindow.definitionsModel
         connectionManagerBridge: appWindow.connectionManagerBridge
         translationBridge: appWindow.translationBridge
+    }
+
+    ImportWizardDialog {
+        id: importWizardDialog
+
+        definitionsModel: appWindow.definitionsModel
+        connectionManagerBridge: appWindow.connectionManagerBridge
+        importWizardBridge: appWindow.importWizardBridge
+        translationBridge: appWindow.translationBridge
+
+        // The wizard's own "open Connections" affordance (step 0, no live
+        // session yet) re-emits this dialog's `connectionsDialogRequested`
+        // signal (`ImportWizardDialog.qml`'s own doc) — this is the one
+        // document that mounts both dialogs, so it is the only place that
+        // can wire it to the real `connectionsDialog.open()`.
+        onConnectionsDialogRequested: connectionsDialog.open()
     }
 
     SettingsDialog {

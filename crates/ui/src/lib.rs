@@ -101,6 +101,8 @@ pub mod definitions_model;
 pub mod i18n;
 pub mod i18n_bridge;
 pub mod i18n_system_locale;
+pub mod import_wizard;
+pub mod import_wizard_state;
 #[cfg(feature = "test-support")]
 pub mod qml_smoke_probe;
 #[cfg(feature = "test-support")]

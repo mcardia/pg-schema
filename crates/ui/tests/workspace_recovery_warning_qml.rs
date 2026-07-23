@@ -58,6 +58,7 @@ use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
 use ui::i18n::resolver::Resolver;
 use ui::i18n::selector::LanguageOverride;
 use ui::i18n_bridge::qobject::TranslationBridge;
+use ui::import_wizard::qobject::ImportWizardBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
@@ -153,6 +154,7 @@ Item {
     required property ConnectionManagerBridge connectionManagerBridge
     required property TranslationBridge translationBridge
     required property UndoHistoryBridge undoHistoryBridge
+    required property ImportWizardBridge importWizardBridge
     required property QmlSmokeProbe probe
 
     Loader {
@@ -172,7 +174,8 @@ Item {
             "definitionsModel": root.definitionsModel,
             "connectionManagerBridge": root.connectionManagerBridge,
             "translationBridge": root.translationBridge,
-            "undoHistoryBridge": root.undoHistoryBridge
+            "undoHistoryBridge": root.undoHistoryBridge,
+            "importWizardBridge": root.importWizardBridge
         });
     }
 }
@@ -216,6 +219,10 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     let mut translation_bridge_1 = configured_translation_bridge();
     let mut undo_bridge_1 = UndoHistoryBridge::new();
     let mut connection_manager_bridge_1 = ConnectionManagerBridge::new();
+    // Deliberately unconfigured -- mirrors `connection_manager_bridge_1`
+    // above: neither `main.qml`'s own auto-open logic nor this scenario's
+    // assertions ever touch it.
+    let mut import_wizard_bridge_1 = ImportWizardBridge::new();
     let mut probe_1 = QmlSmokeProbe::new();
 
     let mut engine_1 = QQmlApplicationEngine::new();
@@ -239,6 +246,10 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     initial_properties_1.insert(
         QString::from("undoHistoryBridge"),
         qobject_to_qvariant(undo_bridge_1.pin_mut().upcast_pin()),
+    );
+    initial_properties_1.insert(
+        QString::from("importWizardBridge"),
+        qobject_to_qvariant(import_wizard_bridge_1.pin_mut().upcast_pin()),
     );
     initial_properties_1.insert(
         QString::from("probe"),
@@ -294,6 +305,8 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     let mut translation_bridge_2 = configured_translation_bridge();
     let mut undo_bridge_2 = UndoHistoryBridge::new();
     let mut connection_manager_bridge_2 = ConnectionManagerBridge::new();
+    // See scenario 1's identical `import_wizard_bridge_1` doc.
+    let mut import_wizard_bridge_2 = ImportWizardBridge::new();
     let mut probe_2 = QmlSmokeProbe::new();
 
     let mut engine_2 = QQmlApplicationEngine::new();
@@ -317,6 +330,10 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     initial_properties_2.insert(
         QString::from("undoHistoryBridge"),
         qobject_to_qvariant(undo_bridge_2.pin_mut().upcast_pin()),
+    );
+    initial_properties_2.insert(
+        QString::from("importWizardBridge"),
+        qobject_to_qvariant(import_wizard_bridge_2.pin_mut().upcast_pin()),
     );
     initial_properties_2.insert(
         QString::from("probe"),

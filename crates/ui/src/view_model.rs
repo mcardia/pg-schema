@@ -934,6 +934,45 @@ impl ConnectionOpsState {
     pub fn state(&self, id: DefinitionId) -> SessionState {
         self.registry.state(id)
     }
+
+    /// How many saved definitions currently have a *live* session
+    /// registered — reverse engineering's import wizard step (`specs/
+    /// reverse-engineering/tasks.md` task 21) needs this exact count for
+    /// its own step-0 fallback affordance: whether anything is actually
+    /// selectable right now, not merely how many definitions are saved
+    /// (`row_count`/`DefinitionsModel`'s own row count already answers
+    /// that). Kept here, alongside [`Self::state`], rather than computed
+    /// in QML by walking `DefinitionsModel` row by row: this crate's own
+    /// convention keeps such logic in the Rust view-model
+    /// (docs/standards/TESTING.md: "logic lives in Rust view-models per
+    /// CXX-QT.md"), and `DefinitionsCollection::list` already hands back
+    /// every saved id in one call, with no QML-side model-iteration
+    /// idiom needed.
+    pub fn connected_definition_count(&self) -> usize {
+        let definitions = self.definitions.lock().unwrap();
+        definitions
+            .list()
+            .iter()
+            .filter(|(id, _)| self.registry.state(*id) == SessionState::Connected)
+            .count()
+    }
+
+    /// Hands back the exact [`SessionRegistry`] this state connects/
+    /// disconnects sessions through — an `Arc` clone, not a fresh registry
+    /// (`Self::new` mints exactly one, here, and never again). Reverse
+    /// engineering's import wizard (`specs/reverse-engineering/tasks.md`
+    /// task 21) needs the very same instance to look up an
+    /// already-connected `&dyn DbSession` by definition id
+    /// (`SessionRegistry::with_session`) — reusing this accessor, rather
+    /// than a second, parallel session-tracking mechanism, is what
+    /// guarantees the wizard ever sees a session this state itself
+    /// registered. Plain Rust method, never exposed to QML — the
+    /// composition root (`crates/app`) is this accessor's one real caller,
+    /// reading it off `ConnectionManagerBridge` once at startup to
+    /// `configure` the import wizard's own bridge.
+    pub fn session_registry(&self) -> Arc<SessionRegistry> {
+        Arc::clone(&self.registry)
+    }
 }
 
 #[cfg(test)]
@@ -1550,6 +1589,51 @@ mod tests {
             Arc::clone(&secrets) as Arc<dyn SecretStore>,
         );
         (ops, gateway, secrets, id)
+    }
+
+    #[test]
+    fn session_registry_returns_the_same_registry_a_prior_connect_populated() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+        let _handle = ops
+            .connect(id, None, true, false, |_result| {}, || {})
+            .unwrap();
+
+        let registry = ops.session_registry();
+
+        assert_eq!(
+            registry.state(id),
+            SessionState::Connected,
+            "session_registry() must be the exact same instance connect() populated, not a \
+             fresh, empty one"
+        );
+    }
+
+    #[test]
+    fn connected_definition_count_is_zero_for_a_saved_but_disconnected_definition() {
+        let (ops, _gateway, _secrets, _id) = ops_state();
+
+        assert_eq!(ops.connected_definition_count(), 0);
+    }
+
+    #[test]
+    fn connected_definition_count_counts_a_connected_definition() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+        let _handle = ops.connect(id, None, true, false, |_| {}, || {}).unwrap();
+
+        assert_eq!(ops.connected_definition_count(), 1);
+    }
+
+    #[test]
+    fn connected_definition_count_drops_back_to_zero_after_disconnect() {
+        let (ops, gateway, _secrets, id) = ops_state();
+        gateway.script_open("prod", Ok(()), Delivery::Immediate);
+        let _handle = ops.connect(id, None, true, false, |_| {}, || {}).unwrap();
+
+        ops.disconnect(id).unwrap();
+
+        assert_eq!(ops.connected_definition_count(), 0);
     }
 
     // --- ConnectionOpsState::test_connection_with_values -------------------

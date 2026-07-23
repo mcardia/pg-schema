@@ -10,13 +10,14 @@ import PgSchema.ConnectionManagement 1.0
 // actions: manage connections, import a database, open a project"). All
 // three actions are rendered unconditionally — unlike the menu bar's own
 // entries (`main.qml`'s own doc), this acceptance criterion names all three
-// with no "if landed" qualifier. "Manage connections" is fully wired
-// (`manageConnectionsRequested`, mirroring the Database menu's own
-// "Connections…" entry — both open the same dialog instance, owned by
-// whichever host mounts this component, per `main.qml`). "Import a
-// database" and "Open a project" have nothing to open yet — the import
-// wizard (task 21) and project open (specs/project-save-load/, not yet
-// started) do not exist — so both stay present but disabled, the same
+// with no "if landed" qualifier. "Manage connections" and "Import a
+// database" are both fully wired (`manageConnectionsRequested`/
+// `importRequested`, specs/reverse-engineering/tasks.md task 21 adding the
+// latter — mirroring the Database menu's own "Connections…"/"Import…"
+// entries: each pair opens the same dialog instance, owned by whichever
+// host mounts this component, per `main.qml`). "Open a project" has
+// nothing to open yet — project open (specs/project-save-load/, not yet
+// started) does not exist — so it stays present but disabled, the same
 // "enabled reflects real availability" idiom `UndoRedoController.qml`
 // already established (`enabled: root.bridge.canUndo`) rather than a
 // dead click.
@@ -32,6 +33,7 @@ Pane {
     required property TranslationBridge translationBridge
 
     signal manageConnectionsRequested
+    signal importRequested
 
     readonly property Action manageConnectionsAction: Action {
         text: {
@@ -42,11 +44,11 @@ Pane {
     }
 
     readonly property Action importAction: Action {
-        enabled: false
         text: {
             root.translationBridge.revision;
             return root.translationBridge.tr("workspace-empty-state-import-button");
         }
+        onTriggered: root.importRequested()
     }
 
     readonly property Action openProjectAction: Action {

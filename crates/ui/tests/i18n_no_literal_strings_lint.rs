@@ -103,9 +103,18 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   list names ("keys themselves" and similar structural, non-linguistic
 ///   strings), applied here to a data-display separator rather than an
 ///   object key.
+/// - `ImportWizard.qml`'s two delegate texts
+///   (`specs/reverse-engineering/tasks.md` task 21): the connection-picker
+///   row is the exact same name/host/port shape as `ConnectionList.qml`'s
+///   own allowlisted row above (a fresh occurrence of the identical
+///   pattern, not a new category); the schema-picker row renders a raw
+///   PostgreSQL schema name straight from `Introspector::discover_schemas`
+///   — a database-given identifier, not app-authored prose, the same
+///   "user data, not translatable text" category as the connection row.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
+    ("ImportWizard.qml", "text"),
 ];
 
 #[test]

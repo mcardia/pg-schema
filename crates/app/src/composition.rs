@@ -37,11 +37,12 @@
 //! 1. `telemetry::init()` — the `tracing` subscriber and panic hook must be
 //!    live before anything below logs (docs/standards/logging-errors.md).
 //! 2. **[`assemble`]** — construct `Oo7SecretStore`, `TokioPostgresDbGateway`,
-//!    and a fresh, empty, shared `Arc<Mutex<DefinitionsCollection>>`. The
-//!    caller supplies the already-constructed `DefinitionStore`
-//!    (production: `JsonDefinitionStore::xdg()`; tests: a tempdir-backed
+//!    `PgIntrospector` (`specs/reverse-engineering/tasks.md` task 21), and a
+//!    fresh, empty, shared `Arc<Mutex<DefinitionsCollection>>`. The caller
+//!    supplies the already-constructed `DefinitionStore` (production:
+//!    `JsonDefinitionStore::xdg()`; tests: a tempdir-backed
 //!    `JsonDefinitionStore::new(..)`) so this function's own success or
-//!    failure is only ever about the two adapters it actually builds.
+//!    failure is only ever about the three adapters it actually builds.
 //! 3. `QGuiApplication::new()` → `QQmlApplicationEngine::new()` (Qt's own
 //!    application object first, matching docs/standards/CXX-QT.md's
 //!    recipe literally), then `DefinitionsModel::new()`, `.configure(..)`,
@@ -50,8 +51,11 @@
 //!    `configure`'s parameters) without ever reading it back, since the
 //!    QML surface is the sole, first consumer (this module's own doc
 //!    above); `ConnectionManagerBridge::new()` and `.configure(..)` share
-//!    the same collection.
-//! 4. `set_initial_properties` (the two configured QObjects, via
+//!    the same collection; `ImportWizardBridge::new()` and `.configure(..)`
+//!    reuse `ConnectionManagerBridge::session_registry()`'s own
+//!    `SessionRegistry` instance (`specs/reverse-engineering/tasks.md` task
+//!    21).
+//! 4. `set_initial_properties` (every configured QObject, via
 //!    `qobject_variant::qobject_to_qvariant`) → `load()`, guarded by the
 //!    `objectCreated` signal → `exec()`.
 
@@ -59,13 +63,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 
-use adapter_pg::TokioPostgresDbGateway;
+use adapter_pg::{PgIntrospector, TokioPostgresDbGateway};
 use adapter_secrets::Oo7SecretStore;
 use pg_schema_core::connection::DefinitionsCollection;
 use pg_schema_core::ports::{DbGateway, DefinitionStore, SecretStore};
+use pg_schema_core::reverse_engineering::Introspector;
 
 /// Every port instance and the shared collection `main()` needs to
-/// `configure` the two `ui` QObjects — everything except the QObjects
+/// `configure` the `ui` QObjects — everything except the QObjects
 /// themselves and the Qt application/engine (the module doc's numbered
 /// sequence, step 2).
 pub struct Composition {
@@ -73,19 +78,31 @@ pub struct Composition {
     pub definitions_store: Arc<dyn DefinitionStore>,
     pub gateway: Arc<dyn DbGateway>,
     pub definitions: Arc<Mutex<DefinitionsCollection>>,
+    /// The reverse-engineering import wizard's own port
+    /// (`specs/reverse-engineering/tasks.md` task 21) — `adapter_pg::PgIntrospector`,
+    /// behind `pg_schema_core::reverse_engineering::Introspector`, exactly
+    /// mirroring how `gateway` above is built and typed. `crates/ui`
+    /// depends only on the port trait (ADR-003/CXX-QT.md: bridge code
+    /// never links an adapter crate directly), so this is the one place
+    /// the concrete `adapter-pg` type is named.
+    pub introspector: Arc<dyn Introspector>,
 }
 
 /// Builds every adapter and the shared, still-empty collection.
 /// `definitions_store` is injected rather than resolved here (production
 /// resolves it from the real XDG directory; tests point it at a tempdir) —
 /// see the module doc's numbered sequence for why this function's own job
-/// stops at the secrets/gateway adapters and the fresh collection.
+/// stops at the secrets/gateway/introspector adapters and the fresh
+/// collection.
 pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<Composition> {
     let secrets: Arc<dyn SecretStore> =
         Arc::new(Oo7SecretStore::new().context("failed to initialize the secret-store adapter")?);
     let gateway: Arc<dyn DbGateway> = Arc::new(
         TokioPostgresDbGateway::new()
             .context("failed to start the database gateway's background runtime")?,
+    );
+    let introspector: Arc<dyn Introspector> = Arc::new(
+        PgIntrospector::new().context("failed to start the introspector's background runtime")?,
     );
     let definitions = Arc::new(Mutex::new(DefinitionsCollection::new()));
 
@@ -94,6 +111,7 @@ pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<C
         definitions_store,
         gateway,
         definitions,
+        introspector,
     })
 }
 

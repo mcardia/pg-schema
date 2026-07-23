@@ -33,6 +33,7 @@ error-definitions-load-failed = Falha ao carregar as definições de conexão.
 error-definitions-save-failed = Falha ao salvar as definições de conexão.
 error-session-already-connected = Já existe uma sessão conectada para esta definição.
 error-session-not-connected = Nenhuma sessão está conectada para esta definição.
+error-import-connection-lost = A importação foi abortada: a conexão foi perdida, ou um privilégio necessário foi revogado durante a importação.
 
 ## { $code } is interpolated by the caller — see en.ftl's own note.
 error-generic = Ocorreu um erro inesperado (código: { $code }).
@@ -105,10 +106,53 @@ workspace-menu-project-quit = Sair
 workspace-menu-edit = Editar
 workspace-menu-database = Banco de dados
 workspace-menu-database-connections = Conexões…
+workspace-menu-database-import = Importar…
 
 workspace-connections-dialog-title = Conexões
+workspace-import-dialog-title = Importar um banco de dados
 
 workspace-empty-state-guidance = Nenhum projeto está aberto ainda. Gerencie suas conexões de banco de dados, importe um banco de dados para fazer engenharia reversa, ou abra um projeto existente para começar.
 workspace-empty-state-manage-connections-button = Gerenciar conexões
 workspace-empty-state-import-button = Importar um banco de dados
 workspace-empty-state-open-project-button = Abrir um projeto
+
+## import-wizard-* — mirrors en.ftl's import wizard content namespace.
+
+import-wizard-step-connection-guidance = Escolha um banco de dados ao qual você está atualmente conectado e continue.
+import-wizard-no-connections = Nenhuma conexão salva está conectada no momento. Abra Conexões e conecte-se a uma primeiro.
+import-wizard-open-connections-button = Abrir Conexões…
+import-wizard-next-button = Próximo
+import-wizard-close-button = Fechar
+
+import-wizard-discovering = Listando esquemas…
+import-wizard-blocked-message = Nenhum esquema está visível com os privilégios desta conexão. A importação não pode continuar.
+import-wizard-cancel-button = Cancelar
+import-wizard-start-button = Iniciar importação
+
+import-wizard-step-progress-title = Importando…
+import-wizard-preparing = Preparando…
+
+import-wizard-succeeded = Importação concluída: { $schemaCount ->
+    [one] 1 esquema importado.
+   *[other] { $schemaCount } esquemas importados.
+}
+import-wizard-external-notices = { $noticeCount ->
+    [one] 1 referência aponta para fora dos esquemas importados (informativo).
+   *[other] { $noticeCount } referências apontam para fora dos esquemas importados (informativo).
+}
+import-wizard-warnings = { $warningCount ->
+    [one] 1 objeto foi ignorado devido a uma leitura degradada do catálogo.
+   *[other] { $warningCount } objetos foram ignorados devido a uma leitura degradada do catálogo.
+}
+import-wizard-cancelled = Importação cancelada. Nenhuma alteração foi feita.
+import-wizard-new-import-button = Nova importação
+
+import-wizard-phase-sequences = Sequências
+import-wizard-phase-enum-types = Tipos enumerados
+import-wizard-phase-domain-types = Tipos de domínio
+import-wizard-phase-composite-types = Tipos compostos
+import-wizard-phase-tables = Tabelas
+import-wizard-phase-views = Visões
+import-wizard-phase-materialized-views = Visões materializadas
+import-wizard-phase-functions = Funções
+import-wizard-phase-procedures = Procedimentos
