@@ -176,30 +176,91 @@
 //! `IntrospectionFailure` variant `pg_schema_core` would need to add
 //! deliberately, not something this task invents unbacked.
 //!
-//! ## Degraded paths: whole-query failure only, `on_warning` accepted but
-//! not yet fired
+//! ## Degraded paths: retried once, then a uniform whole-operation abort
+//! -- `on_warning` investigated and found unreachable, not merely unwired
 //!
 //! `tasks.md`'s own division of labor names task 14's line as entity-kind
-//! introspection and task 15's own line, separately, as "privilege skips
-//! as warnings, single retry on transient errors, connection-loss
-//! abort." `run_extraction` honors that split literally: every `discover`
-//! call's `Err(IntrospectionFailure::ConnectionLost)` already aborts the
-//! whole operation (each module's own established mapping, reused
-//! unchanged), so `extract`'s first cut needs no new failure-handling
-//! code of its own to satisfy spec.md's "connection lost... aborts...
-//! no corrupt/half-populated model" -- a `?` on each `discover` call
-//! already gives that, for free, since `run_extraction` never constructs
-//! a partial `ExtractionOutcome` before every phase has succeeded.
-//! `callbacks.on_warning` is still accepted and destructured out of
-//! [`pg_schema_core::reverse_engineering::ExtractionCallbacks`] (the port
-//! contract requires every field), but this task's own `run_extraction`
-//! never calls it -- no `discover` in this crate distinguishes a single
-//! privilege-denied object from a whole-query failure yet (every one
-//! reports a query-level `Err` uniformly), so there is nothing this task
-//! could correctly report *as* a single skipped object's warning without
-//! guessing at task 15's own per-object retry/skip design. Left for that
-//! task, as `tasks.md`'s own line division intends, rather than
-//! guessed at here.
+//! introspection and task 15's own line (`tasks.md:24`), separately, as
+//! "privilege skips as warnings, single retry on transient errors,
+//! connection-loss abort." Task 14 left `callbacks.on_warning` accepted
+//! but never invoked, explicitly deferring the question of *how* a single
+//! privilege-denied or transient-failed object could ever be told apart
+//! from a whole-query failure to this task. Task 15 investigated that
+//! question live rather than guessing at a design, with this finding:
+//!
+//! **A genuine per-object skip cannot be constructed honestly for any
+//! query this crate issues.** Every `pg_get_*` deparser this crate calls
+//! (`pg_get_viewdef`, `pg_get_functiondef`, `pg_get_function_sqlbody`,
+//! `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_triggerdef`,
+//! `pg_get_partkeydef`, and every `pg_get_expr` call site -- index
+//! predicates/expressions, RLS policy `USING`/`WITH CHECK`, column
+//! defaults, partition bounds) was live-probed (`docker exec` against the
+//! `db` container's own `acme` database, a throwaway role granted
+//! **only** `USAGE` on a throwaway schema, zero `SELECT`/`EXECUTE` grants
+//! on any object inside it -- rolled back / dropped afterward, `acme`
+//! itself never modified) and every single one succeeded with no
+//! privilege error. PostgreSQL grants `EXECUTE` on every built-in
+//! function (including these) to `PUBLIC` by default (confirmed against
+//! the current `ddl-priv.html` docs), and none of them perform any
+//! *further* ACL check against the object they describe once its
+//! `pg_catalog` row is visible at all -- and that visibility is itself
+//! unconditional. PostgreSQL grants `SELECT` on ordinary system catalogs
+//! (`pg_class`, `pg_proc`, and the like) to `PUBLIC` by default,
+//! independent of any schema-level grant, so every row this crate's
+//! queries touch is visible to any connected role regardless of
+//! `USAGE` on the schema the described object lives in (live-verified
+//! directly: a throwaway role with zero privilege on a throwaway schema
+//! -- explicit `REVOKE ALL ON SCHEMA ... FROM PUBLIC`, no `USAGE`
+//! granted back -- still sees that schema's table via
+//! `SELECT relname FROM pg_class WHERE relname = 'no_usage_tbl'`; rolled
+//! back / dropped afterward, `acme` itself never modified). Task 10's
+//! `has_schema_privilege` gate is a separate, orthogonal mechanism -- it
+//! decides which schemas this crate ever queries at all, not why
+//! catalog rows within a queried schema are visible once asked for.
+//! `query_retry`'s own module doc has the complete live-verified
+//! table (including the one *reachable* privilege-denial mode found: a
+//! whole-`pg_catalog`-relation `REVOKE SELECT ... FROM PUBLIC`, which
+//! fails every row of that query at once -- SQLSTATE `42501`,
+//! `permission denied for table pg_proc` -- and so is exactly as
+//! "whole-operation" as a genuine connection loss, never a single
+//! object). Given that, spec.md's "objects the user lacks privileges for
+//! ... skipped ... as a warning" is *already* satisfied, vacuously, by
+//! task 10's existing schema-selection gate: a role that can select a
+//! schema at all can read every catalog-describable fact about every
+//! object inside it, for every entity kind this crate covers.
+//!
+//! `run_extraction` therefore still never calls `callbacks.on_warning`
+//! -- not because the case was left unhandled, but because this task
+//! confirmed live that the case `ImportWarning::PrivilegeDenied` exists
+//! to report cannot arise from this crate's actual query set. Building a
+//! per-object skip/warning path for a condition that cannot occur would
+//! be speculative surface with no real caller ever able to exercise it
+//! (KISS/YAGNI); `tests/degraded_paths_integration.rs`'s own
+//! `privilege_denied_on_a_whole_catalog_table_aborts_rather_than_silently_omitting_data`
+//! test encodes this finding as a permanent regression check: the one
+//! genuinely reachable privilege-denial scenario aborts cleanly via the
+//! existing `ConnectionLost` path, exactly like any other whole-query
+//! failure, rather than silently producing an incomplete model.
+//!
+//! What *did* change this task: every `discover` call in this crate
+//! (introspection.rs's own two queries and every entity-kind module's
+//! own, ~26 call sites total) now runs through
+//! [`query_retry::query_with_retry`], a shared, single-retry wrapper
+//! classifying real PostgreSQL SQLSTATE codes (`query_retry`'s own module
+//! doc has the full derivation and live verification, including the
+//! `statement_timeout`-induced `57014` case
+//! `tests/degraded_paths_integration.rs` exercises end to end). A
+//! transient error that recovers on retry is invisible to the caller (no
+//! warning, silent success); one that survives the retry falls straight
+//! through to the same uniform `Err(IntrospectionFailure::ConnectionLost)`
+//! whole-operation abort every query failure already produced before this
+//! task -- `run_extraction`'s `?` on each `discover` call already gives
+//! spec.md's "connection lost ... aborts ... no corrupt/half-populated
+//! model" for free, since it never constructs a partial `ExtractionOutcome`
+//! before every phase has succeeded, and this task's own live probing
+//! confirmed no `discover` in this crate needed any change to that
+//! structure to make it true for a *real*, severed connection too
+//! (`tests/degraded_paths_integration.rs`'s own connection-loss test).
 //!
 //! ## Its own `BackgroundRuntime`, deliberately
 //!
@@ -276,6 +337,7 @@ pub mod constraints_and_indexes;
 pub mod domain_types;
 pub mod enum_types;
 mod paren_text;
+mod query_retry;
 pub mod rls_policies;
 pub mod routines;
 pub mod sequences;
@@ -558,7 +620,7 @@ const SERVER_VERSION_NUM_QUERY: &str = "SELECT current_setting('server_version_n
 async fn resolve_live_catalog_version(
     client: &Client,
 ) -> Result<CatalogVersion, IntrospectionFailure> {
-    let rows = match client.query(SERVER_VERSION_NUM_QUERY, &[]).await {
+    let rows = match query_retry::query_with_retry(client, SERVER_VERSION_NUM_QUERY, &[]).await {
         Ok(rows) => rows,
         Err(source) => {
             tracing::warn!(%source, "server_version_num discovery query failed");
@@ -605,7 +667,7 @@ async fn fetch_schema_comments(
     schemas: &[ObjectName],
 ) -> Result<HashMap<String, Option<String>>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
-    match client.query(SCHEMA_COMMENTS_QUERY, &[&schema_names]).await {
+    match query_retry::query_with_retry(client, SCHEMA_COMMENTS_QUERY, &[&schema_names]).await {
         Ok(rows) => Ok(rows
             .into_iter()
             .map(|row| {

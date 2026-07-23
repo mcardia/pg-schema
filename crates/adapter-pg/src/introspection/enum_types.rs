@@ -51,6 +51,8 @@ use pg_schema_core::model::{EntityId, EnumType, ObjectName};
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation.
 const ENUM_TYPES_QUERY: &str = "\
     SELECT n.nspname, t.oid, t.typname, \
@@ -96,7 +98,7 @@ pub async fn discover(
     schemas: &[ObjectName],
 ) -> Result<Vec<(ObjectName, EnumType)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
-    match client.query(ENUM_TYPES_QUERY, &[&schema_names]).await {
+    match query_retry::query_with_retry(client, ENUM_TYPES_QUERY, &[&schema_names]).await {
         Ok(rows) => {
             let rows: Vec<EnumTypeRow> = rows
                 .into_iter()

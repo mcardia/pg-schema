@@ -145,6 +145,8 @@ use pg_schema_core::model::{
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation, including why
 /// `"char"` columns are cast to `text` and why `sourceCode` is resolved
 /// in SQL rather than client-side.
@@ -237,40 +239,44 @@ pub async fn discover(
 ) -> Result<FunctionsAndProcedures, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let routine_rows: Vec<RoutineRow> = match client.query(ROUTINES_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| RoutineRow {
-                schema_name: row.get(0),
-                oid: row.get(1),
-                prokind: row.get(2),
-                name: row.get(3),
-                language: row.get(4),
-                volatility: row.get(5),
-                security_definer: row.get(6),
-                config_parameters: row.get(7),
-                strict: row.get(8),
-                parallel_safety: row.get(9),
-                leakproof: row.get(10),
-                estimated_cost: row.get(11),
-                estimated_rows: row.get(12),
-                returns_set: row.get(13),
-                return_type: row.get(14),
-                source_code: row.get(15),
-                comment: row.get(16),
-                pronargdefaults: row.get(17),
-                defaults_text: row.get(18),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "routine discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let routine_rows: Vec<RoutineRow> =
+        match query_retry::query_with_retry(client, ROUTINES_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| RoutineRow {
+                    schema_name: row.get(0),
+                    oid: row.get(1),
+                    prokind: row.get(2),
+                    name: row.get(3),
+                    language: row.get(4),
+                    volatility: row.get(5),
+                    security_definer: row.get(6),
+                    config_parameters: row.get(7),
+                    strict: row.get(8),
+                    parallel_safety: row.get(9),
+                    leakproof: row.get(10),
+                    estimated_cost: row.get(11),
+                    estimated_rows: row.get(12),
+                    returns_set: row.get(13),
+                    return_type: row.get(14),
+                    source_code: row.get(15),
+                    comment: row.get(16),
+                    pronargdefaults: row.get(17),
+                    defaults_text: row.get(18),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "routine discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let argument_rows: Vec<ArgumentRow> = match client
-        .query(ROUTINE_ARGUMENTS_QUERY, &[&schema_names])
-        .await
+    let argument_rows: Vec<ArgumentRow> = match query_retry::query_with_retry(
+        client,
+        ROUTINE_ARGUMENTS_QUERY,
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => rows
             .into_iter()

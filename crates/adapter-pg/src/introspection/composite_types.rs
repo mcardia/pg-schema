@@ -57,6 +57,8 @@ use pg_schema_core::model::{CompositeAttribute, CompositeType, DataType, EntityI
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation, including the
 /// `relkind = 'c'` join every relation's own implicit row type otherwise
 /// makes necessary.
@@ -128,7 +130,13 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, CompositeType)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let type_rows = match client.query(COMPOSITE_TYPES_QUERY, &[&schema_names]).await {
+    let type_rows = match query_retry::query_with_retry(
+        client,
+        COMPOSITE_TYPES_QUERY,
+        &[&schema_names],
+    )
+    .await
+    {
         Ok(rows) => rows
             .into_iter()
             .map(|row| CompositeTypeRow {
@@ -144,25 +152,25 @@ pub async fn discover(
         }
     };
 
-    let attribute_rows = match client
-        .query(COMPOSITE_ATTRIBUTES_QUERY, &[&schema_names])
-        .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| CompositeAttributeRow {
-                composite_oid: row.get(0),
-                attribute_name: row.get(2),
-                data_type: row.get(3),
-                collation: row.get(4),
-                comment: row.get(5),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "composite attribute discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let attribute_rows =
+        match query_retry::query_with_retry(client, COMPOSITE_ATTRIBUTES_QUERY, &[&schema_names])
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| CompositeAttributeRow {
+                    composite_oid: row.get(0),
+                    attribute_name: row.get(2),
+                    data_type: row.get(3),
+                    collation: row.get(4),
+                    comment: row.get(5),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "composite attribute discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let composite_types = to_composite_types(type_rows, attribute_rows);
     tracing::info!(

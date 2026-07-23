@@ -132,6 +132,7 @@ use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
 use super::paren_text::unwrap_after_prefix;
+use super::query_retry;
 
 /// See this module's own doc for the full derivation of every field.
 const TRIGGERS_QUERY: &str = "\
@@ -203,36 +204,37 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, Table)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let rows: Vec<TriggerRow> = match client.query(TRIGGERS_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| TriggerRow {
-                schema_name: row.get(0),
-                table_name: row.get(1),
-                oid: row.get(2),
-                tgname: row.get(3),
-                tgtype: row.get(4),
-                tgenabled: row.get(5),
-                tgconstraint: row.get(6),
-                constraint_schema: row.get(7),
-                constraint_table: row.get(8),
-                tgdeferrable: row.get(9),
-                tginitdeferred: row.get(10),
-                tgargs: row.get(11),
-                func_schema: row.get(12),
-                func_name: row.get(13),
-                old_transition_table: row.get(14),
-                new_transition_table: row.get(15),
-                update_of_columns: row.get(16),
-                full_definition: row.get(17),
-                comment: row.get(18),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "trigger discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let rows: Vec<TriggerRow> =
+        match query_retry::query_with_retry(client, TRIGGERS_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| TriggerRow {
+                    schema_name: row.get(0),
+                    table_name: row.get(1),
+                    oid: row.get(2),
+                    tgname: row.get(3),
+                    tgtype: row.get(4),
+                    tgenabled: row.get(5),
+                    tgconstraint: row.get(6),
+                    constraint_schema: row.get(7),
+                    constraint_table: row.get(8),
+                    tgdeferrable: row.get(9),
+                    tginitdeferred: row.get(10),
+                    tgargs: row.get(11),
+                    func_schema: row.get(12),
+                    func_name: row.get(13),
+                    old_transition_table: row.get(14),
+                    new_transition_table: row.get(15),
+                    update_of_columns: row.get(16),
+                    full_definition: row.get(17),
+                    comment: row.get(18),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "trigger discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let triggers_by_table = to_triggers(rows);
     let folded = fold_triggers(tables, &triggers_by_table);

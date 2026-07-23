@@ -281,6 +281,7 @@ use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
 use super::paren_text::{split_top_level_commas, unwrap_after_prefix};
+use super::query_retry;
 use super::version::CatalogVersion;
 
 /// Every table-owning constraint kind this task covers, across the whole
@@ -566,38 +567,42 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, Table)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let constraint_rows = match client.query(CONSTRAINTS_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| ConstraintRow {
-                schema_name: row.get(0),
-                table_name: row.get(2),
-                con_oid: row.get(3),
-                conname: row.get(4),
-                contype: row.get(5),
-                condeferrable: row.get(6),
-                condeferred: row.get(7),
-                convalidated: row.get(8),
-                connoinherit: row.get(9),
-                conindid: row.get(10),
-                ref_schema: row.get(11),
-                ref_table: row.get(12),
-                confupdtype: row.get(13),
-                confdeltype: row.get(14),
-                confmatchtype: row.get(15),
-                check_definition: row.get(16),
-                conparentid: row.get(17),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "constraint discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let constraint_rows =
+        match query_retry::query_with_retry(client, CONSTRAINTS_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| ConstraintRow {
+                    schema_name: row.get(0),
+                    table_name: row.get(2),
+                    con_oid: row.get(3),
+                    conname: row.get(4),
+                    contype: row.get(5),
+                    condeferrable: row.get(6),
+                    condeferred: row.get(7),
+                    convalidated: row.get(8),
+                    connoinherit: row.get(9),
+                    conindid: row.get(10),
+                    ref_schema: row.get(11),
+                    ref_table: row.get(12),
+                    confupdtype: row.get(13),
+                    confdeltype: row.get(14),
+                    confmatchtype: row.get(15),
+                    check_definition: row.get(16),
+                    conparentid: row.get(17),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "constraint discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let local_columns = match client
-        .query(CONSTRAINT_LOCAL_COLUMNS_QUERY, &[&schema_names])
-        .await
+    let local_columns = match query_retry::query_with_retry(
+        client,
+        CONSTRAINT_LOCAL_COLUMNS_QUERY,
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => group_ordered_columns(map_ordered_column_rows(rows)),
         Err(source) => {
@@ -606,9 +611,12 @@ pub async fn discover(
         }
     };
 
-    let referenced_columns = match client
-        .query(CONSTRAINT_REFERENCED_COLUMNS_QUERY, &[&schema_names])
-        .await
+    let referenced_columns = match query_retry::query_with_retry(
+        client,
+        CONSTRAINT_REFERENCED_COLUMNS_QUERY,
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => group_ordered_columns(map_ordered_column_rows(rows)),
         Err(source) => {
@@ -618,9 +626,12 @@ pub async fn discover(
     };
 
     let delete_set_columns = if supports_pg15_catalog_additions(catalog_version) {
-        match client
-            .query(CONSTRAINT_DELETE_SET_COLUMNS_QUERY, &[&schema_names])
-            .await
+        match query_retry::query_with_retry(
+            client,
+            CONSTRAINT_DELETE_SET_COLUMNS_QUERY,
+            &[&schema_names],
+        )
+        .await
         {
             Ok(rows) => group_ordered_columns(map_ordered_column_rows(rows)),
             Err(source) => {
@@ -632,33 +643,36 @@ pub async fn discover(
         HashMap::new()
     };
 
-    let exclusion_operators = match client
-        .query(EXCLUSION_OPERATORS_QUERY, &[&schema_names])
-        .await
-    {
-        Ok(rows) => {
-            let rows: Vec<ExclusionOperatorRow> = rows
-                .into_iter()
-                .map(|row| ExclusionOperatorRow {
-                    con_oid: row.get(0),
-                    operator: row.get(2),
-                })
-                .collect();
-            let mut grouped: HashMap<u32, Vec<String>> = HashMap::new();
-            for row in rows {
-                grouped.entry(row.con_oid).or_default().push(row.operator);
+    let exclusion_operators =
+        match query_retry::query_with_retry(client, EXCLUSION_OPERATORS_QUERY, &[&schema_names])
+            .await
+        {
+            Ok(rows) => {
+                let rows: Vec<ExclusionOperatorRow> = rows
+                    .into_iter()
+                    .map(|row| ExclusionOperatorRow {
+                        con_oid: row.get(0),
+                        operator: row.get(2),
+                    })
+                    .collect();
+                let mut grouped: HashMap<u32, Vec<String>> = HashMap::new();
+                for row in rows {
+                    grouped.entry(row.con_oid).or_default().push(row.operator);
+                }
+                grouped
             }
-            grouped
-        }
-        Err(source) => {
-            tracing::warn!(%source, "exclusion operator discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+            Err(source) => {
+                tracing::warn!(%source, "exclusion operator discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let index_rows: Vec<IndexRow> = match client
-        .query(select_indexes_query(catalog_version), &[&schema_names])
-        .await
+    let index_rows: Vec<IndexRow> = match query_retry::query_with_retry(
+        client,
+        select_indexes_query(catalog_version),
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => rows
             .into_iter()
@@ -680,29 +694,30 @@ pub async fn discover(
         }
     };
 
-    let index_columns_by_oid = match client.query(INDEX_COLUMNS_QUERY, &[&schema_names]).await {
-        Ok(rows) => {
-            let rows: Vec<IndexColumnRow> = rows
-                .into_iter()
-                .map(|row| IndexColumnRow {
-                    index_oid: row.get(0),
-                    base_attnum: row.get(2),
-                    is_key_column: row.get(3),
-                    index_attname: row.get(4),
-                    opclass_name: row.get(5),
-                    opclass_is_default: row.get(6),
-                    collation: row.get(7),
-                    attoptions: row.get(8),
-                    indoption_bits: row.get(9),
-                })
-                .collect();
-            group_index_columns(rows)
-        }
-        Err(source) => {
-            tracing::warn!(%source, "index column discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let index_columns_by_oid =
+        match query_retry::query_with_retry(client, INDEX_COLUMNS_QUERY, &[&schema_names]).await {
+            Ok(rows) => {
+                let rows: Vec<IndexColumnRow> = rows
+                    .into_iter()
+                    .map(|row| IndexColumnRow {
+                        index_oid: row.get(0),
+                        base_attnum: row.get(2),
+                        is_key_column: row.get(3),
+                        index_attname: row.get(4),
+                        opclass_name: row.get(5),
+                        opclass_is_default: row.get(6),
+                        collation: row.get(7),
+                        attoptions: row.get(8),
+                        indoption_bits: row.get(9),
+                    })
+                    .collect();
+                group_index_columns(rows)
+            }
+            Err(source) => {
+                tracing::warn!(%source, "index column discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let (constraints_by_table, indexes_by_table) = assemble(
         constraint_rows,

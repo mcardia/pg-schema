@@ -216,6 +216,7 @@ use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
 use super::paren_text::split_top_level_commas;
+use super::query_retry;
 use super::version::CatalogVersion;
 
 /// See this module's own doc, "One pair of queries builds both entity
@@ -410,28 +411,29 @@ pub async fn discover(
 ) -> Result<ViewsAndMaterializedViews, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let view_rows: Vec<ViewRow> = match client.query(VIEWS_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| ViewRow {
-                schema_name: row.get(0),
-                oid: row.get(1),
-                relkind: row.get(2),
-                name: row.get(3),
-                reloptions: row.get(4),
-                populated: row.get(5),
-                definition: row.get(6),
-                comment: row.get(7),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "view discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let view_rows: Vec<ViewRow> =
+        match query_retry::query_with_retry(client, VIEWS_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| ViewRow {
+                    schema_name: row.get(0),
+                    oid: row.get(1),
+                    relkind: row.get(2),
+                    name: row.get(3),
+                    reloptions: row.get(4),
+                    populated: row.get(5),
+                    definition: row.get(6),
+                    comment: row.get(7),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "view discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let column_rows: Vec<ViewColumnRow> =
-        match client.query(VIEW_COLUMNS_QUERY, &[&schema_names]).await {
+        match query_retry::query_with_retry(client, VIEW_COLUMNS_QUERY, &[&schema_names]).await {
             Ok(rows) => rows
                 .into_iter()
                 .map(|row| ViewColumnRow {
@@ -447,9 +449,12 @@ pub async fn discover(
             }
         };
 
-    let dependency_rows: Vec<DependencyRow> = match client
-        .query(VIEW_DEPENDENCIES_QUERY, &[&schema_names])
-        .await
+    let dependency_rows: Vec<DependencyRow> = match query_retry::query_with_retry(
+        client,
+        VIEW_DEPENDENCIES_QUERY,
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => rows
             .into_iter()
@@ -465,12 +470,12 @@ pub async fn discover(
         }
     };
 
-    let index_rows: Vec<IndexRow> = match client
-        .query(
-            select_matview_indexes_query(catalog_version),
-            &[&schema_names],
-        )
-        .await
+    let index_rows: Vec<IndexRow> = match query_retry::query_with_retry(
+        client,
+        select_matview_indexes_query(catalog_version),
+        &[&schema_names],
+    )
+    .await
     {
         Ok(rows) => rows
             .into_iter()
@@ -491,29 +496,29 @@ pub async fn discover(
         }
     };
 
-    let index_column_rows: Vec<IndexColumnRow> = match client
-        .query(MATVIEW_INDEX_COLUMNS_QUERY, &[&schema_names])
-        .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| IndexColumnRow {
-                index_oid: row.get(0),
-                base_attnum: row.get(2),
-                is_key_column: row.get(3),
-                index_attname: row.get(4),
-                opclass_name: row.get(5),
-                opclass_is_default: row.get(6),
-                collation: row.get(7),
-                attoptions: row.get(8),
-                indoption_bits: row.get(9),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "materialized view index column discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let index_column_rows: Vec<IndexColumnRow> =
+        match query_retry::query_with_retry(client, MATVIEW_INDEX_COLUMNS_QUERY, &[&schema_names])
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| IndexColumnRow {
+                    index_oid: row.get(0),
+                    base_attnum: row.get(2),
+                    is_key_column: row.get(3),
+                    index_attname: row.get(4),
+                    opclass_name: row.get(5),
+                    opclass_is_default: row.get(6),
+                    collation: row.get(7),
+                    attoptions: row.get(8),
+                    indoption_bits: row.get(9),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "materialized view index column discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let result = to_views_and_materialized_views(
         view_rows,

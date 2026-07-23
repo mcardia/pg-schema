@@ -63,6 +63,8 @@ use pg_schema_core::model::{DataType, EntityId, ObjectName, Reference, Sequence}
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation.
 const SEQUENCES_QUERY: &str = "\
     SELECT n.nspname, c.oid, c.relname, \
@@ -123,7 +125,7 @@ pub async fn discover(
     schemas: &[ObjectName],
 ) -> Result<Vec<(ObjectName, Sequence)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
-    match client.query(SEQUENCES_QUERY, &[&schema_names]).await {
+    match query_retry::query_with_retry(client, SEQUENCES_QUERY, &[&schema_names]).await {
         Ok(rows) => {
             let rows: Vec<SequenceRow> = rows
                 .into_iter()

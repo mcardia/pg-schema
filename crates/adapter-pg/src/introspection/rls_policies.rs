@@ -67,6 +67,8 @@ use pg_schema_core::model::{EntityId, ObjectName, PolicyCommand, RlsPolicy, Tabl
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation of every field.
 const RLS_POLICIES_QUERY: &str = "\
     SELECT n.nspname, c.relname, p.oid, p.polname, p.polcmd::text, p.polpermissive, \
@@ -117,27 +119,28 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, Table)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let rows: Vec<RlsPolicyRow> = match client.query(RLS_POLICIES_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| RlsPolicyRow {
-                schema_name: row.get(0),
-                table_name: row.get(1),
-                oid: row.get(2),
-                polname: row.get(3),
-                polcmd: row.get(4),
-                permissive: row.get(5),
-                role_names: row.get(6),
-                using_expression: row.get(7),
-                with_check_expression: row.get(8),
-                comment: row.get(9),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "RLS policy discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let rows: Vec<RlsPolicyRow> =
+        match query_retry::query_with_retry(client, RLS_POLICIES_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| RlsPolicyRow {
+                    schema_name: row.get(0),
+                    table_name: row.get(1),
+                    oid: row.get(2),
+                    polname: row.get(3),
+                    polcmd: row.get(4),
+                    permissive: row.get(5),
+                    role_names: row.get(6),
+                    using_expression: row.get(7),
+                    with_check_expression: row.get(8),
+                    comment: row.get(9),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "RLS policy discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let policies_by_table = to_rls_policies(rows);
     let folded = fold_rls_policies(tables, &policies_by_table);

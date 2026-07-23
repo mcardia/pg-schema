@@ -128,6 +128,7 @@ use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
 use super::paren_text::{split_top_level_commas, unwrap_after_prefix};
+use super::query_retry;
 
 /// See this module's own doc for the full derivation.
 const TABLES_QUERY: &str = "\
@@ -260,81 +261,83 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, Table)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let table_rows = match client.query(TABLES_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| TableRow {
-                schema_name: row.get(0),
-                oid: row.get(1),
-                table_name: row.get(2),
-                unlogged: row.get(3),
-                row_security_enabled: row.get(4),
-                row_security_forced: row.get(5),
-                comment: row.get(6),
-                partition_strategy: row.get(7),
-                partition_key_def: row.get(8),
-                parent_schema: row.get(9),
-                parent_name: row.get(10),
-                partition_bound: row.get(11),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "table discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let table_rows =
+        match query_retry::query_with_retry(client, TABLES_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| TableRow {
+                    schema_name: row.get(0),
+                    oid: row.get(1),
+                    table_name: row.get(2),
+                    unlogged: row.get(3),
+                    row_security_enabled: row.get(4),
+                    row_security_forced: row.get(5),
+                    comment: row.get(6),
+                    partition_strategy: row.get(7),
+                    partition_key_def: row.get(8),
+                    parent_schema: row.get(9),
+                    parent_name: row.get(10),
+                    partition_bound: row.get(11),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "table discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let column_rows = match client.query(COLUMNS_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| ColumnRow {
-                table_oid: row.get(0),
-                attnum: row.get(1),
-                attname: row.get(2),
-                data_type: row.get(3),
-                collation: row.get(4),
-                not_null: row.get(5),
-                attidentity: row.get(6),
-                attgenerated: row.get(7),
-                default_or_gen_expr: row.get(8),
-                comment: row.get(9),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "column discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let column_rows =
+        match query_retry::query_with_retry(client, COLUMNS_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| ColumnRow {
+                    table_oid: row.get(0),
+                    attnum: row.get(1),
+                    attname: row.get(2),
+                    data_type: row.get(3),
+                    collation: row.get(4),
+                    not_null: row.get(5),
+                    attidentity: row.get(6),
+                    attgenerated: row.get(7),
+                    default_or_gen_expr: row.get(8),
+                    comment: row.get(9),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "column discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let identity_sequence_rows: HashMap<(u32, i32), IdentitySequenceRow> = match client
-        .query(IDENTITY_SEQUENCES_QUERY, &[&schema_names])
-        .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                let table_oid: u32 = row.get(0);
-                let attnum: i32 = row.get(1);
-                (
-                    (table_oid, attnum),
-                    IdentitySequenceRow {
-                        data_type: row.get(2),
-                        unlogged: row.get(3),
-                        start_value: row.get(4),
-                        increment_by: row.get(5),
-                        min_value: row.get(6),
-                        max_value: row.get(7),
-                        cache_size: row.get(8),
-                        cycle: row.get(9),
-                    },
-                )
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "identity sequence discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let identity_sequence_rows: HashMap<(u32, i32), IdentitySequenceRow> =
+        match query_retry::query_with_retry(client, IDENTITY_SEQUENCES_QUERY, &[&schema_names])
+            .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    let table_oid: u32 = row.get(0);
+                    let attnum: i32 = row.get(1);
+                    (
+                        (table_oid, attnum),
+                        IdentitySequenceRow {
+                            data_type: row.get(2),
+                            unlogged: row.get(3),
+                            start_value: row.get(4),
+                            increment_by: row.get(5),
+                            min_value: row.get(6),
+                            max_value: row.get(7),
+                            cache_size: row.get(8),
+                            cycle: row.get(9),
+                        },
+                    )
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "identity sequence discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let tables = to_tables(table_rows, column_rows, identity_sequence_rows);
     tracing::info!(table_count = tables.len(), "table discovery succeeded");

@@ -78,6 +78,8 @@ use pg_schema_core::model::ObjectName;
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
+use super::query_retry;
+
 /// See this module's own doc for the full derivation and live-verified
 /// behavior of every predicate below.
 const DISCOVER_SCHEMAS_QUERY: &str = "\
@@ -88,18 +90,19 @@ const DISCOVER_SCHEMAS_QUERY: &str = "\
       AND pg_catalog.has_schema_privilege(n.nspname, 'USAGE') \
     ORDER BY n.nspname";
 
-/// Runs [`DISCOVER_SCHEMAS_QUERY`] against `client` and maps its rows to
-/// [`ObjectName`]s, in the query's own `ORDER BY n.nspname` order. Any
-/// query failure -- including a genuine connection loss -- is reported
+/// Runs [`DISCOVER_SCHEMAS_QUERY`] against `client` (through
+/// [`query_retry::query_with_retry`], task 15's own shared single-retry
+/// wrapper) and maps its rows to [`ObjectName`]s, in the query's own
+/// `ORDER BY n.nspname` order. Any query failure that survives the
+/// single retry -- including a genuine connection loss -- is reported
 /// uniformly as [`IntrospectionFailure::ConnectionLost`]: this port's
 /// contract fixes exactly that one failure variant for a whole-operation
-/// failure (`IntrospectionFailure`'s own doc), and this task does not yet
-/// implement the single-retry-on-transient-error behavior spec.md's
-/// Degraded-path handling exception describes -- that is task 15's own
-/// scope ("adapter-pg: degraded paths ... single retry on transient
-/// errors"), not this one's.
+/// failure (`IntrospectionFailure`'s own doc; `query_retry`'s own module
+/// doc has the full reasoning for why this crate's actual query shape
+/// makes "abort" the only honest outcome here, rather than a per-object
+/// skip).
 pub(crate) async fn discover(client: &Client) -> Result<Vec<ObjectName>, IntrospectionFailure> {
-    match client.query(DISCOVER_SCHEMAS_QUERY, &[]).await {
+    match query_retry::query_with_retry(client, DISCOVER_SCHEMAS_QUERY, &[]).await {
         Ok(rows) => {
             let names: Vec<String> = rows.into_iter().map(|row| row.get(0)).collect();
             let schemas = to_schema_names(names);

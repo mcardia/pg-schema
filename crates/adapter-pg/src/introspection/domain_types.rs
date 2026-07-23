@@ -90,6 +90,7 @@ use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use tokio_postgres::Client;
 
 use super::paren_text::unwrap_after_prefix;
+use super::query_retry;
 
 /// The prefix every `pg_get_constraintdef(oid, true)` result for a
 /// `contype = 'c'` row begins with -- confirmed live, stable across every
@@ -167,41 +168,43 @@ pub async fn discover(
 ) -> Result<Vec<(ObjectName, DomainType)>, IntrospectionFailure> {
     let schema_names: Vec<&str> = schemas.iter().map(ObjectName::as_str).collect();
 
-    let domain_rows = match client.query(DOMAIN_TYPES_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| DomainTypeRow {
-                schema_name: row.get(0),
-                oid: row.get(1),
-                type_name: row.get(2),
-                base_type: row.get(3),
-                collation: row.get(4),
-                not_null: row.get(5),
-                default_expression: row.get(6),
-                comment: row.get(7),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "domain type discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let domain_rows =
+        match query_retry::query_with_retry(client, DOMAIN_TYPES_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| DomainTypeRow {
+                    schema_name: row.get(0),
+                    oid: row.get(1),
+                    type_name: row.get(2),
+                    base_type: row.get(3),
+                    collation: row.get(4),
+                    not_null: row.get(5),
+                    default_expression: row.get(6),
+                    comment: row.get(7),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "domain type discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
-    let check_rows = match client.query(DOMAIN_CHECKS_QUERY, &[&schema_names]).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| DomainCheckRow {
-                domain_oid: row.get(0),
-                name: row.get(1),
-                definition: row.get(2),
-                validated: row.get(3),
-            })
-            .collect(),
-        Err(source) => {
-            tracing::warn!(%source, "domain check constraint discovery query failed");
-            return Err(IntrospectionFailure::ConnectionLost);
-        }
-    };
+    let check_rows =
+        match query_retry::query_with_retry(client, DOMAIN_CHECKS_QUERY, &[&schema_names]).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| DomainCheckRow {
+                    domain_oid: row.get(0),
+                    name: row.get(1),
+                    definition: row.get(2),
+                    validated: row.get(3),
+                })
+                .collect(),
+            Err(source) => {
+                tracing::warn!(%source, "domain check constraint discovery query failed");
+                return Err(IntrospectionFailure::ConnectionLost);
+            }
+        };
 
     let domain_types = to_domain_types(domain_rows, check_rows);
     tracing::info!(
