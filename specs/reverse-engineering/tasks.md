@@ -25,7 +25,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 16. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
 - [x] 17. Background import job on the runtime: progress event stream, cancellation token, atomic commit/rollback + async tests
 - [x] 18. `fixtures/`: reference-database generator — deterministic script producing the PRD's ~200-table acceptance database (full FR-002 entity-type coverage), committed with its generated `.sql` per the fixtures conventions in AGENTS.md
-- [ ] 19. Performance test: the generated ~200-table database, import < 30 s
+- [x] 19. Performance test: the generated ~200-table database, import < 30 s
 - [ ] 20. `ui`: workspace shell — main window, menu bar (Project / Edit / Database), standard shortcuts, pre-import empty state; connection manager re-hosted as the Connections dialog; undo-history's Edit-menu component mounted — QML tests
 - [ ] 21. `ui`: import wizard — schema selection, progress, cancel, warnings report
 - [ ] 22. `ui`: schema tabs + single collapsible entity tree (view-model, QML, bridge tests)
