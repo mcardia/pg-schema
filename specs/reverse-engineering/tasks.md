@@ -22,7 +22,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 13. `adapter-pg`: views, materialized views, functions and procedures introspection + integration tests
 - [x] 14. `adapter-pg`: triggers, sequences, extensions (manifest-scoped, tracked separately), RLS-policies introspection + integration tests
 - [x] 15. `adapter-pg`: degraded paths — privilege skips as warnings, single retry on transient errors, connection-loss abort + integration tests
-- [ ] 16. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
+- [x] 16. `adapter-pg`: PG 14/15/16/17 matrix equivalence test
 - [ ] 17. Background import job on the runtime: progress event stream, cancellation token, atomic commit/rollback + async tests
 - [ ] 18. `fixtures/`: reference-database generator — deterministic script producing the PRD's ~200-table acceptance database (full FR-002 entity-type coverage), committed with its generated `.sql` per the fixtures conventions in AGENTS.md
 - [ ] 19. Performance test: the generated ~200-table database, import < 30 s
