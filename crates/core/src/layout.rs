@@ -29,6 +29,7 @@ mod nudging;
 mod packing;
 mod placement;
 mod routing;
+mod store;
 mod visibility;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
@@ -43,6 +44,7 @@ pub use nudging::{RoutedConnector, nudge_parallel_runs, route_connector_or_fallb
 pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};
 pub use routing::route_connector;
+pub use store::{LayoutMode, LayoutSnapshot, LayoutStore, LayoutStoreError, NodePosition};
 pub use visibility::{
     NodeSize, Orientation, Rect, VisibilityEdge, VisibilityGraph, build_visibility_graph,
 };
