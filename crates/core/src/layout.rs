@@ -25,6 +25,7 @@ mod incremental;
 mod invalidation;
 mod layering;
 mod metrics;
+mod mode_policy;
 mod nudging;
 mod packing;
 mod placement;
@@ -40,6 +41,7 @@ pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
     total_bend_count, total_path_length,
 };
+pub use mode_policy::{ModelChange, apply_layout_mode};
 pub use nudging::{RoutedConnector, nudge_parallel_runs, route_connector_or_fallback};
 pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};
