@@ -2336,6 +2336,7 @@ name = "pg-schema-core"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "fixtures-generator",
  "proptest",
  "thiserror 2.0.19",
 ]

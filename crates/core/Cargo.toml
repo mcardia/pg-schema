@@ -12,6 +12,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = "0.8.2"
+fixtures-generator = { path = "../../fixtures/generator" }
 proptest = "1.11.0"
 
 [[bench]]

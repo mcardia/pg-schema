@@ -25,6 +25,8 @@
 //! geometry alone, independent of [`graph::LayoutGraph`] or node
 //! positions.
 
+#[cfg(test)]
+mod calibration;
 mod graph;
 mod incremental;
 mod invalidation;

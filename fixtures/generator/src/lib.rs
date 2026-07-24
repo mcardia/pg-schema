@@ -82,6 +82,31 @@
 //! hash-map iteration order in its own logic (`BUSINESS_SCHEMAS` is a plain
 //! array, walked in declaration order). Two calls always produce
 //! byte-identical output — see `tests/determinism.rs`.
+//!
+//! # `topology()` — this crate's own table/FK structure as typed data
+//!
+//! `specs/diagram-layout/tasks.md` task 15 (threshold calibration) needs a
+//! `pg-schema-core::layout::LayoutGraph` for this fixture to run the
+//! placement and routing engines over it. `LayoutGraph` cannot be built by
+//! hand-mirroring `fixtures/large.sql` literal-by-literal the way the
+//! smaller fixtures (`acme.sql`, `medium.sql`, `rls_heavy.sql`) are: at
+//! ~200 tables, transcribing every table and FK by hand is impractical and
+//! error-prone, and re-deriving the topology by parsing the generated SQL
+//! text would add a DDL-parsing capability neither this crate nor
+//! `pg-schema-core` needs for anything else. Since this generator already
+//! knows, programmatically, exactly which tables and FKs it creates (the
+//! per-shape pattern `write_business_schema`'s own siblings below encode),
+//! [`topology`] exposes that same knowledge as plain typed data —
+//! [`Topology`], [`TopologyNode`], [`TopologyEdge`] — instead of rendered
+//! SQL, so a consumer builds a graph structure directly rather than through
+//! a live database or a second hand-transcription. This is purely additive:
+//! `generate()` and every `write_*` function above it are untouched, so
+//! `tests/drift.rs` and `tests/determinism.rs` keep proving what they
+//! already proved. `tests/topology_matches_generated_sql.rs` is the new
+//! drift guard this addition needs — the same substring-count technique
+//! `tests/coverage.rs` already uses over the real generated SQL, cross-checking
+//! [`topology`]'s own node/edge counts against it so the two representations
+//! (SQL text and typed structure) cannot silently drift apart.
 
 use std::fmt::Write as _;
 
@@ -840,4 +865,233 @@ fn write_materialized_views(sql: &mut String) {
          CREATE UNIQUE INDEX mv_audit_activity_pk\n\
          \x20 ON core.mv_audit_activity (schema_name, table_name, operation);\n",
     );
+}
+
+// ============================================================== topology ==
+// See the crate module doc's own "`topology()`" section for why this exists
+// alongside `generate()` rather than replacing hand-mirrored literals for
+// the smaller fixtures.
+
+/// Which kind of diagram node one of this fixture's own entities is. Mirrors
+/// `pg-schema-core::layout::NodeKind` one variant at a time; duplicated here
+/// (rather than shared) because this crate cannot depend on
+/// `pg-schema-core` — `pg-schema-core` depends on this crate as a
+/// dev-dependency, not the other way around, so sharing the enum would
+/// create a cycle. A caller building a real `LayoutGraph` maps each variant
+/// onto the matching `NodeKind` one for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopologyNodeKind {
+    Table,
+    View,
+    MaterializedView,
+}
+
+/// One node of the fixture's own table/view/materialized-view topology.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyNode {
+    /// `schema.object` — the same qualified-name convention every other
+    /// fixture and `pg-schema-core::model::Reference` use.
+    pub qualified_name: String,
+    pub kind: TopologyNodeKind,
+}
+
+/// One foreign-key edge of the fixture's own topology: `from` is the
+/// referencing table's own qualified name, `to` is the referenced table's —
+/// the same source/target convention `pg-schema-core::layout::LayoutEdge`
+/// uses. Endpoints may be equal (a self-referencing FK, e.g. every business
+/// schema's own `%NOUN%_hierarchy.parent_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyEdge {
+    pub from: String,
+    pub to: String,
+}
+
+/// The fixture's complete node set and FK edge set, as `generate()`'s SQL
+/// text creates them. Node order matches [`topology`]'s own construction
+/// order (core, then each business schema in [`BUSINESS_SCHEMAS`] order,
+/// then `ops`, then views, then materialized views) — deterministic, like
+/// `generate()` itself, since it walks the same plain array in declaration
+/// order with no external input.
+#[derive(Debug, Clone, Default)]
+pub struct Topology {
+    pub nodes: Vec<TopologyNode>,
+    pub edges: Vec<TopologyEdge>,
+}
+
+/// Builds the fixture's node/edge topology from the same per-shape pattern
+/// `write_business_schema` and its sibling `write_*` functions above emit as
+/// SQL. See the crate module doc's "`topology()`" section for why this
+/// fixture needs a programmatic path, and
+/// `tests/topology_matches_generated_sql.rs` for the drift guard that keeps
+/// this function's claims lined up with `generate()`'s own SQL — the
+/// `CREATE TABLE`/`CREATE VIEW`/`REFERENCES` substring counts
+/// `tests/coverage.rs` already asserts.
+pub fn topology() -> Topology {
+    let mut topology = Topology::default();
+    topology_core_schema(&mut topology);
+    for spec in &BUSINESS_SCHEMAS {
+        topology_business_schema(&mut topology, spec);
+    }
+    topology_ops_partitions(&mut topology);
+    topology_views(&mut topology);
+    topology_materialized_views(&mut topology);
+    topology
+}
+
+fn push_table(topology: &mut Topology, qualified_name: impl Into<String>) {
+    topology.nodes.push(TopologyNode {
+        qualified_name: qualified_name.into(),
+        kind: TopologyNodeKind::Table,
+    });
+}
+
+fn push_view(topology: &mut Topology, qualified_name: impl Into<String>) {
+    topology.nodes.push(TopologyNode {
+        qualified_name: qualified_name.into(),
+        kind: TopologyNodeKind::View,
+    });
+}
+
+fn push_materialized_view(topology: &mut Topology, qualified_name: impl Into<String>) {
+    topology.nodes.push(TopologyNode {
+        qualified_name: qualified_name.into(),
+        kind: TopologyNodeKind::MaterializedView,
+    });
+}
+
+fn push_edge(topology: &mut Topology, from: impl Into<String>, to: impl Into<String>) {
+    topology.edges.push(TopologyEdge {
+        from: from.into(),
+        to: to.into(),
+    });
+}
+
+/// `core`'s 6 tables (`write_core_schema` above) and its 2 FK edges:
+/// `parties.region_id -> regions` and `api_keys.party_id -> parties`.
+/// `currencies` and `settings` carry no FK either way.
+fn topology_core_schema(topology: &mut Topology) {
+    for table in [
+        "regions",
+        "currencies",
+        "parties",
+        "settings",
+        "api_keys",
+        "audit_log",
+    ] {
+        push_table(topology, format!("core.{table}"));
+    }
+    push_edge(topology, "core.parties", "core.regions");
+    push_edge(topology, "core.api_keys", "core.parties");
+}
+
+/// One business schema's 18 tables and 18 FK edges (`write_business_schema`'s
+/// own shape sequence above, each `write_shape_*` function's own
+/// `REFERENCES` clause):
+///
+/// - `%NOUN%` references `category` (1 edge).
+/// - `%NOUN%_detail`, `_profile`, `_address`, `_flag`, `_event`, `_note`,
+///   `_search`, `_code`, `_booking`, `_pricing`, `_secure`, `_seq` each
+///   reference `%NOUN%` alone (12 edges).
+/// - `%NOUN%_hierarchy` self-references (1 edge).
+/// - `%NOUN%_link` references both `%NOUN%` and `core.parties` (2 edges).
+/// - `%NOUN%_tag` references both `%NOUN%` and `category` (2 edges).
+///
+/// 1 + 12 + 1 + 2 + 2 = 18, cross-checked in
+/// `tests/topology_matches_generated_sql.rs` against `generate()`'s own
+/// `REFERENCES <schema>.<noun>` / `REFERENCES <schema>.category` /
+/// `REFERENCES core.parties` substring counts. `%NOUN%_type` carries no FK
+/// at all — an isolated node, like `category` would be if `%NOUN%` and
+/// `%NOUN%_tag` did not each pull it in.
+fn topology_business_schema(topology: &mut Topology, spec: &SchemaSpec) {
+    let SchemaSpec { schema, noun, .. } = *spec;
+    let qualify = |table: &str| format!("{schema}.{table}");
+    let entity = qualify(noun);
+    let category = qualify("category");
+
+    push_table(topology, qualify("category"));
+    push_table(topology, qualify(&format!("{noun}_type")));
+    push_table(topology, entity.clone());
+    push_edge(topology, entity.clone(), category.clone());
+
+    for suffix in [
+        "detail", "profile", "address", "flag", "event", "note", "search", "code", "booking",
+        "pricing", "secure", "seq",
+    ] {
+        let table = qualify(&format!("{noun}_{suffix}"));
+        push_table(topology, table.clone());
+        push_edge(topology, table, entity.clone());
+    }
+
+    let hierarchy = qualify(&format!("{noun}_hierarchy"));
+    push_table(topology, hierarchy.clone());
+    push_edge(topology, hierarchy.clone(), hierarchy);
+
+    let link = qualify(&format!("{noun}_link"));
+    push_table(topology, link.clone());
+    push_edge(topology, link.clone(), entity.clone());
+    push_edge(topology, link, "core.parties");
+
+    let tag = qualify(&format!("{noun}_tag"));
+    push_table(topology, tag.clone());
+    push_edge(topology, tag.clone(), entity);
+    push_edge(topology, tag, category);
+}
+
+/// `ops`'s 3 partitioned parents plus their 12 partitions (`write_ops_partitions`
+/// above) — partitions carry no FK of their own (model-files.md: a
+/// partitioned parent's own constraint is not duplicated onto its
+/// partitions), so only the 2 parents that declare a `party_id` FK
+/// (`events`, `notifications`) produce an edge; `metrics` has none.
+fn topology_ops_partitions(topology: &mut Topology) {
+    push_table(topology, "ops.events");
+    for partition in [
+        "events_2023",
+        "events_2024",
+        "events_2025",
+        "events_default",
+    ] {
+        push_table(topology, format!("ops.{partition}"));
+    }
+    push_edge(topology, "ops.events", "core.parties");
+
+    push_table(topology, "ops.notifications");
+    for partition in [
+        "notifications_email",
+        "notifications_sms",
+        "notifications_push",
+        "notifications_other",
+    ] {
+        push_table(topology, format!("ops.{partition}"));
+    }
+    push_edge(topology, "ops.notifications", "core.parties");
+
+    push_table(topology, "ops.metrics");
+    for partition in ["metrics_p0", "metrics_p1", "metrics_p2", "metrics_p3"] {
+        push_table(topology, format!("ops.{partition}"));
+    }
+}
+
+/// The 4 views `write_views` above creates. View-on-view dependency (like
+/// `finance.v_account_grand_totals` reading from
+/// `finance.v_account_line_totals`) is a query dependency, not a foreign
+/// key, so it produces no edge here — the same distinction
+/// `pg-schema-core::layout::LayoutGraph`'s own module docs draw for
+/// `CrossReferenceKind::ForeignKey` versus every other cross-reference kind.
+fn topology_views(topology: &mut Topology) {
+    for qualified_name in [
+        "core.v_party_directory",
+        "sales.v_customer_summary",
+        "finance.v_account_line_totals",
+        "finance.v_account_grand_totals",
+    ] {
+        push_view(topology, qualified_name);
+    }
+}
+
+/// The 2 materialized views `write_materialized_views` above creates —
+/// isolated nodes, for the same reason ordinary views are.
+fn topology_materialized_views(topology: &mut Topology) {
+    for qualified_name in ["inventory.mv_item_activity", "core.mv_audit_activity"] {
+        push_materialized_view(topology, qualified_name);
+    }
 }
