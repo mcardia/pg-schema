@@ -14,7 +14,8 @@ How tests are written and run in this project. Development is TDD-first (PRD): e
 | Containerized PostgreSQL | `testcontainers-rs` + community `postgres` module | Programmatic PG 14/15/16/17 containers for integration families; never test against a developer's live database |
 | Port mocking | `mockall` | Trait-based ports (DbGateway, SecretStore, …); hand-written fakes acceptable where simpler |
 | Parameterized tests / fixtures | `rstest` | PG-version matrices as `#[case]`s; shared fixtures |
-| Benchmarks | `criterion` | Layout fluidity and diff performance targets; stable Rust |
+| Exploratory benchmarks | `criterion` | One-off/periodic measurements that inform a design decision, not a gated pass/fail check; run via `cargo bench`, never swept into `cargo nextest run` (e.g. `crates/core/benches/clone_vs_im.rs`, ADR-011's clone-vs-`im` threshold check) |
+| Gated performance-regression checks | plain `#[test]` timed with `std::time::Instant` | Numeric-target assertions that must run — and fail loudly — on every `cargo nextest run`/CI/pre-push invocation, since `cargo bench` is never part of that gate (`docs/standards/CI.md`); precedent: `crates/adapter-pg/tests/performance_integration.rs`, `crates/core/src/layout/{calibration,regression_harness,performance}.rs` |
 | Coverage | `cargo-llvm-cov` | LLVM source-based; composes with nextest |
 | QML smoke tests | Qt Quick Test | Minimal by design — logic lives in Rust view-models per CXX-QT.md |
 
