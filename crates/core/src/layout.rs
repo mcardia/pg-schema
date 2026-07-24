@@ -21,9 +21,11 @@
 //! positions.
 
 mod graph;
+mod layering;
 mod metrics;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
+pub use layering::{FeedbackEdge, Layering, assign_layers};
 pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
     total_bend_count, total_path_length,
