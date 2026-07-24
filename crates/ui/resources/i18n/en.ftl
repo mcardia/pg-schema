@@ -208,3 +208,14 @@ workspace-tree-group-functions = Functions
 workspace-tree-group-procedures = Procedures
 
 workspace-schema-tab-placeholder = Diagram rendering for { $schemaName } is provided by a later feature.
+
+## diagram-layout-* — DiagramCanvas.qml's own layout-mode toggle, reset
+## command, undo control, and confirmation dialog (specs/diagram-layout/
+## tasks.md task 22).
+
+diagram-layout-mode-preserve-label = Preserve my layout
+diagram-layout-mode-automatic-label = Accept automatic changes
+diagram-layout-undo-button = Undo layout
+diagram-layout-reset-button = Reset layout
+diagram-layout-reset-confirm-title = Reset layout?
+diagram-layout-reset-confirm-message = This replaces your current arrangement with a fresh automatic layout. Your manually placed tables will no longer be marked as manually placed. You can undo this afterward.

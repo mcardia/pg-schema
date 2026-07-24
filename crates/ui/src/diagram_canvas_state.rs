@@ -210,6 +210,79 @@
 //! two independently drifting copies, mirroring [`REVEAL_BATCH_SIZE`]'s own
 //! "one shared constant" rationale just above.
 //!
+//! ## Task 22: layout-mode toggle, reset-to-automatic, and `LayoutHistory`
+//! ## undo/redo
+//!
+//! `specs/diagram-layout/tasks.md` task 22 adds four pure functions here,
+//! all consumed by `crate::diagram_layout_controller`'s own new
+//! `isAutomaticLayoutMode`/`setAutomaticLayoutMode`/`resetNeedsConfirmation`/
+//! `resetLayout`/`canUndoLayout`/`undoLayout` invokables (that module's own
+//! doc has the full bridge-level design; this section only covers the pure
+//! logic that lives here, per this file's own established split):
+//!
+//! - [`reset_needs_confirmation`] — spec.md's Reset to automatic exception,
+//!   "asks confirmation when discarding user-owned positions": `true` iff
+//!   at least one stored position is user-owned. A pure, non-mutating
+//!   query — the confirm/cancel flow's own correctness (spec.md's paired
+//!   exception, "cancelled … no change to the arrangement") ultimately
+//!   rests on this query never having a side effect of its own, proven
+//!   directly by `crate::diagram_layout_controller`'s own test suite.
+//! - [`full_snapshot_for_reset`] — the COMPLETE "current arrangement"
+//!   [`LayoutSnapshot`] `reset_layout` commits to `LayoutHistory` as its own
+//!   *pre-reset* entry, before submitting the recompute — see this
+//!   function's own doc for the completeness defect it exists to close.
+//! - [`snapshot_after_reset`] — the [`LayoutSnapshot`] a reset produces
+//!   from a freshly computed [`DiagramLayoutOutcome`]: every position
+//!   engine-owned (`user_owned = false`, mirroring
+//!   `pg_schema_core::layout::mode_policy`'s own `LayoutMode::Automatic`
+//!   branch), the *current* `LayoutMode` carried over unchanged — a reset
+//!   is a one-time re-placement, orthogonal to the persistent
+//!   preserve/automatic policy flag governing *future* model changes
+//!   (spec.md's own two, separate functional requirements).
+//! - [`compute_outcome_for_snapshot`]/[`submit_outcome_for_snapshot_job`] —
+//!   the off-thread compute step a `LayoutHistory` undo/redo restore needs:
+//!   routes `snapshot`'s own stored positions verbatim (never a fresh
+//!   [`place_packed`] call — the entire point of a restore is reproducing
+//!   a *specific* prior arrangement, not computing a new one), reusing
+//!   [`outcome_for_placement`], the routing half [`compute_layout`] itself
+//!   already uses over its own freshly placed [`Placement`].
+//!
+//! ## Why the pre-reset history entry cannot simply be `layout_snapshot`
+//! ## cloned bare
+//!
+//! `crate::diagram_layout_controller::DiagramLayoutControllerRust::layout_snapshot`
+//! is never, by itself, a complete record of the diagram's own current
+//! arrangement: `load_graph`'s own completion never writes to it at all,
+//! and `commit_table_drag`'s own completion writes only the one dragged
+//! node's own entry into it (that module's own "in-memory-only persistence
+//! scope" section). A `reset_layout` that committed `layout_snapshot`
+//! cloned bare as its own pre-reset history entry would silently drop every
+//! node `layout_snapshot` itself has no entry for from that entry — and
+//! `undo_layout` would then just as silently fail to restore any of them,
+//! [`compute_outcome_for_snapshot`]'s own [`outcome_for_placement`] call
+//! (through [`outcome_from`]'s documented "fail-safe, not fail-closed"
+//! stance) simply skipping any node absent from its own [`Placement`]. On a
+//! reset with no prior drag at all — `layout_snapshot` still at its default,
+//! empty value — that would silently wipe the *entire* diagram on the very
+//! next undo. [`full_snapshot_for_reset`] is what `reset_layout` commits
+//! instead, closing this gap; see its own doc for exactly how.
+//!
+//! **Where `LayoutHistory` itself is wired in.** Neither `pg_schema_core::
+//! layout::snapshot_history` nor any UI-layer file before this task ever
+//! called `LayoutHistory::commit` (that module's own "Not the trigger"
+//! scope note) — `crate::diagram_layout_controller` is the first: it holds
+//! one `LayoutHistory` per controller instance, commits the pre-reset
+//! snapshot immediately before submitting the recompute and the post-reset
+//! snapshot once it completes, and `undoLayout` walks that same history
+//! back, re-routing and re-applying whatever `LayoutSnapshot` it restores
+//! through [`submit_outcome_for_snapshot_job`] above. A table move
+//! (`commit_table_drag`, task 20) still does **not** commit to
+//! `LayoutHistory` — that remains this controller's own in-memory
+//! `layout_snapshot` bookkeeping only, unchanged from task 20; wiring every
+//! drag through undo too is a larger, separate scope this task does not
+//! take on (see `crate::diagram_layout_controller`'s own module doc for the
+//! full reasoning).
+//!
 //! ## Explicit ruling: `Repeater` here does not violate QT-QML.md's
 //! ## "never `Repeater` over unbounded data" rule
 //!
@@ -364,8 +437,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pg_schema_core::layout::{
-    ConnectorKey, ConnectorPath, LayoutGraph, NodeChange, NodeSize, Placement, Point, Position,
-    RoutedConnector, RoutedConnectorSet, build_visibility_graph, place_packed, reroute_incremental,
+    ConnectorKey, ConnectorPath, LayoutGraph, LayoutMode, LayoutSnapshot, NodeChange, NodePosition,
+    NodeSize, Placement, Point, Position, RoutedConnector, RoutedConnectorSet,
+    build_visibility_graph, place_packed, reroute_incremental,
 };
 use pg_schema_core::model::EntityId;
 use pg_schema_core::ports::CancellationHandle;
@@ -445,9 +519,23 @@ pub struct DiagramLayoutOutcome {
 /// handling is needed here.
 pub fn compute_layout(graph: &LayoutGraph) -> DiagramLayoutOutcome {
     let placement = place_packed(graph);
+    outcome_for_placement(graph, &placement)
+}
 
+/// Routes and renders `placement` as-is — the shared second half of
+/// [`compute_layout`] (whose own `placement` comes from a fresh
+/// [`place_packed`] call) and task 22's own [`compute_outcome_for_snapshot`]
+/// (whose own `placement` instead comes verbatim from an already-decided
+/// [`LayoutSnapshot`] — a `LayoutHistory` undo/redo restore, never a fresh
+/// placement). Every node is treated as newly routed ([`NodeChange::Added`])
+/// from an empty prior [`RoutedConnectorSet`] — correct whenever `placement`
+/// is the caller's own complete, authoritative starting point with no
+/// incremental baseline to reuse, true of both callers here (unlike
+/// [`compute_drag_reroute`], which genuinely does reuse a prior
+/// [`DiagramLayoutArrangement`] for one moved node).
+fn outcome_for_placement(graph: &LayoutGraph, placement: &Placement) -> DiagramLayoutOutcome {
     let sizes = node_sizes(graph);
-    let visibility_graph = build_visibility_graph(&placement, &sizes);
+    let visibility_graph = build_visibility_graph(placement, &sizes);
 
     let desired = desired_connector_keys(graph);
     let changes: Vec<NodeChange> = graph
@@ -462,7 +550,7 @@ pub fn compute_layout(graph: &LayoutGraph) -> DiagramLayoutOutcome {
         &changes,
     );
 
-    outcome_from(graph, &placement, &routes)
+    outcome_from(graph, placement, &routes)
 }
 
 /// One [`ConnectorKey`] per distinct `(from, to)` pair in `graph`'s own edge
@@ -768,6 +856,121 @@ pub fn submit_drag_reroute_job(
 ) -> Box<dyn CancellationHandle> {
     submit(
         Box::new(move || compute_drag_reroute(&graph, &arrangement, &dragged, new_position)),
+        on_outcome,
+    )
+}
+
+// --- Task 22: layout-mode toggle, reset-to-automatic, and LayoutHistory
+// undo/redo (module doc's own "Task 22" section) ----------------------------
+
+/// Whether an on-demand reset-to-automatic needs the user's confirmation
+/// before discarding `snapshot`'s own stored positions — module doc's "Task
+/// 22" section has the full rationale. `true` iff at least one stored
+/// position is user-owned ([`NodePosition::user_owned`]).
+pub fn reset_needs_confirmation(snapshot: &LayoutSnapshot) -> bool {
+    snapshot.positions().any(NodePosition::user_owned)
+}
+
+/// Builds the COMPLETE "current arrangement" [`LayoutSnapshot`] a
+/// reset-to-automatic commits to `LayoutHistory` as its own *pre-reset*
+/// entry, before submitting the recompute
+/// (`crate::diagram_layout_controller::qobject::DiagramLayoutController::reset_layout`)
+/// — module doc's "Why the pre-reset history entry cannot simply be
+/// `layout_snapshot` cloned bare" section has the full defect this closes.
+///
+/// `arrangement` — the controller's own retained
+/// [`DiagramLayoutArrangement`], set by `load_graph`'s completion and
+/// refreshed by `commit_table_drag`'s completion — is the one place a
+/// position for *every* currently rendered node is genuinely available;
+/// `layout_snapshot` is the one place [`NodePosition::user_owned`]
+/// bookkeeping survives across a drag. This function combines the two:
+/// every node in `arrangement`'s own [`Placement`] gets an entry at its own
+/// current position, `user_owned` taken from `layout_snapshot`'s own
+/// recorded value for that node if one exists, `false` otherwise — a node
+/// `layout_snapshot` has no entry for has never been dragged, the correct,
+/// engine-owned default (mirroring [`snapshot_after_reset`]'s identical
+/// stance for a freshly placed node). `layout_snapshot`'s own [`LayoutMode`]
+/// carries over unchanged: this is a read of the *current* arrangement, not
+/// a mode change of its own — the identical stance
+/// [`snapshot_after_reset`] takes for the *post*-reset entry, applied here
+/// to the *pre*-reset one.
+///
+/// Total over `arrangement`'s own node set: every entry
+/// [`Placement::iter`] yields gets a [`LayoutSnapshot`] entry, so a caller
+/// that always passes the controller's own current, freshly refreshed
+/// `arrangement` (never a stale one) always gets back a snapshot covering
+/// every node currently rendered — the completeness property this function
+/// exists to guarantee.
+pub fn full_snapshot_for_reset(
+    arrangement: &DiagramLayoutArrangement,
+    layout_snapshot: &LayoutSnapshot,
+) -> LayoutSnapshot {
+    let mut snapshot = LayoutSnapshot::new();
+    snapshot.set_layout_mode(layout_snapshot.layout_mode());
+    for (id, position) in arrangement.placement().iter() {
+        let user_owned = layout_snapshot
+            .position_of(id)
+            .is_some_and(NodePosition::user_owned);
+        snapshot.set_position(NodePosition::new(id.clone(), *position, user_owned));
+    }
+    snapshot
+}
+
+/// Builds the [`LayoutSnapshot`] a reset-to-automatic produces from a
+/// freshly computed [`DiagramLayoutOutcome`] — module doc's "Task 22"
+/// section has the full rationale for why every position is marked
+/// engine-owned and why `current_mode` carries over unchanged rather than
+/// being forced to [`LayoutMode::Automatic`].
+pub fn snapshot_after_reset(
+    current_mode: LayoutMode,
+    outcome: &DiagramLayoutOutcome,
+) -> LayoutSnapshot {
+    let mut snapshot = LayoutSnapshot::new();
+    snapshot.set_layout_mode(current_mode);
+    for table in &outcome.tables {
+        let id = EntityId::new(table.node_id.clone()).expect(
+            "a TableNodeRow's own node_id was already produced from a valid EntityId \
+             (outcome_from)",
+        );
+        snapshot.set_position(NodePosition::new(
+            id,
+            Position::new(table.x, table.y),
+            false,
+        ));
+    }
+    snapshot
+}
+
+/// The off-thread compute step behind a `LayoutHistory` undo/redo restore
+/// (`crate::diagram_layout_controller`'s own `undoLayout`): recomputes full
+/// routing for `snapshot`'s own stored positions, taken verbatim — never a
+/// fresh [`place_packed`] call. Reuses [`outcome_for_placement`], the exact
+/// same routing half [`compute_layout`] itself uses, over a [`Placement`]
+/// built straight from `snapshot`'s own positions.
+pub fn compute_outcome_for_snapshot(
+    graph: &LayoutGraph,
+    snapshot: &LayoutSnapshot,
+) -> DiagramLayoutOutcome {
+    let placement = Placement::from_positions(
+        snapshot
+            .positions()
+            .map(|position| (position.entity_id().clone(), position.position())),
+    );
+    outcome_for_placement(graph, &placement)
+}
+
+/// Submits [`compute_outcome_for_snapshot`] for off-thread computation
+/// through `submit` — the `LayoutHistory`-restore analogue of
+/// [`submit_layout_job`]/[`submit_drag_reroute_job`],
+/// `crate::diagram_layout_controller`'s own `undoLayout`.
+pub fn submit_outcome_for_snapshot_job(
+    submit: &LayoutJobSubmitter,
+    graph: LayoutGraph,
+    snapshot: LayoutSnapshot,
+    on_outcome: Box<dyn FnOnce(DiagramLayoutOutcome) + Send>,
+) -> Box<dyn CancellationHandle> {
+    submit(
+        Box::new(move || compute_outcome_for_snapshot(&graph, &snapshot)),
         on_outcome,
     )
 }
@@ -1950,6 +2153,300 @@ mod tests {
                 "a same-row-count set_rows call (a live drag tick's re-route) must preserve the \
                  current reveal window, not collapse back to REVEAL_BATCH_SIZE"
             );
+        }
+    }
+
+    // --- Task 22: reset_needs_confirmation / snapshot_after_reset /
+    // compute_outcome_for_snapshot ------------------------------------------
+
+    mod reset_and_undo_tests {
+        use super::*;
+
+        fn snapshot_with(entries: &[(&str, f64, f64, bool)]) -> LayoutSnapshot {
+            let mut snapshot = LayoutSnapshot::new();
+            for &(node_id, x, y, user_owned) in entries {
+                snapshot.set_position(NodePosition::new(
+                    id(node_id),
+                    Position::new(x, y),
+                    user_owned,
+                ));
+            }
+            snapshot
+        }
+
+        /// A [`DiagramLayoutArrangement`] carrying exactly `entries`' own
+        /// positions and no connectors — built through the real
+        /// [`arrangement_from_outcome`] round-trip (never a hand-rolled
+        /// `Placement`), so these tests exercise
+        /// [`full_snapshot_for_reset`] against the same real shape
+        /// `crate::diagram_layout_controller`'s own `self.arrangement`
+        /// field actually carries.
+        fn arrangement_with(entries: &[(&str, f64, f64)]) -> DiagramLayoutArrangement {
+            let outcome = DiagramLayoutOutcome {
+                tables: entries
+                    .iter()
+                    .map(|&(node_id, x, y)| TableNodeRow {
+                        node_id: node_id.to_string(),
+                        label: format!("s.{node_id}"),
+                        x,
+                        y,
+                        width: NODE_WIDTH,
+                        height: NODE_HEIGHT,
+                    })
+                    .collect(),
+                connectors: vec![],
+            };
+            arrangement_from_outcome(&outcome)
+        }
+
+        #[test]
+        fn an_empty_snapshot_needs_no_confirmation() {
+            assert!(!reset_needs_confirmation(&LayoutSnapshot::new()));
+        }
+
+        #[test]
+        fn a_snapshot_with_only_engine_owned_positions_needs_no_confirmation() {
+            let snapshot = snapshot_with(&[("a", 0.0, 0.0, false), ("b", 10.0, 10.0, false)]);
+            assert!(!reset_needs_confirmation(&snapshot));
+        }
+
+        #[test]
+        fn a_snapshot_with_at_least_one_user_owned_position_needs_confirmation() {
+            let snapshot = snapshot_with(&[("a", 0.0, 0.0, false), ("b", 10.0, 10.0, true)]);
+            assert!(reset_needs_confirmation(&snapshot));
+        }
+
+        #[test]
+        fn reset_needs_confirmation_never_mutates_its_argument() {
+            // A pure-read regression fence: calling this query any number of
+            // times must never itself change what a *second* call reports --
+            // the property spec.md's own "cancelled ... no change to the
+            // arrangement" exception ultimately depends on.
+            let snapshot = snapshot_with(&[("a", 0.0, 0.0, true)]);
+            let before = snapshot.clone();
+
+            let _ = reset_needs_confirmation(&snapshot);
+            let _ = reset_needs_confirmation(&snapshot);
+
+            assert_eq!(snapshot, before);
+        }
+
+        // --- full_snapshot_for_reset: the completeness fix (module doc's
+        // "Why the pre-reset history entry cannot simply be layout_snapshot
+        // cloned bare" section) --------------------------------------------
+
+        #[test]
+        fn full_snapshot_for_reset_includes_every_arrangement_node_even_ones_layout_snapshot_has_never_recorded()
+         {
+            let arrangement = arrangement_with(&[("a", 0.0, 0.0), ("b", 300.0, 0.0)]);
+            // layout_snapshot only ever recorded "a" -- "b" was never
+            // dragged, and load_graph never writes either node into
+            // layout_snapshot at all (module doc's own "Why the pre-reset
+            // history entry..." section) -- exactly the real-world shape
+            // this function exists to complete.
+            let layout_snapshot = snapshot_with(&[("a", 0.0, 0.0, true)]);
+
+            let result = full_snapshot_for_reset(&arrangement, &layout_snapshot);
+
+            assert_eq!(
+                result.node_count(),
+                2,
+                "every node in the arrangement must get an entry, not just the ones \
+                 layout_snapshot already knew about"
+            );
+            assert!(
+                result.position_of(&id("b")).is_some(),
+                "\"b\" was never dragged and layout_snapshot never recorded it, but it is still \
+                 a real node in the current arrangement -- it must not be dropped"
+            );
+        }
+
+        #[test]
+        fn full_snapshot_for_reset_over_an_arrangement_with_no_prior_drag_at_all_marks_every_position_engine_owned()
+         {
+            // The total-loss scenario: a fresh load, no drag, reset before
+            // anything was ever recorded in layout_snapshot.
+            let arrangement = arrangement_with(&[("a", 0.0, 0.0), ("b", 300.0, 0.0)]);
+            let layout_snapshot = LayoutSnapshot::new();
+
+            let result = full_snapshot_for_reset(&arrangement, &layout_snapshot);
+
+            assert_eq!(result.node_count(), 2);
+            for position in result.positions() {
+                assert!(!position.user_owned());
+            }
+        }
+
+        #[test]
+        fn full_snapshot_for_reset_preserves_user_owned_from_layout_snapshot_for_recorded_nodes() {
+            let arrangement = arrangement_with(&[("a", 111.0, 222.0), ("b", 300.0, 0.0)]);
+            let layout_snapshot = snapshot_with(&[("a", 111.0, 222.0, true)]);
+
+            let result = full_snapshot_for_reset(&arrangement, &layout_snapshot);
+
+            assert!(
+                result.position_of(&id("a")).unwrap().user_owned(),
+                "a node layout_snapshot already recorded as user-owned must stay user-owned"
+            );
+            assert!(
+                !result.position_of(&id("b")).unwrap().user_owned(),
+                "a node layout_snapshot never recorded must default to engine-owned, never \
+                 user-owned"
+            );
+        }
+
+        #[test]
+        fn full_snapshot_for_reset_uses_the_arrangement_own_current_position_never_a_stale_layout_snapshot_one()
+         {
+            let arrangement = arrangement_with(&[("a", 999.0, 888.0)]);
+            // A stale position layout_snapshot happens to still carry for
+            // "a" -- must never leak into the result: only user_owned is
+            // ever read from layout_snapshot, never the position itself.
+            let layout_snapshot = snapshot_with(&[("a", 1.0, 2.0, true)]);
+
+            let result = full_snapshot_for_reset(&arrangement, &layout_snapshot);
+
+            assert_eq!(
+                result.position_of(&id("a")).unwrap().position(),
+                Position::new(999.0, 888.0),
+                "the arrangement's own current position must win, never a stale \
+                 layout_snapshot one"
+            );
+        }
+
+        #[test]
+        fn full_snapshot_for_reset_carries_the_current_layout_mode_over_unchanged() {
+            let arrangement = arrangement_with(&[("a", 0.0, 0.0)]);
+            let mut layout_snapshot = LayoutSnapshot::new();
+            layout_snapshot.set_layout_mode(LayoutMode::Automatic);
+
+            let result = full_snapshot_for_reset(&arrangement, &layout_snapshot);
+
+            assert_eq!(result.layout_mode(), LayoutMode::Automatic);
+        }
+
+        #[test]
+        fn full_snapshot_for_reset_over_an_empty_arrangement_is_an_empty_snapshot() {
+            let arrangement = arrangement_with(&[]);
+
+            let result = full_snapshot_for_reset(&arrangement, &LayoutSnapshot::new());
+
+            assert_eq!(result.node_count(), 0);
+        }
+
+        #[test]
+        fn snapshot_after_reset_marks_every_position_engine_owned() {
+            let outcome = DiagramLayoutOutcome {
+                tables: vec![
+                    TableNodeRow {
+                        node_id: "a".to_string(),
+                        label: "s.a".to_string(),
+                        x: 0.0,
+                        y: 0.0,
+                        width: NODE_WIDTH,
+                        height: NODE_HEIGHT,
+                    },
+                    TableNodeRow {
+                        node_id: "b".to_string(),
+                        label: "s.b".to_string(),
+                        x: 300.0,
+                        y: 0.0,
+                        width: NODE_WIDTH,
+                        height: NODE_HEIGHT,
+                    },
+                ],
+                connectors: vec![],
+            };
+
+            let result = snapshot_after_reset(LayoutMode::Preserve, &outcome);
+
+            assert_eq!(result.node_count(), 2);
+            for position in result.positions() {
+                assert!(
+                    !position.user_owned(),
+                    "a reset's own freshly computed positions must never be marked user-owned, \
+                     even for a node that was user-owned before the reset"
+                );
+            }
+        }
+
+        #[test]
+        fn snapshot_after_reset_carries_the_current_mode_over_unchanged() {
+            let outcome = DiagramLayoutOutcome {
+                tables: vec![TableNodeRow {
+                    node_id: "a".to_string(),
+                    label: "s.a".to_string(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: NODE_WIDTH,
+                    height: NODE_HEIGHT,
+                }],
+                connectors: vec![],
+            };
+
+            let preserved = snapshot_after_reset(LayoutMode::Preserve, &outcome);
+            assert_eq!(preserved.layout_mode(), LayoutMode::Preserve);
+
+            let automatic = snapshot_after_reset(LayoutMode::Automatic, &outcome);
+            assert_eq!(
+                automatic.layout_mode(),
+                LayoutMode::Automatic,
+                "a reset must never silently change the persisted mode flag either way"
+            );
+        }
+
+        #[test]
+        fn compute_outcome_for_snapshot_routes_the_exact_positions_given_never_recomputing_them() {
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+            let mut snapshot = LayoutSnapshot::new();
+            snapshot.set_position(NodePosition::new(id("a"), Position::new(0.0, 0.0), true));
+            snapshot.set_position(NodePosition::new(
+                id("b"),
+                Position::new(900.0, 900.0),
+                false,
+            ));
+
+            let outcome = compute_outcome_for_snapshot(&graph, &snapshot);
+
+            assert_eq!(outcome.tables.len(), 2);
+            let a = outcome
+                .tables
+                .iter()
+                .find(|row| row.node_id == "a")
+                .unwrap();
+            let b = outcome
+                .tables
+                .iter()
+                .find(|row| row.node_id == "b")
+                .unwrap();
+            assert_eq!(
+                (a.x, a.y),
+                (0.0, 0.0),
+                "the exact given position must be reproduced, not recomputed by place_packed"
+            );
+            assert_eq!((b.x, b.y), (900.0, 900.0));
+            assert_eq!(
+                outcome.connectors.len(),
+                1,
+                "the single real FK edge must still be routed around the given positions"
+            );
+        }
+
+        #[test]
+        fn compute_outcome_for_snapshot_never_reintroduces_a_node_absent_from_the_snapshot() {
+            // A defensive proof that this function is a pure function of
+            // `snapshot` alone: a node graph carries but snapshot does not
+            // must not appear in the result (mirrors outcome_from's own
+            // "fail-safe, not fail-closed" stance for a node absent from
+            // Placement).
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+            let mut snapshot = LayoutSnapshot::new();
+            snapshot.set_position(NodePosition::new(id("a"), Position::new(0.0, 0.0), true));
+
+            let outcome = compute_outcome_for_snapshot(&graph, &snapshot);
+
+            assert_eq!(outcome.tables.len(), 1);
+            assert_eq!(outcome.tables[0].node_id, "a");
         }
     }
 }

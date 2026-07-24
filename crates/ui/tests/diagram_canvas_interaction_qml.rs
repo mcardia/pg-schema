@@ -161,8 +161,39 @@ use ui::diagram_canvas_state::{DiagramLayoutOutcome, LayoutJobSubmitter, REVEAL_
 use ui::diagram_connector_model::qobject::DiagramConnectorModel;
 use ui::diagram_layout_controller::qobject::DiagramLayoutController;
 use ui::diagram_table_model::qobject::DiagramTableModel;
+use ui::i18n::bridge_state::LanguageOverridePersister;
+use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
+use ui::i18n::resolver::Resolver;
+use ui::i18n::selector::LanguageOverride;
+use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
+
+/// `DiagramCanvas.qml`'s own `translationBridge` property (task 22) is a
+/// `required property` — this supplies a real, working one to every wrapper
+/// below, mirroring `crates/ui/tests/workspace_model_qml.rs`'s own
+/// identically-shaped fixture; this file has nothing of its own to prove
+/// about translation.
+struct NoopPersister;
+impl LanguageOverridePersister for NoopPersister {
+    fn persist(&self, _override_: &LanguageOverride) {}
+}
+
+fn configured_translation_bridge() -> cxx::UniquePtr<TranslationBridge> {
+    let registry = Arc::new(CatalogRegistry::discover(&shipped_catalogs(), None));
+    let resolver = Arc::new(Resolver::new());
+    let persister: Arc<dyn LanguageOverridePersister> = Arc::new(NoopPersister);
+
+    let mut bridge = TranslationBridge::new();
+    bridge.pin_mut().configure(
+        registry,
+        resolver,
+        LanguageOverride::Specific("en".to_string()),
+        None,
+        persister,
+    );
+    bridge
+}
 
 /// See `crate::diagram_canvas_state::tests::submit_layout_job_tests`'s own
 /// identically-shaped, identically-justified fixture — module doc's own
@@ -325,6 +356,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -342,6 +374,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     // Finds the "tbl_orders" delegate by its own real `nodeId` role, rather
@@ -489,6 +522,7 @@ fn pan_zoom_transform_and_the_drag_to_commit_round_trip_reach_the_real_models() 
     // controller's own retained arrangement.
     layout_controller.pin_mut().load_graph(sample_graph());
 
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut engine = QQmlApplicationEngine::new();
@@ -508,6 +542,10 @@ fn pan_zoom_transform_and_the_drag_to_commit_round_trip_reach_the_real_models() 
     initial_properties.insert(
         QString::from("layoutController"),
         qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -614,6 +652,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -631,6 +670,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     function findDelegate(nodeId) {
@@ -747,6 +787,7 @@ fn a_commit_job_still_in_flight_when_a_different_table_starts_dragging_still_rea
         },
     );
 
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut engine = QQmlApplicationEngine::new();
@@ -766,6 +807,10 @@ fn a_commit_job_still_in_flight_when_a_different_table_starts_dragging_still_rea
     initial_properties.insert(
         QString::from("layoutController"),
         qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -847,6 +892,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     property bool watchingDragReset: false
@@ -868,6 +914,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     function maybeFinish() {
@@ -964,6 +1011,7 @@ fn a_large_schema_drag_and_commit_cycle_never_collapses_the_already_settled_reve
         .pin_mut()
         .load_graph(large_chain_graph(total));
 
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut engine = QQmlApplicationEngine::new();
@@ -983,6 +1031,10 @@ fn a_large_schema_drag_and_commit_cycle_never_collapses_the_already_settled_reve
     initial_properties.insert(
         QString::from("layoutController"),
         qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),

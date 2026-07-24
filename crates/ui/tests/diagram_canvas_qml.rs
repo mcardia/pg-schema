@@ -32,6 +32,14 @@
 //! involvement, by `crate::diagram_canvas_state::submit_layout_job`'s own
 //! unit tests and `crates/app/src/composition.rs`'s own
 //! `layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job`.
+//!
+//! `DiagramCanvas.qml`'s own `translationBridge` property (task 22, added
+//! alongside its new layout-mode toggle/reset/warning toolbar) is a
+//! `required property` — [`configured_translation_bridge`] below supplies a
+//! real, working one, mirroring `crates/ui/tests/workspace_model_qml.rs`'s
+//! own identically-shaped fixture; this file has nothing of its own to
+//! prove about translation, so the toolbar's own labels are never asserted
+//! here (`crates/ui/tests/diagram_canvas_layout_mode_qml.rs` owns that).
 
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
@@ -43,8 +51,38 @@ use ui::diagram_canvas_state::{ConnectorRow, TableNodeRow};
 use ui::diagram_connector_model::qobject::DiagramConnectorModel;
 use ui::diagram_layout_controller::qobject::DiagramLayoutController;
 use ui::diagram_table_model::qobject::DiagramTableModel;
+use ui::i18n::bridge_state::LanguageOverridePersister;
+use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
+use ui::i18n::resolver::Resolver;
+use ui::i18n::selector::LanguageOverride;
+use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
+
+/// See `crates/ui/tests/workspace_model_qml.rs`'s own identically-shaped,
+/// identically-justified fixture — duplicated rather than shared, this
+/// crate's own established convention for its QML test fixtures.
+struct NoopPersister;
+impl LanguageOverridePersister for NoopPersister {
+    fn persist(&self, _override_: &LanguageOverride) {}
+}
+
+fn configured_translation_bridge() -> cxx::UniquePtr<TranslationBridge> {
+    let registry = std::sync::Arc::new(CatalogRegistry::discover(&shipped_catalogs(), None));
+    let resolver = std::sync::Arc::new(Resolver::new());
+    let persister: std::sync::Arc<dyn LanguageOverridePersister> =
+        std::sync::Arc::new(NoopPersister);
+
+    let mut bridge = TranslationBridge::new();
+    bridge.pin_mut().configure(
+        registry,
+        resolver,
+        LanguageOverride::Specific("en".to_string()),
+        None,
+        persister,
+    );
+    bridge
+}
 
 fn table_row(node_id: &str, label: &str, x: f64, y: f64) -> TableNodeRow {
     TableNodeRow {
@@ -79,6 +117,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -96,6 +135,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     // A real, non-zero-delay Timer rather than Qt.callLater — mirrors
@@ -169,6 +209,7 @@ fn the_real_diagram_canvas_renders_table_boxes_and_connector_shapes_from_real_mo
     // `crates/ui/tests/diagram_canvas_interaction_qml.rs`).
     let mut layout_controller = DiagramLayoutController::new();
 
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -193,6 +234,10 @@ fn the_real_diagram_canvas_renders_table_boxes_and_connector_shapes_from_real_mo
     initial_properties.insert(
         QString::from("layoutController"),
         qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),

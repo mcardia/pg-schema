@@ -28,6 +28,6 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 19. `ui`: canvas — table scene-graph items + connector geometry rendering
 - [x] 20. `ui`: pan/zoom/drag interaction with live re-route
 - [x] 21. `ui`: viewport-based progressive rendering for large schemas
-- [ ] 22. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
+- [x] 22. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
 - [ ] 23. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore
 - [ ] 24. `README.md` feature summary update

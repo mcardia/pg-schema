@@ -1,5 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
 import QtQuick.Shapes
 import PgSchema.ConnectionManagement 1.0
 
@@ -227,9 +229,106 @@ import PgSchema.ConnectionManagement 1.0
 // "second path has no dedicated test of its own yet" note, above, for the
 // identical reason).
 //
-// Still not this task's own scope:
-// - The layout-mode toggle, reset command, or corrupt-layout warning UI
-//   (task 22).
+// ## Task 22: layout-mode toggle, reset command + confirmation dialog,
+// ## corrupt-layout warning
+//
+// A small overlay toolbar (`overlayToolbar`, top-anchored) adds the
+// user-facing surface `crate::diagram_layout_controller`'s own "Task 22"
+// module-doc section builds the controller side of: a `Switch`
+// (`modeSwitch`) bound to `layoutController.isAutomaticLayoutMode`/
+// `setAutomaticLayoutMode(...)`, a `Button` (`resetButton`) that either
+// calls `layoutController.resetLayout()` directly (nothing user-owned to
+// lose) or opens `resetConfirmDialog` first when
+// `layoutController.resetNeedsConfirmation()` is `true` — spec.md's own
+// "asks confirmation when discarding user-owned positions" exception, and
+// its paired one ("Reset cancelled … no change to the arrangement" — the
+// dialog's own `No` button simply closes it, calling nothing) — and a
+// `Button` (`undoButton`) that calls `layoutController.undoLayout()`.
+// Mirrors `crates/ui/qml/DuplicateConnectionDialog.qml`'s own `Dialog {
+// modal: true; standardButtons: … }` shape — this project's own established
+// confirmation-dialog precedent — with `Dialog.Yes | Dialog.No` in place of
+// `Dialog.Ok | Dialog.Cancel`: `DialogButtonBox`'s own role mapping treats
+// `Yes` as an `AcceptRole` (fires `accepted`) and `No` as a `RejectRole`
+// (fires `rejected`), the clearer semantic pairing for a yes/no
+// confirmation prompt specifically, over Duplicate's own free-text-entry
+// `Ok`/`Cancel` pairing.
+//
+// `recoveryWarningLabel`, top of the same toolbar, surfaces the
+// corrupt-layout-data recovery warning: `Component.onCompleted` below reads
+// `layoutController.takeRecoveryWarning()` once — the same one-shot
+// drain-and-display idiom `ConnectionManager.qml`'s own
+// `configRecoveryNotice` already establishes for the identical
+// missing-or-corrupt-data recovery shape, applied here directly (`take`,
+// not `has`) because this component, unlike `ConnectionManager.qml`, is
+// never hosted behind a lazy `Loader` today — it is always eagerly
+// instantiated wherever it is used, so there is no "might never actually
+// mount" race for a peek-based `has` to guard against. `crate::diagram_layout_controller`'s
+// own `hasRecoveryWarning` exists anyway, mirroring the take/has pair's
+// full established shape, for whenever `specs/diagram-layout/tasks.md` task
+// 23's own deferred "mount this behind `SchemaWorkspace.qml`'s per-tab lazy
+// content area" lands and reopens the identical race
+// `ConnectionManager.qml`'s own `main.qml` fix (commit `99b6b99`) already
+// solved once for the connection-management surface.
+//
+// ## Task 22 amendment: a real Undo control, and making the mode/undo
+// ## surface genuinely reactive
+//
+// `undoButton` — mirroring `resetButton`'s own style and position in
+// `overlayToolbar`'s `RowLayout` — calls `layoutController.undoLayout()`,
+// `enabled` bound to `layoutController.canUndoLayout`. This closes a real
+// gap the confirmation dialog's own copy already promised
+// (`diagram-layout-reset-confirm-message`: "You can undo this afterward")
+// but that, until this amendment, no control in this file ever delivered on
+// — `undoLayout`/`canUndoLayout` were real, tested invokables/properties on
+// the controller with nothing here ever calling either.
+//
+// Making that binding — and `modeSwitch.checked` above — genuinely live
+// needed a second, paired fix: both `isAutomaticLayoutMode` and
+// `canUndoLayout` are now genuine `#[qproperty]`s on
+// `crate::diagram_layout_controller::qobject::DiagramLayoutController`
+// (that file's own doc has the full design), not plain invokables. A plain
+// invokable bound into a QML property expression (`checked:
+// layoutController.isAutomaticLayoutMode()`) is evaluated once, at
+// binding-creation time, and never again — QML's property system only
+// re-evaluates a binding when a *property* it references changes; calling a
+// plain function inside the expression creates no such dependency. Before
+// this amendment that was merely a latent gap (nothing here ever called
+// `undoLayout`, so the mode could never actually change through any path
+// `modeSwitch`'s own one-shot read would miss) — adding `undoButton` above
+// reopens it for real: `undoLayout`'s own restore path can genuinely change
+// the effective mode (`crate::diagram_layout_controller`'s own
+// `sync_layout_properties` doc has the exact reachable sequence), and with a
+// real control now calling it, a stale, one-shot `checked:` binding would go
+// visibly wrong in front of a real user. Both bindings below now read
+// genuine properties (`layoutController.isAutomaticLayoutMode`/
+// `.canUndoLayout`, no parentheses — a property read, not a function call),
+// re-evaluating automatically through every path that can change either:
+// the switch's own `setAutomaticLayoutMode`, a reset, or an undo.
+//
+// `undoButton.enabled` needs nothing further: `Button.enabled` is never
+// itself written to by user interaction (clicking a button does not assign
+// its own `enabled`), so the plain declarative binding above stays alive
+// for the component's entire lifetime — the general QML case, and the one
+// every other `enabled: bridge.canX`-shaped binding in this crate already
+// relies on (`crates/ui/qml/UndoRedoController.qml`'s own `canUndo`/
+// `canRedo`-bound `Action`s).
+//
+// `modeSwitch.checked` is the one genuine exception, and needs the
+// `Connections` block declared alongside it below: `Switch.checked` is
+// itself user-writable (a real click writes it via `AbstractButton`'s own
+// press-handling, exactly like a plain JS assignment would), and Qt Quick's
+// property system destroys a declarative `checked: expr` binding the first
+// time *anything* writes to `checked` — the user's own first interactive
+// toggle included. A bare `checked: layoutController.isAutomaticLayoutMode`
+// binding therefore only guarantees the diagram's *initial* switch state;
+// after one real toggle it is silently gone, and no later
+// `isAutomaticLayoutMode` change (an undo, in particular) would ever reach
+// the switch again. The `Connections { function
+// onIsAutomaticLayoutModeChanged() { modeSwitch.checked = ...; } }` block on
+// `modeSwitch` is what makes that resync permanent instead: a signal
+// connection, unlike a property binding, is never destroyed by an unrelated
+// property write, so it keeps firing indefinitely.
+//
 // Not yet mounted inside `SchemaWorkspace.qml`'s own per-tab content area —
 // that live wiring (a real imported model's `LayoutGraph` feeding a real,
 // composed `DiagramLayoutController` per schema tab) is
@@ -254,11 +353,18 @@ Item {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
 
     // Zoom bounds shared by pinchHandler's own scaleAxis and wheelHandler's
     // own manual clamp — module doc's own "Zoom" section.
     readonly property real minZoom: 0.25
     readonly property real maxZoom: 4.0
+
+    // Task 22's own one-shot corrupt-layout-data recovery warning — module
+    // doc's own "Task 22" section. Empty (and therefore hidden,
+    // `recoveryWarningLabel.visible` below) unless `Component.onCompleted`
+    // actually drained a pending one.
+    property string recoveryWarning: ""
 
     // Test-observability aliases — mirrors
     // `crates/ui/qml/SchemaWorkspace.qml`'s own identical idiom: a QML `id`
@@ -268,6 +374,19 @@ Item {
     readonly property alias tableRepeater: tableRepeater
     readonly property alias connectorRepeater: connectorRepeater
     readonly property alias contentArea: contentArea
+    readonly property alias modeSwitch: modeSwitch
+    readonly property alias resetButton: resetButton
+    readonly property alias undoButton: undoButton
+    readonly property alias resetConfirmDialog: resetConfirmDialog
+    readonly property alias recoveryWarningLabel: recoveryWarningLabel
+
+    // Mirrors `crates/ui/qml/SchemaWorkspace.qml`'s own identical helper —
+    // module doc's own "Task 22" section: every new user-facing string this
+    // task adds routes through this, never a literal.
+    function tr(key, args) {
+        root.translationBridge.revision;
+        return args === undefined ? root.translationBridge.tr(key) : root.translationBridge.trWithArgs(key, args);
+    }
 
     // Task 21's own viewport-culling test (module doc's own "Task 21"
     // section): whether a node's own rect — in contentArea's local
@@ -330,7 +449,12 @@ Item {
         }
     }
 
-    Component.onCompleted: revealTimer.start()
+    Component.onCompleted: {
+        revealTimer.start();
+        // Task 22's own one-shot corrupt-layout-data recovery-warning drain
+        // — module doc's own "Task 22" section.
+        root.recoveryWarning = root.layoutController.takeRecoveryWarning();
+    }
 
     // --- Pan: background drag translates the content wrapper --------------
     DragHandler {
@@ -488,6 +612,110 @@ Item {
                     verticalAlignment: Text.AlignTop
                 }
             }
+        }
+    }
+
+    // --- Task 22: layout-mode toggle, reset command, corrupt-layout
+    // warning — module doc's own "Task 22" section ---------------------------
+    ColumnLayout {
+        id: overlayToolbar
+
+        anchors {
+            top: parent.top
+            left: parent.left
+            right: parent.right
+            margins: 8
+        }
+        spacing: 4
+
+        Label {
+            id: recoveryWarningLabel
+
+            Layout.fillWidth: true
+            visible: root.recoveryWarning.length > 0
+            text: root.recoveryWarning
+            wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: modeSwitch
+
+                checked: root.layoutController.isAutomaticLayoutMode
+                text: root.tr(modeSwitch.checked ? "diagram-layout-mode-automatic-label" : "diagram-layout-mode-preserve-label")
+                onToggled: root.layoutController.setAutomaticLayoutMode(modeSwitch.checked)
+
+                // Keeps `checked` in sync with the controller's own
+                // isAutomaticLayoutMode property even after the user has
+                // interactively toggled this switch at least once — module
+                // doc's own "Task 22 amendment" section has the full
+                // explanation. Qt Quick's own property system destroys a
+                // declarative `checked: expr` binding the first time
+                // *anything* writes to `checked` — the user's own first
+                // interactive toggle included, since AbstractButton's own
+                // press-handling writes `checked` internally exactly like a
+                // plain JS assignment would — so the binding declaration
+                // above alone only ever guarantees the *initial* value,
+                // never a later resync once the user has touched this
+                // control. This Connections block is what makes that resync
+                // permanent: unlike a property binding, a signal connection
+                // is never destroyed by an unrelated property write, so it
+                // keeps firing — and therefore keeps `checked` current —
+                // through every later isAutomaticLayoutMode change,
+                // including one that arrives through undoLayout's own
+                // restore path with no interaction of this switch's own at
+                // all.
+                Connections {
+                    target: root.layoutController
+                    function onIsAutomaticLayoutModeChanged() {
+                        modeSwitch.checked = root.layoutController.isAutomaticLayoutMode;
+                    }
+                }
+            }
+
+            Item {
+                Layout.fillWidth: true
+            }
+
+            Button {
+                id: undoButton
+
+                text: root.tr("diagram-layout-undo-button")
+                enabled: root.layoutController.canUndoLayout
+                onClicked: root.layoutController.undoLayout()
+            }
+
+            Button {
+                id: resetButton
+
+                text: root.tr("diagram-layout-reset-button")
+                onClicked: {
+                    if (root.layoutController.resetNeedsConfirmation()) {
+                        resetConfirmDialog.open();
+                    } else {
+                        root.layoutController.resetLayout();
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: resetConfirmDialog
+
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.No
+        title: root.tr("diagram-layout-reset-confirm-title")
+
+        onAccepted: root.layoutController.resetLayout()
+
+        contentItem: Label {
+            text: root.tr("diagram-layout-reset-confirm-message")
+            wrapMode: Text.WordWrap
         }
     }
 }

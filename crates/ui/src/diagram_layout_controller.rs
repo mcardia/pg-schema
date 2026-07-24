@@ -340,16 +340,20 @@
 //! development, not a state a real drag gesture can ever actually reach.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use pg_schema_core::layout::{LayoutGraph, LayoutSnapshot, NodePosition, Position};
+use pg_schema_core::layout::{
+    LayoutGraph, LayoutHistory, LayoutMode, LayoutSnapshot, LayoutStore, NodePosition, Position,
+};
 use pg_schema_core::model::EntityId;
 use pg_schema_core::ports::CancellationHandle;
 
 use crate::diagram_canvas_state::{
     DiagramLayoutArrangement, DiagramLayoutOutcome, LayoutJobSubmitter, arrangement_from_outcome,
-    submit_drag_reroute_job, submit_layout_job,
+    full_snapshot_for_reset, snapshot_after_reset, submit_drag_reroute_job, submit_layout_job,
+    submit_outcome_for_snapshot_job,
 };
 use crate::diagram_connector_model::qobject::DiagramConnectorModel;
 use crate::diagram_table_model::qobject::DiagramTableModel;
@@ -367,8 +371,20 @@ pub mod qobject {
         /// real, computed result to the sibling table/connector models when
         /// ready. See the module doc for the full contract, including task
         /// 20's `dragTable`/`commitTableDrag` invokables below.
+        ///
+        /// `isAutomaticLayoutMode`/`canUndoLayout` are genuine `#[qproperty]`s,
+        /// not plain invokables — module doc's "Task 22 amendment: making the
+        /// mode/undo surface genuinely reactive" section has the full
+        /// rationale: both are re-derived and re-set (through
+        /// [`Self::sync_layout_properties`]) after every path that can change
+        /// either, so a QML binding over either one (`DiagramCanvas.qml`'s own
+        /// `modeSwitch.checked`/the new `undoButton.enabled`) stays live
+        /// through a setter call, a reset, or an undo — never a one-shot read
+        /// frozen at component-creation time.
         #[qobject]
         #[qml_element]
+        #[qproperty(bool, is_automatic_layout_mode, cxx_name = "isAutomaticLayoutMode")]
+        #[qproperty(bool, can_undo_layout, cxx_name = "canUndoLayout")]
         type DiagramLayoutController = super::DiagramLayoutControllerRust;
     }
 
@@ -400,6 +416,53 @@ pub mod qobject {
             x: f64,
             y: f64,
         );
+
+        /// Task 22: switches the persisted layout-mode flag alone. Per
+        /// spec.md's own exception, this never moves a node by itself — see
+        /// this file's own module doc, "Task 22" section.
+        #[cxx_name = "setAutomaticLayoutMode"]
+        #[qinvokable]
+        fn set_automatic_layout_mode(self: Pin<&mut DiagramLayoutController>, automatic: bool);
+
+        /// Task 22: whether an on-demand reset needs the user's
+        /// confirmation before proceeding — `crate::diagram_canvas_state::
+        /// reset_needs_confirmation`.
+        #[cxx_name = "resetNeedsConfirmation"]
+        #[qinvokable]
+        fn reset_needs_confirmation(self: &DiagramLayoutController) -> bool;
+
+        /// Task 22: performs the on-demand full re-layout unconditionally —
+        /// QML calls this directly when `resetNeedsConfirmation()` is
+        /// `false`, or from a confirmation dialog's own `accepted` handler
+        /// otherwise. This file's own module doc, "Task 22" section, has
+        /// the full `LayoutHistory` design.
+        #[cxx_name = "resetLayout"]
+        #[qinvokable]
+        fn reset_layout(self: Pin<&mut DiagramLayoutController>);
+
+        /// Task 22: restores the previous `LayoutHistory` arrangement, if
+        /// any, and re-applies it to both sibling models. A no-op with
+        /// nothing to undo, or no graph loaded yet.
+        #[cxx_name = "undoLayout"]
+        #[qinvokable]
+        fn undo_layout(self: Pin<&mut DiagramLayoutController>);
+
+        /// Task 22: returns, and clears, the most recent layout-data
+        /// missing-or-corrupt recovery warning — mirrors
+        /// `crate::definitions_model::qobject::DefinitionsModel::takeRecoveryWarning`
+        /// exactly (this file's own module doc, "Task 22" section).
+        #[cxx_name = "takeRecoveryWarning"]
+        #[qinvokable]
+        fn take_recovery_warning(self: Pin<&mut DiagramLayoutController>) -> QString;
+
+        /// Task 22: non-consuming peek at whether `takeRecoveryWarning`
+        /// would currently return a pending warning — mirrors
+        /// `crate::definitions_model::qobject::DefinitionsModel::hasRecoveryWarning`
+        /// exactly, including being safe to call on a controller with no
+        /// `LayoutStore` configured (returns `false`).
+        #[cxx_name = "hasRecoveryWarning"]
+        #[qinvokable]
+        fn has_recovery_warning(self: &DiagramLayoutController) -> bool;
     }
 
     #[namespace = "rust::cxxqtlib1"]
@@ -439,6 +502,25 @@ pub mod qobject {
 /// deliberately not sharing one field ("Throttling and coalescing" has the
 /// full rationale for the split, including the cross-gesture data-loss race
 /// a single shared field once allowed).
+///
+/// Task 22 adds four more (`crate::diagram_canvas_state`'s own "Task 22"
+/// module-doc section has the full design): `history` is this diagram's own
+/// `LayoutHistory` — `reset_layout` commits the pre- and post-reset
+/// snapshots to it, `undo_layout` walks it back; `store` is an optional
+/// `LayoutStore` this controller was wired to via
+/// `Self::configure_layout_store`, backing `take_recovery_warning`/
+/// `has_recovery_warning`. `store` stays `None` — and both of those return
+/// their safe defaults — until a real caller wires one in; see
+/// `Self::configure_layout_store`'s own doc for why no real caller exists
+/// in this codebase yet. `is_automatic_layout_mode`/`can_undo_layout` back
+/// the two `#[qproperty]`s declared on [`qobject::DiagramLayoutController`]
+/// above — plain, ordinary stored fields (not computed getters), kept in
+/// sync with `layout_snapshot`'s own mode and `history`'s own cursor by
+/// [`Self::sync_layout_properties`] rather than derived on every read; both
+/// default to `false`, matching a fresh `layout_snapshot`
+/// ([`LayoutMode::Preserve`]) and a fresh, empty `history`
+/// (`can_undo() == false`) exactly, so `#[derive(Default)]` alone already
+/// leaves them correct with no explicit sync needed at construction.
 #[derive(Default)]
 pub struct DiagramLayoutControllerRust {
     submit: Option<LayoutJobSubmitter>,
@@ -450,6 +532,10 @@ pub struct DiagramLayoutControllerRust {
     layout_snapshot: LayoutSnapshot,
     live_tick_job: Option<Box<dyn CancellationHandle>>,
     commit_job: Option<Box<dyn CancellationHandle>>,
+    history: LayoutHistory,
+    store: Option<Arc<dyn LayoutStore>>,
+    is_automatic_layout_mode: bool,
+    can_undo_layout: bool,
 }
 
 impl qobject::DiagramLayoutController {
@@ -695,5 +781,531 @@ impl qobject::DiagramLayoutController {
         );
 
         self.as_mut().rust_mut().commit_job = Some(handle);
+    }
+
+    // --- Task 22: layout-mode toggle, reset-to-automatic, LayoutHistory
+    // undo, corrupt-layout warning (`crate::diagram_canvas_state`'s own
+    // "Task 22" module-doc section has the full pure-logic design) --------
+
+    /// Task 22: read-only access to this controller's own current
+    /// `LayoutSnapshot` — no `#[qinvokable]` exposes the raw snapshot to
+    /// QML (every real QML-facing decision derived from it already has its
+    /// own narrower invokable above); this plain `pub fn` exists so a
+    /// caller that already holds the real Rust type — today, only
+    /// `crates/ui/tests/diagram_canvas_layout_mode_qml.rs`'s own proof that
+    /// the mode flag genuinely feeds `pg_schema_core::layout::apply_layout_mode`
+    /// on "the next model change" — can read it directly, the same way
+    /// `crate::diagram_canvas_state::DiagramLayoutArrangement::placement`/
+    /// `routes` are already plain, non-qinvokable accessors for the
+    /// identical reason.
+    pub fn layout_snapshot(&self) -> &LayoutSnapshot {
+        &self.layout_snapshot
+    }
+
+    /// Task 22: switches the flag alone. Touches nothing else on `self` —
+    /// no model, no `arrangement`, no `graph` — so this can never itself
+    /// move a node (spec.md's own exception): the method body itself is the
+    /// proof, and this crate's own test suite additionally proves it by
+    /// observation, not merely by inspection. Syncs the `isAutomaticLayoutMode`
+    /// `#[qproperty]` (module doc's "Task 22 amendment" section) so a QML
+    /// binding over it reflects this call immediately.
+    pub fn set_automatic_layout_mode(mut self: Pin<&mut Self>, automatic: bool) {
+        let mode = if automatic {
+            LayoutMode::Automatic
+        } else {
+            LayoutMode::Preserve
+        };
+        self.as_mut()
+            .rust_mut()
+            .layout_snapshot
+            .set_layout_mode(mode);
+        self.as_mut().sync_layout_properties();
+    }
+
+    /// Task 22: see `crate::diagram_canvas_state::reset_needs_confirmation`
+    /// — a pure, non-mutating read of `layout_snapshot`.
+    pub fn reset_needs_confirmation(&self) -> bool {
+        crate::diagram_canvas_state::reset_needs_confirmation(&self.layout_snapshot)
+    }
+
+    /// Task 22: the on-demand full re-layout. Silent no-op with no graph
+    /// loaded yet — the same "cannot happen through a real caller,
+    /// defensive only" stance [`Self::drag_table`] already documents for
+    /// the identical condition.
+    ///
+    /// Cancels `current_job`, `live_tick_job`, and `commit_job` first —
+    /// mirrors `load_graph`'s own identical triple-cancel (this file's own
+    /// "Fix 3" — a reset moots any still-in-flight drag-reroute job of
+    /// either kind exactly as a fresh load would; without this, a
+    /// still-in-flight `commit_job` from a just-released drag could
+    /// otherwise deliver its stale `set_rows` *after* this reset's own
+    /// fresher rows have already landed, silently reverting it outside
+    /// `LayoutHistory`).
+    ///
+    /// Commits the pre-reset arrangement to `LayoutHistory` before
+    /// submitting the recompute, and the post-reset arrangement once it
+    /// completes — spec.md's own "the result is undoable"
+    /// (`crate::diagram_canvas_state`'s own "Task 22" module-doc section
+    /// has the full `LayoutHistory` design). The pre-reset entry is built
+    /// through [`full_snapshot_for_reset`], not `layout_snapshot` cloned
+    /// bare — `crate::diagram_canvas_state`'s own "Why the pre-reset
+    /// history entry cannot simply be `layout_snapshot` cloned bare"
+    /// section has the full defect this closes. `self.arrangement` is
+    /// `None` only in the narrow, real-caller-unreachable window before
+    /// `load_graph`'s very first completion has landed (module doc's own
+    /// "Supersede semantics" section covers the identical
+    /// documented-but-untested window elsewhere in this file); falling
+    /// back to `layout_snapshot` cloned bare there is strictly no worse
+    /// than this method's own prior behavior in every case, and there is
+    /// nothing rendered yet for a fuller snapshot to even describe.
+    pub fn reset_layout(mut self: Pin<&mut Self>) {
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        if let Some(previous) = self.as_mut().rust_mut().current_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().live_tick_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().commit_job.take() {
+            previous.cancel();
+        }
+
+        let before = match self.arrangement.as_ref() {
+            Some(arrangement) => full_snapshot_for_reset(arrangement, &self.layout_snapshot),
+            None => self.layout_snapshot.clone(),
+        };
+        self.as_mut().rust_mut().history.commit(before);
+        self.as_mut().sync_layout_properties();
+
+        let submit = self
+            .submit
+            .as_ref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let table_thread = self
+            .table_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let connector_thread = self
+            .connector_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let controller_thread = self.as_mut().qt_thread();
+        let current_mode = self.layout_snapshot.layout_mode();
+
+        let handle = submit_layout_job(
+            &submit,
+            graph,
+            Box::new(move |outcome: DiagramLayoutOutcome| {
+                let arrangement = arrangement_from_outcome(&outcome);
+                let after = snapshot_after_reset(current_mode, &outcome);
+                let DiagramLayoutOutcome { tables, connectors } = outcome;
+                let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
+                    model.as_mut().set_rows(tables);
+                });
+                let _ =
+                    connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
+                        model.as_mut().set_rows(connectors);
+                    });
+                let _ = controller_thread.queue(
+                    move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        let mut rust_mut = controller.as_mut().rust_mut();
+                        rust_mut.arrangement = Some(arrangement);
+                        rust_mut.history.commit(after.clone());
+                        rust_mut.layout_snapshot = after;
+                        controller.as_mut().sync_layout_properties();
+                    },
+                );
+            }),
+        );
+
+        self.as_mut().rust_mut().current_job = Some(handle);
+    }
+
+    /// Task 22: restores the previous `LayoutHistory` arrangement (if any)
+    /// and re-applies it to both sibling models —
+    /// `crate::diagram_canvas_state::submit_outcome_for_snapshot_job`. A
+    /// no-op — no job submitted, nothing changed — when there is nothing to
+    /// undo, or no graph loaded yet.
+    ///
+    /// Cancels `current_job`, `live_tick_job`, and `commit_job` — the same
+    /// triple-cancel [`Self::reset_layout`] now performs, and for the
+    /// identical reason (this file's own "Fix 3"): a still-in-flight
+    /// drag-reroute job of either kind must never be allowed to deliver its
+    /// stale rows after this undo's own restored arrangement has already
+    /// landed.
+    pub fn undo_layout(mut self: Pin<&mut Self>) {
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(restored) = self.as_mut().rust_mut().history.undo().cloned() else {
+            return;
+        };
+        self.as_mut().sync_layout_properties();
+
+        if let Some(previous) = self.as_mut().rust_mut().current_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().live_tick_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().commit_job.take() {
+            previous.cancel();
+        }
+
+        let submit = self
+            .submit
+            .as_ref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let table_thread = self
+            .table_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let connector_thread = self
+            .connector_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let controller_thread = self.as_mut().qt_thread();
+        let snapshot_for_apply = restored.clone();
+
+        let handle = submit_outcome_for_snapshot_job(
+            &submit,
+            graph,
+            restored,
+            Box::new(move |outcome: DiagramLayoutOutcome| {
+                let arrangement = arrangement_from_outcome(&outcome);
+                let DiagramLayoutOutcome { tables, connectors } = outcome;
+                let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
+                    model.as_mut().set_rows(tables);
+                });
+                let _ =
+                    connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
+                        model.as_mut().set_rows(connectors);
+                    });
+                let _ = controller_thread.queue(
+                    move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        let mut rust_mut = controller.as_mut().rust_mut();
+                        rust_mut.arrangement = Some(arrangement);
+                        rust_mut.layout_snapshot = snapshot_for_apply;
+                        controller.as_mut().sync_layout_properties();
+                    },
+                );
+            }),
+        );
+
+        self.as_mut().rust_mut().current_job = Some(handle);
+    }
+
+    /// Task 22 (Fix 2 amendment): re-derives `isAutomaticLayoutMode`/
+    /// `canUndoLayout` from `layout_snapshot`/`history` and hands them,
+    /// unconditionally, to the generated `set_is_automatic_layout_mode`/
+    /// `set_can_undo_layout` setters — mirrors
+    /// `crate::undo_bridge::qobject::UndoHistoryBridge::sync_availability`'s
+    /// own identical "re-read and re-set every time; the generated setter's
+    /// own equality guard suppresses a no-op notify" idiom (that module's
+    /// own doc has the full rationale, unchanged here — no manual equality
+    /// guard is needed in this function either).
+    ///
+    /// Called after every path that can change either value:
+    /// [`Self::set_automatic_layout_mode`], [`Self::configure_layout_store`],
+    /// [`Self::reset_layout`] (both its own synchronous pre-reset
+    /// `history.commit` and its async post-reset completion), and
+    /// [`Self::undo_layout`] (both its own synchronous `history.undo` and
+    /// its async completion). `undo_layout`'s own completion is the one
+    /// path where `isAutomaticLayoutMode` can genuinely flip, not just
+    /// `canUndoLayout`: a `LayoutSnapshot` committed to `LayoutHistory`
+    /// under one mode, restored after the user has since switched to the
+    /// other via [`Self::set_automatic_layout_mode`] (which never itself
+    /// touches `history`), carries its own recorded
+    /// [`LayoutSnapshot::layout_mode`] back with it — a real, reachable
+    /// sequence, not a hypothetical one: reset under Preserve (before/after
+    /// both record Preserve) → switch to Automatic (touches
+    /// `layout_snapshot` alone) → reset again under Automatic (before/after
+    /// both record Automatic) → undo twice lands back on the *first*
+    /// reset's own Preserve-mode entry, flipping the effective mode back
+    /// without [`Self::set_automatic_layout_mode`] ever having been called
+    /// again.
+    fn sync_layout_properties(mut self: Pin<&mut Self>) {
+        let automatic = self.layout_snapshot.layout_mode() == LayoutMode::Automatic;
+        let can_undo = self.history.can_undo();
+        self.as_mut().set_is_automatic_layout_mode(automatic);
+        self.as_mut().set_can_undo_layout(can_undo);
+    }
+
+    /// Task 22: wires this controller to a `LayoutStore` (a future
+    /// project-save-load adapter — no real implementation exists in this
+    /// codebase yet, `pg_schema_core::layout::store`'s own module doc) and
+    /// immediately attempts to load its persisted snapshot as this
+    /// controller's own starting `layout_snapshot` baseline. A genuine
+    /// `LayoutStoreError` — distinct from the missing-or-corrupt-data
+    /// recovery `LayoutStore::load` already folds into `Ok` internally —
+    /// degrades to an empty snapshot rather than panicking or propagating
+    /// (spec.md's own exception: "Missing or corrupt layout data:
+    /// automatic layout with a warning — never a crash"), logged as a
+    /// `WARN` (this file's own "Fix 4" — a genuine `LayoutStore::load`
+    /// failure that this method silently degrades from is exactly
+    /// `docs/standards/logging-errors.md`'s "degraded paths are WARN, not
+    /// ERROR: the app keeps working and says why", the same `tracing::warn!(
+    /// %error, "...")` shape `crate::import_wizard::qobject::
+    /// ImportWizardBridge::start_import`'s own "dropping a schema name that
+    /// failed validation" WARN already establishes in this crate for an
+    /// identical "log the swallowed error, then proceed on the degraded
+    /// path" case). Plain Rust method, never `#[qinvokable]` — `Arc<dyn
+    /// LayoutStore>` is not a QML-representable type, mirroring
+    /// [`Self::configure`]'s identical shape; a future composition root
+    /// calls this once, alongside `configure`, once a real adapter exists
+    /// (`specs/project-save-load/`, not yet built — this is the same
+    /// "documented, not yet wired to a live caller" posture this file's own
+    /// module doc already establishes for `load_graph`'s cancel-on-supersede
+    /// path). Syncs `isAutomaticLayoutMode` afterward (module doc's "Task 22
+    /// amendment" section): the loaded snapshot may carry either mode.
+    pub fn configure_layout_store(mut self: Pin<&mut Self>, store: Arc<dyn LayoutStore>) {
+        let loaded = store.load().unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                "configureLayoutStore: LayoutStore::load failed; falling back to an empty \
+                 layout snapshot",
+            );
+            LayoutSnapshot::default()
+        });
+        let mut rust_mut = self.as_mut().rust_mut();
+        rust_mut.layout_snapshot = loaded;
+        rust_mut.store = Some(store);
+        self.as_mut().sync_layout_properties();
+    }
+
+    /// Task 22: see
+    /// `crate::definitions_model::qobject::DefinitionsModel::take_recovery_warning`
+    /// — the identical one-shot drain, delegated to whatever `LayoutStore`
+    /// [`Self::configure_layout_store`] was given. An empty string on a
+    /// controller with no store configured, matching that method's own
+    /// "safe to call unconditionally" contract.
+    pub fn take_recovery_warning(mut self: Pin<&mut Self>) -> QString {
+        let warning = self
+            .as_mut()
+            .rust_mut()
+            .store
+            .as_ref()
+            .and_then(|store| store.take_recovery_warning());
+        match warning {
+            Some(warning) => QString::from(&warning),
+            None => QString::default(),
+        }
+    }
+
+    /// Task 22: non-consuming peek — see
+    /// `crate::definitions_model::qobject::DefinitionsModel::has_recovery_warning`'s
+    /// identical contract, applied here.
+    pub fn has_recovery_warning(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.has_recovery_warning())
+    }
+}
+
+// --- Task 22: view-model tests over the real #[qobject], constructed
+// directly with no QGuiApplication (mirrors `crate::undo_bridge`'s own
+// identically-shaped, identically-justified precedent: plain QObject
+// construction, property/field reads, and invokable calls need no running
+// Qt application or event loop, *as long as none of them route through
+// `CxxQtThread::queue(...)`* — every method exercised below
+// (`is_automatic_layout_mode`/`set_automatic_layout_mode`/
+// `reset_needs_confirmation`/`configure_layout_store`/
+// `take_recovery_warning`/`has_recovery_warning`) is purely synchronous, so
+// this restriction never bites here. `load_graph`/`reset_layout`/
+// `undo_layout`/`drag_table`/`commit_table_drag`, by contrast, all marshal
+// their real result through `CxxQtThread::queue(...)`, which only ever
+// *posts* an event — nothing dispatches it without a real, running Qt event
+// loop (this file's own module doc, "Task 20" section) — so the full,
+// event-loop-driven round trip for those (including the "mode-switch on a
+// real, populated diagram never moves it" and "confirm/cancel the reset"
+// proofs) lives in `crates/ui/tests/diagram_canvas_layout_mode_qml.rs`
+// instead, mirroring `crates/ui/tests/diagram_canvas_interaction_qml.rs`'s
+// own established QGuiApplication-based pattern. ---------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pg_schema_core::layout::LayoutStoreError;
+    use std::sync::Mutex;
+
+    fn id(value: &str) -> EntityId {
+        EntityId::new(value).unwrap()
+    }
+
+    /// A `LayoutStore` test double mirroring
+    /// `pg_schema_core::layout::store::FakeLayoutStore`'s own shape (that
+    /// type is `pub(crate)` to `pg_schema_core` and so cannot be reused
+    /// directly from this crate — this file's own local equivalent, the
+    /// same "cannot be reused directly … stays local" precedent
+    /// `crate::test_support`'s own module doc already documents for
+    /// `FakeDbGateway`).
+    struct FakeLayoutStore {
+        snapshot: LayoutSnapshot,
+        fail: bool,
+        recovery_warning: Mutex<Option<String>>,
+    }
+
+    impl FakeLayoutStore {
+        fn ok(snapshot: LayoutSnapshot) -> Self {
+            Self {
+                snapshot,
+                fail: false,
+                recovery_warning: Mutex::new(None),
+            }
+        }
+
+        /// The recovered-corrupt-data case: `LayoutStore::load` still
+        /// succeeds (`store.rs`'s own doc — a corrupt file is never
+        /// surfaced as a `load` error), but a recovery warning is now
+        /// pending, exactly as the real, future adapter would leave it.
+        fn ok_with_recovery_warning(snapshot: LayoutSnapshot, reason: &str) -> Self {
+            Self {
+                snapshot,
+                fail: false,
+                recovery_warning: Mutex::new(Some(reason.to_string())),
+            }
+        }
+
+        /// A genuine, unrecoverable failure — distinct from the recovered-
+        /// corrupt-data case above (`store.rs`'s own doc: neither
+        /// `LayoutStoreError` variant covers a merely missing or corrupt
+        /// file).
+        fn failing() -> Self {
+            Self {
+                snapshot: LayoutSnapshot::new(),
+                fail: true,
+                recovery_warning: Mutex::new(None),
+            }
+        }
+    }
+
+    impl LayoutStore for FakeLayoutStore {
+        fn load(&self) -> Result<LayoutSnapshot, LayoutStoreError> {
+            if self.fail {
+                return Err(LayoutStoreError::LoadFailed("simulated".to_string()));
+            }
+            Ok(self.snapshot.clone())
+        }
+
+        fn save(&self, _snapshot: &LayoutSnapshot) -> Result<(), LayoutStoreError> {
+            Ok(())
+        }
+
+        fn take_recovery_warning(&self) -> Option<String> {
+            self.recovery_warning.lock().unwrap().take()
+        }
+
+        fn has_recovery_warning(&self) -> bool {
+            self.recovery_warning.lock().unwrap().is_some()
+        }
+    }
+
+    // --- Mode toggle: basic plumbing, no event loop needed ------------------
+
+    #[test]
+    fn a_fresh_controller_defaults_to_preserve_mode() {
+        let controller = qobject::DiagramLayoutController::new();
+        assert!(!controller.is_automatic_layout_mode());
+    }
+
+    #[test]
+    fn set_automatic_layout_mode_flips_the_read_and_touches_nothing_else() {
+        let mut controller = qobject::DiagramLayoutController::new();
+
+        controller.pin_mut().set_automatic_layout_mode(true);
+        assert!(controller.is_automatic_layout_mode());
+        assert!(
+            controller.rust().graph.is_none(),
+            "switching the mode flag alone must never touch the retained graph"
+        );
+        assert!(
+            controller.rust().arrangement.is_none(),
+            "switching the mode flag alone must never touch the retained arrangement"
+        );
+
+        controller.pin_mut().set_automatic_layout_mode(false);
+        assert!(!controller.is_automatic_layout_mode());
+    }
+
+    // --- Reset confirmation: pure-plumbing proof -----------------------------
+
+    #[test]
+    fn reset_needs_confirmation_reflects_the_underlying_layout_snapshot() {
+        let controller = qobject::DiagramLayoutController::new();
+        assert!(
+            !controller.reset_needs_confirmation(),
+            "a fresh controller has no positions at all, let alone a user-owned one"
+        );
+    }
+
+    // --- Corrupt-layout warning: the adapter-facing take/has surface --------
+
+    #[test]
+    fn a_controller_with_no_store_configured_never_has_a_pending_warning() {
+        let mut controller = qobject::DiagramLayoutController::new();
+
+        assert!(!controller.has_recovery_warning());
+        assert_eq!(controller.pin_mut().take_recovery_warning().to_string(), "");
+    }
+
+    #[test]
+    fn configure_layout_store_seeds_layout_snapshot_from_a_healthy_store() {
+        let mut seeded = LayoutSnapshot::new();
+        seeded.set_position(NodePosition::new(id("a"), Position::new(3.0, 4.0), true));
+        let store: Arc<dyn LayoutStore> = Arc::new(FakeLayoutStore::ok(seeded.clone()));
+
+        let mut controller = qobject::DiagramLayoutController::new();
+        controller.pin_mut().configure_layout_store(store);
+
+        assert_eq!(controller.rust().layout_snapshot, seeded);
+        assert!(!controller.has_recovery_warning());
+    }
+
+    #[test]
+    fn a_recovered_corrupt_layout_surfaces_the_warning_through_take_and_has() {
+        let store: Arc<dyn LayoutStore> = Arc::new(FakeLayoutStore::ok_with_recovery_warning(
+            LayoutSnapshot::new(),
+            "layout.json was corrupt",
+        ));
+
+        let mut controller = qobject::DiagramLayoutController::new();
+        controller.pin_mut().configure_layout_store(store);
+
+        assert!(controller.has_recovery_warning());
+        assert!(
+            controller.has_recovery_warning(),
+            "peeking must be repeatable — it must never drain the warning"
+        );
+        assert_eq!(
+            controller.pin_mut().take_recovery_warning().to_string(),
+            "layout.json was corrupt"
+        );
+        assert!(
+            !controller.has_recovery_warning(),
+            "once taken, the peek must reflect that nothing is pending anymore"
+        );
+    }
+
+    #[test]
+    fn a_genuine_store_failure_never_panics_and_falls_back_to_an_empty_snapshot() {
+        let store: Arc<dyn LayoutStore> = Arc::new(FakeLayoutStore::failing());
+
+        let mut controller = qobject::DiagramLayoutController::new();
+        // Must not panic — spec.md's own exception: "never a crash".
+        controller.pin_mut().configure_layout_store(store);
+
+        assert_eq!(controller.rust().layout_snapshot, LayoutSnapshot::new());
+        assert!(
+            !controller.has_recovery_warning(),
+            "a genuine, unrecoverable store failure is distinct from a recovered corrupt file — \
+             LayoutStore::load's own contract folds only the latter into a recovery warning"
+        );
     }
 }

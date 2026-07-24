@@ -129,9 +129,15 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   view's own `schema.object` qualified name, straight from
 ///   `crate::diagram_canvas_state::TableNodeRow::label` — the same "raw
 ///   catalog data, not app-authored prose" category as
-///   `SchemaWorkspace.qml`'s tab-bar/entity-tree rows above. This file
-///   introduces no other user-facing string (no labels, tooltips, or error
-///   text — pure geometry rendering, `DiagramCanvas.qml`'s own module doc).
+///   `SchemaWorkspace.qml`'s tab-bar/entity-tree rows above. Task 22 adds
+///   this file's second, unrelated `text` binding on the same allowlisted
+///   pair: `recoveryWarningLabel`'s `text: root.recoveryWarning`, a
+///   pre-rendered corrupt-layout-data diagnostic string, the exact same
+///   category (and exact same allowlist rationale) as `ConnectionManager.qml`'s
+///   own `configRecoveryNotice` entry above. Every *other* user-facing
+///   string task 22 adds (the mode `Switch`'s label, the reset `Button`'s
+///   label, `resetConfirmDialog`'s title and message) routes through
+///   `tr(...)` and needs no allowlist entry at all.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),

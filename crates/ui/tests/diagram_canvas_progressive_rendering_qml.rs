@@ -66,6 +66,12 @@
 //! QML `Connections` object watching for it even exists yet, so only
 //! `Component.onCompleted`'s own unconditional start reliably picks up
 //! progressive reveal's own first pending batch.
+//!
+//! `DiagramCanvas.qml`'s own `translationBridge` property (task 22) is a
+//! `required property` — [`configured_translation_bridge`] below supplies a
+//! real, working one through the shared [`run_wrapper`], mirroring
+//! `crates/ui/tests/workspace_model_qml.rs`'s own identically-shaped
+//! fixture; this file has nothing of its own to prove about translation.
 
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
@@ -77,8 +83,38 @@ use ui::diagram_canvas_state::{ConnectorRow, REVEAL_BATCH_SIZE, TableNodeRow};
 use ui::diagram_connector_model::qobject::DiagramConnectorModel;
 use ui::diagram_layout_controller::qobject::DiagramLayoutController;
 use ui::diagram_table_model::qobject::DiagramTableModel;
+use ui::i18n::bridge_state::LanguageOverridePersister;
+use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
+use ui::i18n::resolver::Resolver;
+use ui::i18n::selector::LanguageOverride;
+use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
+
+/// See `crates/ui/tests/workspace_model_qml.rs`'s own identically-shaped,
+/// identically-justified fixture — duplicated rather than shared, this
+/// crate's own established convention for its QML test fixtures.
+struct NoopPersister;
+impl LanguageOverridePersister for NoopPersister {
+    fn persist(&self, _override_: &LanguageOverride) {}
+}
+
+fn configured_translation_bridge() -> cxx::UniquePtr<TranslationBridge> {
+    let registry = std::sync::Arc::new(CatalogRegistry::discover(&shipped_catalogs(), None));
+    let resolver = std::sync::Arc::new(Resolver::new());
+    let persister: std::sync::Arc<dyn LanguageOverridePersister> =
+        std::sync::Arc::new(NoopPersister);
+
+    let mut bridge = TranslationBridge::new();
+    bridge.pin_mut().configure(
+        registry,
+        resolver,
+        LanguageOverride::Specific("en".to_string()),
+        None,
+        persister,
+    );
+    bridge
+}
 
 fn table_row(node_id: &str, label: &str, x: f64, y: f64) -> TableNodeRow {
     TableNodeRow {
@@ -121,6 +157,7 @@ fn run_wrapper(
     };
 
     let mut layout_controller = DiagramLayoutController::new();
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut engine = QQmlApplicationEngine::new();
@@ -140,6 +177,10 @@ fn run_wrapper(
     initial_properties.insert(
         QString::from("layoutController"),
         qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("translationBridge"),
+        qobject_to_qvariant(translation_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -191,6 +232,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -208,6 +250,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     function findTableDelegate(nodeId) {
@@ -343,6 +386,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -367,6 +411,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     function findTableDelegate(nodeId) {
@@ -493,6 +538,7 @@ Window {
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
     required property QmlSmokeProbe probe
 
     Timer {
@@ -515,6 +561,7 @@ Window {
         tableModel: root.tableModel
         connectorModel: root.connectorModel
         layoutController: root.layoutController
+        translationBridge: root.translationBridge
     }
 
     function findTableDelegate(nodeId) {

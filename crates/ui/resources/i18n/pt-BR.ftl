@@ -171,3 +171,14 @@ workspace-tree-group-functions = Funções
 workspace-tree-group-procedures = Procedimentos
 
 workspace-schema-tab-placeholder = A renderização do diagrama para { $schemaName } é fornecida por um recurso futuro.
+
+## diagram-layout-* — mirrors en.ftl's DiagramCanvas.qml layout-mode toggle,
+## reset command, undo control, and confirmation dialog
+## (specs/diagram-layout/tasks.md task 22).
+
+diagram-layout-mode-preserve-label = Preservar meu layout
+diagram-layout-mode-automatic-label = Aceitar alterações automáticas
+diagram-layout-undo-button = Desfazer layout
+diagram-layout-reset-button = Redefinir layout
+diagram-layout-reset-confirm-title = Redefinir o layout?
+diagram-layout-reset-confirm-message = Isso substitui seu arranjo atual por um layout automático novo. Suas tabelas posicionadas manualmente deixarão de ser marcadas como posicionadas manualmente. Você pode desfazer isso depois.
