@@ -230,7 +230,7 @@ fn add_edge(graph: &mut LayoutGraph, from: &str, to: &str) {
 /// `fixtures/acme.sql`'s own 16 nodes (13 tables, 2 views, 1 materialized
 /// view) and 10 FK edges, read directly off the committed file — see the
 /// module docs' "The four fixture graphs" section.
-fn acme_graph() -> LayoutGraph {
+pub(super) fn acme_graph() -> LayoutGraph {
     let mut graph = LayoutGraph::new();
 
     add_table(&mut graph, "hr.departments");
@@ -266,7 +266,7 @@ fn acme_graph() -> LayoutGraph {
 
 /// `fixtures/medium.sql`'s own 25 nodes (22 tables, 2 views, 1 materialized
 /// view) and 36 FK edges, read directly off the committed file.
-fn medium_graph() -> LayoutGraph {
+pub(super) fn medium_graph() -> LayoutGraph {
     let mut graph = LayoutGraph::new();
 
     // people
@@ -344,7 +344,7 @@ fn medium_graph() -> LayoutGraph {
 
 /// `fixtures/rls_heavy.sql`'s own 13 nodes (12 tables, 1 view) and 16 FK
 /// edges, read directly off the committed file.
-fn rls_heavy_graph() -> LayoutGraph {
+pub(super) fn rls_heavy_graph() -> LayoutGraph {
     let mut graph = LayoutGraph::new();
 
     add_table(&mut graph, "clinic.tenant");
@@ -384,7 +384,7 @@ fn rls_heavy_graph() -> LayoutGraph {
 /// `fixtures/large.sql`'s own 207 nodes and 184 FK edges, built
 /// programmatically from [`fixtures_generator::topology`] — module docs,
 /// "The four fixture graphs".
-fn large_graph() -> LayoutGraph {
+pub(super) fn large_graph() -> LayoutGraph {
     let topology = fixtures_generator::topology();
     let mut graph = LayoutGraph::new();
 
@@ -424,7 +424,7 @@ fn large_graph() -> LayoutGraph {
 /// [`compute_quality_metrics`]. Nudging repositions segments but never adds
 /// or removes a connector, so the routed count reported is exactly the
 /// connector count [`compute_quality_metrics`] itself measured over.
-fn run_pipeline(graph: &LayoutGraph) -> (usize, QualityMetrics) {
+pub(super) fn run_pipeline(graph: &LayoutGraph) -> (usize, QualityMetrics) {
     let placement = place_packed(graph);
 
     let node_sizes: BTreeMap<EntityId, NodeSize> = graph
@@ -463,20 +463,20 @@ fn run_pipeline(graph: &LayoutGraph) -> (usize, QualityMetrics) {
 /// single, code-level source of truth both the doc table and the
 /// self-verifying test read from.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct CalibratedRun {
+pub(super) struct CalibratedRun {
     /// This fixture's own node count ([`LayoutGraph::node_count`]).
-    nodes: usize,
+    pub(super) nodes: usize,
     /// This fixture's own FK edge count ([`LayoutGraph::edge_count`]).
-    edges: usize,
+    pub(super) edges: usize,
     /// [`run_pipeline`]'s own returned routed-connector count (edges minus
     /// the same-node caveat's exclusions, module docs above).
-    routed_connectors: usize,
+    pub(super) routed_connectors: usize,
     /// [`run_pipeline`]'s own returned [`QualityMetrics`].
-    metrics: QualityMetrics,
+    pub(super) metrics: QualityMetrics,
 }
 
 /// `fixtures/acme.sql` — module docs, "Calibrated values".
-const ACME_CALIBRATED: CalibratedRun = CalibratedRun {
+pub(super) const ACME_CALIBRATED: CalibratedRun = CalibratedRun {
     nodes: 16,
     edges: 10,
     routed_connectors: 9,
@@ -488,7 +488,7 @@ const ACME_CALIBRATED: CalibratedRun = CalibratedRun {
 };
 
 /// `fixtures/medium.sql` — module docs, "Calibrated values".
-const MEDIUM_CALIBRATED: CalibratedRun = CalibratedRun {
+pub(super) const MEDIUM_CALIBRATED: CalibratedRun = CalibratedRun {
     nodes: 25,
     edges: 36,
     routed_connectors: 34,
@@ -500,7 +500,7 @@ const MEDIUM_CALIBRATED: CalibratedRun = CalibratedRun {
 };
 
 /// `fixtures/rls_heavy.sql` — module docs, "Calibrated values".
-const RLS_HEAVY_CALIBRATED: CalibratedRun = CalibratedRun {
+pub(super) const RLS_HEAVY_CALIBRATED: CalibratedRun = CalibratedRun {
     nodes: 13,
     edges: 16,
     routed_connectors: 16,
@@ -512,7 +512,7 @@ const RLS_HEAVY_CALIBRATED: CalibratedRun = CalibratedRun {
 };
 
 /// `fixtures/large.sql` — module docs, "Calibrated values".
-const LARGE_CALIBRATED: CalibratedRun = CalibratedRun {
+pub(super) const LARGE_CALIBRATED: CalibratedRun = CalibratedRun {
     nodes: 207,
     edges: 184,
     routed_connectors: 174,

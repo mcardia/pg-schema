@@ -36,6 +36,8 @@ mod mode_policy;
 mod nudging;
 mod packing;
 mod placement;
+#[cfg(test)]
+mod regression_harness;
 mod routing;
 mod snapshot_history;
 mod store;
