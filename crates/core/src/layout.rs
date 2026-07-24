@@ -23,6 +23,7 @@
 mod graph;
 mod layering;
 mod metrics;
+mod packing;
 mod placement;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
@@ -31,4 +32,5 @@ pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
     total_bend_count, total_path_length,
 };
+pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};

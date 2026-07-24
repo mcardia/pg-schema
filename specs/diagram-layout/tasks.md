@@ -11,7 +11,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 2. `core/layout`: graph types + quality-metrics module (crossing count, bend count, path length) + unit tests
 - [x] 3. `core/layout`: placement — layering phase (Sugiyama) + tests
 - [x] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests
-- [ ] 5. `core/layout`: placement — disconnected-component packing (no overlap) + tests
+- [x] 5. `core/layout`: placement — disconnected-component packing (no overlap) + tests
 - [ ] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
 - [ ] 7. `core/layout`: routing — orthogonal visibility/grid graph construction + tests
 - [ ] 8. `core/layout`: routing — A* with bend penalty; right-angles-only and obstacle-avoidance tests
