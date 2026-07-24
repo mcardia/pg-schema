@@ -20,7 +20,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 11. `core`: `LayoutStore` model aspect — save/restore round-trip, user-owned markers, mode flag, corrupt-data fallback + tests
 - [x] 12. `core`: layout-mode policy service (*preserve* vs *automatic* applied on model change) + tests
 - [x] 13. `core`: snapshot integration — moves and resets snapshotted, undo restores arrangement + tests
-- [ ] 14. `fixtures/`: reference-schema suite — small (`acme.sql`, existing), medium, large (the ~200-table database from the reverse-engineering generator), and RLS-heavy — committed per the fixtures conventions in AGENTS.md
+- [x] 14. `fixtures/`: reference-schema suite — small (`acme.sql`, existing), medium, large (the ~200-table database from the reverse-engineering generator), and RLS-heavy — committed per the fixtures conventions in AGENTS.md
 - [ ] 15. `core`: threshold calibration — run both engines over the suite, record crossing/bend/path-length metrics, and fix the calibrated values as the regression thresholds (documented beside the harness)
 - [ ] 16. `core`: regression harness over the reference-schema suite gating on the calibrated thresholds
 - [ ] 17. `core`: performance benchmarks — local re-route during simulated drag at 100+ tables; full placement time
