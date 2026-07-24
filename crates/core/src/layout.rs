@@ -26,6 +26,7 @@ mod layering;
 mod metrics;
 mod packing;
 mod placement;
+mod visibility;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
 pub use incremental::place_incremental;
@@ -36,3 +37,6 @@ pub use metrics::{
 };
 pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};
+pub use visibility::{
+    NodeSize, Orientation, Rect, VisibilityEdge, VisibilityGraph, build_visibility_graph,
+};
