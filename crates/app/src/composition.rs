@@ -274,6 +274,84 @@ mod tests {
         );
     }
 
+    /// `specs/diagram-layout/tasks.md` task 20's own wiring proof — the
+    /// drag-reroute counterpart of
+    /// `layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job`
+    /// just above, this time through `ui`'s own new
+    /// `diagram_canvas_state::submit_drag_reroute_job`, the entry point
+    /// `ui::diagram_layout_controller::qobject::DiagramLayoutController::drag_table`/
+    /// `commit_table_drag` themselves call. Same closure-shaped
+    /// `LayoutJobSubmitter` seam, same real, already-assembled
+    /// `LayoutJobRunner`: submits a real drag re-route (one node's live
+    /// position, over a baseline built by a real `compute_layout_with_arrangement`
+    /// call) and delivers a real, off-thread-computed `DiagramLayoutOutcome`
+    /// — not a stub — matching a direct, synchronous
+    /// `ui::diagram_canvas_state::compute_drag_reroute` call over the
+    /// identical inputs.
+    #[test]
+    fn layout_job_runner_delivers_a_real_drag_reroute_outcome_through_submit_drag_reroute_job() {
+        use pg_schema_core::layout::{LayoutGraph, LayoutNode, NodeKind, Position};
+        use pg_schema_core::model::EntityId;
+        use ui::diagram_canvas_state::{
+            LayoutJobSubmitter, compute_drag_reroute, compute_layout_with_arrangement,
+            submit_drag_reroute_job,
+        };
+
+        fn id(value: &str) -> EntityId {
+            EntityId::new(value).unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+        let composition = super::assemble(store).unwrap();
+
+        let mut graph = LayoutGraph::new();
+        graph
+            .add_node(LayoutNode::new(
+                id("tbl_orders"),
+                "sales.orders",
+                NodeKind::Table,
+            ))
+            .unwrap();
+        graph
+            .add_node(LayoutNode::new(
+                id("tbl_customers"),
+                "sales.customers",
+                NodeKind::Table,
+            ))
+            .unwrap();
+        graph
+            .add_edge(id("tbl_orders"), id("tbl_customers"))
+            .unwrap();
+        let (_, arrangement) = compute_layout_with_arrangement(&graph);
+        let dragged = id("tbl_orders");
+        let new_position = Position::new(640.0, 320.0);
+        let expected = compute_drag_reroute(&graph, &arrangement, &dragged, new_position);
+
+        let layout_jobs = Arc::clone(&composition.layout_jobs);
+        let submitter: LayoutJobSubmitter =
+            Arc::new(move |compute, on_complete| layout_jobs.submit(compute, on_complete));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _handle = submit_drag_reroute_job(
+            &submitter,
+            graph,
+            arrangement,
+            dragged,
+            new_position,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+
+        let delivered = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            delivered, expected,
+            "the real LayoutJobRunner must deliver the real, correct drag-reroute \
+             DiagramLayoutOutcome -- not a stub"
+        );
+    }
+
     /// Proves the full non-GUI startup sequence end to end: the adapters
     /// `assemble` builds, handed to the same pure `DefinitionsModelState`
     /// `DefinitionsModel::configure` builds internally

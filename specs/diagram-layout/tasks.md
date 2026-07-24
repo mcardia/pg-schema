@@ -26,7 +26,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 17. `core`: performance benchmarks — local re-route during simulated drag at 100+ tables; full placement time
 - [x] 18. `app`: layout jobs on the background runtime (off-thread compute, apply-when-ready) + async tests
 - [x] 19. `ui`: canvas — table scene-graph items + connector geometry rendering
-- [ ] 20. `ui`: pan/zoom/drag interaction with live re-route
+- [x] 20. `ui`: pan/zoom/drag interaction with live re-route
 - [ ] 21. `ui`: viewport-based progressive rendering for large schemas
 - [ ] 22. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
 - [ ] 23. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore

@@ -41,6 +41,7 @@ use cxx_qt_lib::{
 
 use ui::diagram_canvas_state::{ConnectorRow, TableNodeRow};
 use ui::diagram_connector_model::qobject::DiagramConnectorModel;
+use ui::diagram_layout_controller::qobject::DiagramLayoutController;
 use ui::diagram_table_model::qobject::DiagramTableModel;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
@@ -77,6 +78,7 @@ Window {
 
     required property DiagramTableModel tableModel
     required property DiagramConnectorModel connectorModel
+    required property DiagramLayoutController layoutController
     required property QmlSmokeProbe probe
 
     Timer {
@@ -93,6 +95,7 @@ Window {
         id: canvas
         tableModel: root.tableModel
         connectorModel: root.connectorModel
+        layoutController: root.layoutController
     }
 
     // A real, non-zero-delay Timer rather than Qt.callLater — mirrors
@@ -159,6 +162,13 @@ fn the_real_diagram_canvas_renders_table_boxes_and_connector_shapes_from_real_mo
         &[(100.0, 80.0), (100.0, 200.0), (320.0, 200.0)],
     )]);
 
+    // Required by DiagramCanvas.qml's own `layoutController` property
+    // (task 20) — never `configure`d or driven in this test's own flow,
+    // since this file proves rendering, not interaction (task 20's own
+    // interaction round trip is proven separately,
+    // `crates/ui/tests/diagram_canvas_interaction_qml.rs`).
+    let mut layout_controller = DiagramLayoutController::new();
+
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -179,6 +189,10 @@ fn the_real_diagram_canvas_renders_table_boxes_and_connector_shapes_from_real_mo
     initial_properties.insert(
         QString::from("connectorModel"),
         qobject_to_qvariant(connector_model.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("layoutController"),
+        qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),

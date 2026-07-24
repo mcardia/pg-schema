@@ -167,13 +167,61 @@
 //! discipline verbatim) — the Qt-thread marshaling itself is deliberately
 //! kept out of this pure module, exactly like every other bridge/state-layer
 //! split in this crate.
+//!
+//! ## Task 20: incremental drag re-route, and why the "current arrangement"
+//! ## round-trips through [`DiagramLayoutOutcome`]'s own rows rather than
+//! ## crossing [`LayoutJobSubmitter`]'s boundary directly
+//!
+//! `specs/diagram-layout/tasks.md` task 20 ("pan/zoom/drag interaction with
+//! live re-route") needs an *incremental* counterpart to [`compute_layout`]:
+//! given the diagram's already-computed arrangement and one dragged node's
+//! live position, recompute only the connectors
+//! [`pg_schema_core::layout::reroute_incremental`]'s own `NodeChange::Moved`
+//! invalidates, over the current [`Placement`] with that one node's position
+//! replaced — never a from-scratch [`place_packed`]/whole-set re-route. That
+//! needs the two engine-level types [`compute_layout`] builds and discards
+//! internally, [`Placement`] and [`RoutedConnectorSet`], to survive *between*
+//! jobs as the next drag's own starting point — [`DiagramLayoutArrangement`]
+//! bundles them for exactly that purpose, retained by
+//! `crate::diagram_layout_controller` alongside the cloned [`LayoutGraph`]
+//! a drag also needs (node set, labels, edge topology — unchanged by a
+//! drag, since only positions move).
+//!
+//! [`LayoutJobSubmitter`]'s own closure shape is fixed to `T =
+//! DiagramLayoutOutcome` (module doc above, "Wiring `LayoutJobRunner` in") —
+//! it cannot also carry a [`DiagramLayoutArrangement`] across the job
+//! boundary without widening that already-settled seam for a second,
+//! task-20-only payload shape, a heavier change than reusing what already
+//! crosses it. [`compute_drag_reroute`] therefore returns a plain
+//! [`DiagramLayoutOutcome`] — [`submit_drag_reroute_job`] slots directly into
+//! [`LayoutJobSubmitter`] unchanged — and [`arrangement_from_outcome`]
+//! reconstructs the next [`DiagramLayoutArrangement`] from that outcome's own
+//! rows, losslessly (its own doc has the full round-trip argument), on
+//! whichever side of the job boundary actually needs it next
+//! (`crate::diagram_layout_controller`, once a job's result has been applied
+//! to the sibling models). [`compute_layout_with_arrangement`] composes
+//! [`compute_layout`] and [`arrangement_from_outcome`] the same way, so
+//! `load_graph`'s own first arrangement is built by the identical, already-
+//! tested round-trip rather than a second, hand-rolled derivation.
+//!
+//! ## Throttling and the in-memory-only persistence scope
+//!
+//! This module's own new functions ([`compute_drag_reroute`],
+//! [`submit_drag_reroute_job`]) do not themselves decide *how often* a drag
+//! submits a job, or *where* the user-owned marker/final position get
+//! recorded — both are `crate::diagram_layout_controller`'s own concern
+//! (its module doc has the full throttling/coalescing design and the
+//! explicit in-memory-only scope boundary). What this module fixes is only
+//! the *shape* of one incremental step: given a baseline and a live
+//! position, produce the real, correct recomputed outcome — however often,
+//! and by whichever caller, that step ends up invoked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pg_schema_core::layout::{
-    ConnectorKey, LayoutGraph, NodeChange, NodeSize, Placement, RoutedConnectorSet,
-    build_visibility_graph, place_packed, reroute_incremental,
+    ConnectorKey, ConnectorPath, LayoutGraph, NodeChange, NodeSize, Placement, Point, Position,
+    RoutedConnector, RoutedConnectorSet, build_visibility_graph, place_packed, reroute_incremental,
 };
 use pg_schema_core::model::EntityId;
 use pg_schema_core::ports::CancellationHandle;
@@ -254,11 +302,7 @@ pub struct DiagramLayoutOutcome {
 pub fn compute_layout(graph: &LayoutGraph) -> DiagramLayoutOutcome {
     let placement = place_packed(graph);
 
-    let sizes: BTreeMap<EntityId, NodeSize> = graph
-        .nodes()
-        .iter()
-        .map(|node| (node.id().clone(), NodeSize::new(NODE_WIDTH, NODE_HEIGHT)))
-        .collect();
+    let sizes = node_sizes(graph);
     let visibility_graph = build_visibility_graph(&placement, &sizes);
 
     let desired = desired_connector_keys(graph);
@@ -287,6 +331,19 @@ pub fn compute_layout(graph: &LayoutGraph) -> DiagramLayoutOutcome {
 /// since [`RoutedConnectorSet`] is itself keyed by [`ConnectorKey`] and a
 /// second `desired` entry for the same key simply overwrites the first in
 /// [`reroute_incremental`]'s own output map.
+/// The uniform-footprint size map every node in `graph` gets for
+/// routing/rendering purposes (module doc's "A nominal, uniform node
+/// footprint" section) — factored out of [`compute_layout`] so
+/// [`compute_drag_reroute`] builds the identical map rather than a second,
+/// drifting copy of the same one-line collect.
+fn node_sizes(graph: &LayoutGraph) -> BTreeMap<EntityId, NodeSize> {
+    graph
+        .nodes()
+        .iter()
+        .map(|node| (node.id().clone(), NodeSize::new(NODE_WIDTH, NODE_HEIGHT)))
+        .collect()
+}
+
 fn desired_connector_keys(graph: &LayoutGraph) -> Vec<ConnectorKey> {
     let mut seen: BTreeSet<(EntityId, EntityId)> = BTreeSet::new();
     let mut desired = Vec::new();
@@ -393,6 +450,183 @@ pub type LayoutJobSubmitter = Arc<
         + Send
         + Sync,
 >;
+
+// --- Task 20: incremental drag re-route (module doc's own "Task 20" section) -
+
+/// The engine-level "current arrangement" behind one already-computed
+/// diagram layout: [`Placement`] and [`RoutedConnectorSet`], the two engine
+/// types a live table drag needs as its own starting point to incrementally
+/// re-route around a node's new position, rather than re-running
+/// [`place_packed`]/a whole-graph [`reroute_incremental`] pass from scratch
+/// (module doc's "Task 20" section has the full design). Retained by
+/// `crate::diagram_layout_controller` between jobs — set once a computed
+/// result has been applied to the sibling models — never persisted, never
+/// exposed to QML.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DiagramLayoutArrangement {
+    placement: Placement,
+    routes: RoutedConnectorSet,
+}
+
+impl DiagramLayoutArrangement {
+    /// The arrangement's own node positions — every drag's own starting
+    /// point, one entry swapped for the dragged node's live position
+    /// ([`compute_drag_reroute`]).
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
+
+    /// The arrangement's own last-known routed connectors —
+    /// [`reroute_incremental`]'s own `previous` argument for the next
+    /// incremental re-route.
+    pub fn routes(&self) -> &RoutedConnectorSet {
+        &self.routes
+    }
+}
+
+/// [`compute_layout`]'s own full pipeline, additionally returning the
+/// [`DiagramLayoutArrangement`] a later table drag needs as its own
+/// baseline — module doc's "Task 20" section. Composes [`compute_layout`]
+/// and [`arrangement_from_outcome`] rather than re-deriving the pipeline a
+/// second time (DRY): the latter reconstructs the identical
+/// [`Placement`]/[`RoutedConnectorSet`] losslessly from the already-computed
+/// [`DiagramLayoutOutcome`]'s own rows.
+pub fn compute_layout_with_arrangement(
+    graph: &LayoutGraph,
+) -> (DiagramLayoutOutcome, DiagramLayoutArrangement) {
+    let outcome = compute_layout(graph);
+    let arrangement = arrangement_from_outcome(&outcome);
+    (outcome, arrangement)
+}
+
+/// Reconstructs a [`DiagramLayoutArrangement`] from an already-computed
+/// [`DiagramLayoutOutcome`] — module doc's "Task 20" section has the full
+/// "why round-trip through the outcome's own rows, rather than threading the
+/// engine types across [`LayoutJobSubmitter`]'s boundary" rationale.
+/// Lossless: every [`TableNodeRow`]'s own `node_id`/`x`/`y` round-trips to
+/// exactly the [`Position`] that produced it, and every [`ConnectorRow`]'s
+/// own `points`/`fallback` round-trips to exactly the [`RoutedConnector`]
+/// variant [`outcome_from`] read them from — the `fallback` flag alone
+/// distinguishes [`RoutedConnector::Routed`] from
+/// [`RoutedConnector::Fallback`] (`crate::diagram_connector_model`'s own
+/// "Encoding a connector's polyline" section documents the identical
+/// round-trip at the QML boundary). `node_id`/`source_id`/`target_id` are
+/// re-parsed via `EntityId::new` — infallible in practice, since every row's
+/// own id string was itself produced from a valid [`EntityId`] by
+/// [`outcome_from`]; the `.expect(...)` below documents that invariant
+/// rather than threading a `Result` through call sites that can never
+/// actually see the error arm.
+pub fn arrangement_from_outcome(outcome: &DiagramLayoutOutcome) -> DiagramLayoutArrangement {
+    let placement = Placement::from_positions(outcome.tables.iter().map(|row| {
+        let id = EntityId::new(row.node_id.clone()).expect(
+            "a TableNodeRow's own node_id was already produced from a valid EntityId \
+             (outcome_from)",
+        );
+        (id, Position::new(row.x, row.y))
+    }));
+
+    let routes: RoutedConnectorSet = outcome
+        .connectors
+        .iter()
+        .map(|row| {
+            let source = EntityId::new(row.source_id.clone()).expect(
+                "a ConnectorRow's own source_id was already produced from a valid EntityId \
+                 (outcome_from)",
+            );
+            let target = EntityId::new(row.target_id.clone()).expect(
+                "a ConnectorRow's own target_id was already produced from a valid EntityId \
+                 (outcome_from)",
+            );
+            let path =
+                ConnectorPath::new(row.points.iter().map(|&(x, y)| Point::new(x, y)).collect());
+            let connector = if row.fallback {
+                RoutedConnector::Fallback(path)
+            } else {
+                RoutedConnector::Routed(path)
+            };
+            (ConnectorKey::new(source, target), connector)
+        })
+        .collect();
+
+    DiagramLayoutArrangement { placement, routes }
+}
+
+/// The incremental analogue of [`compute_layout`] a live table drag needs
+/// (module doc's "Task 20" section): starts from `arrangement`'s own frozen
+/// [`Placement`]/[`RoutedConnectorSet`] baseline, replaces `dragged`'s own
+/// position with `new_position`, rebuilds the visibility graph against the
+/// result, and re-routes only the connectors a single [`NodeChange::Moved`]
+/// invalidates ([`reroute_incremental`]'s own "affected by the change" rule,
+/// `crates/core/src/layout/invalidation.rs`) — never a from-scratch
+/// [`place_packed`] or whole-set re-route. `graph`'s own node set/labels and
+/// [`desired_connector_keys`] are unchanged by a drag (only positions move,
+/// no edge is added or removed), so both are simply re-derived from `graph`
+/// exactly like [`compute_layout`] itself does.
+///
+/// `dragged` absent from `arrangement`'s own placement — a caller-side
+/// invariant this module cannot itself enforce, and should never happen
+/// through the one real caller (`crate::diagram_layout_controller`, which
+/// only ever names a node id a prior [`compute_layout_with_arrangement`]/
+/// [`compute_drag_reroute`] call itself already placed) — is a silent
+/// no-op: [`Placement::iter`] only yields entries already present, so the
+/// dragged node simply keeps whatever position `arrangement` already had
+/// for it (none, if it was never placed), mirroring [`outcome_from`]'s own
+/// "fail-safe, not fail-closed" stance for the same class of caller-side
+/// invariant.
+///
+/// Unconditionally rebuilds the visibility graph on every call — this is a
+/// real, currently unmeasured per-drag-tick cost at this feature's own
+/// scale, since [`crate::diagram_layout_controller`] calls this on every
+/// live tick and on commit; see that module's own "Known limitation,
+/// deferred to task 23" section for the full accounting (also covering the
+/// separate per-tick clone cost on the calling side) rather than repeating
+/// it here.
+pub fn compute_drag_reroute(
+    graph: &LayoutGraph,
+    arrangement: &DiagramLayoutArrangement,
+    dragged: &EntityId,
+    new_position: Position,
+) -> DiagramLayoutOutcome {
+    let updated_positions = arrangement.placement.iter().map(|(id, position)| {
+        let position = if id == dragged {
+            new_position
+        } else {
+            *position
+        };
+        (id.clone(), position)
+    });
+    let updated_placement = Placement::from_positions(updated_positions);
+
+    let sizes = node_sizes(graph);
+    let visibility_graph = build_visibility_graph(&updated_placement, &sizes);
+
+    let desired = desired_connector_keys(graph);
+    let changes = vec![NodeChange::Moved(dragged.clone())];
+    let routes = reroute_incremental(&desired, &arrangement.routes, &visibility_graph, &changes);
+
+    outcome_from(graph, &updated_placement, &routes)
+}
+
+/// Submits [`compute_drag_reroute`] for off-thread computation through
+/// `submit` — the incremental analogue of [`submit_layout_job`], module
+/// doc's "Task 20" section. `graph`/`arrangement`/`dragged` are captured by
+/// value into the compute closure so this function, like
+/// [`submit_layout_job`], performs no Qt-thread marshaling of its own; the
+/// caller's `on_outcome` does that (`crate::diagram_layout_controller`'s own
+/// `drag_table`/`commit_table_drag`).
+pub fn submit_drag_reroute_job(
+    submit: &LayoutJobSubmitter,
+    graph: LayoutGraph,
+    arrangement: DiagramLayoutArrangement,
+    dragged: EntityId,
+    new_position: Position,
+    on_outcome: Box<dyn FnOnce(DiagramLayoutOutcome) + Send>,
+) -> Box<dyn CancellationHandle> {
+    submit(
+        Box::new(move || compute_drag_reroute(&graph, &arrangement, &dragged, new_position)),
+        on_outcome,
+    )
+}
 
 /// The pure row-storage layer behind
 /// `crate::diagram_table_model::qobject::DiagramTableModel` — mirrors
@@ -713,6 +947,397 @@ mod tests {
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].tables.len(), 1);
             assert_eq!(results[1].tables.len(), 2);
+        }
+    }
+
+    // --- Task 20: compute_layout_with_arrangement / arrangement_from_outcome
+
+    mod arrangement_tests {
+        use super::*;
+
+        #[test]
+        fn compute_layout_with_arrangement_s_outcome_matches_compute_layout_exactly() {
+            let graph = graph_with(
+                &[("a", "s.a"), ("b", "s.b"), ("c", "s.c")],
+                &[("a", "b"), ("b", "c")],
+            );
+
+            let (outcome, _arrangement) = compute_layout_with_arrangement(&graph);
+
+            assert_eq!(outcome, compute_layout(&graph));
+        }
+
+        #[test]
+        fn compute_layout_with_arrangement_s_placement_and_routes_match_a_direct_pipeline_call() {
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+
+            let (_outcome, arrangement) = compute_layout_with_arrangement(&graph);
+
+            let placement = place_packed(&graph);
+            let sizes = node_sizes(&graph);
+            let visibility_graph = build_visibility_graph(&placement, &sizes);
+            let desired = desired_connector_keys(&graph);
+            let changes: Vec<NodeChange> = graph
+                .nodes()
+                .iter()
+                .map(|node| NodeChange::Added(node.id().clone()))
+                .collect();
+            let routes = reroute_incremental(
+                &desired,
+                &RoutedConnectorSet::new(),
+                &visibility_graph,
+                &changes,
+            );
+
+            assert_eq!(arrangement.placement(), &placement);
+            assert_eq!(arrangement.routes(), &routes);
+        }
+
+        #[test]
+        fn arrangement_from_outcome_round_trips_a_real_outcome_losslessly() {
+            let graph = graph_with(
+                &[("a", "s.a"), ("b", "s.b"), ("c", "s.c")],
+                &[("a", "b"), ("b", "c"), ("c", "a")],
+            );
+            let (outcome, expected) = compute_layout_with_arrangement(&graph);
+
+            let rebuilt = arrangement_from_outcome(&outcome);
+
+            assert_eq!(rebuilt, expected);
+        }
+
+        #[test]
+        fn an_empty_outcome_round_trips_to_an_empty_arrangement() {
+            let empty = DiagramLayoutOutcome::default();
+
+            let arrangement = arrangement_from_outcome(&empty);
+
+            assert_eq!(arrangement, DiagramLayoutArrangement::default());
+        }
+    }
+
+    // --- Task 20: compute_drag_reroute --------------------------------------
+
+    mod compute_drag_reroute_tests {
+        use super::*;
+
+        #[test]
+        fn dragging_a_node_updates_its_own_table_row_to_the_new_position() {
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+            let (_, arrangement) = compute_layout_with_arrangement(&graph);
+
+            let outcome =
+                compute_drag_reroute(&graph, &arrangement, &id("a"), Position::new(500.0, 250.0));
+
+            let dragged_row = outcome
+                .tables
+                .iter()
+                .find(|row| row.node_id == "a")
+                .expect("the dragged node must still have a table row");
+            assert_eq!(dragged_row.x, 500.0);
+            assert_eq!(dragged_row.y, 250.0);
+        }
+
+        #[test]
+        fn a_connector_unrelated_to_the_dragged_node_is_preserved_bit_for_bit() {
+            // Mirrors crates/core/src/layout/invalidation.rs's own
+            // `a_connector_unrelated_to_the_change_is_preserved_bit_for_bit`,
+            // exercised through this module's own compute_drag_reroute entry
+            // point instead of calling reroute_incremental directly.
+            let graph = graph_with(
+                &[
+                    ("u1", "s.u1"),
+                    ("u2", "s.u2"),
+                    ("c1", "s.c1"),
+                    ("c2", "s.c2"),
+                ],
+                &[("u1", "u2"), ("c1", "c2")],
+            );
+            let start_placement = Placement::from_positions([
+                (id("u1"), Position::new(0.0, 0.0)),
+                (id("u2"), Position::new(0.0, 800.0)),
+                (id("c1"), Position::new(4000.0, 0.0)),
+                (id("c2"), Position::new(4400.0, 0.0)),
+            ]);
+            let sizes = node_sizes(&graph);
+            let visibility_graph = build_visibility_graph(&start_placement, &sizes);
+            let desired = desired_connector_keys(&graph);
+            let changes: Vec<NodeChange> = graph
+                .nodes()
+                .iter()
+                .map(|node| NodeChange::Added(node.id().clone()))
+                .collect();
+            let routes = reroute_incremental(
+                &desired,
+                &RoutedConnectorSet::new(),
+                &visibility_graph,
+                &changes,
+            );
+            let arrangement = DiagramLayoutArrangement {
+                placement: start_placement,
+                routes,
+            };
+            let before = arrangement
+                .routes()
+                .get(&ConnectorKey::new(id("u1"), id("u2")))
+                .expect("U must have routed")
+                .clone();
+
+            // c1 dragged well away from U's own region.
+            let outcome = compute_drag_reroute(
+                &graph,
+                &arrangement,
+                &id("c1"),
+                Position::new(4000.0, 300.0),
+            );
+
+            let u_row = outcome
+                .connectors
+                .iter()
+                .find(|row| row.source_id == "u1" && row.target_id == "u2")
+                .expect("U must still be present");
+            let before_points: Vec<(f64, f64)> =
+                before.path().points().iter().map(|p| (p.x, p.y)).collect();
+            assert_eq!(
+                u_row.points, before_points,
+                "the unrelated connector must be preserved bit-for-bit"
+            );
+            assert_eq!(u_row.fallback, before.is_fallback());
+        }
+
+        #[test]
+        fn a_connector_touching_the_dragged_node_reflects_its_new_position() {
+            let graph = graph_with(&[("c1", "s.c1"), ("c2", "s.c2")], &[("c1", "c2")]);
+            let start_placement = Placement::from_positions([
+                (id("c1"), Position::new(0.0, 0.0)),
+                (id("c2"), Position::new(400.0, 0.0)),
+            ]);
+            let sizes = node_sizes(&graph);
+            let visibility_graph = build_visibility_graph(&start_placement, &sizes);
+            let desired = desired_connector_keys(&graph);
+            let changes: Vec<NodeChange> = graph
+                .nodes()
+                .iter()
+                .map(|node| NodeChange::Added(node.id().clone()))
+                .collect();
+            let routes = reroute_incremental(
+                &desired,
+                &RoutedConnectorSet::new(),
+                &visibility_graph,
+                &changes,
+            );
+            let arrangement = DiagramLayoutArrangement {
+                placement: start_placement,
+                routes,
+            };
+            let before = arrangement
+                .routes()
+                .get(&ConnectorKey::new(id("c1"), id("c2")))
+                .expect("must have routed")
+                .clone();
+            assert_eq!(
+                before.path().bend_count(),
+                0,
+                "precondition: the prior route is straight"
+            );
+
+            let outcome =
+                compute_drag_reroute(&graph, &arrangement, &id("c1"), Position::new(0.0, 300.0));
+
+            let connector = outcome
+                .connectors
+                .iter()
+                .find(|row| row.source_id == "c1" && row.target_id == "c2")
+                .expect("the connector must still route");
+            let before_points: Vec<(f64, f64)> =
+                before.path().points().iter().map(|p| (p.x, p.y)).collect();
+            assert_ne!(
+                connector.points, before_points,
+                "the stale straight route must not be reused once c1 has moved"
+            );
+        }
+
+        #[test]
+        fn dragging_a_node_onto_an_existing_route_forces_that_route_to_detour_around_it() {
+            // Mirrors crates/core/src/layout/invalidation.rs's own
+            // `a_node_dragged_onto_an_untouched_route_forces_that_route_to_re_route`
+            // (geometric invalidation), exercised through compute_drag_reroute.
+            let graph = graph_with(
+                &[("u1", "s.u1"), ("u2", "s.u2"), ("blk", "s.blk")],
+                &[("u1", "u2")],
+            );
+            let start_placement = Placement::from_positions([
+                (id("u1"), Position::new(0.0, 0.0)),
+                (id("u2"), Position::new(800.0, 0.0)),
+                (id("blk"), Position::new(400.0, 2000.0)),
+            ]);
+            let sizes = node_sizes(&graph);
+            let visibility_graph = build_visibility_graph(&start_placement, &sizes);
+            let desired = desired_connector_keys(&graph);
+            let changes: Vec<NodeChange> = graph
+                .nodes()
+                .iter()
+                .map(|node| NodeChange::Added(node.id().clone()))
+                .collect();
+            let routes = reroute_incremental(
+                &desired,
+                &RoutedConnectorSet::new(),
+                &visibility_graph,
+                &changes,
+            );
+            let straight = routes
+                .get(&ConnectorKey::new(id("u1"), id("u2")))
+                .expect("U must have routed")
+                .clone();
+            assert_eq!(
+                straight.path().bend_count(),
+                0,
+                "precondition: U starts as a straight route"
+            );
+            let arrangement = DiagramLayoutArrangement {
+                placement: start_placement,
+                routes,
+            };
+
+            // blk dragged squarely into the gap between u1 and u2, straddling
+            // U's own straight-line y coordinate -- geometric invalidation
+            // (neither of U's own endpoints changed) must still force it to
+            // recompute rather than reuse the now-stale straight route.
+            // Whether the fresh route adds a bend or merely shifts to a
+            // still-straight line that clears blk's *own* footprint at this
+            // module's uniform node size (both are legitimate, obstacle-
+            // avoiding outcomes the routing engine itself already proves
+            // exhaustively, `crates/core/src/layout/routing.rs`) is not this
+            // test's own concern -- only that the stale route was not reused
+            // verbatim is.
+            let outcome =
+                compute_drag_reroute(&graph, &arrangement, &id("blk"), Position::new(400.0, 0.0));
+
+            let connector = outcome
+                .connectors
+                .iter()
+                .find(|row| row.source_id == "u1" && row.target_id == "u2")
+                .expect("U must still be present");
+            let straight_points: Vec<(f64, f64)> = straight
+                .path()
+                .points()
+                .iter()
+                .map(|p| (p.x, p.y))
+                .collect();
+            assert_ne!(
+                connector.points, straight_points,
+                "the stale route through blk's new footprint must not be reused verbatim"
+            );
+        }
+
+        #[test]
+        fn dragging_a_node_id_absent_from_the_arrangement_is_a_safe_no_op() {
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+            let (before, arrangement) = compute_layout_with_arrangement(&graph);
+
+            let outcome = compute_drag_reroute(
+                &graph,
+                &arrangement,
+                &id("does-not-exist"),
+                Position::new(999.0, 999.0),
+            );
+
+            assert_eq!(outcome.tables.len(), before.tables.len());
+            for row in &before.tables {
+                let same = outcome
+                    .tables
+                    .iter()
+                    .find(|candidate| candidate.node_id == row.node_id)
+                    .expect("every originally placed node must still have a row");
+                assert_eq!(same.x, row.x);
+                assert_eq!(same.y, row.y);
+            }
+        }
+
+        #[test]
+        fn matches_a_direct_pipeline_call_exactly() {
+            // The same real pipeline call this module's own compute_layout
+            // tests use as their own correctness oracle -- proving
+            // compute_drag_reroute is not a reimplementation with its own
+            // drift, just this module's own wiring of the same, already-
+            // tested engine entry points.
+            let graph = graph_with(
+                &[("a", "s.a"), ("b", "s.b"), ("c", "s.c")],
+                &[("a", "b"), ("b", "c"), ("c", "a")],
+            );
+            let (_, arrangement) = compute_layout_with_arrangement(&graph);
+            let dragged = id("a");
+            let new_position = Position::new(999.0, -50.0);
+
+            let got = compute_drag_reroute(&graph, &arrangement, &dragged, new_position);
+
+            let updated_positions = arrangement.placement().iter().map(|(id, position)| {
+                let position = if *id == dragged {
+                    new_position
+                } else {
+                    *position
+                };
+                (id.clone(), position)
+            });
+            let updated_placement = Placement::from_positions(updated_positions);
+            let sizes = node_sizes(&graph);
+            let visibility_graph = build_visibility_graph(&updated_placement, &sizes);
+            let desired = desired_connector_keys(&graph);
+            let changes = vec![NodeChange::Moved(dragged.clone())];
+            let routes =
+                reroute_incremental(&desired, arrangement.routes(), &visibility_graph, &changes);
+            let expected = outcome_from(&graph, &updated_placement, &routes);
+
+            assert_eq!(got, expected);
+        }
+    }
+
+    // --- Task 20: submit_drag_reroute_job -----------------------------------
+
+    mod submit_drag_reroute_job_tests {
+        use super::*;
+        use std::sync::mpsc;
+
+        /// See `submit_layout_job_tests::NoopHandle`'s own doc -- duplicated
+        /// per this file's own established "each nested test module owns its
+        /// own local fixtures" convention.
+        struct NoopHandle;
+        impl CancellationHandle for NoopHandle {
+            fn cancel(&self) {}
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        fn synchronous_submitter() -> LayoutJobSubmitter {
+            Arc::new(|compute, on_complete| {
+                on_complete(compute());
+                Box::new(NoopHandle)
+            })
+        }
+
+        #[test]
+        fn submits_a_compute_closure_that_produces_the_real_drag_reroute_outcome() {
+            let graph = graph_with(&[("a", "s.a"), ("b", "s.b")], &[("a", "b")]);
+            let (_, arrangement) = compute_layout_with_arrangement(&graph);
+            let dragged = id("a");
+            let new_position = Position::new(120.0, 40.0);
+            let expected = compute_drag_reroute(&graph, &arrangement, &dragged, new_position);
+            let (tx, rx) = mpsc::channel();
+
+            let _handle = submit_drag_reroute_job(
+                &synchronous_submitter(),
+                graph,
+                arrangement,
+                dragged,
+                new_position,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            );
+
+            let delivered = rx.recv().expect("on_outcome must be called");
+            assert_eq!(delivered, expected);
         }
     }
 
