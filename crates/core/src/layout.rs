@@ -24,6 +24,7 @@ mod graph;
 mod incremental;
 mod layering;
 mod metrics;
+mod nudging;
 mod packing;
 mod placement;
 mod routing;
@@ -36,6 +37,7 @@ pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
     total_bend_count, total_path_length,
 };
+pub use nudging::{RoutedConnector, nudge_parallel_runs, route_connector_or_fallback};
 pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};
 pub use routing::route_connector;

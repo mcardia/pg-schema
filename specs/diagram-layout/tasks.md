@@ -15,7 +15,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
 - [x] 7. `core/layout`: routing — orthogonal visibility/grid graph construction + tests
 - [x] 8. `core/layout`: routing — A* with bend penalty; right-angles-only and obstacle-avoidance tests
-- [ ] 9. `core/layout`: routing — nudging/parallel-run separation + unroutable-connector fallback + tests
+- [x] 9. `core/layout`: routing — nudging/parallel-run separation + unroutable-connector fallback + tests
 - [ ] 10. `core/layout`: routing — local invalidation and incremental re-route + tests
 - [ ] 11. `core`: `LayoutStore` model aspect — save/restore round-trip, user-owned markers, mode flag, corrupt-data fallback + tests
 - [ ] 12. `core`: layout-mode policy service (*preserve* vs *automatic* applied on model change) + tests
