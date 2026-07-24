@@ -250,19 +250,30 @@
 //! following the exact pattern already established there for
 //! `BackgroundRuntime`-backed adapters (`composition.gateway`,
 //! `composition.introspector`): built once, at composition-root time,
-//! wrapped in `Arc` so a future `ui`-layer bridge (task 19+) can clone a
-//! reference into its own `configure(...)` call the same way
-//! `ImportWizardBridge::configure` already receives
-//! `Arc::clone(&composition.introspector)`. Nothing in
-//! `crate::bootstrap::bootstrap` needs to change for this: it already
-//! carries the whole `Composition` value forward inside `Bootstrap`
-//! without unpacking every field individually, so `layout_jobs` reaches
-//! the same place `gateway`/`introspector` do with no further wiring.
-//! No *production* code calls `Composition::layout_jobs` yet (only its own
-//! wiring-proof test, `composition::tests::assembled_layout_jobs_runner_submits_and_delivers_a_real_result`,
-//! does) — there is no QML-facing consumer until task 19+ builds one,
-//! mirroring exactly how task 20 of
-//! `specs/reverse-engineering/tasks.md` wired `UndoHistoryBridge` into
+//! wrapped in `Arc`. Task 19 (`ui::diagram_layout_controller`) is this
+//! runner's real first consumer, but — unlike `composition.introspector`,
+//! which `ImportWizardBridge::configure` receives as `Arc<dyn Introspector>`
+//! (a `pg_schema_core::ports` trait object `ui` can name directly) — `ui`
+//! cannot clone `Arc<LayoutJobRunner>` itself into a `configure(...)` call:
+//! `LayoutJobRunner` is a concrete `crates/app` type, and `ui` cannot depend
+//! on `crates/app` (`crates/app` already depends on `ui`; the reverse would
+//! be a Cargo cycle). `ui::diagram_canvas_state::LayoutJobSubmitter` is the
+//! closure-shaped seam task 19 introduces to resolve this — see that
+//! module's own doc, "Wiring `LayoutJobRunner` in", for the full
+//! crate-boundary design fork, and
+//! `composition::tests::layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job`
+//! for the proof that the real runner, wrapped in that exact closure shape,
+//! genuinely delivers. Nothing in `crate::bootstrap::bootstrap` needs to
+//! change for this: it already carries the whole `Composition` value
+//! forward inside `Bootstrap` without unpacking every field individually,
+//! so `layout_jobs` reaches the same place `gateway`/`introspector` do with
+//! no further wiring. No *production* code calls `Composition::layout_jobs`
+//! yet (only the two wiring-proof tests above do) — constructing a real
+//! `DiagramLayoutController`, registering it, and wrapping `layout_jobs`
+//! into the closure `configure` expects is deferred to the task that wires
+//! a real imported model's `LayoutGraph` into a live schema tab
+//! (`specs/diagram-layout/tasks.md` task 22/23), mirroring exactly how task
+//! 20 of `specs/reverse-engineering/tasks.md` wired `UndoHistoryBridge` into
 //! `Bootstrap` ahead of any caller of its `commit`/`reset_to_baseline`
 //! methods (`crate::bootstrap`'s own module doc, "Still open").
 

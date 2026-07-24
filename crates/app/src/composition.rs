@@ -95,12 +95,23 @@ pub struct Composition {
     /// `specs/diagram-layout/tasks.md` task 18's own composition-root
     /// plumbing (`crate::layout_jobs`'s own module doc has the full
     /// design rationale) — built once here, following the exact same
-    /// pattern as `gateway`/`introspector` above, ready for a future
-    /// `ui`-layer bridge (task 19+) to clone a reference into its own
-    /// `configure(...)` call. Not a port trait object (unlike `gateway`/
-    /// `introspector` above): this is app-internal plumbing over an
-    /// already-concrete, always-real dependency, not a boundary crossing
-    /// `pg_schema_core::ports` exists to abstract.
+    /// pattern as `gateway`/`introspector` above. Not a port trait object
+    /// (unlike `gateway`/`introspector` above): this is app-internal
+    /// plumbing over an already-concrete, always-real dependency, not a
+    /// boundary crossing `pg_schema_core::ports` exists to abstract.
+    ///
+    /// Task 19's own `ui::diagram_layout_controller::qobject::DiagramLayoutController::configure`
+    /// cannot take this field's own concrete type directly, though — `ui`
+    /// cannot depend on `crates/app` (`crates/app` already depends on `ui`;
+    /// the reverse would be a Cargo cycle). `ui::diagram_canvas_state::LayoutJobSubmitter`
+    /// is the closure-shaped seam that resolves it: `Arc::clone(&self.layout_jobs)`,
+    /// wrapped as `Arc::new(move |compute, on_complete| layout_jobs.submit(compute, on_complete))`,
+    /// is exactly what a future composition-root caller (task 22/23, once a
+    /// real `DiagramLayoutController` is constructed and registered) hands
+    /// to `configure` — proven genuine, with this real field, by this
+    /// module's own `layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job`
+    /// test. See `ui::diagram_canvas_state`'s own module doc, "Wiring
+    /// `LayoutJobRunner` in", for the full crate-boundary rationale.
     pub layout_jobs: Arc<LayoutJobRunner>,
 }
 
@@ -181,6 +192,85 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
             42,
             "the composition root's own layout_jobs field must be a working runner"
+        );
+    }
+
+    /// `specs/diagram-layout/tasks.md` task 19's own wiring proof — the
+    /// counterpart of `assembled_layout_jobs_runner_submits_and_delivers_a_real_result`
+    /// just above, this time through `ui`'s own new
+    /// `diagram_canvas_state::submit_layout_job`, the entry point
+    /// `ui::diagram_layout_controller::qobject::DiagramLayoutController::load_graph`
+    /// itself calls. `ui::diagram_canvas_state`'s own module doc ("Wiring
+    /// `LayoutJobRunner` in") explains why the real
+    /// `crate::layout_jobs::LayoutJobRunner` cannot be named from `ui`
+    /// crate code directly (a Cargo cycle: `crates/app` already depends on
+    /// `ui`) — `LayoutJobSubmitter` is the closure-shaped seam that
+    /// resolves it, and this test is the one place both the real
+    /// `LayoutJobRunner` and `ui`'s new types are simultaneously nameable,
+    /// so it is where that seam's own genuineness gets proven: the real
+    /// runner, wrapped in exactly the closure shape
+    /// `DiagramLayoutController::configure` expects, submits a real
+    /// `LayoutGraph` and delivers a real, off-thread-computed
+    /// `DiagramLayoutOutcome` — not a stub — matching what a direct,
+    /// synchronous `ui::diagram_canvas_state::compute_layout` call over the
+    /// identical graph produces.
+    #[test]
+    fn layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job() {
+        use pg_schema_core::layout::{LayoutGraph, LayoutNode, NodeKind};
+        use pg_schema_core::model::EntityId;
+        use ui::diagram_canvas_state::{LayoutJobSubmitter, compute_layout, submit_layout_job};
+
+        fn id(value: &str) -> EntityId {
+            EntityId::new(value).unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+        let composition = super::assemble(store).unwrap();
+
+        let mut graph = LayoutGraph::new();
+        graph
+            .add_node(LayoutNode::new(
+                id("tbl_orders"),
+                "sales.orders",
+                NodeKind::Table,
+            ))
+            .unwrap();
+        graph
+            .add_node(LayoutNode::new(
+                id("tbl_customers"),
+                "sales.customers",
+                NodeKind::Table,
+            ))
+            .unwrap();
+        graph
+            .add_edge(id("tbl_orders"), id("tbl_customers"))
+            .unwrap();
+        let expected = compute_layout(&graph);
+
+        // Exactly the closure shape `DiagramLayoutController::configure`
+        // expects (`ui::diagram_canvas_state::LayoutJobSubmitter`), wrapping
+        // the real, already-assembled `LayoutJobRunner` — a future
+        // composition-root wiring (task 22/23) builds this same closure to
+        // hand into a real `DiagramLayoutController` instance.
+        let layout_jobs = Arc::clone(&composition.layout_jobs);
+        let submitter: LayoutJobSubmitter =
+            Arc::new(move |compute, on_complete| layout_jobs.submit(compute, on_complete));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _handle = submit_layout_job(
+            &submitter,
+            graph,
+            Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            }),
+        );
+
+        let delivered = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            delivered, expected,
+            "the real LayoutJobRunner must deliver the real, correct DiagramLayoutOutcome -- \
+             not a stub"
         );
     }
 

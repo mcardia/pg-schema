@@ -79,6 +79,26 @@
 //!   [`workspace_model_state::WorkspaceModelState`]. `crate::import_wizard`'s
 //!   own `on_complete` hand-off is this bridge's one real writer — see its
 //!   module doc's "The hand-off" section.
+//! - [`diagram_canvas_state`] — pure Rust, no `cxx-qt`/Qt dependency: the
+//!   diagram canvas's row shapes (`specs/diagram-layout/tasks.md` task 19)
+//!   and the off-thread compute path
+//!   (`crate::layout_jobs::LayoutJobRunner`'s own first real consumer,
+//!   `crates/app/src/layout_jobs.rs`). Read this module first, exactly
+//!   like [`view_model`]/[`undo_state`]/[`workspace_model_state`] above.
+//! - `diagram_table_model` / `diagram_connector_model` — the `cxx-qt`
+//!   bridges exposing `qobject::DiagramTableModel`/`qobject::DiagramConnectorModel`
+//!   (two `QAbstractListModel`s), thinly delegating to
+//!   [`diagram_canvas_state::TableNodeModelState`]/
+//!   [`diagram_canvas_state::ConnectorModelState`].
+//!   `crates/ui/qml/DiagramCanvas.qml` renders both — table boxes via a
+//!   plain `Repeater`, connectors as Qt Quick `Shape`s per
+//!   docs/standards/QT-QML.md's own mandate.
+//! - `diagram_layout_controller` — the `cxx-qt` bridge exposing
+//!   `qobject::DiagramLayoutController`: given a `LayoutGraph`, wires
+//!   [`diagram_canvas_state::submit_layout_job`] into the two models above
+//!   via `CxxQtThread::queue(...)`. See its own module doc for the full
+//!   hand-off and the crate-boundary reasoning behind
+//!   [`diagram_canvas_state::LayoutJobSubmitter`].
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!
@@ -109,6 +129,10 @@
 
 pub mod connection_manager;
 pub mod definitions_model;
+pub mod diagram_canvas_state;
+pub mod diagram_connector_model;
+pub mod diagram_layout_controller;
+pub mod diagram_table_model;
 pub mod i18n;
 pub mod i18n_bridge;
 pub mod i18n_system_locale;

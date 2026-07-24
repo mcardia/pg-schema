@@ -27,7 +27,16 @@
 // application's root document — lowercase, so it is bundled as a plain
 // resource rather than registered as a reusable `qmldir` component
 // (`QmlModule::qml_file`'s own doc: "If the Qml file starts is uppercase, it
-// will be treated as a QML component").
+// will be treated as a QML component"). `DiagramCanvas.qml`
+// (`specs/diagram-layout/tasks.md` task 19) is this crate's first QML file to
+// `import QtQuick.Shapes` (right-angle connector rendering, per
+// docs/standards/QT-QML.md's own mandate) — no extra `.qt_module(...)` call
+// is needed for it: like `QtQuick.Controls`/`QtQuick.Layouts` before it,
+// Shapes is a standard Qt QML plugin the engine resolves via the Qt
+// install's own QML import path at both `qmlcachegen` build time and
+// runtime, not a C++ library this crate's own generated bridge code links
+// against directly (confirmed live: `/usr/lib64/qt6/qml/QtQuick/Shapes` ships
+// with this workspace's Qt 6 install).
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
@@ -44,6 +53,7 @@ fn main() {
         "qml/ImportWizard.qml",
         "qml/ImportWizardDialog.qml",
         "qml/SchemaWorkspace.qml",
+        "qml/DiagramCanvas.qml",
         "qml/main.qml",
     ]);
 
@@ -55,6 +65,9 @@ fn main() {
         "src/undo_bridge.rs",
         "src/import_wizard.rs",
         "src/workspace_model.rs",
+        "src/diagram_table_model.rs",
+        "src/diagram_connector_model.rs",
+        "src/diagram_layout_controller.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`

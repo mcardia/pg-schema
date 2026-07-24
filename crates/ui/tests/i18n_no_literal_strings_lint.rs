@@ -123,11 +123,21 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   this blanket, file-scoped allowlist entry — the allowlist only ever
 ///   widens what this heuristic tolerates, never what this file's own code
 ///   actually does.
+/// - `DiagramCanvas.qml`'s table delegate text
+///   (`specs/diagram-layout/tasks.md` task 19): `Text { text:
+///   tableDelegate.model.label }` renders one placed table/view/materialized
+///   view's own `schema.object` qualified name, straight from
+///   `crate::diagram_canvas_state::TableNodeRow::label` — the same "raw
+///   catalog data, not app-authored prose" category as
+///   `SchemaWorkspace.qml`'s tab-bar/entity-tree rows above. This file
+///   introduces no other user-facing string (no labels, tooltips, or error
+///   text — pure geometry rendering, `DiagramCanvas.qml`'s own module doc).
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
     ("ImportWizard.qml", "text"),
     ("SchemaWorkspace.qml", "text"),
+    ("DiagramCanvas.qml", "text"),
 ];
 
 #[test]
