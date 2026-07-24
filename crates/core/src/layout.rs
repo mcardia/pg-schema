@@ -22,6 +22,7 @@
 
 mod graph;
 mod incremental;
+mod invalidation;
 mod layering;
 mod metrics;
 mod nudging;
@@ -32,6 +33,7 @@ mod visibility;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
 pub use incremental::place_incremental;
+pub use invalidation::{ConnectorKey, NodeChange, RoutedConnectorSet, reroute_incremental};
 pub use layering::{FeedbackEdge, Layering, assign_layers};
 pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
