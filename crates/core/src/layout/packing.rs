@@ -289,12 +289,13 @@ fn shelf_target_width(components: &[LaidOutComponent]) -> f64 {
     widest.max(total_boxed_area.sqrt())
 }
 
-/// Builds the sub-graph of `graph` induced by `ids` (one connected
-/// component): the component's own nodes plus every edge with both endpoints
-/// in the component. Because a component is closed under undirected
-/// adjacency, every edge incident to a component node has both endpoints in
-/// that component (there are no cross-component edges), self-loops included.
-fn subgraph(graph: &LayoutGraph, ids: &[EntityId]) -> LayoutGraph {
+/// Builds the sub-graph of `graph` induced by `ids`: those nodes plus every
+/// edge with both endpoints among them. Packing calls it with one connected
+/// component (which, being closed under undirected adjacency, keeps every
+/// incident edge, self-loops included); [`super::incremental`] reuses it —
+/// hence `pub(super)` — to lay out the wholly-new region of an incremental
+/// placement over just its own nodes.
+pub(super) fn subgraph(graph: &LayoutGraph, ids: &[EntityId]) -> LayoutGraph {
     let id_set: BTreeSet<&EntityId> = ids.iter().collect();
     let mut sub = LayoutGraph::new();
     for id in ids {

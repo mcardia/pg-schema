@@ -12,7 +12,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 3. `core/layout`: placement — layering phase (Sugiyama) + tests
 - [x] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests
 - [x] 5. `core/layout`: placement — disconnected-component packing (no overlap) + tests
-- [ ] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
+- [x] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
 - [ ] 7. `core/layout`: routing — orthogonal visibility/grid graph construction + tests
 - [ ] 8. `core/layout`: routing — A* with bend penalty; right-angles-only and obstacle-avoidance tests
 - [ ] 9. `core/layout`: routing — nudging/parallel-run separation + unroutable-connector fallback + tests

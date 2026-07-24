@@ -21,12 +21,14 @@
 //! positions.
 
 mod graph;
+mod incremental;
 mod layering;
 mod metrics;
 mod packing;
 mod placement;
 
 pub use graph::{LayoutEdge, LayoutGraph, LayoutGraphError, LayoutNode, NodeKind};
+pub use incremental::place_incremental;
 pub use layering::{FeedbackEdge, Layering, assign_layers};
 pub use metrics::{
     ConnectorPath, Point, QualityMetrics, compute_quality_metrics, crossing_count,
