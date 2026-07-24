@@ -10,7 +10,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 1. Register the layout-data section in `docs/reference/model-files.md` (positions, user-owned markers, per-model mode flag)
 - [x] 2. `core/layout`: graph types + quality-metrics module (crossing count, bend count, path length) + unit tests
 - [x] 3. `core/layout`: placement — layering phase (Sugiyama) + tests
-- [ ] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests
+- [x] 4. `core/layout`: placement — crossing minimization + coordinate assignment + tests
 - [ ] 5. `core/layout`: placement — disconnected-component packing (no overlap) + tests
 - [ ] 6. `core/layout`: placement — incremental mode (new nodes near neighbors, user positions untouched) + tests
 - [ ] 7. `core/layout`: routing — orthogonal visibility/grid graph construction + tests
