@@ -9,7 +9,12 @@
 //! [`metrics`] — the crossing-count/bend-count/path-length quality
 //! measurements spec.md's acceptance criterion names, independently
 //! testable ahead of either algorithm (ADR-010: "unusually
-//! TDD-compatible for a hard problem").
+//! TDD-compatible for a hard problem"). The model aspect that persists
+//! placement's output is [`store::LayoutStore`] (task 11); the policy
+//! service that governs when the engines run on a model change is
+//! [`mode_policy::apply_layout_mode`] (task 12); the ADR-011 snapshot/undo
+//! integration over a diagram's committed arrangements is
+//! [`snapshot_history::LayoutHistory`] (task 13).
 //!
 //! See [`graph`]'s own module docs for why [`graph::LayoutGraph`] is a
 //! purpose-built topology type rather than a direct reuse of
@@ -30,6 +35,7 @@ mod nudging;
 mod packing;
 mod placement;
 mod routing;
+mod snapshot_history;
 mod store;
 mod visibility;
 
@@ -46,6 +52,7 @@ pub use nudging::{RoutedConnector, nudge_parallel_runs, route_connector_or_fallb
 pub use packing::{connected_components, place_packed};
 pub use placement::{Placement, Position, place, straight_line_crossings};
 pub use routing::route_connector;
+pub use snapshot_history::LayoutHistory;
 pub use store::{LayoutMode, LayoutSnapshot, LayoutStore, LayoutStoreError, NodePosition};
 pub use visibility::{
     NodeSize, Orientation, Rect, VisibilityEdge, VisibilityGraph, build_visibility_graph,
