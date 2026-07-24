@@ -358,7 +358,19 @@ fn segment_enters_interior(a: Point, b: Point, rect: &Rect) -> bool {
 /// routed connectors alike. `result`'s [`BTreeMap`] key order is stable and
 /// nudging preserves the slice's order and length, so the nudged connectors
 /// re-pair with their keys exactly.
-fn nudge_whole_set(result: &mut RoutedConnectorSet, graph: &VisibilityGraph) {
+///
+/// `pub(super)` (task 17, `specs/diagram-layout/tasks.md`, the performance
+/// benchmarks): [`super::performance`]'s own `route_all_from_scratch` — the
+/// "naive full re-route" comparison baseline this task's own module docs
+/// name above ("Live decision") — needs the exact same whole-set nudging
+/// pass this function already runs at the end of [`reroute_incremental`],
+/// rather than a second, independently written copy of the same
+/// obstacles-collect/nudge/zip-back logic drifting from this one. Same
+/// minimal-visibility precedent `calibration::node_size` already set for
+/// this exact task (`calibration.rs`'s own module docs, "The `node_size`
+/// choice"): visible to `invalidation`'s parent module and its
+/// descendants, nothing wider.
+pub(super) fn nudge_whole_set(result: &mut RoutedConnectorSet, graph: &VisibilityGraph) {
     let obstacles: Vec<Rect> = graph.obstacles().values().copied().collect();
     let mut connectors: Vec<RoutedConnector> = result.values().cloned().collect();
     nudge_parallel_runs(&mut connectors, &obstacles);

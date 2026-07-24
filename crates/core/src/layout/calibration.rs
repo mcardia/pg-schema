@@ -176,7 +176,18 @@ const NODE_HEIGHT: f64 = 100.0;
 
 /// This calibration run's one uniform nominal obstacle size, applied to
 /// every node of every fixture (module docs, "`node_size`").
-fn node_size() -> NodeSize {
+///
+/// `pub(super)` (task 17, `specs/diagram-layout/tasks.md`, the performance
+/// benchmarks): [`super::performance`] builds its own drag scenario over
+/// [`large_graph`] and needs the exact same uniform footprint this
+/// calibration run uses, so its obstacle geometry — and therefore its A*
+/// routing cost — matches what task 15/16 already calibrated against,
+/// rather than a second, independently reasoned nominal size drifting from
+/// this one. Same minimal-visibility precedent [`run_pipeline`] and
+/// [`CalibratedRun`] already set for [`super::regression_harness`] (task
+/// 16's own module docs, "Why `pub(super)`"): visible to `calibration`'s
+/// parent module and its descendants, nothing wider.
+pub(super) fn node_size() -> NodeSize {
     NodeSize::new(NODE_WIDTH, NODE_HEIGHT)
 }
 

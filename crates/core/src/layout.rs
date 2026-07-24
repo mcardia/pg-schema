@@ -35,6 +35,8 @@ mod metrics;
 mod mode_policy;
 mod nudging;
 mod packing;
+#[cfg(test)]
+mod performance;
 mod placement;
 #[cfg(test)]
 mod regression_harness;
