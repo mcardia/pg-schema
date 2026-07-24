@@ -37,12 +37,16 @@
 //! 1. `telemetry::init()` — the `tracing` subscriber and panic hook must be
 //!    live before anything below logs (docs/standards/logging-errors.md).
 //! 2. **[`assemble`]** — construct `Oo7SecretStore`, `TokioPostgresDbGateway`,
-//!    `PgIntrospector` (`specs/reverse-engineering/tasks.md` task 21), and a
-//!    fresh, empty, shared `Arc<Mutex<DefinitionsCollection>>`. The caller
-//!    supplies the already-constructed `DefinitionStore` (production:
+//!    `PgIntrospector` (`specs/reverse-engineering/tasks.md` task 21),
+//!    `crate::layout_jobs::LayoutJobRunner` (`specs/diagram-layout/tasks.md`
+//!    task 18 — see that module's own doc for why it owns a second,
+//!    separate background runtime rather than sharing the gateway's or the
+//!    introspector's own), and a fresh, empty, shared
+//!    `Arc<Mutex<DefinitionsCollection>>`. The caller supplies the
+//!    already-constructed `DefinitionStore` (production:
 //!    `JsonDefinitionStore::xdg()`; tests: a tempdir-backed
 //!    `JsonDefinitionStore::new(..)`) so this function's own success or
-//!    failure is only ever about the three adapters it actually builds.
+//!    failure is only ever about the adapters it actually builds.
 //! 3. `QGuiApplication::new()` → `QQmlApplicationEngine::new()` (Qt's own
 //!    application object first, matching docs/standards/CXX-QT.md's
 //!    recipe literally), then `DefinitionsModel::new()`, `.configure(..)`,
@@ -69,6 +73,8 @@ use pg_schema_core::connection::DefinitionsCollection;
 use pg_schema_core::ports::{DbGateway, DefinitionStore, SecretStore};
 use pg_schema_core::reverse_engineering::Introspector;
 
+use crate::layout_jobs::LayoutJobRunner;
+
 /// Every port instance and the shared collection `main()` needs to
 /// `configure` the `ui` QObjects — everything except the QObjects
 /// themselves and the Qt application/engine (the module doc's numbered
@@ -86,6 +92,16 @@ pub struct Composition {
     /// never links an adapter crate directly), so this is the one place
     /// the concrete `adapter-pg` type is named.
     pub introspector: Arc<dyn Introspector>,
+    /// `specs/diagram-layout/tasks.md` task 18's own composition-root
+    /// plumbing (`crate::layout_jobs`'s own module doc has the full
+    /// design rationale) — built once here, following the exact same
+    /// pattern as `gateway`/`introspector` above, ready for a future
+    /// `ui`-layer bridge (task 19+) to clone a reference into its own
+    /// `configure(...)` call. Not a port trait object (unlike `gateway`/
+    /// `introspector` above): this is app-internal plumbing over an
+    /// already-concrete, always-real dependency, not a boundary crossing
+    /// `pg_schema_core::ports` exists to abstract.
+    pub layout_jobs: Arc<LayoutJobRunner>,
 }
 
 /// Builds every adapter and the shared, still-empty collection.
@@ -104,6 +120,10 @@ pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<C
     let introspector: Arc<dyn Introspector> = Arc::new(
         PgIntrospector::new().context("failed to start the introspector's background runtime")?,
     );
+    let layout_jobs = Arc::new(
+        LayoutJobRunner::new()
+            .context("failed to start the layout-job runner's background runtime")?,
+    );
     let definitions = Arc::new(Mutex::new(DefinitionsCollection::new()));
 
     Ok(Composition {
@@ -112,6 +132,7 @@ pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<C
         gateway,
         definitions,
         introspector,
+        layout_jobs,
     })
 }
 
@@ -133,6 +154,33 @@ mod tests {
         assert!(
             composition.definitions.lock().unwrap().list().is_empty(),
             "assemble seeds an empty collection — DefinitionsModel::load populates it later"
+        );
+    }
+
+    /// `specs/diagram-layout/tasks.md` task 18's own wiring proof: the
+    /// `layout_jobs` runner `assemble` builds is not merely present but
+    /// genuinely usable through the real composition root — submitting a
+    /// job through `composition.layout_jobs` and receiving its result back
+    /// via callback, exactly the same object a future `ui`-layer bridge
+    /// (task 19+) would receive from `Arc::clone(&composition.layout_jobs)`.
+    #[test]
+    fn assembled_layout_jobs_runner_submits_and_delivers_a_real_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+        let composition = super::assemble(store).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let _handle = composition.layout_jobs.submit(
+            || 40 + 2,
+            Box::new(move |value| {
+                let _ = tx.send(value);
+            }),
+        );
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            42,
+            "the composition root's own layout_jobs field must be a working runner"
         );
     }
 

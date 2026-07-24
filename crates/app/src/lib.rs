@@ -40,6 +40,7 @@
 pub mod bootstrap;
 pub mod composition;
 pub mod i18n_wiring;
+pub mod layout_jobs;
 pub mod locale_change_filter;
 pub mod qobject_variant;
 pub mod telemetry;
