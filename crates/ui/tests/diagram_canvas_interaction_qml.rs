@@ -99,6 +99,48 @@
 //! `app.exec()` + `Qt.quit()` pattern, just with the drag/commit sequencing
 //! itself moved onto the Rust side of the boundary since only Rust can run
 //! [`deliver_next`].
+//!
+//! ## The third `#[test]`: F1 (cascade-review amendment) — a large-schema
+//! ## drag/commit cycle must never collapse an already-settled reveal window
+//!
+//! `crate::diagram_canvas_state`'s own "Task 21 amendment" module-doc
+//! section already proves the underlying fix at the pure Rust
+//! `TableNodeModelState`/`ConnectorModelState` layer, in isolation.
+//! [`a_large_schema_drag_and_commit_cycle_never_collapses_the_already_settled_reveal_window`],
+//! below, is the QML-level counterpart: it loads a real schema above
+//! `crate::diagram_canvas_state::REVEAL_BATCH_SIZE` rows (mirroring
+//! `crates/ui/tests/diagram_canvas_progressive_rendering_qml.rs`'s own
+//! large-row-count fixtures), waits for the real `revealTimer` to settle it
+//! fully — exactly `crate::diagram_layout_controller`'s real `load_graph`
+//! path, not a synthesized model row set — then drives the same
+//! `dragTable`/`commitTableDrag` sequence this file's first test already
+//! proves reaches the real models, and asserts the real, rendered
+//! `Repeater`s never report fewer rows than the schema's own full row count
+//! at any point after either call. Before the fix, both calls' own
+//! `set_rows` unconditionally collapsed the reveal window back to
+//! `REVEAL_BATCH_SIZE`, which this test would catch immediately: the
+//! post-drag/post-commit counts would read `REVEAL_BATCH_SIZE`, not the
+//! real, full row count.
+//!
+//! **Why the post-drag/post-commit reads are driven by each model's own
+//! `onModelReset` signal, not a fixed-delay `Timer` like every other
+//! sequencing step in this file.** At this test's own row count
+//! (`REVEAL_BATCH_SIZE + 10`), a collapsed reveal window self-heals after
+//! exactly *one* real `revealTimer` catch-up tick (`DiagramCanvas.qml`'s own
+//! 24 ms cadence) — so any `Timer`-based read with an interval generous
+//! enough to reliably let the drag/commit's own queued
+//! `CxxQtThread::queue(...)` reset land (this file's other sequencing
+//! `Timer`s all use 60 ms) would, just as reliably, also let that one
+//! catch-up tick land first, silently masking the very regression this test
+//! exists to catch — proven the hard way while authoring this test: an
+//! earlier, `Timer`-based version of this exact test passed even against
+//! the unfixed, pre-amendment `set_rows`. `LARGE_DRAG_WRAPPER_QML`'s own
+//! `Connections.onModelReset` handlers instead capture the real, rendered
+//! `Repeater` count *synchronously* — in the same call stack as the model's
+//! own reset signal, a direct, same-thread Qt connection — which is
+//! strictly before the event loop can process any later, separately
+//! scheduled `revealTimer` tick, closing that window entirely rather than
+//! trying to out-time it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,7 +157,7 @@ use pg_schema_core::layout::{LayoutGraph, LayoutNode, NodeKind};
 use pg_schema_core::model::EntityId;
 use pg_schema_core::ports::CancellationHandle;
 
-use ui::diagram_canvas_state::{DiagramLayoutOutcome, LayoutJobSubmitter};
+use ui::diagram_canvas_state::{DiagramLayoutOutcome, LayoutJobSubmitter, REVEAL_BATCH_SIZE};
 use ui::diagram_connector_model::qobject::DiagramConnectorModel;
 use ui::diagram_layout_controller::qobject::DiagramLayoutController;
 use ui::diagram_table_model::qobject::DiagramTableModel;
@@ -241,6 +283,32 @@ fn sample_graph() -> LayoutGraph {
     graph
         .add_edge(id("tbl_orders"), id("tbl_customers"))
         .unwrap();
+    graph
+}
+
+/// A chain graph of `n` nodes (`c0`, `c1`, ..., `c{n-1}`) with `n - 1`
+/// sequential edges — this file's own module doc, "The third `#[test]`"
+/// section: large enough, at `n = REVEAL_BATCH_SIZE + 10`, to need two
+/// progressive-reveal batches for both the table model (`n` rows) and the
+/// connector model (`n - 1` rows), while staying small enough for a real
+/// `compute_layout`/`compute_drag_reroute` pass to run fast and
+/// deterministically inside a unit test.
+fn large_chain_graph(n: usize) -> LayoutGraph {
+    let mut graph = LayoutGraph::new();
+    for i in 0..n {
+        graph
+            .add_node(LayoutNode::new(
+                id(&format!("c{i}")),
+                format!("s.c{i}"),
+                NodeKind::Table,
+            ))
+            .unwrap();
+    }
+    for i in 0..n - 1 {
+        graph
+            .add_edge(id(&format!("c{i}")), id(&format!("c{}", i + 1)))
+            .unwrap();
+    }
     graph
 }
 
@@ -743,5 +811,241 @@ fn a_commit_job_still_in_flight_when_a_different_table_starts_dragging_still_rea
     assert_eq!(
         recorded(&mut probe, "orders-model-y"),
         COMMITTED_Y.to_string()
+    );
+}
+
+// --- F1 (cascade-review amendment): a large-schema drag/commit cycle must
+// never collapse an already-settled reveal window (this file's own module
+// doc, "The third `#[test]`" section) ----------------------------------------
+
+// This wrapper deliberately does NOT read the post-drag/post-commit counts
+// from a fixed-delay Timer the way this file's other wrappers do: a
+// REVEAL_BATCH_SIZE + 10-row schema needs only one more revealTimer catch-up
+// tick (DiagramCanvas.qml's own 24 ms cadence) to self-heal a collapsed
+// reveal window back to full — a Timer-based read with any interval
+// generous enough to let the queued CxxQtThread::queue(...) reset actually
+// land would just as reliably let that catch-up tick land too, silently
+// masking the very regression this test exists to catch. Instead, each
+// `onModelReset` handler below captures the real, rendered Repeater count
+// *synchronously*, in the same call stack as the model's own reset signal
+// (a direct, same-thread Qt connection) — strictly before the event loop
+// can process any later, separately-scheduled revealTimer tick, so there is
+// no window in which a collapse could go unobserved. The `watching*` flags
+// distinguish which reset this handler is currently listening for (the
+// initial load's own reset must not be mistaken for the drag's, and the
+// drag's connector reset must not be mistaken for the commit's).
+const LARGE_DRAG_WRAPPER_QML: &str = r#"
+import QtQuick
+import PgSchema.ConnectionManagement 1.0
+
+Window {
+    id: root
+    visible: true
+    width: 800
+    height: 600
+
+    required property DiagramTableModel tableModel
+    required property DiagramConnectorModel connectorModel
+    required property DiagramLayoutController layoutController
+    required property QmlSmokeProbe probe
+
+    property bool watchingDragReset: false
+    property bool watchingCommitTableReset: false
+    property bool watchingCommitConnectorReset: false
+
+    Timer {
+        id: timeoutTimer
+        interval: 5000
+        running: true
+        onTriggered: {
+            root.probe.record("timed-out", "true");
+            Qt.quit();
+        }
+    }
+
+    DiagramCanvas {
+        id: canvas
+        tableModel: root.tableModel
+        connectorModel: root.connectorModel
+        layoutController: root.layoutController
+    }
+
+    function maybeFinish() {
+        if (!root.watchingCommitTableReset && !root.watchingCommitConnectorReset) {
+            Qt.quit();
+        }
+    }
+
+    Connections {
+        target: root.connectorModel
+        function onModelReset() {
+            if (root.watchingDragReset) {
+                // The live dragTable tick's own connector-model reset --
+                // captured synchronously, the instant it happens (F1).
+                root.probe.record("after-drag-connector-count", canvas.connectorRepeater.count.toString());
+                root.watchingDragReset = false;
+
+                root.watchingCommitTableReset = true;
+                root.watchingCommitConnectorReset = true;
+                root.layoutController.commitTableDrag("c1", 5000, 6000);
+            } else if (root.watchingCommitConnectorReset) {
+                root.probe.record("after-commit-connector-count", canvas.connectorRepeater.count.toString());
+                root.watchingCommitConnectorReset = false;
+                root.maybeFinish();
+            }
+        }
+    }
+
+    Connections {
+        target: root.tableModel
+        function onModelReset() {
+            if (root.watchingCommitTableReset) {
+                root.probe.record("after-commit-table-count", canvas.tableRepeater.count.toString());
+                root.watchingCommitTableReset = false;
+                root.maybeFinish();
+            }
+        }
+    }
+
+    // Waits for the initial load_graph's own progressive reveal to fully
+    // settle before the drag/commit cycle below even starts -- generous
+    // relative to what full reveal actually needs at this test's own row
+    // count (crates/ui/tests/diagram_canvas_progressive_rendering_qml.rs's
+    // own identical 800 ms figure and rationale). This settle wait, unlike
+    // the post-drag/post-commit reads above, has no race to avoid: it is
+    // deliberately meant to run well after every real revealTimer tick has
+    // already finished.
+    Timer {
+        id: settleTimer
+        interval: 800
+        running: true
+        repeat: false
+        onTriggered: {
+            root.probe.record("settled-table-count", canvas.tableRepeater.count.toString());
+            root.probe.record("settled-connector-count", canvas.connectorRepeater.count.toString());
+
+            // Live drag tick: connector model only (crate::diagram_layout_controller's
+            // own "The drag-to-reroute pipeline" section) -- exactly what
+            // DiagramCanvas.qml's own per-table dragThrottle Timer calls.
+            root.watchingDragReset = true;
+            root.layoutController.dragTable("c1", 5000, 6000);
+        }
+    }
+}
+"#;
+
+#[test]
+fn a_large_schema_drag_and_commit_cycle_never_collapses_the_already_settled_reveal_window() {
+    // SAFETY: see the sibling tests' own identical note.
+    unsafe {
+        std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+    }
+
+    let mut app = QGuiApplication::new();
+    let Some(app) = app.as_mut() else {
+        panic!("QGuiApplication::new() returned a null pointer under the offscreen platform");
+    };
+
+    let mut table_model = DiagramTableModel::new();
+    let mut connector_model = DiagramConnectorModel::new();
+    let mut layout_controller = DiagramLayoutController::new();
+    layout_controller.pin_mut().configure(
+        synchronous_submitter(),
+        table_model.pin_mut().qt_thread(),
+        connector_model.pin_mut().qt_thread(),
+    );
+
+    // More than one REVEAL_BATCH_SIZE-sized batch for both models (`total`
+    // table rows, `total - 1` connector rows) -- this file's own module
+    // doc, "The third `#[test]`" section.
+    let total = REVEAL_BATCH_SIZE + 10;
+    let connector_total = total - 1;
+    layout_controller
+        .pin_mut()
+        .load_graph(large_chain_graph(total));
+
+    let mut probe = QmlSmokeProbe::new();
+
+    let mut engine = QQmlApplicationEngine::new();
+    let Some(mut engine) = engine.as_mut() else {
+        panic!("QQmlApplicationEngine::new() returned a null pointer");
+    };
+
+    let mut initial_properties = QMap::<QMapPair_QString_QVariant>::default();
+    initial_properties.insert(
+        QString::from("tableModel"),
+        qobject_to_qvariant(table_model.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("connectorModel"),
+        qobject_to_qvariant(connector_model.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("layoutController"),
+        qobject_to_qvariant(layout_controller.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("probe"),
+        qobject_to_qvariant(probe.pin_mut().upcast_pin()),
+    );
+    engine.as_mut().set_initial_properties(&initial_properties);
+
+    let loaded = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let loaded_flag = std::sync::Arc::clone(&loaded);
+    let _guard = engine
+        .as_mut()
+        .on_object_created(move |_engine, qobject, _url| {
+            *loaded_flag.lock().unwrap() = !qobject.is_null();
+        });
+    engine.as_mut().load_data(
+        &QByteArray::from(LARGE_DRAG_WRAPPER_QML.as_bytes()),
+        &QUrl::from("file:///diagram_canvas_large_drag_wrapper.qml"),
+    );
+    assert!(
+        *loaded.lock().unwrap(),
+        "the wrapper QML test document failed to load — see stderr above for the QML engine's \
+         own diagnostic"
+    );
+
+    app.exec();
+
+    assert!(
+        probe.pin_mut().recorded("timed-out").is_none(),
+        "the initial settle plus the drag/commit cycle must complete well within the 5 s \
+         backstop"
+    );
+
+    // --- Precondition: the initial large load fully settles before the
+    // drag/commit cycle starts -----------------------------------------------
+    assert_eq!(
+        recorded(&mut probe, "settled-table-count"),
+        total.to_string(),
+        "precondition: the initial large load must fully settle before the drag/commit cycle \
+         starts"
+    );
+    assert_eq!(
+        recorded(&mut probe, "settled-connector-count"),
+        connector_total.to_string()
+    );
+
+    // --- F1: neither a live dragTable tick nor commitTableDrag may ever
+    // collapse the already-settled reveal window back to REVEAL_BATCH_SIZE -
+    assert_eq!(
+        recorded(&mut probe, "after-drag-connector-count"),
+        connector_total.to_string(),
+        "F1: a live dragTable tick's own connector-model set_rows call must preserve the \
+         already-settled reveal window, not collapse it back to REVEAL_BATCH_SIZE"
+    );
+    assert_eq!(
+        recorded(&mut probe, "after-commit-table-count"),
+        total.to_string(),
+        "F1: commitTableDrag's own table-model set_rows call must preserve the already-settled \
+         reveal window, not collapse it back to REVEAL_BATCH_SIZE"
+    );
+    assert_eq!(
+        recorded(&mut probe, "after-commit-connector-count"),
+        connector_total.to_string(),
+        "F1: commitTableDrag's own connector-model set_rows call must also preserve the \
+         already-settled reveal window"
     );
 }

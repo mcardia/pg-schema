@@ -97,15 +97,137 @@ import PgSchema.ConnectionManagement 1.0
 // exclusive grab for a press that started on it, `panHandler` never also
 // starts a competing pan for that same gesture.
 //
-// ## Scope boundary — deliberately no viewport culling, no layout-mode UI
+// ## Task 21: viewport-based progressive rendering
 //
-// This component renders a layout it is handed; it still does none of:
-// - Viewport-based culling of off-screen nodes/connectors for very large
-//   schemas (task 21) — both `Repeater`s below iterate their model's *full*
-//   row count unconditionally, a deliberate, documented choice matching
-//   this feature's own task sequencing (`crate::diagram_canvas_state`'s own
-//   module doc, "Deliberately no viewport culling" section): build the
-//   correct rendering first, optimize for scale later.
+// `crate::diagram_canvas_state`'s own "Task 21" module-doc section has the
+// full investigation (why a live model-level filtering proxy was
+// investigated and rejected as unbuildable with this workspace's own
+// `cxx-qt` 0.9.1 pin, and as a regression risk to pan/zoom's own
+// zero-Rust-round-trip fluidity) and the two mechanisms it settled on.
+// This file owns both halves of the QML side:
+//
+// - **Progressive reveal** (`revealTimer` below): `tableModel`/
+//   `connectorModel` now expose newly (re)loaded rows in bounded batches,
+//   not all at once — `revealTimer` calls each model's own `revealMore()`
+//   invokable repeatedly, at a fixed cadence, until both report nothing
+//   left to reveal, then stops itself. Started two ways, deliberately: once
+//   from `Component.onCompleted` (catches a model that already had pending
+//   rows *before* this component even existed — the common case, since a
+//   real caller populates `tableModel`/`connectorModel` via
+//   `DiagramLayoutController::load_graph` before ever mounting a canvas
+//   around them), and once more from each model's own `onModelReset`
+//   handler below (catches a *fresh* `set_rows` call arriving after this
+//   component already exists — e.g. a later re-layout under the same live
+//   canvas instance, task 22/23's own eventual concern). This second path
+//   has no dedicated test of its own yet: this component has no live caller
+//   that reloads an already-mounted canvas until those tasks wire one up —
+//   the same "documented, not yet independently tested until a real caller
+//   exists" stance `crate::diagram_layout_controller`'s own "Supersede
+//   semantics" section already takes for `load_graph`'s cancel-on-supersede
+//   path. Restarting an already-running `revealTimer` from a second trigger
+//   is harmless
+//   (`Timer.start()` on a running timer just keeps it running); this is not
+//   the "polling timer" QT-QML.md's Performance section warns against
+//   (`revealTimer` never idles indefinitely checking for a change — it
+//   drives a bounded, known-finite sequence of reveal batches to
+//   completion and explicitly stops itself, the same "do the next step of
+//   a multi-step operation with a real yield between steps" role this
+//   file's own established `dragThrottle` Timer (task 20, above) already
+//   plays).
+// - **Viewport-based visibility culling** (`nodeIntersectsViewport`,
+//   `tableDelegate.visible` below): a table delegate's own `visible` is
+//   bound to a live rectangle-intersection test between its own screen-
+//   space rect (its `x`/`y`/`width`/`height`, transformed through
+//   `contentArea`'s current pan/zoom) and `root`'s own `0, 0, width,
+//   height` viewport rect — a plain QML property binding, re-evaluated
+//   automatically whenever any dependency changes (a pan, a zoom, or a
+//   live table drag moving `tableDelegate.x`/`y` directly), with no Rust
+//   involvement at all. Deliberately scoped to table delegates only, not
+//   connectors: a table delegate is the heavier one (`Rectangle` +
+//   `DragHandler` + `Timer` + `Text`, vs. a connector's `Shape` +
+//   `ShapePath` + `PathPolyline`), Qt Quick's own `Shape` item (especially
+//   under `Shape.CurveRenderer`, already used below) already performs its
+//   own internal bounds-based scene-graph culling that a plain `Rectangle`
+//   has no equivalent of, and a geometrically correct connector-visibility
+//   test would need reducing an arbitrary-length `points` array to a
+//   bounding box in QML JavaScript — real risk of tipping past
+//   docs/standards/QT-QML.md's own "JavaScript in QML is limited to
+//   trivial glue" ceiling, unlike a table's fixed, four-comparison rect
+//   test.
+//
+// ## Task 21 amendment: viewport culling must not cull a table mid-drag
+//
+// Investigated directly against Qt's own real source
+// (`qt/qtdeclarative`, `src/quick/items/qquickitem.cpp`,
+// `QQuickItemPrivate::setEffectiveVisibleRecur`, and
+// `src/quick/util/qquickdeliveryagent.cpp`,
+// `QQuickDeliveryAgentPrivate::removeGrabber`) rather than assumed: this is
+// a real, confirmed interaction, not merely a theoretical one.
+// `setEffectiveVisibleRecur` — which runs whenever an item's *effective*
+// `visible` value changes, in either direction — unconditionally calls
+// `agent->removeGrabber(q, /*mouse*/ true, /*touch*/ true, /*cancel*/ true)`
+// on the item whose visibility just changed; `removeGrabber`'s own doc
+// comment states plainly: "It is called in other cases, when the points may
+// not be released, but the item nevertheless must lose its grab due to
+// becoming disabled, invisible, etc." That `cancel = true` argument reaches
+// `QQuickPointerHandler::onGrabChanged` (`src/quick/handlers/
+// qquickpointerhandler.cpp`) as a `CancelGrabExclusive` transition, which
+// calls `setActive(false)` on the handler that held the grab — for
+// `dragHandler` below, exactly the same state change a normal drag release
+// produces.
+//
+// The consequence for this file, before this fix: `tableDelegate`'s own
+// `visible` binding culls a table the instant its screen-space rect stops
+// intersecting the viewport — including *while* `dragHandler` still holds
+// an active grab on it, mid-gesture, if the user drags a table far enough
+// (or fast enough, faster than `dragThrottle`'s own 80 ms cadence) to cross
+// entirely outside the visible viewport. The moment `visible` flips to
+// `false`, the grab is force-cancelled per the mechanism above,
+// `dragHandler.active` flips to `false`, and `onActiveChanged` below fires
+// its release branch — calling `commitTableDrag` at whatever position the
+// table happened to be at the instant it crossed the viewport edge, even
+// though the user's pointer is still held down and still moving. Any
+// further pointer movement is simply lost: the grab is gone, so nothing
+// updates the delegate's `x`/`y` again until the user releases and starts a
+// new gesture. This is a real, confusing UX break, not a cosmetic one.
+//
+// **Mitigation** (`tableDelegate.visible` below): a table currently being
+// actively dragged is never culled, regardless of where it sits relative to
+// the viewport — `visible: dragHandler.active || root.nodeIntersectsViewport(...)`.
+// Referencing `dragHandler` ahead of its own declaration further down this
+// same delegate is ordinary QML forward-reference (id-based bindings
+// resolve after the whole delegate's object tree is instantiated, the same
+// deferred-resolution this file already relies on for every other
+// same-document `id` reference). This costs nothing in the common case — a
+// table not currently being dragged still culls exactly as before, since
+// `dragHandler.active` is `false` — and only ever keeps a delegate rendered
+// (never invisible) for the comparatively rare duration of one active drag
+// gesture, at this feature's own ~200-table scale a negligible addition to
+// the always-fewer-than-200 currently-visible-or-dragged delegate count.
+//
+// **No dedicated regression test for this specific fix.** Reproducing the
+// bug (or proving the fix) needs a *genuine*, held-down pointer gesture
+// that physically crosses the viewport edge while still active — this
+// crate's own established QML-test philosophy deliberately never
+// synthesizes pointer gestures at all (`crates/ui/tests/import_wizard_qml.rs`'s
+// own "the real component's own functions... not synthetic clicks"
+// precedent, which this file's own module doc already cites for why
+// `dragTable`/`commitTableDrag` are tested by calling the controller's real
+// invokables directly rather than by driving a synthesized drag — see
+// `crates/ui/tests/diagram_canvas_interaction_qml.rs`'s own module doc).
+// Qt Quick's own `DragHandler.active` has no QML-writable setter either, so
+// there is no way to force this specific grab-cancellation transition from
+// a test without a real, held pointer gesture — building that would be a
+// new, first-of-its-kind testing capability for this crate, a heavier
+// change than this amendment's own scope warrants for one binding-level
+// fix already justified directly against Qt's own source above. Accepted,
+// documented, matching this crate's own established precedent for a
+// behavior that is real and fixed but not independently exercised by an
+// automated test until the infrastructure to do so exists (this file's own
+// "second path has no dedicated test of its own yet" note, above, for the
+// identical reason).
+//
+// Still not this task's own scope:
 // - The layout-mode toggle, reset command, or corrupt-layout warning UI
 //   (task 22).
 // Not yet mounted inside `SchemaWorkspace.qml`'s own per-tab content area —
@@ -147,7 +269,68 @@ Item {
     readonly property alias connectorRepeater: connectorRepeater
     readonly property alias contentArea: contentArea
 
+    // Task 21's own viewport-culling test (module doc's own "Task 21"
+    // section): whether a node's own rect — in contentArea's local
+    // coordinate space, exactly what tableDelegate.x/y/width/height already
+    // are — currently intersects root's own viewport rect once transformed
+    // through contentArea's live pan (x/y) and zoom (scale). Trivial
+    // rectangle-intersection glue (docs/standards/QT-QML.md's own "trivial
+    // glue" allowance for JavaScript in QML — the same category as
+    // wheelHandler's own zoom-clamp math above), no margin: a node exactly
+    // at the viewport edge is a deliberately simple boundary case, not a
+    // smoothing/visual-polish requirement this task's own scope asks for.
+    function nodeIntersectsViewport(nodeX, nodeY, nodeWidth, nodeHeight) {
+        const screenX = contentArea.x + nodeX * contentArea.scale;
+        const screenY = contentArea.y + nodeY * contentArea.scale;
+        const screenWidth = nodeWidth * contentArea.scale;
+        const screenHeight = nodeHeight * contentArea.scale;
+        return screenX + screenWidth >= 0 && screenX <= root.width && screenY + screenHeight >= 0 && screenY <= root.height;
+    }
+
     clip: true
+
+    // --- Task 21: progressive reveal of newly (re)loaded rows, in small
+    // batches, giving the event loop a real yield between each (module
+    // doc's own "Task 21" section) -------------------------------------------
+    Timer {
+        id: revealTimer
+        // One frame's own budget at 60 fps, roughly — long enough that the
+        // scene graph gets a real chance to actually composite one batch
+        // before the next one starts, short enough that a ~200-table
+        // schema (this feature's own calibrated target, tasks 15-17) fully
+        // reveals in well under a second. A local, tunable QML constant,
+        // mirroring dragThrottle's own identical framing above.
+        interval: 24
+        repeat: true
+        running: false
+        onTriggered: {
+            const moreTables = root.tableModel.revealMore();
+            const moreConnectors = root.connectorModel.revealMore();
+            if (!moreTables && !moreConnectors) {
+                revealTimer.stop();
+            }
+        }
+    }
+
+    // Catches a *fresh* set_rows landing while this component already
+    // exists (module doc's own "Task 21" section, second bullet) —
+    // Component.onCompleted below already catches the common case of rows
+    // that were already pending before this component was even created.
+    Connections {
+        target: root.tableModel
+        function onModelReset() {
+            revealTimer.start();
+        }
+    }
+
+    Connections {
+        target: root.connectorModel
+        function onModelReset() {
+            revealTimer.start();
+        }
+    }
+
+    Component.onCompleted: revealTimer.start()
 
     // --- Pan: background drag translates the content wrapper --------------
     DragHandler {
@@ -244,6 +427,21 @@ Item {
                 y: tableDelegate.model.y
                 width: tableDelegate.model.width
                 height: tableDelegate.model.height
+                // Task 21's own viewport culling (module doc's own "Task
+                // 21" section): a live binding, re-evaluated automatically
+                // whenever contentArea's pan/zoom or this delegate's own
+                // x/y (including a live drag, task 20) change. `visible:
+                // false` lets the Qt Quick scene graph skip this delegate
+                // at the render pass without destroying it — this
+                // delegate's own already-bound model data is never
+                // disturbed by leaving/re-entering the viewport. A drag
+                // still in progress is *additionally* guarded by the
+                // `dragHandler.active ||` clause below — module doc's own
+                // "Task 21 amendment" section has the full investigation
+                // (Qt's own grab-cancel-on-invisible mechanism, confirmed
+                // against Qt's real source) for why an active drag must
+                // never be culled mid-gesture, even briefly.
+                visible: dragHandler.active || root.nodeIntersectsViewport(tableDelegate.x, tableDelegate.y, tableDelegate.width, tableDelegate.height)
                 // `palette.base`/`palette.text`, not literal hex:
                 // `Item.palette` (Qt 6.0+) resolves to the current
                 // system/Controls palette — `base` is the content-container-

@@ -34,6 +34,17 @@
 //! `docs/standards/QT-QML.md`'s "declarative bindings over imperative
 //! JavaScript" rule, rather than building the point array with a `for`
 //! loop in QML.
+//!
+//! ## Task 21: progressive reveal
+//!
+//! Mirrors `crate::diagram_table_model`'s own "Task 21" section exactly —
+//! [`qobject::DiagramConnectorModel::reveal_more`] (QML: `revealMore()`)
+//! grows the exposed row window one batch at a time through a real
+//! `beginInsertRows`/`endInsertRows` pair, never a second reset. See
+//! `crate::diagram_canvas_state`'s own "Task 21" module-doc section for the
+//! full design and investigation, including why connector delegates get
+//! this progressive-*reveal* treatment but not the sibling table model's
+//! own viewport-*culling* one.
 
 use std::pin::Pin;
 
@@ -114,6 +125,31 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endResetModel"]
         unsafe fn end_reset_model(self: Pin<&mut DiagramConnectorModel>);
+
+        /// Inherited from `QAbstractListModel` — task 21's own
+        /// [`reveal_more`] uses this pair (never a reset) to grow the
+        /// exposed row window without disturbing already-instantiated
+        /// delegates, mirroring `crate::diagram_table_model`'s identical
+        /// choice.
+        ///
+        /// # Safety
+        ///
+        /// Every `beginInsertRows` call here is matched by exactly one
+        /// `endInsertRows` before the method returns.
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut DiagramConnectorModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        /// # Safety
+        ///
+        /// Only called after a matching `begin_insert_rows`.
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        unsafe fn end_insert_rows(self: Pin<&mut DiagramConnectorModel>);
     }
 
     extern "RustQt" {
@@ -136,6 +172,13 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_override]
         fn data(self: &DiagramConnectorModel, index: &QModelIndex, role: i32) -> QVariant;
+
+        /// Task 21's own progressive reveal — mirrors
+        /// `crate::diagram_table_model::qobject::DiagramTableModel::reveal_more`
+        /// exactly; see that method's own doc.
+        #[cxx_name = "revealMore"]
+        #[qinvokable]
+        fn reveal_more(self: Pin<&mut DiagramConnectorModel>) -> bool;
     }
 }
 
@@ -231,5 +274,24 @@ impl qobject::DiagramConnectorModel {
             role::FALLBACK => QVariant::from(&row.fallback),
             _ => QVariant::default(),
         }
+    }
+
+    /// Task 21's own progressive reveal — mirrors
+    /// `crate::diagram_table_model::qobject::DiagramTableModel::reveal_more`
+    /// exactly; see that method's own doc for the full bracketing
+    /// rationale.
+    pub fn reveal_more(mut self: Pin<&mut Self>) -> bool {
+        let Some((first, last)) = self.state.next_reveal_range() else {
+            return false;
+        };
+        unsafe {
+            self.as_mut()
+                .begin_insert_rows(&QModelIndex::default(), first as i32, last as i32);
+        }
+        self.as_mut().rust_mut().state.advance_reveal(last);
+        unsafe {
+            self.as_mut().end_insert_rows();
+        }
+        true
     }
 }

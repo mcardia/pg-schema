@@ -46,25 +46,169 @@
 //! connector is not a "child" of a table) — two independent models is the
 //! simpler, more direct shape here, not a complexity trade-off.
 //!
-//! ## Deliberately no viewport culling — deferred to task 21
+//! ## Task 21: viewport-based progressive rendering — what changed here
 //!
-//! [`DiagramLayoutOutcome`] carries the *entire* computed node/connector set
-//! for one schema diagram; nothing in this module (or the QML this feeds,
-//! `crates/ui/qml/DiagramCanvas.qml`) restricts what it returns to whatever
-//! is currently visible in a viewport. `specs/diagram-layout/tasks.md` task
-//! 21 is explicitly titled "viewport-based progressive rendering for large
-//! schemas" and sits *after* this task in the task list — this feature's
-//! own established sequencing convention (see e.g.
-//! `crate::workspace_model_state`'s own "cheap at this feature's own scale"
-//! note, and `crates/app/src/layout_jobs.rs`'s own "What 'apply-when-ready'
-//! means at this task's own scope" section) is to build the *correct*
-//! rendering first and optimize for scale only once a later, dedicated task
-//! owns that concern. `crates/ui/qml/DiagramCanvas.qml`'s own `Repeater`s
-//! therefore iterate the full row lists unconditionally — a deliberate,
-//! documented scope boundary, not an oversight: task 21 is expected to
-//! either cull this module's own output before it reaches the models, or
-//! replace the `Repeater`s with a virtualized view, without this module's
-//! own row shapes needing to change.
+//! [`DiagramLayoutOutcome`] still carries the *entire* computed node/
+//! connector set for one schema diagram — that has not changed. What
+//! changed, addressing `specs/diagram-layout/tasks.md` task 21 ("viewport-
+//! based progressive rendering for large schemas"), the concern task 19's
+//! own original module doc explicitly deferred past its own scope (a prior
+//! revision of this section, "Deliberately no viewport culling — deferred
+//! to task 21", recorded exactly that deferral): the two sibling model
+//! states below ([`TableNodeModelState`], [`ConnectorModelState`]) no
+//! longer expose every row `set_rows` was handed immediately — they retain
+//! the full set internally but only *reveal* it in bounded batches
+//! ([`REVEAL_BATCH_SIZE`], [`TableNodeModelState::next_reveal_range`]/
+//! [`TableNodeModelState::advance_reveal`]), driven by a new
+//! `crate::diagram_table_model::qobject::DiagramTableModel::reveal_more`/
+//! `crate::diagram_connector_model::qobject::DiagramConnectorModel::reveal_more`
+//! invokable (QML: `revealMore()`) that `crates/ui/qml/DiagramCanvas.qml`'s
+//! own new `revealTimer` calls repeatedly, at a bounded cadence, until every
+//! row is exposed.
+//!
+//! Three mechanisms were investigated; two were built, one was deliberately
+//! rejected as unbuildable/unsafe given this project's own real tools and
+//! already-shipped design:
+//!
+//! 1. **Investigated and rejected: a real model-level filtering proxy**
+//!    (something `QSortFilterProxyModel`-shaped, dynamically shrinking/
+//!    growing which rows these two states report as a *live* viewport
+//!    moves). Not buildable with this workspace's actual `cxx-qt` 0.9.1
+//!    pin: `crate::workspace_model_state`'s own "Data-shape decision"
+//!    section already found this pin exposes no
+//!    `QAbstractItemModel::createIndex` from Rust, and `cxx-qt-lib` 0.9.1
+//!    carries no ready-made `QSortFilterProxyModel` binding either — there
+//!    is no real, available primitive here to build a live filtering proxy
+//!    *over* a `cxx-qt` `QAbstractListModel` source, short of hand-written
+//!    C++ entirely outside `cxx-qt`'s own generated-binding surface, which
+//!    this project's build pipeline does not do anywhere else. Even setting
+//!    that aside, wiring a *live* viewport rectangle back into Rust on every
+//!    pan/zoom tick would directly reverse `crate::diagram_layout_controller`'s
+//!    own already-shipped, explicit design (its own "Why pan and zoom need
+//!    no invokable at all" section: pan/zoom is pure Qt Quick view-state
+//!    *specifically because* it never crosses back into Rust) — a real
+//!    regression risk to spec.md's own "the canvas stays fluid" criterion,
+//!    for a benefit (further-reduced delegate count *while actively
+//!    panning*, beyond what items 2-3 below already give) that is
+//!    speculative, not measured, at this feature's own calibrated
+//!    ~200-table target (`crates/core/src/layout/calibration.rs`'s
+//!    `large_graph` fixture, tasks 15-17). Deferred, not built — revisit
+//!    only if a real measurement at a schema meaningfully larger than this
+//!    feature's own target shows items 2-3 insufficient.
+//! 2. **Built: a staged/batched reveal of newly (re)loaded rows** — this
+//!    module's own [`REVEAL_BATCH_SIZE`]/`next_reveal_range`/
+//!    `advance_reveal` below. `set_rows` now exposes only the first
+//!    [`REVEAL_BATCH_SIZE`] rows immediately through `row_count()`/`row()`,
+//!    even though every row it was handed is retained internally;
+//!    `reveal_more` grows the exposed window by one more batch per call,
+//!    through a real `beginInsertRows`/`endInsertRows` pair (never a second
+//!    reset), so already-instantiated delegates — and any live per-delegate
+//!    state an already-revealed table carries, e.g. task 20's own drag
+//!    handler/drag-throttle timer — are never torn down and recreated; only
+//!    the newly revealed rows ever get a fresh delegate. This is the
+//!    literal reading of spec.md's "rendering is progressive... the UI
+//!    never freezes" for a large schema's *initial* open: a ~200-table
+//!    diagram now instantiates delegates in `REVEAL_BATCH_SIZE`-sized
+//!    bursts across several `DiagramCanvas.qml`-owned timer ticks (that
+//!    file's own module doc has the QML side of this design), rather than
+//!    one synchronous burst of ~200 `Rectangle`+`DragHandler`+`Timer`+`Text`
+//!    (and ~200 `Shape`+`ShapePath`+`PathPolyline`) delegate constructions
+//!    on the very frame the model resets.
+//! 3. **Built, entirely in `crates/ui/qml/DiagramCanvas.qml`, no further
+//!    Rust API needed: viewport-based visibility culling of table
+//!    delegates** — a pure QML property binding (that file's own module doc
+//!    has the full design) over `contentArea`'s live pan/zoom transform,
+//!    reading only properties QML already has (`contentArea.x`/`.y`/
+//!    `.scale`, `root.width`/`.height`, each delegate's own already-bound
+//!    `x`/`y`/`width`/`height`) — no new invokable, no new row shape. This
+//!    is "viewport-based" in the task's own title's literal sense, and
+//!    addresses the *ongoing*, steady-state pan/zoom cost that item 2's own
+//!    one-time initial-open batching does not — critically, without
+//!    reopening item 1's own rejected Rust round-trip, since it is pure QML
+//!    binding re-evaluation, nothing more.
+//!
+//! **Deliberately not extended to connector delegates, and no viewport-
+//! priority reveal ordering** — `crates/ui/qml/DiagramCanvas.qml`'s own
+//! module doc has the full reasoning for both scope-downs (lighter
+//! connector delegates plus `Shape`'s own internal scene-graph bounds
+//! culling for the first; the chicken-and-egg of needing real viewport
+//! geometry this standalone, not-yet-mounted component does not have yet,
+//! plus marginal benefit at this feature's own scale, for the second) —
+//! recorded here too so this module's own reader is not left wondering why
+//! [`ConnectorRow`]'s own reveal mechanism (item 2) has no visibility-
+//! culling counterpart (item 3) the way [`TableNodeRow`] does, or why
+//! batches reveal in [`outcome_from`]'s own row order rather than by
+//! spatial priority.
+//!
+//! ## Task 21 amendment: preserving the reveal window across a same-schema
+//! ## re-route (task 20's own `drag_table`/`commit_table_drag`)
+//!
+//! Task 21, as first built, had `set_rows` unconditionally restart the
+//! reveal window at `min(rows.len(), REVEAL_BATCH_SIZE)` on *every* call —
+//! correct for a genuinely fresh load, but a real regression against task
+//! 20's own already-shipped drag pipeline: `crate::diagram_layout_controller`'s
+//! own `drag_table` (module doc's own "Task 20" section, live tick — every
+//! ~80 ms while a drag is active, connector model only) and
+//! `commit_table_drag` (once per drag gesture, both models) each call
+//! `set_rows` again with the *same* [`LayoutGraph`]'s worth of rows, merely
+//! re-routed around a live position. On a schema above [`REVEAL_BATCH_SIZE`]
+//! rows, every one of those calls collapsed an already-substantially- (or
+//! fully-) revealed model straight back down to one batch, forcing the rest
+//! to silently vanish and slowly re-batch back in over the following
+//! `revealTimer` ticks — on precisely the large-schema scenario this task
+//! exists to serve, and directly contradicting this module's own repeated
+//! claim (module doc, item 2 above) that an already-revealed row's own
+//! delegate/live per-delegate state is "never disturbed" by the reveal
+//! mechanism.
+//!
+//! [`set_rows`](TableNodeModelState::set_rows) now distinguishes the two
+//! cases through [`reveal_window_for_set_rows`]: a call whose new row count
+//! equals the *previous* row count is treated as a same-schema re-route
+//! (task 20's own drag/commit shape above — the node/edge set is unchanged,
+//! only positions and routed connector geometry move) and **preserves** the
+//! current `revealed` value (clamped to the new length, which can never
+//! shrink it below what was already exposed); a call whose new row count
+//! *differs* from the previous one is treated as a genuinely fresh load —
+//! `load_graph`'s own first call (`0` rows retained by a fresh, `Default`
+//! state, to `N`), or a structurally different schema superseding an
+//! already-loaded one — and restarts the window at
+//! `min(new_len, REVEAL_BATCH_SIZE)`, exactly [`set_rows`]'s original
+//! behavior for that case.
+//!
+//! **Row-count equality as the proxy, deliberately, and its residual
+//! imprecision.** This is a cheap, already-available signal — no new field,
+//! no new invokable, no widened [`LayoutJobSubmitter`]/[`DiagramLayoutOutcome`]
+//! boundary — and it is exactly right for every real caller this crate
+//! actually has: neither `drag_table`/`commit_table_drag` (module doc's own
+//! "Task 20" section: a drag never adds or removes a node or edge, only
+//! moves one) nor `load_graph`'s own first call (`0` rows retained →
+//! nonzero) nor a second `load_graph` over a *different* schema (a distinct
+//! row count in virtually every real case — a different set of tables) can
+//! plausibly collide. It is not a bulletproof discriminator in the
+//! abstract: a second, genuinely fresh `load_graph` call that happens to
+//! carry exactly the same row count as the schema it replaces (e.g. the
+//! user reconnects and re-imports an unrelated schema with, coincidentally,
+//! the identical table count) would be misread as a re-route and would
+//! inherit whatever reveal window the prior schema had reached, rather than
+//! restarting at [`REVEAL_BATCH_SIZE`] — a UX nicety (that load would simply
+//! render fully sooner, or need one fewer batch than a from-scratch reveal
+//! would), never a spatial/data-correctness bug: every row [`set_rows`] is
+//! handed is still retained in full and still reachable
+//! through [`Self::next_reveal_range`]/[`Self::advance_reveal`] regardless
+//! of which branch `revealed` took. No real caller in this codebase can
+//! trigger that coincidence today (`load_graph` has no live production
+//! caller until `specs/diagram-layout/tasks.md` task 23 wires one up,
+//! module doc's own "Supersede semantics" section), so this residual
+//! imprecision is accepted rather than solved with a heavier mechanism (a
+//! real "is this the same schema" identity check would need a stable
+//! schema-version/generation counter threaded through
+//! [`DiagramLayoutOutcome`] — a wider boundary change than this regression
+//! fix warrants).
+//!
+//! [`ConnectorModelState::set_rows`] applies the identical rule, through the
+//! same shared [`reveal_window_for_set_rows`] helper — one definition, not
+//! two independently drifting copies, mirroring [`REVEAL_BATCH_SIZE`]'s own
+//! "one shared constant" rationale just above.
 //!
 //! ## Explicit ruling: `Repeater` here does not violate QT-QML.md's
 //! ## "never `Repeater` over unbounded data" rule
@@ -85,10 +229,10 @@
 //! rendering it, not a shortcut around the rule. The rule's actual
 //! performance concern — instantiating a delegate for every row regardless
 //! of what is currently visible — is real at this feature's own ~200-table
-//! scale, but its mitigation is viewport-based culling
-//! (`specs/diagram-layout/tasks.md` task 21, "Deliberately no viewport
-//! culling" section above), not swapping `Repeater` for a list/tree view
-//! type that cannot express spatial placement in the first place.
+//! scale; its mitigation is the pair of task 21 mechanisms above (staged
+//! reveal for the up-front instantiation cost, viewport culling for the
+//! ongoing render cost), not swapping `Repeater` for a list/tree view type
+//! that cannot express spatial placement in the first place.
 //!
 //! ## A nominal, uniform node footprint — not real column-count sizing
 //!
@@ -628,52 +772,186 @@ pub fn submit_drag_reroute_job(
     )
 }
 
+/// Task 21's own progressive-reveal batch size (module doc's "Task 21"
+/// section, item 2) — shared by [`TableNodeModelState`] and
+/// [`ConnectorModelState`]: the number of additional rows
+/// `next_reveal_range`/`advance_reveal` expose per reveal step, and the
+/// number `set_rows` exposes synchronously on a fresh load. One shared
+/// constant, not two independently tunable ones, deliberately: a table
+/// delegate (`Rectangle` + `DragHandler` + `Timer` + `Text`,
+/// `crates/ui/qml/DiagramCanvas.qml`) is heavier to instantiate than a
+/// connector delegate (`Shape` + `ShapePath` + `PathPolyline`), so sizing
+/// both to the *heavier* one's own comfortable per-batch cost is
+/// conservative for connectors, not a compromise. `40` is a local,
+/// documented judgment call — mirrors `DiagramCanvas.qml`'s own
+/// `dragThrottle` interval's identical "a local, tunable QML constant...
+/// tunable later without any interface change" framing: small enough that
+/// one batch's own delegate-construction burst stays comfortably under a
+/// single frame's budget even for the heavier table delegates, large enough
+/// that this feature's own ~200-table calibrated target
+/// (`crates/core/src/layout/calibration.rs`'s `large_graph` fixture, tasks
+/// 15-17) fully reveals in a handful of ticks, not dozens.
+pub const REVEAL_BATCH_SIZE: usize = 40;
+
+/// The reveal-window handling every `set_rows` call applies, shared by
+/// [`TableNodeModelState::set_rows`] and [`ConnectorModelState::set_rows`] —
+/// module doc's "Task 21 amendment" section has the full "same row count =
+/// same-schema re-route, preserve; different row count = fresh load,
+/// restart" rationale, including this heuristic's documented residual
+/// imprecision. `previous_len`/`previous_revealed` are the state's own
+/// values immediately *before* this `set_rows` call; `new_len` is the row
+/// count the call was just handed. One shared definition rather than two
+/// independently drifting copies, mirroring [`REVEAL_BATCH_SIZE`]'s own
+/// "one shared constant" rationale above.
+fn reveal_window_for_set_rows(
+    previous_len: usize,
+    previous_revealed: usize,
+    new_len: usize,
+) -> usize {
+    if new_len == previous_len {
+        // Same row count as the immediately prior set_rows call — read as a
+        // same-schema re-route (task 20's drag/commit shape), never a fresh
+        // load: preserve whatever was already revealed, clamped defensively
+        // to the new length (never actually shrinks it, since revealed was
+        // already <= previous_len == new_len).
+        previous_revealed.min(new_len)
+    } else {
+        // A genuinely different row count — the real "fresh load" signal
+        // (module doc's own examples: 0 rows -> N on the very first
+        // load_graph, or a structurally different schema superseding an
+        // already-loaded one). Restart at one batch.
+        new_len.min(REVEAL_BATCH_SIZE)
+    }
+}
+
 /// The pure row-storage layer behind
 /// `crate::diagram_table_model::qobject::DiagramTableModel` — mirrors
 /// `crate::workspace_model_state::WorkspaceModelState`'s own
-/// `rows`/`row_count`/`row` shape exactly, applied to [`TableNodeRow`]
-/// instead of a flattened tree.
+/// `rows`/`row_count`/`row` shape, applied to [`TableNodeRow`] instead of a
+/// flattened tree, extended by task 21's own progressive-reveal window
+/// (module doc's "Task 21" section, item 2): `rows` always holds every row
+/// the last `set_rows` call was handed, but `row_count`/`row` only ever
+/// expose the first `revealed` of them. `revealed` is recomputed on every
+/// `set_rows` call through [`reveal_window_for_set_rows`] (module doc's
+/// "Task 21 amendment" section): a fresh load (a row count different from
+/// the immediately prior call) restarts progressive reveal at
+/// `min(rows.len(), REVEAL_BATCH_SIZE)`; a same-schema re-route (task 20's
+/// own `drag_table`/`commit_table_drag`, always the *same* row count as the
+/// call before it) preserves whatever was already revealed instead of
+/// collapsing back to one batch. Either way, the window still only ever
+/// grows one [`REVEAL_BATCH_SIZE`] step at a time from wherever it starts,
+/// through [`Self::next_reveal_range`]/[`Self::advance_reveal`].
 #[derive(Debug, Default)]
 pub struct TableNodeModelState {
     rows: Vec<TableNodeRow>,
+    revealed: usize,
 }
 
 impl TableNodeModelState {
     /// Replaces every row wholesale — the bridge's own `setRows` always
     /// brackets this with `beginResetModel`/`endResetModel`
-    /// (`crate::diagram_table_model`'s own doc).
+    /// (`crate::diagram_table_model`'s own doc). Recomputes the reveal
+    /// window through [`reveal_window_for_set_rows`] — this type's own doc,
+    /// module doc's "Task 21 amendment" section.
     pub fn set_rows(&mut self, rows: Vec<TableNodeRow>) {
+        self.revealed = reveal_window_for_set_rows(self.rows.len(), self.revealed, rows.len());
         self.rows = rows;
     }
 
+    /// The number of rows currently *exposed* — task 21's own reveal
+    /// window, never more than what the last `set_rows` call was handed.
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.revealed
     }
 
+    /// `None` for any index at or beyond the current reveal window, even
+    /// though the underlying row already exists in `rows` — an unrevealed
+    /// row is unreachable through this method on purpose, the entire point
+    /// of task 21's own progressive-reveal mechanism.
     pub fn row(&self, index: usize) -> Option<&TableNodeRow> {
+        if index >= self.revealed {
+            return None;
+        }
         self.rows.get(index)
+    }
+
+    /// The `[first, last]` inclusive row-index range the *next*
+    /// [`Self::advance_reveal`] call would newly expose, or `None` if every
+    /// row the last `set_rows` call was handed is already revealed. A pure,
+    /// read-only query — so `crate::diagram_table_model::qobject::
+    /// DiagramTableModel::reveal_more` can call the real `beginInsertRows`
+    /// with the correct range *before* mutating `revealed` at all
+    /// (`QAbstractItemModel`'s own bracketing contract: `beginInsertRows`
+    /// must precede the actual change it announces —
+    /// `crate::definitions_model`'s own "Sequencing row-change calls"
+    /// section, the identical discipline applied here).
+    pub fn next_reveal_range(&self) -> Option<(usize, usize)> {
+        if self.revealed >= self.rows.len() {
+            return None;
+        }
+        let first = self.revealed;
+        let last = (first + REVEAL_BATCH_SIZE).min(self.rows.len()) - 1;
+        Some((first, last))
+    }
+
+    /// The mutating half of [`Self::next_reveal_range`]: advances `revealed`
+    /// through `last` (inclusive) — called only after the bridge's own
+    /// `beginInsertRows` has already fired for the identical range.
+    /// `.max(self.revealed)` makes a call with a `last` at or behind the
+    /// current `revealed` position a safe no-op rather than ever shrinking
+    /// the window; `.min(self.rows.len())` caps it at the real row count —
+    /// both defensive against a caller-side misuse this module's own real
+    /// caller (`reveal_more`, always fed straight from a
+    /// [`Self::next_reveal_range`] result) never actually triggers.
+    pub fn advance_reveal(&mut self, last: usize) {
+        self.revealed = self.revealed.max(last + 1).min(self.rows.len());
     }
 }
 
 /// The pure row-storage layer behind
 /// `crate::diagram_connector_model::qobject::DiagramConnectorModel` —
-/// mirrors [`TableNodeModelState`] exactly, applied to [`ConnectorRow`].
+/// mirrors [`TableNodeModelState`] exactly, applied to [`ConnectorRow`],
+/// including task 21's own progressive-reveal window (that type's own doc
+/// has the full design).
 #[derive(Debug, Default)]
 pub struct ConnectorModelState {
     rows: Vec<ConnectorRow>,
+    revealed: usize,
 }
 
 impl ConnectorModelState {
+    /// See [`TableNodeModelState::set_rows`].
     pub fn set_rows(&mut self, rows: Vec<ConnectorRow>) {
+        self.revealed = reveal_window_for_set_rows(self.rows.len(), self.revealed, rows.len());
         self.rows = rows;
     }
 
+    /// See [`TableNodeModelState::row_count`].
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.revealed
     }
 
+    /// See [`TableNodeModelState::row`].
     pub fn row(&self, index: usize) -> Option<&ConnectorRow> {
+        if index >= self.revealed {
+            return None;
+        }
         self.rows.get(index)
+    }
+
+    /// See [`TableNodeModelState::next_reveal_range`].
+    pub fn next_reveal_range(&self) -> Option<(usize, usize)> {
+        if self.revealed >= self.rows.len() {
+            return None;
+        }
+        let first = self.revealed;
+        let last = (first + REVEAL_BATCH_SIZE).min(self.rows.len()) - 1;
+        Some((first, last))
+    }
+
+    /// See [`TableNodeModelState::advance_reveal`].
+    pub fn advance_reveal(&mut self, last: usize) {
+        self.revealed = self.revealed.max(last + 1).min(self.rows.len());
     }
 }
 
@@ -1395,6 +1673,283 @@ mod tests {
 
             state.set_rows(vec![]);
             assert_eq!(state.row_count(), 0);
+        }
+
+        // --- Task 21: progressive reveal (module doc's "Task 21" section,
+        // item 2) -----------------------------------------------------------
+
+        fn table_rows(n: usize) -> Vec<TableNodeRow> {
+            (0..n)
+                .map(|i| TableNodeRow {
+                    node_id: format!("t{i}"),
+                    label: format!("s.t{i}"),
+                    x: i as f64,
+                    y: 0.0,
+                    width: NODE_WIDTH,
+                    height: NODE_HEIGHT,
+                })
+                .collect()
+        }
+
+        fn connector_rows(n: usize) -> Vec<ConnectorRow> {
+            (0..n)
+                .map(|i| ConnectorRow {
+                    source_id: format!("s{i}"),
+                    target_id: format!("t{i}"),
+                    points: vec![(i as f64, 0.0), (i as f64, 10.0)],
+                    fallback: false,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_table_row_count_at_or_below_the_batch_size_is_fully_revealed_immediately() {
+            let mut state = TableNodeModelState::default();
+            state.set_rows(table_rows(REVEAL_BATCH_SIZE));
+
+            assert_eq!(state.row_count(), REVEAL_BATCH_SIZE);
+            assert!(
+                state.next_reveal_range().is_none(),
+                "nothing left to progressively reveal when the whole set already fit in one batch"
+            );
+        }
+
+        #[test]
+        fn a_table_row_count_above_the_batch_size_exposes_only_the_first_batch_immediately() {
+            let mut state = TableNodeModelState::default();
+            let total = REVEAL_BATCH_SIZE * 3 + 7;
+
+            state.set_rows(table_rows(total));
+
+            assert_eq!(
+                state.row_count(),
+                REVEAL_BATCH_SIZE,
+                "set_rows must not expose more than one batch synchronously — this is the \
+                 count-based witness that a large schema's initial instantiation is deferred, \
+                 not immediate"
+            );
+            assert!(
+                state.row(REVEAL_BATCH_SIZE).is_none(),
+                "a row beyond the first batch must not be reachable through row() yet, even \
+                 though set_rows was handed the real underlying data for it"
+            );
+        }
+
+        #[test]
+        fn table_next_reveal_range_and_advance_reveal_grow_the_window_batch_by_batch_until_full() {
+            let mut state = TableNodeModelState::default();
+            let total = REVEAL_BATCH_SIZE * 2 + 5;
+            state.set_rows(table_rows(total));
+
+            let (first, last) = state
+                .next_reveal_range()
+                .expect("a second, partial batch remains beyond the first");
+            assert_eq!(first, REVEAL_BATCH_SIZE);
+            assert_eq!(last, REVEAL_BATCH_SIZE * 2 - 1);
+            state.advance_reveal(last);
+            assert_eq!(state.row_count(), REVEAL_BATCH_SIZE * 2);
+            assert_eq!(
+                state.row(REVEAL_BATCH_SIZE).unwrap().node_id,
+                format!("t{REVEAL_BATCH_SIZE}"),
+                "a newly revealed row must be reachable through row() immediately after \
+                 advance_reveal"
+            );
+
+            let (first2, last2) = state
+                .next_reveal_range()
+                .expect("the final, short batch remains");
+            assert_eq!(first2, REVEAL_BATCH_SIZE * 2);
+            assert_eq!(
+                last2,
+                total - 1,
+                "the final batch is clamped to the real row count, not a full REVEAL_BATCH_SIZE"
+            );
+            state.advance_reveal(last2);
+            assert_eq!(state.row_count(), total);
+
+            assert!(
+                state.next_reveal_range().is_none(),
+                "nothing left to reveal once every row set_rows was handed is exposed"
+            );
+        }
+
+        #[test]
+        fn a_fresh_table_set_rows_restarts_progressive_reveal_even_after_a_prior_full_reveal() {
+            // The second set_rows call below deliberately carries a
+            // *different* row count from the first — the real "fresh load"
+            // signal `reveal_window_for_set_rows` restarts on (module doc's
+            // "Task 21 amendment" section). A same-count second call is a
+            // different scenario entirely (a task-20 same-schema re-route,
+            // which must NOT restart) — proven separately by
+            // `a_same_row_count_set_rows_call_preserves_the_reveal_window_instead_of_restarting_it`
+            // below, so this test's own row counts are chosen to avoid
+            // conflating the two.
+            let mut state = TableNodeModelState::default();
+            let total = REVEAL_BATCH_SIZE + 3;
+            state.set_rows(table_rows(total));
+            while let Some((_, last)) = state.next_reveal_range() {
+                state.advance_reveal(last);
+            }
+            assert_eq!(state.row_count(), total, "precondition: fully revealed");
+
+            let fresh_total = REVEAL_BATCH_SIZE * 2 + 9; // genuinely different from `total`
+            state.set_rows(table_rows(fresh_total)); // a second, fresh load
+
+            assert_eq!(
+                state.row_count(),
+                REVEAL_BATCH_SIZE.min(fresh_total),
+                "a fresh set_rows call (a genuinely different row count) must restart \
+                 progressive reveal, not inherit the prior fully-revealed state"
+            );
+        }
+
+        // --- F1 (cascade-review amendment): a same-row-count set_rows
+        // call — task 20's own drag_table/commit_table_drag re-route shape
+        // — must preserve the reveal window rather than collapsing it back
+        // to REVEAL_BATCH_SIZE (module doc's "Task 21 amendment" section) --
+
+        #[test]
+        fn a_same_row_count_set_rows_call_preserves_the_reveal_window_instead_of_restarting_it() {
+            // Mirrors crate::diagram_layout_controller's own
+            // commit_table_drag, which resets the table model with the same
+            // node count every time (only positions move) — before this
+            // fix, this collapsed row_count() back to REVEAL_BATCH_SIZE on
+            // every drag commit, precisely on a schema large enough to have
+            // more than one batch outstanding.
+            let mut state = TableNodeModelState::default();
+            let total = REVEAL_BATCH_SIZE * 3 + 7;
+            state.set_rows(table_rows(total));
+            // Reveal well past the first batch, short of full, so a
+            // collapse-to-REVEAL_BATCH_SIZE regression is unambiguously
+            // distinguishable from "preserved".
+            let (_, last) = state
+                .next_reveal_range()
+                .expect("a second batch remains beyond the first");
+            state.advance_reveal(last);
+            let revealed_before = state.row_count();
+            assert!(
+                revealed_before > REVEAL_BATCH_SIZE,
+                "precondition: more than one batch already revealed"
+            );
+            assert!(
+                revealed_before < total,
+                "precondition: not yet fully revealed"
+            );
+
+            // A same-row-count re-route: identical node set, one position
+            // changed — exactly what a drag commit hands set_rows.
+            let mut rerouted = table_rows(total);
+            rerouted[0].x = 999.0;
+            rerouted[0].y = 999.0;
+            state.set_rows(rerouted);
+
+            assert_eq!(
+                state.row_count(),
+                revealed_before,
+                "a same-row-count set_rows call (a drag re-route) must preserve the current \
+                 reveal window, not collapse back to REVEAL_BATCH_SIZE"
+            );
+        }
+
+        #[test]
+        fn a_same_row_count_set_rows_call_on_an_already_fully_revealed_table_state_stays_fully_revealed()
+         {
+            // The commit_table_drag shape on a schema that had already
+            // finished progressively revealing entirely: the fix must not
+            // regress this simpler case either.
+            let mut state = TableNodeModelState::default();
+            let total = REVEAL_BATCH_SIZE + 3;
+            state.set_rows(table_rows(total));
+            while let Some((_, last)) = state.next_reveal_range() {
+                state.advance_reveal(last);
+            }
+            assert_eq!(state.row_count(), total, "precondition: fully revealed");
+
+            let mut rerouted = table_rows(total);
+            rerouted[0].x = 12.0;
+            state.set_rows(rerouted);
+
+            assert_eq!(
+                state.row_count(),
+                total,
+                "a same-row-count re-route over an already-fully-revealed state must remain \
+                 fully revealed, never re-batch"
+            );
+        }
+
+        #[test]
+        fn a_connector_row_count_above_the_batch_size_exposes_only_the_first_batch_immediately() {
+            let mut state = ConnectorModelState::default();
+            let total = REVEAL_BATCH_SIZE * 2 + 1;
+
+            state.set_rows(connector_rows(total));
+
+            assert_eq!(state.row_count(), REVEAL_BATCH_SIZE);
+            assert!(state.row(REVEAL_BATCH_SIZE).is_none());
+        }
+
+        #[test]
+        fn connector_next_reveal_range_and_advance_reveal_eventually_reveal_every_row() {
+            let mut state = ConnectorModelState::default();
+            let total = REVEAL_BATCH_SIZE * 2 + 5;
+            state.set_rows(connector_rows(total));
+
+            let mut batches = 0;
+            while let Some((_, last)) = state.next_reveal_range() {
+                state.advance_reveal(last);
+                batches += 1;
+            }
+
+            assert_eq!(
+                state.row_count(),
+                total,
+                "no connector is permanently hidden"
+            );
+            assert_eq!(
+                batches, 2,
+                "REVEAL_BATCH_SIZE * 2 + 5 total rows, REVEAL_BATCH_SIZE already revealed \
+                 synchronously by set_rows, needs exactly two more batches to finish"
+            );
+        }
+
+        #[test]
+        fn a_same_row_count_connector_set_rows_call_preserves_the_reveal_window_instead_of_restarting_it()
+         {
+            // Mirrors crate::diagram_layout_controller's own drag_table live
+            // tick, which resets *only* the connector model, at the same
+            // connector count, roughly every 80 ms for as long as a drag
+            // lasts — before this fix, a schema with more than one
+            // connector batch outstanding would collapse back to
+            // REVEAL_BATCH_SIZE on every single tick.
+            let mut state = ConnectorModelState::default();
+            let total = REVEAL_BATCH_SIZE * 3 + 2;
+            state.set_rows(connector_rows(total));
+            let (_, last) = state
+                .next_reveal_range()
+                .expect("a second batch remains beyond the first");
+            state.advance_reveal(last);
+            let revealed_before = state.row_count();
+            assert!(
+                revealed_before > REVEAL_BATCH_SIZE,
+                "precondition: more than one batch already revealed"
+            );
+            assert!(
+                revealed_before < total,
+                "precondition: not yet fully revealed"
+            );
+
+            // A same-row-count re-route: identical connector set, geometry
+            // changed — exactly what a live drag tick hands set_rows.
+            let mut rerouted = connector_rows(total);
+            rerouted[0].points = vec![(500.0, 500.0), (600.0, 600.0)];
+            state.set_rows(rerouted);
+
+            assert_eq!(
+                state.row_count(),
+                revealed_before,
+                "a same-row-count set_rows call (a live drag tick's re-route) must preserve the \
+                 current reveal window, not collapse back to REVEAL_BATCH_SIZE"
+            );
         }
     }
 }

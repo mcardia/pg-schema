@@ -45,6 +45,19 @@
 //! that module's own doc for the full hand-off mechanism, which mirrors
 //! `crate::import_wizard`'s "The hand-off" section applied to a second
 //! sibling model.
+//!
+//! ## Task 21: progressive reveal
+//!
+//! [`set_rows`](qobject::DiagramTableModel::set_rows) no longer exposes
+//! every row it is handed immediately — `crate::diagram_canvas_state`'s own
+//! "Task 21" module-doc section has the full design and investigation.
+//! [`qobject::DiagramTableModel::reveal_more`] (QML: `revealMore()`), a
+//! genuine `#[qinvokable]` this time (unlike `set_rows`, which stays a
+//! plain Rust method for the same "`Vec<TableNodeRow>` is not
+//! QML-representable" reason as before), grows the exposed window one
+//! batch at a time through a real `beginInsertRows`/`endInsertRows` pair —
+//! never a second reset — so already-instantiated delegates are never torn
+//! down and rebuilt.
 
 use std::pin::Pin;
 
@@ -116,6 +129,31 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endResetModel"]
         unsafe fn end_reset_model(self: Pin<&mut DiagramTableModel>);
+
+        /// Inherited from `QAbstractListModel` — task 21's own
+        /// [`reveal_more`] uses this pair (never a reset) to grow the
+        /// exposed row window without disturbing already-instantiated
+        /// delegates, per `crate::diagram_canvas_state`'s own "Task 21"
+        /// module-doc section.
+        ///
+        /// # Safety
+        ///
+        /// Every `beginInsertRows` call here is matched by exactly one
+        /// `endInsertRows` before the method returns.
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut DiagramTableModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        /// # Safety
+        ///
+        /// Only called after a matching `begin_insert_rows`.
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        unsafe fn end_insert_rows(self: Pin<&mut DiagramTableModel>);
     }
 
     extern "RustQt" {
@@ -138,6 +176,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_override]
         fn data(self: &DiagramTableModel, index: &QModelIndex, role: i32) -> QVariant;
+
+        /// Task 21's own progressive reveal (`crate::diagram_canvas_state`'s
+        /// own "Task 21" module-doc section): reveals the next batch of
+        /// already-computed, not-yet-exposed rows, if any remain.
+        /// `crates/ui/qml/DiagramCanvas.qml`'s own `revealTimer` calls this
+        /// repeatedly, at a bounded cadence, until it returns `false`.
+        #[cxx_name = "revealMore"]
+        #[qinvokable]
+        fn reveal_more(self: Pin<&mut DiagramTableModel>) -> bool;
     }
 }
 
@@ -225,5 +272,28 @@ impl qobject::DiagramTableModel {
             role::HEIGHT => QVariant::from(&row.height),
             _ => QVariant::default(),
         }
+    }
+
+    /// Task 21's own progressive reveal — see this file's own module doc,
+    /// "Task 21", and `crate::diagram_canvas_state`'s own "Task 21" section
+    /// for the full design. `begin_insert_rows` is called *before*
+    /// `state.advance_reveal` mutates anything (`QAbstractItemModel`'s own
+    /// bracketing contract, `crate::definitions_model`'s own "Sequencing
+    /// row-change calls" section — the identical discipline applied here),
+    /// using the range [`crate::diagram_canvas_state::TableNodeModelState::next_reveal_range`]
+    /// already computed read-only.
+    pub fn reveal_more(mut self: Pin<&mut Self>) -> bool {
+        let Some((first, last)) = self.state.next_reveal_range() else {
+            return false;
+        };
+        unsafe {
+            self.as_mut()
+                .begin_insert_rows(&QModelIndex::default(), first as i32, last as i32);
+        }
+        self.as_mut().rust_mut().state.advance_reveal(last);
+        unsafe {
+            self.as_mut().end_insert_rows();
+        }
+        true
     }
 }
