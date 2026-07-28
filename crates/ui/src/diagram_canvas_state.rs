@@ -276,12 +276,18 @@
 //! snapshot once it completes, and `undoLayout` walks that same history
 //! back, re-routing and re-applying whatever `LayoutSnapshot` it restores
 //! through [`submit_outcome_for_snapshot_job`] above. A table move
-//! (`commit_table_drag`, task 20) still does **not** commit to
-//! `LayoutHistory` — that remains this controller's own in-memory
-//! `layout_snapshot` bookkeeping only, unchanged from task 20; wiring every
-//! drag through undo too is a larger, separate scope this task does not
-//! take on (see `crate::diagram_layout_controller`'s own module doc for the
-//! full reasoning).
+//! (`commit_table_drag`, task 20) did **not** commit to `LayoutHistory` at
+//! this point — that remained this controller's own in-memory
+//! `layout_snapshot` bookkeeping only. `specs/diagram-layout/tasks.md` task
+//! 23 closes that gap: `commit_table_drag` now commits its own pre- and
+//! post-drag [`LayoutSnapshot`] pair to the same `LayoutHistory`, both
+//! synchronously (unlike a reset, a move's own final position needs no
+//! engine computation to be known up front, so no async gap separates the
+//! two commits) — reusing [`full_snapshot_for_reset`] for the pre-drag
+//! entry, for the identical completeness reason named above. `undoLayout`
+//! itself needed no change at all: it already restores whatever
+//! `LayoutSnapshot` sits on top of `LayoutHistory`, generically, regardless
+//! of whether a reset or a move produced it.
 //!
 //! ## Explicit ruling: `Repeater` here does not violate QT-QML.md's
 //! ## "never `Repeater` over unbounded data" rule

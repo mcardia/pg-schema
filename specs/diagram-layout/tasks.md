@@ -29,5 +29,5 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 20. `ui`: pan/zoom/drag interaction with live re-route
 - [x] 21. `ui`: viewport-based progressive rendering for large schemas
 - [x] 22. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
-- [ ] 23. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore
+- [x] 23. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore; wire `commit_table_drag` into `LayoutHistory` so a table move (not just a reset) is undoable, per spec.md's undo-integration acceptance criterion
 - [ ] 24. `README.md` feature summary update

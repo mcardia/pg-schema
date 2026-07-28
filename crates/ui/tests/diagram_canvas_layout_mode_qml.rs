@@ -125,6 +125,49 @@
 //! is asserted to have flipped back to `false` after those two undos with no
 //! further interaction — the property genuinely re-evaluated through
 //! `undoLayout`'s own restore path, not merely through its own setter.
+//!
+//! ## Test 6: `commitTableDrag` itself commits to `LayoutHistory`
+//! ## (`specs/diagram-layout/tasks.md` task 23)
+//!
+//! Every test above proves `LayoutHistory` mechanics through *resets* —
+//! before task 23, `commit_table_drag` never called `history.commit` at
+//! all, so a plain table move was never undoable, only a reset was.
+//! [`committing_a_table_drag_commits_to_layout_history_and_undo_restores_the_exact_pre_drag_arrangement`]
+//! is the real, direct proof this closes: a fresh load, a real
+//! `commitTableDrag`, then `canUndoLayout` — asserted `true` right after the
+//! commit, the one assertion that fails against the pre-task-23 code (it
+//! stayed `false`, since nothing had ever committed to `history`) and
+//! passes once `commit_table_drag` commits its own pre-/post-drag pair —
+//! then a real `undoLayout()` restores the *exact* pre-drag rendered
+//! position of *both* nodes, not just the dragged one — mirroring Tests
+//! 3/4's own "every table, not just the one whose position happens to
+//! match" completeness discipline, reusing the identical
+//! `full_snapshot_for_reset` fix those tests already prove for resets.
+//!
+//! ## Test 7: two sequential committed drags each get their own real undo
+//! ## step — no duplicate `LayoutHistory` entry (task 23 cascade-review
+//! ## amendment)
+//!
+//! Test 6 above only ever commits *one* drag, so it cannot see the defect
+//! this amendment fixes: from the *second* drag of a session onward,
+//! `commit_table_drag`'s own pre-drag entry
+//! (`crate::diagram_canvas_state::full_snapshot_for_reset`, built from
+//! `self.arrangement`/`self.layout_snapshot`) reconstructs the *previous*
+//! drag's own post-drag entry byte-for-byte — pushing it anyway would
+//! silently double-commit, so every *second* `undoLayout()` press lands on
+//! a cursor move whose restored value is byte-identical to what was
+//! already rendered, roughly halving effective undo depth.
+//! [`two_sequential_committed_drags_each_get_their_own_real_undo_step_not_a_duplicate_entry`]
+//! is the direct, real proof: drag table `a` twice, to two different
+//! positions, then call `undoLayout()` exactly twice. The first undo must
+//! restore the post-first-drag position; the second must restore the
+//! *original*, pre-either-drag position — with `canUndoLayout` false only
+//! after that second undo, never after the first. Before the fix
+//! (`pg_schema_core::layout::snapshot_history::LayoutHistory::
+//! commit_if_changed`), the second undo would leave the rendered position
+//! unchanged from the first (a dead click) and `canUndoLayout` would still
+//! read `true` afterward, since a genuine third entry (the redundant
+//! duplicate) still sat beneath it.
 
 use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
@@ -1372,5 +1415,379 @@ fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resync
         recorded(&mut probe, "undo-enabled-after-second-undo"),
         "true",
         "the history still has an earlier entry left to undo to"
+    );
+}
+
+// --- Test 6: commitTableDrag itself commits to LayoutHistory
+// (specs/diagram-layout/tasks.md task 23) --------------------------------
+
+const MOVE_UNDO_WRAPPER_QML: &str = r#"
+import QtQuick
+import PgSchema.ConnectionManagement 1.0
+
+Window {
+    id: root
+    visible: true
+    width: 800
+    height: 600
+
+    required property DiagramTableModel tableModel
+    required property DiagramConnectorModel connectorModel
+    required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
+    required property QmlSmokeProbe probe
+
+    Timer {
+        id: timeoutTimer
+        interval: 5000
+        running: true
+        onTriggered: {
+            root.probe.record("timed-out", "true");
+            Qt.quit();
+        }
+    }
+
+    DiagramCanvas {
+        id: canvas
+        tableModel: root.tableModel
+        connectorModel: root.connectorModel
+        layoutController: root.layoutController
+        translationBridge: root.translationBridge
+    }
+
+    function findDelegate(nodeId) {
+        for (let i = 0; i < canvas.tableRepeater.count; i++) {
+            const item = canvas.tableRepeater.itemAt(i);
+            if (item && item.model.nodeId === nodeId) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    function recordPositions(prefix) {
+        const a = root.findDelegate("a");
+        const c = root.findDelegate("c");
+        root.probe.record(prefix + "-a-x", a.x.toString());
+        root.probe.record(prefix + "-a-y", a.y.toString());
+        root.probe.record(prefix + "-c-x", c.x.toString());
+        root.probe.record(prefix + "-c-y", c.y.toString());
+    }
+
+    // --- Stage 1: fresh load -- record the pre-drag arrangement, nothing
+    // undoable yet --------------------------------------------------------
+    Timer {
+        id: afterLoadTimer
+        interval: 60
+        running: true
+        repeat: false
+        onTriggered: {
+            root.recordPositions("before-drag");
+            root.probe.record("can-undo-before-drag", root.layoutController.canUndoLayout.toString());
+            root.layoutController.commitTableDrag("a", 777, 888);
+            afterCommitTimer.running = true;
+        }
+    }
+
+    // --- Stage 2: the committed drag must be undoable through
+    // LayoutHistory -- not just an in-memory position update --------------
+    Timer {
+        id: afterCommitTimer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositions("after-drag");
+            root.probe.record("can-undo-after-drag", root.layoutController.canUndoLayout.toString());
+            root.layoutController.undoLayout();
+            afterUndoTimer.running = true;
+        }
+    }
+
+    // --- Stage 3: undo must restore the exact pre-drag arrangement, for
+    // EVERY node -- not just the dragged one -------------------------------
+    Timer {
+        id: afterUndoTimer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositions("after-undo");
+            root.probe.record("can-undo-after-undo", root.layoutController.canUndoLayout.toString());
+            Qt.quit();
+        }
+    }
+}
+"#;
+
+#[test]
+fn committing_a_table_drag_commits_to_layout_history_and_undo_restores_the_exact_pre_drag_arrangement()
+ {
+    let mut table_model = DiagramTableModel::new();
+    let mut connector_model = DiagramConnectorModel::new();
+    let mut layout_controller = DiagramLayoutController::new();
+    layout_controller.pin_mut().configure(
+        synchronous_submitter(),
+        table_model.pin_mut().qt_thread(),
+        connector_model.pin_mut().qt_thread(),
+    );
+    layout_controller.pin_mut().load_graph(sample_graph());
+
+    let mut translation_bridge = configured_translation_bridge();
+    let mut probe = QmlSmokeProbe::new();
+
+    run_wrapper(
+        MOVE_UNDO_WRAPPER_QML,
+        &mut table_model,
+        &mut connector_model,
+        &mut layout_controller,
+        &mut translation_bridge,
+        &mut probe,
+    );
+
+    // --- Nothing undoable before any drag has ever committed ---------------
+    assert_eq!(recorded(&mut probe, "can-undo-before-drag"), "false");
+
+    // --- The drag genuinely moved "a" ---------------------------------------
+    assert_eq!(recorded(&mut probe, "after-drag-a-x"), "777");
+    assert_eq!(recorded(&mut probe, "after-drag-a-y"), "888");
+    assert_ne!(
+        recorded(&mut probe, "before-drag-a-x"),
+        recorded(&mut probe, "after-drag-a-x"),
+        "the drag must have actually moved node a"
+    );
+
+    // --- Task 23's own wiring: the committed drag must be undoable through
+    // LayoutHistory -- the defect the wiring below fixes: before it,
+    // commit_table_drag never called history.commit, so this stayed "false" -
+    assert_eq!(
+        recorded(&mut probe, "can-undo-after-drag"),
+        "true",
+        "commit_table_drag must commit both a pre- and a post-drag LayoutSnapshot to \
+         LayoutHistory, exactly like reset_layout already does for a reset"
+    );
+
+    // --- undo must restore the EXACT pre-drag arrangement -- both nodes,
+    // not just the dragged one, mirroring full_snapshot_for_reset's own
+    // completeness guarantee for reset_layout's pre-reset entry -------------
+    for node in ["a", "c"] {
+        for axis in ["x", "y"] {
+            let key = format!("{node}-{axis}");
+            assert_eq!(
+                recorded(&mut probe, &format!("before-drag-{key}")),
+                recorded(&mut probe, &format!("after-undo-{key}")),
+                "undoing a committed drag must restore node {node:?}'s own pre-drag {axis} \
+                 coordinate exactly"
+            );
+        }
+    }
+
+    // --- the history is back at its own bottom entry ------------------------
+    assert_eq!(recorded(&mut probe, "can-undo-after-undo"), "false");
+}
+
+// --- Test 7: two sequential committed drags each get their own real undo
+// step -- no duplicate LayoutHistory entry (task 23 cascade-review
+// amendment) --------------------------------------------------------------
+
+const TWO_DRAGS_UNDO_WRAPPER_QML: &str = r#"
+import QtQuick
+import PgSchema.ConnectionManagement 1.0
+
+Window {
+    id: root
+    visible: true
+    width: 800
+    height: 600
+
+    required property DiagramTableModel tableModel
+    required property DiagramConnectorModel connectorModel
+    required property DiagramLayoutController layoutController
+    required property TranslationBridge translationBridge
+    required property QmlSmokeProbe probe
+
+    Timer {
+        id: timeoutTimer
+        interval: 5000
+        running: true
+        onTriggered: {
+            root.probe.record("timed-out", "true");
+            Qt.quit();
+        }
+    }
+
+    DiagramCanvas {
+        id: canvas
+        tableModel: root.tableModel
+        connectorModel: root.connectorModel
+        layoutController: root.layoutController
+        translationBridge: root.translationBridge
+    }
+
+    function findDelegate(nodeId) {
+        for (let i = 0; i < canvas.tableRepeater.count; i++) {
+            const item = canvas.tableRepeater.itemAt(i);
+            if (item && item.model.nodeId === nodeId) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    function recordPositionA(prefix) {
+        const a = root.findDelegate("a");
+        root.probe.record(prefix + "-a-x", a.x.toString());
+        root.probe.record(prefix + "-a-y", a.y.toString());
+    }
+
+    // --- Stage 1: fresh load -- record the original, pre-either-drag
+    // position, then commit the first drag ---------------------------------
+    Timer {
+        id: afterLoadTimer
+        interval: 60
+        running: true
+        repeat: false
+        onTriggered: {
+            root.recordPositionA("initial");
+            root.layoutController.commitTableDrag("a", 100, 100);
+            afterDrag1Timer.running = true;
+        }
+    }
+
+    // --- Stage 2: first drag committed -- record it, then commit a SECOND,
+    // different drag of the same table --------------------------------------
+    Timer {
+        id: afterDrag1Timer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositionA("after-drag1");
+            root.probe.record("can-undo-after-drag1", root.layoutController.canUndoLayout.toString());
+            root.layoutController.commitTableDrag("a", 500, 500);
+            afterDrag2Timer.running = true;
+        }
+    }
+
+    // --- Stage 3: second drag committed -- record it, then undo once -------
+    Timer {
+        id: afterDrag2Timer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositionA("after-drag2");
+            root.probe.record("can-undo-after-drag2", root.layoutController.canUndoLayout.toString());
+            root.layoutController.undoLayout();
+            afterUndo1Timer.running = true;
+        }
+    }
+
+    // --- Stage 4: first undo must restore the post-first-drag position,
+    // with a real entry still left to undo -----------------------------------
+    Timer {
+        id: afterUndo1Timer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositionA("after-undo1");
+            root.probe.record("can-undo-after-undo1", root.layoutController.canUndoLayout.toString());
+            root.layoutController.undoLayout();
+            afterUndo2Timer.running = true;
+        }
+    }
+
+    // --- Stage 5: second undo must restore the ORIGINAL, pre-either-drag
+    // position, with nothing left to undo -------------------------------------
+    Timer {
+        id: afterUndo2Timer
+        interval: 60
+        running: false
+        repeat: false
+        onTriggered: {
+            root.recordPositionA("after-undo2");
+            root.probe.record("can-undo-after-undo2", root.layoutController.canUndoLayout.toString());
+            Qt.quit();
+        }
+    }
+}
+"#;
+
+#[test]
+fn two_sequential_committed_drags_each_get_their_own_real_undo_step_not_a_duplicate_entry() {
+    let mut table_model = DiagramTableModel::new();
+    let mut connector_model = DiagramConnectorModel::new();
+    let mut layout_controller = DiagramLayoutController::new();
+    layout_controller.pin_mut().configure(
+        synchronous_submitter(),
+        table_model.pin_mut().qt_thread(),
+        connector_model.pin_mut().qt_thread(),
+    );
+    layout_controller.pin_mut().load_graph(sample_graph());
+
+    let mut translation_bridge = configured_translation_bridge();
+    let mut probe = QmlSmokeProbe::new();
+
+    run_wrapper(
+        TWO_DRAGS_UNDO_WRAPPER_QML,
+        &mut table_model,
+        &mut connector_model,
+        &mut layout_controller,
+        &mut translation_bridge,
+        &mut probe,
+    );
+
+    // --- both drags genuinely moved "a", to two distinct positions ---------
+    assert_eq!(recorded(&mut probe, "after-drag1-a-x"), "100");
+    assert_eq!(recorded(&mut probe, "after-drag1-a-y"), "100");
+    assert_eq!(recorded(&mut probe, "after-drag2-a-x"), "500");
+    assert_eq!(recorded(&mut probe, "after-drag2-a-y"), "500");
+
+    // --- both commits are undoable -- canUndoLayout must never read false
+    // between the two drags ---------------------------------------------------
+    assert_eq!(recorded(&mut probe, "can-undo-after-drag1"), "true");
+    assert_eq!(recorded(&mut probe, "can-undo-after-drag2"), "true");
+
+    // --- the FIRST undo restores the post-first-drag position, not the
+    // original -- proving it is a real, distinct step, not a jump straight
+    // to the bottom ------------------------------------------------------------
+    assert_eq!(recorded(&mut probe, "after-undo1-a-x"), "100");
+    assert_eq!(recorded(&mut probe, "after-undo1-a-y"), "100");
+    assert_eq!(
+        recorded(&mut probe, "can-undo-after-undo1"),
+        "true",
+        "a real entry -- the original, pre-first-drag arrangement -- must still be left to \
+         undo; before the fix this stayed \"true\" for the wrong reason (a redundant \
+         duplicate entry still sat beneath the cursor)"
+    );
+
+    // --- the SECOND undo restores the ORIGINAL, pre-either-drag position --
+    // the key proof: a genuinely different value from the first undo, not a
+    // repeat of it (the fixed defect's own symptom) ---------------------------
+    assert_eq!(
+        recorded(&mut probe, "after-undo2-a-x"),
+        recorded(&mut probe, "initial-a-x"),
+        "the second undo must restore the exact original x coordinate, from before either drag"
+    );
+    assert_eq!(
+        recorded(&mut probe, "after-undo2-a-y"),
+        recorded(&mut probe, "initial-a-y"),
+        "the second undo must restore the exact original y coordinate, from before either drag"
+    );
+    assert_ne!(
+        recorded(&mut probe, "after-undo2-a-x"),
+        recorded(&mut probe, "after-undo1-a-x"),
+        "the two undo steps must restore genuinely different positions -- a duplicate \
+         LayoutHistory entry would make the second undo a dead click, identical to the first"
+    );
+
+    // --- exactly two real undo steps for two drags -- nothing left after the
+    // second one, no phantom third entry --------------------------------------
+    assert_eq!(
+        recorded(&mut probe, "can-undo-after-undo2"),
+        "false",
+        "two committed drags must support exactly two real undo steps -- a redundant \
+         duplicate pre-drag entry would leave a spurious third one still undoable here"
     );
 }

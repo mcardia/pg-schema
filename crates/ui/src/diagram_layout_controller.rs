@@ -194,6 +194,36 @@
 //!   releases it — exactly the scenario above, forced deterministically
 //!   rather than raced for.
 //!
+//!   **Accepted, narrower latent limitation this same race leaves in
+//!   `LayoutHistory` (task 23 cascade review, not fixed here).** The race
+//!   above is about *rendered* state (`self.arrangement`/the table model)
+//!   catching up late; task 23's own `commit_table_drag` additionally reads
+//!   `self.arrangement` *synchronously*, up front, to build its own
+//!   pre-drag `LayoutHistory` entry (`full_snapshot_for_reset`). If a
+//!   *second* `commitTableDrag`, for a *different* table, is issued after
+//!   the first commit's own reroute job was cancelled here but before that
+//!   second gesture's own full press-move-release completes — the same
+//!   narrow window the paragraph above already names, since nothing on
+//!   `drag_table`'s own live-tick path ever cancels a still-running
+//!   `commit_job`, only `commit_table_drag` does, at its own next call —
+//!   that second drag's own pre-drag entry can be built from the same
+//!   stale, not-yet-refreshed `self.arrangement` the paragraph above
+//!   describes. This is accepted rather than fixed: the window requires an
+//!   entire second drag gesture to complete while the first's own reroute
+//!   job is still in flight (tens of milliseconds), and — critically — in
+//!   the racing case the visibly rendered result and the `LayoutHistory`
+//!   entry built alongside it stay mutually consistent with each other
+//!   (both read the identical stale `self.arrangement`), so this is the
+//!   *same*, already-accepted "a rapid second drag can lose the first
+//!   drag's just-applied reroute" characteristic surfacing into
+//!   `LayoutHistory` too, not an independent new class of corruption a
+//!   `LayoutHistory` consumer could observe on its own. A future task
+//!   should revisit this if this feature's actual usage pattern (once
+//!   `DiagramCanvas.qml` is mounted into a real, running schema tab — this
+//!   file's own "Known limitation, not fixed by task 23" section, below)
+//!   shows rapid, overlapping drags across different tables happen often
+//!   enough in practice for the loss to matter.
+//!
 //! A more elaborate "coalesce while busy, auto-resubmit the latest pending
 //! position once the in-flight job completes" state machine was considered
 //! and rejected: once the QML-side timer already bounds submission volume to
@@ -263,18 +293,24 @@
 //! layout_jobs.rs`'s own `LayoutJobRunner`, accepted with no production
 //! caller at task 18 on the identical basis).
 //!
-//! ### Known limitation, deferred to task 23: the per-drag-tick cost is
-//! ### real and currently unmeasured
+//! ### Known limitation, not fixed by task 23: the per-drag-tick cost is
+//! ### real and still unmeasured
 //!
 //! Two real costs sit on this file's own drag-tick path, on top of the
 //! throttling/coalescing already described above. Neither is fixed or
-//! optimized by this task: the underlying engine debt named below is
-//! pre-existing and already accepted at the layer that owns it, and this
-//! whole interaction path is not wired into a running app yet
-//! (`specs/diagram-layout/tasks.md` task 23 does that — no live schema tab
-//! calls `dragTable`/`commitTableDrag` today). Recording both costs here is
-//! so neither is silently forgotten before that wiring lands and a real user
-//! is on the other end of every tick.
+//! optimized here: the underlying engine debt named below is pre-existing
+//! and already accepted at the layer that owns it. `specs/diagram-layout/
+//! tasks.md` task 23 does wire this controller into the real,
+//! composition-root-assembled `app::layout_jobs::LayoutJobRunner` and drive
+//! a real `commitTableDrag` through it end to end
+//! (`crates/app/tests/diagram_layout_end_to_end_smoke_integration.rs`) —
+//! but the shipped, running app's own workspace shell still does not mount
+//! `DiagramCanvas.qml` into a live schema tab (`SchemaWorkspace.qml`'s own
+//! module doc: its tab content is still a documented placeholder, pending
+//! that separate UI-composition work), so no real end user's own drag
+//! gesture reaches this path yet either. Recording both costs here is so
+//! neither is silently forgotten before that mounting work lands and a
+//! real user is on the other end of every tick.
 //!
 //! - **`compute_drag_reroute` rebuilds the visibility graph from scratch on
 //!   every tick.** `crate::diagram_canvas_state::compute_drag_reroute` — the
@@ -309,15 +345,15 @@
 //!   stays fluid" criterion protects, once per tick, for as long as a drag
 //!   lasts.
 //!
-//! Recommendation for whoever wires this path into a real, running app
-//! (task 23, or wherever this project's own convention next revisits
-//! performance debt): land a `compute_drag_reroute` benchmark at the
-//! ~200-table fixture scale (`crates/core/src/layout/calibration.rs`'s own
-//! `large_graph` fixture — the same one `performance.rs` already uses)
-//! alongside that wiring, before this interaction path reaches a real user —
-//! so an actual measured number, not a guess, decides whether the
-//! visibility-graph rebuild and/or the per-tick clone above need to move off
-//! this file's own critical path.
+//! Recommendation for whoever mounts `DiagramCanvas.qml` into a real,
+//! running schema tab (or wherever this project's own convention next
+//! revisits performance debt): land a `compute_drag_reroute` benchmark at
+//! the ~200-table fixture scale (`crates/core/src/layout/calibration.rs`'s
+//! own `large_graph` fixture — the same one `performance.rs` already uses)
+//! alongside that mounting work, before this interaction path reaches a
+//! real user — so an actual measured number, not a guess, decides whether
+//! the visibility-graph rebuild and/or the per-tick clone above need to
+//! move off this file's own critical path.
 //!
 //! ### Why a QML-supplied `node_id` failing to parse is a silent no-op, but
 //! ### a missing `graph`/`arrangement`/`submit` still panics
@@ -406,8 +442,11 @@ pub mod qobject {
         /// Drag release (module doc's "Task 20" section): marks `nodeId`
         /// user-owned at its final `(x, y)` (in-memory only — see the
         /// module doc's "in-memory-only persistence scope" section),
-        /// recomputes the routes one last time, and applies the result to
-        /// both sibling models. Called exactly once per drag gesture.
+        /// commits the move to `LayoutHistory` (task 23 — spec.md's Undo
+        /// integration criterion: "a table move or a reset ... undo[es] ...
+        /// the previous arrangement"), recomputes the routes one last time,
+        /// and applies the result to both sibling models. Called exactly
+        /// once per drag gesture.
         #[cxx_name = "commitTableDrag"]
         #[qinvokable]
         fn commit_table_drag(
@@ -506,7 +545,9 @@ pub mod qobject {
 /// Task 22 adds four more (`crate::diagram_canvas_state`'s own "Task 22"
 /// module-doc section has the full design): `history` is this diagram's own
 /// `LayoutHistory` — `reset_layout` commits the pre- and post-reset
-/// snapshots to it, `undo_layout` walks it back; `store` is an optional
+/// snapshots to it, `commit_table_drag` commits the pre- and post-drag
+/// snapshots to it too (task 23), `undo_layout` walks it back regardless of
+/// which of the two produced the entry it restores; `store` is an optional
 /// `LayoutStore` this controller was wired to via
 /// `Self::configure_layout_store`, backing `take_recovery_warning`/
 /// `has_recovery_warning`. `store` stays `None` — and both of those return
@@ -714,6 +755,14 @@ impl qobject::DiagramLayoutController {
     /// this two-field split fixes. Same no-op/panic split as
     /// [`Self::drag_table`] for a bad `node_id` or a controller with no
     /// graph loaded yet.
+    ///
+    /// Task 23: also commits a pre-drag and a post-drag `LayoutSnapshot` to
+    /// `LayoutHistory`, both synchronously, right after the early-return
+    /// guards above and before the position update below — see this
+    /// function's own inline comment for the full design, and
+    /// `crate::diagram_canvas_state`'s own "Where `LayoutHistory` itself is
+    /// wired in" module-doc section for how this compares with
+    /// `reset_layout`'s own before/after commit pair.
     pub fn commit_table_drag(mut self: Pin<&mut Self>, node_id: &QString, x: f64, y: f64) {
         let Ok(dragged) = EntityId::new(node_id.to_string()) else {
             return;
@@ -731,6 +780,43 @@ impl qobject::DiagramLayoutController {
         else {
             return;
         };
+
+        // Task 23: commit both the pre-drag and post-drag LayoutSnapshot to
+        // LayoutHistory, synchronously, before ever submitting the
+        // drag-reroute job -- mirrors reset_layout's own before/after
+        // commit pair (that method's own doc, and `crate::diagram_canvas_state`'s
+        // own "Task 22" module-doc section), simplified: a reset's own
+        // "after" entry must wait for its async recompute job to know the
+        // freshly placed positions, but a move's own final position is
+        // already known synchronously (this method's own pre-existing doc:
+        // "already-known data needing no engine computation"), so both
+        // entries can be built and committed back to back, with no async
+        // gap between them. `before` is built the same way reset_layout's
+        // own pre-reset entry is -- through `full_snapshot_for_reset`, not
+        // `layout_snapshot` cloned bare -- for the identical reason: a node
+        // no prior drag has ever touched has no entry in `layout_snapshot`
+        // at all (module doc's own "in-memory-only persistence scope"
+        // section), so a bare clone would silently drop it from history,
+        // and undo would just as silently fail to restore it.
+        //
+        // The `before` entry is committed through `commit_if_changed`, not
+        // `commit`: from the second drag of a session onward,
+        // `full_snapshot_for_reset(&arrangement, &self.layout_snapshot)`
+        // reconstructs the *previous* call's own `after` entry byte-for-byte
+        // (both `self.arrangement` and `self.layout_snapshot` are, by the
+        // end of that previous call, exactly what produced it), so a plain
+        // `commit` here would push a redundant duplicate on every drag past
+        // the first -- `pg_schema_core::layout::snapshot_history::
+        // LayoutHistory::commit_if_changed`'s own doc has the full defect
+        // this closes. The `after` entry is always genuinely new (the
+        // freshly dragged position), so it keeps the unconditional
+        // `commit`.
+        let before = full_snapshot_for_reset(&arrangement, &self.layout_snapshot);
+        let mut after = before.clone();
+        after.set_position(NodePosition::new(dragged.clone(), position, true));
+        self.as_mut().rust_mut().history.commit_if_changed(before);
+        self.as_mut().rust_mut().history.commit(after);
+        self.as_mut().sync_layout_properties();
 
         self.as_mut()
             .rust_mut()
@@ -858,6 +944,15 @@ impl qobject::DiagramLayoutController {
     /// back to `layout_snapshot` cloned bare there is strictly no worse
     /// than this method's own prior behavior in every case, and there is
     /// nothing rendered yet for a fuller snapshot to even describe.
+    ///
+    /// The pre-reset entry is committed through
+    /// [`LayoutHistory::commit_if_changed`], not [`LayoutHistory::commit`]
+    /// — the identical `commit_table_drag` amendment applied here too
+    /// (task 23 cascade review): two resets fired back to back with no
+    /// intervening drag would otherwise rebuild the exact same
+    /// [`full_snapshot_for_reset`] value the first reset's own completion
+    /// already committed as its `after` entry, pushing a redundant
+    /// duplicate.
     pub fn reset_layout(mut self: Pin<&mut Self>) {
         let Some(graph) = self.graph.clone() else {
             return;
@@ -876,7 +971,7 @@ impl qobject::DiagramLayoutController {
             Some(arrangement) => full_snapshot_for_reset(arrangement, &self.layout_snapshot),
             None => self.layout_snapshot.clone(),
         };
-        self.as_mut().rust_mut().history.commit(before);
+        self.as_mut().rust_mut().history.commit_if_changed(before);
         self.as_mut().sync_layout_properties();
 
         let submit = self

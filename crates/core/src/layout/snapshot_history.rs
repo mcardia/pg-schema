@@ -166,6 +166,32 @@ impl LayoutHistory {
         self.history.push(snapshot);
     }
 
+    /// Commits `snapshot` only when it genuinely differs from whatever
+    /// currently sits on top of history — or unconditionally, the first
+    /// time, when history is still empty and there is nothing yet to
+    /// compare against. The deduplicating counterpart to [`Self::commit`],
+    /// added for `specs/diagram-layout/tasks.md` task 23's own cascade-
+    /// review amendment: `crate::diagram_layout_controller`'s own
+    /// `commit_table_drag` rebuilds its *pre-drag* entry, on every call,
+    /// from the controller's own retained `arrangement`/`layout_snapshot`
+    /// state — which, from the second drag onward, already reconstructs
+    /// the *previous* drag's own post-drag entry byte-for-byte
+    /// (`crate::diagram_canvas_state::full_snapshot_for_reset`'s own
+    /// contract). [`Self::commit`]'s own unconditional push
+    /// (`crate::history::History::push` has no equality check by design —
+    /// ADR-011's generic container stores whatever it is given) would
+    /// otherwise commit that exact duplicate every time, so every *second*
+    /// `undoLayout()` call would land on a cursor move whose restored
+    /// value is byte-identical to what was already rendered — a silent,
+    /// dead click that roughly halves effective undo depth across a
+    /// multi-drag session. `crate::history::History::current` backs the
+    /// comparison; `LayoutSnapshot` already derives `PartialEq` (task 11).
+    pub fn commit_if_changed(&mut self, snapshot: LayoutSnapshot) {
+        if self.history.current() != Some(&snapshot) {
+            self.history.push(snapshot);
+        }
+    }
+
     /// Moves one step back and returns the restored arrangement — the
     /// actual prior [`LayoutSnapshot`], not a stamp diff (module docs'
     /// "Why a dedicated history" section). `None` at the bottom — a
@@ -224,6 +250,66 @@ mod tests {
 
         assert!(!history.can_undo(), "nothing precedes the only entry");
         assert!(!history.can_redo(), "nothing follows the only entry");
+    }
+
+    // -- commit_if_changed: the dedup guard (task 23 cascade-review --------
+    // -- amendment) ----------------------------------------------------------
+
+    #[test]
+    fn commit_if_changed_pushes_even_on_an_empty_history_where_current_is_none() {
+        let first = snapshot_with(&[("tbl_orders", 0.0, 0.0, false)]);
+        let second = snapshot_with(&[("tbl_orders", 10.0, 0.0, true)]);
+        let mut history = LayoutHistory::new();
+
+        history.commit_if_changed(first.clone());
+        history.commit(second);
+
+        assert_eq!(
+            history.undo(),
+            Some(&first),
+            "the very first commit_if_changed call must still push -- current() being \
+             None is the empty-history seeding case, not a genuine duplicate"
+        );
+    }
+
+    #[test]
+    fn commit_if_changed_skips_the_push_when_the_snapshot_equals_the_current_top() {
+        let first = snapshot_with(&[("tbl_orders", 0.0, 0.0, false)]);
+        let second = snapshot_with(&[("tbl_orders", 10.0, 0.0, true)]);
+        let mut history = LayoutHistory::new();
+        history.commit(first.clone());
+        history.commit(second.clone());
+        history.undo(); // cursor back on `first`; `second` is now a live redo branch
+
+        history.commit_if_changed(first);
+
+        assert!(
+            history.can_redo(),
+            "a byte-identical commit_if_changed call must not push a redundant entry -- a \
+             real push here would discard the live redo branch, per History::push's own \
+             unconditional 'redo branch is discarded' contract"
+        );
+        assert_eq!(
+            history.redo(),
+            Some(&second),
+            "the redo branch must survive completely untouched"
+        );
+    }
+
+    #[test]
+    fn commit_if_changed_pushes_when_the_snapshot_differs_from_the_current_top() {
+        let first = snapshot_with(&[("tbl_orders", 0.0, 0.0, false)]);
+        let second = snapshot_with(&[("tbl_orders", 10.0, 0.0, true)]);
+        let mut history = LayoutHistory::new();
+        history.commit(first.clone());
+
+        history.commit_if_changed(second);
+
+        assert!(
+            history.can_undo(),
+            "a genuinely different snapshot must still push a new entry"
+        );
+        assert_eq!(history.undo(), Some(&first));
     }
 
     // -- (a) a move produces a snapshot undo restores exactly ------------
