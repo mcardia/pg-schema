@@ -35,18 +35,26 @@ next time the app starts, with no rebuild or reinstall required.
 - Get identical results whether the target server runs PostgreSQL 14, 15, 16, or 17, and import a database of around 200 tables in well under a second — comfortably inside the PRD's 30-second target
 - Trust that a dropped connection or a privilege revoked mid-import aborts cleanly with a clear message, leaving any existing model untouched
 - Launch into a main window with a menu bar (Project, Edit, Database) that fills in as each feature lands, and a startup screen offering to manage connections or import a database — reached well under two seconds after a cold start
-- See a completed import laid out as one tab per schema, with a single tree on the left, collapsible per schema, listing every imported object grouped by kind; the diagram canvas itself is a later feature, not yet built
+- See a completed import laid out as one tab per schema, with a single tree on the left, collapsible per schema, listing every imported object grouped by kind
+
+**Diagram layout is implemented.** Each schema tab renders a real, interactive diagram of that schema's tables:
+
+- Tables are placed automatically by a layout engine that minimizes crossings, connected exclusively by right-angle lines that never cut through a table
+- Pan, zoom, and drag tables to rearrange them; connectors re-route live as you drag, and the canvas stays fluid even on very large schemas thanks to progressive rendering
+- Two layout modes: *preserve my layout* (the default) keeps your arrangement when the underlying model changes, placing any new tables intelligently around it; *accept automatic changes* lets the engine re-place freely
+- Reset a diagram to a fresh automatic layout on demand — confirmation is asked first whenever it would discard an arrangement you made — and undo any individual move or reset
+- Missing or corrupted layout data recovers automatically to a fresh automatic layout, with a warning, never a crash
+- Two narrow, known limitations: a self-referencing relationship and a relationship that crosses schemas do not currently draw a connector line, though the related tables still appear; saving and reopening a project does not yet restore an arrangement, since project files aren't implemented yet (below)
 
 **Planned next**, in implementation order:
 
 1. Undoing and redoing changes made during an editing session
-2. Automatic, congestion-minimized diagram layout
-3. Saving and loading projects
-4. Visual editing of every PostgreSQL entity type, including row-level security policies
-5. DDL generation from the model
-6. Live synchronization to a connected database, with drift detection
-7. Read-only, paged data browsing
-8. Theming that follows the desktop's dark/light preference, with manual override
+2. Saving and loading projects
+3. Visual editing of every PostgreSQL entity type, including row-level security policies
+4. DDL generation from the model
+5. Live synchronization to a connected database, with drift detection
+6. Read-only, paged data browsing
+7. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 
