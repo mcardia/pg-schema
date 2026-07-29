@@ -55,6 +55,18 @@
 //! single phase's query does not resolve schema-by-schema in the first
 //! place.
 //!
+//! `specs/project-save-load/tasks.md` task 3 adds [`Extension`] to
+//! [`ExtractionOutcome`] as a flat, database-scoped field — not a tenth
+//! [`ExtractionPhase`] variant. The reasoning above for excluding
+//! extensions from that enum still holds unchanged: `ExtractionPhase`
+//! names top-level *per-schema model file* arrays, and extensions are not
+//! one (model-files.md's own words, quoted below). `ExtractionOutcome`
+//! itself is a different, whole-operation-scoped type with no such
+//! constraint, so it carries `extensions` alongside `schemas` with no
+//! progress event of its own, fetched once per whole database rather than
+//! once per selected schema (`crates/adapter-pg`'s own
+//! `introspection::extensions` module fixes exactly how).
+//!
 //! ## Warnings vs. the model's own external-reference notices
 //!
 //! [`ImportWarning`] is `core`'s port-level type designed for
@@ -79,8 +91,8 @@
 //! [`ImportWarning`]s only.
 
 use crate::model::{
-    CompositeType, DomainType, EnumType, Function, MaterializedView, ObjectName, Procedure,
-    Sequence, Table, View,
+    CompositeType, DomainType, EnumType, Extension, Function, MaterializedView, ObjectName,
+    Procedure, Sequence, Table, View,
 };
 use crate::ports::{CancellationHandle, DbSession};
 use thiserror::Error;
@@ -290,19 +302,54 @@ impl ExtractedSchema {
 }
 
 /// The success payload of [`Introspector::extract`]: every selected
-/// schema's extracted entities, in the order the selection was given.
+/// schema's extracted entities, in the order the selection was given,
+/// plus every extension the source database had installed at import time
+/// (module docs above: "Phases: one per top-level entity array" —
+/// `extensions` is a flat, whole-database field, not grouped per schema
+/// and not tracked by any [`ExtractionPhase`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExtractionOutcome {
     schemas: Vec<ExtractedSchema>,
+    extensions: Vec<Extension>,
 }
 
 impl ExtractionOutcome {
+    /// Builds an outcome from `schemas` alone, `extensions` defaulting to
+    /// empty — kept a single-argument constructor so every existing call
+    /// site across this crate (many `ExtractionOutcome::new(vec![...])`
+    /// tests predate `extensions`) keeps compiling unchanged; a caller
+    /// that has extensions to report attaches them via
+    /// [`ExtractionOutcome::with_extensions`], mirroring
+    /// [`crate::model::Reference::with_external`]'s own narrow,
+    /// purpose-built setter style (this codebase's immutable-value-type
+    /// convention).
     pub fn new(schemas: Vec<ExtractedSchema>) -> Self {
-        Self { schemas }
+        Self {
+            schemas,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Returns a copy of this outcome with `extensions` replaced,
+    /// `schemas` unchanged.
+    pub fn with_extensions(mut self, extensions: Vec<Extension>) -> Self {
+        self.extensions = extensions;
+        self
     }
 
     pub fn schemas(&self) -> &[ExtractedSchema] {
         &self.schemas
+    }
+
+    /// Every extension the source database had installed at import time
+    /// (`docs/reference/model-files.md`'s Extension section), database-
+    /// scoped — never grouped per schema. `installSchema`'s `external`
+    /// flag is not yet corrected against the whole selection at this
+    /// port's level (module docs above, and
+    /// `super::orchestrator`'s own "Assembly" docs: only assembly can tell
+    /// "selected" apart from "actually assembled").
+    pub fn extensions(&self) -> &[Extension] {
+        &self.extensions
     }
 }
 
@@ -453,6 +500,29 @@ mod tests {
     #[test]
     fn a_default_extraction_outcome_has_no_schemas() {
         assert!(ExtractionOutcome::default().schemas().is_empty());
+    }
+
+    #[test]
+    fn a_freshly_built_extraction_outcome_has_no_extensions() {
+        assert!(ExtractionOutcome::new(vec![]).extensions().is_empty());
+    }
+
+    #[test]
+    fn with_extensions_attaches_extensions_and_leaves_schemas_unchanged() {
+        let extension = Extension::new(
+            EntityId::new("ext_citext").unwrap(),
+            ObjectName::new("citext").unwrap(),
+            crate::model::ExtensionVersion::new("1.6").unwrap(),
+            true,
+            crate::model::Reference::new("public", true).unwrap(),
+            None,
+        );
+        let outcome =
+            ExtractionOutcome::new(vec![schema("hr", vec![])]).with_extensions(vec![extension]);
+
+        assert_eq!(outcome.schemas().len(), 1);
+        assert_eq!(outcome.extensions().len(), 1);
+        assert_eq!(outcome.extensions()[0].name().as_str(), "citext");
     }
 
     #[test]

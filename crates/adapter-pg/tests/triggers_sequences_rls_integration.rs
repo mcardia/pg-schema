@@ -2,10 +2,13 @@
 //! `introspection::{triggers, rls_policies, sequences}`
 //! (specs/reverse-engineering/tasks.md:23: "triggers, sequences,
 //! extensions, RLS-policies introspection + integration tests" --
-//! `extensions` is skipped per `introspection.rs`'s own module doc and
+//! `extensions` was skipped per `introspection.rs`'s own module doc and
 //! `docs/reference/model-files.md`'s Extension section, the same
 //! documentation-inconsistency handling task 4's own commit already
-//! applied). Spins up a disposable `postgres:17` container the same way
+//! applied; `specs/project-save-load/tasks.md` task 3 later closes that
+//! gap in its own dedicated `extensions_integration.rs`, not here, since
+//! it is a database-scoped concern this file's own per-schema entity
+//! kinds do not share). Spins up a disposable `postgres:17` container the same way
 //! `constraints_and_indexes_integration.rs`/`views_and_routines_integration.rs`
 //! already do -- see those files' own docs for the full rationale
 //! (`testcontainers`, the unmodified `fixtures/acme.sql`, never the

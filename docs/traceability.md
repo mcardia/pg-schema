@@ -57,6 +57,6 @@ Criteria marked "(Cross-feature …)" are built in one feature and verified when
 |---|---|
 | Import of ~200 tables < 30 s | `specs/reverse-engineering/` task 19 |
 | Cold start < 2 s | `specs/reverse-engineering/` task 23 |
-| Save < 1 s / load < 2 s at 200 tables | `specs/project-save-load/` criterion + task 11 |
+| Save < 1 s / load < 2 s at 200 tables | `specs/project-save-load/` criterion + task 12 |
 | 60 fps canvas target | `specs/diagram-layout/` (ADR-005) performance tasks |
 | Undo memory bounds (5 ms / 200 MB decision thresholds) | `specs/undo-history/` task 4 |

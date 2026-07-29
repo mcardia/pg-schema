@@ -27,8 +27,8 @@
 //!
 //! A literal `assert_eq!` between two `ExtractionOutcome`s extracted from
 //! two *separate* PostgreSQL server instances -- even loaded from the
-//! byte-identical `fixtures/acme.sql` -- can never hold, for two
-//! independent, confirmed-live reasons, neither of which is a
+//! byte-identical `fixtures/acme.sql` -- can never hold, for three
+//! independent, confirmed-live reasons, none of which is a
 //! version-layer defect:
 //!
 //! 1. **Every entity's own `id()` is `oid`-derived and therefore
@@ -82,13 +82,33 @@
 //! `fixtures/acme.sql` defines -- `pg_get_indexdef` is never called by
 //! this crate at all (grep-confirmed). The view-alias case above is the
 //! *only* live-confirmed textual divergence this fixture produces.
+//! 3. **A contrib extension's own bundled `default_version` is not
+//!    guaranteed identical across PostgreSQL majors -- confirmed live,
+//!    not merely a risk, by `specs/project-save-load/tasks.md` task 3
+//!    (the task that added `introspection::extensions` and, with it,
+//!    `ExtractionOutcome::extensions` to the dump this file compares).**
+//!    `fixtures/acme.sql`'s own `citext`/`pgcrypto` install at `1.6`/`1.3`
+//!    on every one of PG 14/15/16/17 alike, but `btree_gist` installs at
+//!    `1.6` on PG14 and `1.7` on PG15/16/17 -- a real PostgreSQL contrib
+//!    packaging change (a new `btree_gist--1.6--1.7.sql` upgrade script
+//!    shipped starting with PG15's own contrib tree), confirmed live
+//!    against disposable `postgres:14`/`postgres:15` containers with a
+//!    bare `CREATE EXTENSION btree_gist`, nothing else installed or
+//!    configured. This has nothing to do with ADR-008's catalog-shape
+//!    version layer (`introspection::extensions`'s own query is
+//!    unchanged, unbranched, across all four majors -- that module's own
+//!    doc: "no version-specific query variant"); it is `pg_extension.
+//!    extversion` faithfully reporting a real difference in what each
+//!    major's own contrib tree installs by default, exactly as this
+//!    layer should.
 //!
-//! [`normalize`] therefore elides exactly the two fields above --
-//! `EntityId`'s and `Definition`'s own quoted content -- out of a
-//! `{:#?}` dump of the whole [`ExtractionOutcome`], via [`elide_quoted`],
-//! before comparing; every other field (names, types, nullability,
-//! defaults, constraint/index/trigger/RLS-policy shape and definitions,
-//! sequence properties, comments, cross-reference `qualifiedName`s, …)
+//! [`normalize`] therefore elides exactly the three fields above --
+//! `EntityId`'s, `Definition`'s, and `ExtensionVersion`'s own quoted
+//! content -- out of a `{:#?}` dump of the whole [`ExtractionOutcome`],
+//! via [`elide_quoted`], before comparing; every other field (names,
+//! types, nullability, defaults, constraint/index/trigger/RLS-policy
+//! shape and definitions, sequence properties, comments, cross-reference
+//! `qualifiedName`s, extension `relocatable`/`installSchema`/`comment`, …)
 //! is compared for real, exact equality. [`elide_quoted`]'s own
 //! hermetic unit tests (`normalization_tests`, below) prove it neither
 //! under- nor over-elides on synthetic input, so the live matrix
@@ -220,11 +240,12 @@
 /// whose own name happens to end in `type_name` (e.g. a hypothetical
 /// `TableDefinition` ending in `Definition`) would be over-elided too,
 /// since `"TableDefinition(\""` contains `"Definition(\""` as a
-/// substring. Not a live bug today -- confirmed: `EntityId` and
-/// `Definition` are the only two single-field-tuple-struct wrapper types
-/// this file's dumps ever contain -- but a future caller adding a
-/// colliding type name should anchor the match instead of assuming this
-/// function already does.
+/// substring. Not a live bug today -- confirmed: `EntityId`, `Definition`,
+/// and `ExtensionVersion` (added by `specs/project-save-load/tasks.md`
+/// task 3) are the only single-field-tuple-struct wrapper types this
+/// file's dumps ever contain, and none of their names is a suffix of
+/// another's -- but a future caller adding a colliding type name should
+/// anchor the match instead of assuming this function already does.
 fn elide_quoted(dump: &str, type_name: &str) -> String {
     let marker = format!("{type_name}(\"");
     let mut result = String::with_capacity(dump.len());
@@ -324,6 +345,24 @@ mod normalization_tests {
         let pg_b = r#"View { id: EntityId("vw_9001"), definition: Definition("SELECT x FROM t") }"#;
         let normalize = |dump: &str| elide_quoted(&elide_quoted(dump, "EntityId"), "Definition");
         assert_eq!(normalize(pg_a), normalize(pg_b));
+    }
+
+    #[test]
+    fn two_dumps_differing_only_in_a_contrib_extensions_own_default_version_normalize_identically()
+    {
+        // The real, live-confirmed finding this task added (module doc
+        // above): btree_gist installs at 1.6 on PG14 and 1.7 on
+        // PG15/16/17 -- a permanent regression guard so this specific
+        // case, once it broke `extracting_the_acme_fixture_produces_
+        // equivalent_models_across_pg_14_through_17` live, never breaks
+        // it again silently.
+        let pg14 = r#"Extension { id: EntityId("ext_1"), name: ObjectName("btree_gist"), version: ExtensionVersion("1.6") }"#;
+        let pg15 = r#"Extension { id: EntityId("ext_2"), name: ObjectName("btree_gist"), version: ExtensionVersion("1.7") }"#;
+        let normalize = |dump: &str| {
+            let dump = elide_quoted(dump, "EntityId");
+            elide_quoted(&dump, "ExtensionVersion")
+        };
+        assert_eq!(normalize(pg14), normalize(pg15));
     }
 
     #[test]
@@ -532,20 +571,21 @@ mod docker_gated {
         outcome
     }
 
-    /// [`elide_quoted`], applied for both instance-specific fields this
-    /// module's own doc names -- module doc above, "What 'equivalent' can
-    /// and cannot mean". Uses `{:?}` (compact), not `{:#?}` (pretty): the
-    /// pretty form spreads a tuple struct's own field onto its own
-    /// indented line (`EntityId(\n    "tbl_1",\n)`), which
-    /// [`elide_quoted`]'s own `TypeName("` marker does not match -- the
-    /// compact form's `EntityId("tbl_1")` is exactly the shape
-    /// [`elide_quoted`]'s own hermetic tests fix. `assert_eq!`'s own
-    /// failure output prints a `String`'s `Debug` form regardless (escaped
-    /// to one line either way), so compact costs nothing in practice.
+    /// [`elide_quoted`], applied for all three fields this module's own
+    /// doc names -- module doc above, "What 'equivalent' can and cannot
+    /// mean". Uses `{:?}` (compact), not `{:#?}` (pretty): the pretty form
+    /// spreads a tuple struct's own field onto its own indented line
+    /// (`EntityId(\n    "tbl_1",\n)`), which [`elide_quoted`]'s own
+    /// `TypeName("` marker does not match -- the compact form's
+    /// `EntityId("tbl_1")` is exactly the shape [`elide_quoted`]'s own
+    /// hermetic tests fix. `assert_eq!`'s own failure output prints a
+    /// `String`'s `Debug` form regardless (escaped to one line either
+    /// way), so compact costs nothing in practice.
     fn normalize(outcome: &ExtractionOutcome) -> String {
         let dump = format!("{outcome:?}");
         let dump = elide_quoted(&dump, "EntityId");
-        elide_quoted(&dump, "Definition")
+        let dump = elide_quoted(&dump, "Definition");
+        elide_quoted(&dump, "ExtensionVersion")
     }
 
     #[test]

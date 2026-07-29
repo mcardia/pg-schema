@@ -35,15 +35,26 @@
 //! now landed, [`PgIntrospector::extract`] plus the `impl Introspector
 //! for PgIntrospector` block this module's own "`impl Introspector for
 //! PgIntrospector`" section below already named as this task's own job.
-//! `extensions` is deliberately **not** built here despite
+//! `extensions` was deliberately **not** built here despite
 //! `tasks.md:23`'s own wording naming it: `docs/reference/model-files.md`'s
 //! Extension section and its own catalog-fidelity audit (commit
 //! `2683d45`) already settled that extensions are database-scoped facts
 //! owned by the manifest (`specs/project-save-load/` task 1), not this
-//! per-schema import -- `crate::model` has no `Extension` type at all,
-//! confirmed by this task rereading that section directly, the same
-//! stale-wording divergence task 4's own commit already handled for
-//! `crate::model`'s own coverage list.
+//! per-schema import -- `crate::model` had no `Extension` type at all at
+//! this task's own scope, confirmed by this task rereading that section
+//! directly, the same stale-wording divergence task 4's own commit
+//! already handled for `crate::model`'s own coverage list.
+//!
+//! `specs/project-save-load/tasks.md` task 3 closes that gap: the
+//! `extensions` submodule (below) queries `pg_extension` once per whole
+//! database, unscoped to any schema selection (that submodule's own
+//! module doc: "Not scoped to the import selection, on purpose"), and
+//! [`run_extraction`] now calls it once per [`PgIntrospector::extract`],
+//! attaching the result to [`ExtractionOutcome`] via
+//! [`ExtractionOutcome::with_extensions`] -- a flat, whole-operation field
+//! alongside `schemas`, not a tenth [`ExtractionPhase`]/ninth-plus-one
+//! phase (`pg_schema_core::reverse_engineering::introspector`'s own module
+//! doc explains why that enum stays untouched).
 //!
 //! Every entity kind versus every PG 14-17 catalog-surface difference
 //! this task's own coverage touches was checked against
@@ -344,6 +355,7 @@ pub mod composite_types;
 pub mod constraints_and_indexes;
 pub mod domain_types;
 pub mod enum_types;
+pub mod extensions;
 mod paren_text;
 mod query_retry;
 pub mod rls_policies;
@@ -357,8 +369,8 @@ pub mod views;
 use std::collections::HashMap;
 
 use pg_schema_core::model::{
-    CompositeType, DomainType, EnumType, Function, MaterializedView, ObjectName, Procedure,
-    Sequence, Table, View,
+    CompositeType, DomainType, EnumType, Extension, Function, MaterializedView, ObjectName,
+    Procedure, Sequence, Table, View,
 };
 use pg_schema_core::ports::{CancellationHandle, DbSession};
 use pg_schema_core::reverse_engineering::{
@@ -517,6 +529,11 @@ async fn run_extraction(
     let catalog_version = resolve_live_catalog_version(client).await?;
     let schema_comments = fetch_schema_comments(client, schemas).await?;
 
+    // Whole-database, unscoped to `schemas` -- no `ExtractionPhase`/
+    // progress event of its own (module doc above: "extensions was
+    // deliberately not built here" / the paragraph following it).
+    let extensions = extensions::discover(client).await?;
+
     on_progress(ExtractionProgress::PhaseStarted(ExtractionPhase::Sequences));
     let sequences = sequences::discover(client, schemas).await?;
     on_progress(ExtractionProgress::PhaseCompleted {
@@ -600,6 +617,7 @@ async fn run_extraction(
     Ok(assemble_outcome(
         schemas,
         schema_comments,
+        extensions,
         sequences,
         enum_types,
         domain_types,
@@ -715,15 +733,19 @@ fn group_by_schema<T>(items: Vec<(ObjectName, T)>) -> HashMap<String, Vec<T>> {
 /// still gets its own `ExtractedSchema`, with every array empty -- the
 /// grouping maps simply have no entry for it, and `unwrap_or_default`
 /// reports that as `Vec::new()`, not a missing schema.
-// Mirrors `ExtractedSchema::new`'s own `#[allow]` one to one -- every
-// parameter here is one of that constructor's own arguments, forwarded
+// Mirrors `ExtractedSchema::new`'s own `#[allow]` -- every parameter here
+// but `extensions` is one of that constructor's own arguments, forwarded
 // through unchanged; `table.rs`'s own `#[allow]` comment states the
 // general "flat record, no cross-field relationship to group away"
-// policy both follow.
+// policy both follow. `extensions` is the one whole-outcome, non-per-schema
+// exception (module doc above): it bypasses `group_by_schema`/
+// `ExtractedSchema::new` entirely and attaches straight onto the returned
+// `ExtractionOutcome` via `with_extensions` below.
 #[allow(clippy::too_many_arguments)]
 fn assemble_outcome(
     schemas: &[ObjectName],
     mut schema_comments: HashMap<String, Option<String>>,
+    extensions: Vec<Extension>,
     sequences: Vec<(ObjectName, Sequence)>,
     enum_types: Vec<(ObjectName, EnumType)>,
     domain_types: Vec<(ObjectName, DomainType)>,
@@ -764,7 +786,7 @@ fn assemble_outcome(
         })
         .collect();
 
-    ExtractionOutcome::new(extracted_schemas)
+    ExtractionOutcome::new(extracted_schemas).with_extensions(extensions)
 }
 
 #[cfg(test)]

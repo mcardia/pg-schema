@@ -10,10 +10,20 @@
 //! views, functions, procedures, triggers, sequences, and RLS policies —
 //! [`table::Table`] now carries the `triggers`, [`table::RowSecurity`],
 //! and `rlsPolicies` fields model-files.md's Table shape defines.
-//! Extensions are *not* added here: model-files.md hoists them to the
-//! manifest (database-scoped, not schema-scoped — its own Extension
-//! section explains why), owned by `specs/project-save-load/` task 1, so
-//! this module has no `Extension` type at all.
+//! Extensions are *not* part of [`schema_model::SchemaModel`]: model-files.md
+//! hoists them to the manifest (database-scoped, not schema-scoped — its
+//! own Extension section explains why), owned by `specs/project-save-load/`
+//! task 1. `specs/project-save-load/tasks.md` task 3 does, however, add
+//! [`extension::Extension`] to this module — the domain type the manifest
+//! writer/reader (task 4 onward) and `crates/adapter-pg`'s own
+//! introspection query build against, matching model-files.md's Extension
+//! and Manifest sections' already-fixed facts and field shape. This is not
+//! a contradiction of the sentence above: `Extension` lives in `crate::model`
+//! because every other entity type does, but it is never reachable from
+//! [`schema_model::SchemaModel`] — only from
+//! [`super::reverse_engineering::ExtractionOutcome`]/`ImportOutcome`, which
+//! carry it as a flat, database-scoped field alongside (not inside) the
+//! per-schema array.
 //!
 //! This task (5) adds [`cross_reference::CrossReferenceGraph`] — the
 //! runtime mechanism that resolves a [`Reference`]'s `external` flag
@@ -165,6 +175,7 @@ mod cross_reference;
 mod data_type;
 mod domain_type;
 mod enum_type;
+mod extension;
 mod function;
 mod identity;
 mod index;
@@ -196,6 +207,7 @@ pub use cross_reference::{
 pub use data_type::{DataType, DataTypeError};
 pub use domain_type::{DomainCheckConstraint, DomainType};
 pub use enum_type::EnumType;
+pub use extension::{Extension, ExtensionVersion, ExtensionVersionError};
 pub use function::{Function, ParallelSafety, Volatility};
 pub use identity::{EntityId, IdentityError};
 pub use index::{Index, IndexColumn, NullsOrder, SortOrder};

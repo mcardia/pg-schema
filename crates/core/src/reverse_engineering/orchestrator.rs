@@ -59,6 +59,26 @@
 //! (below), built from each type's public constructor and accessors, are
 //! how a corrected copy is produced without adding one.
 //!
+//! ## Extension resolution: schema membership, not [`CrossReferenceGraph`]
+//!
+//! `specs/project-save-load/tasks.md` task 3 adds a third thing assembly
+//! does with what extraction reported: [`Extension::install_schema`]'s
+//! `external` flag is corrected too, but *not* through
+//! [`CrossReferenceGraph`] — that graph only registers relations
+//! ([`EntityNamespace::Relation`]) and routines ([`EntityNamespace::Routine`]),
+//! never schemas themselves, so a schema-naming reference has nothing to
+//! resolve against there. model-files.md's own rule is simpler than any
+//! graph lookup needs to be: "`false` when that schema has its own entry
+//! in `schemas` [the manifest's schema-file-entry array] ... `true` when
+//! it does not" — and every element of the `schemas` selection this
+//! service was given always ends up with its own [`ExtractedSchema`]
+//! entry (module docs above: "Selection is an input"; even an empty
+//! schema gets one). So [`resolve_extensions`] below checks each
+//! extension's `install_schema` qualified name against the plain set of
+//! extracted schema names — no edge recording, no namespace, just set
+//! membership — which is both correct and simpler (KISS) than reusing
+//! machinery built for a different kind of pointer.
+//!
 //! Every relation (table, view, materialized view, sequence) and routine
 //! (function, procedure) the whole selection extracted is registered
 //! before any edge is recorded or any entity corrected, so resolution
@@ -158,10 +178,11 @@
 
 use crate::model::{
     Constraint, ConstraintKind, ConstraintTriggerDetails, CrossReferenceGraph, CrossReferenceKind,
-    Deferrability, EntityId, EntityNamespace, ExternalReferenceNotice, MaterializedView,
+    Deferrability, EntityId, EntityNamespace, Extension, ExternalReferenceNotice, MaterializedView,
     ObjectName, PartitionMembership, Reference, SchemaModel, Sequence, Table, Trigger, View,
 };
 use crate::ports::{CancellationHandle, DbSession};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -171,22 +192,26 @@ use super::introspector::{
 };
 
 /// The success payload of [`ImportOrchestrator::import`]: every selected
-/// schema, fully assembled into a [`SchemaModel`], plus the
-/// [`ExternalReferenceNotice`]s assembly computed over the whole
-/// selection (module docs above).
+/// schema, fully assembled into a [`SchemaModel`], plus every extension
+/// the source database had installed (module docs above: "Extension
+/// resolution") and the [`ExternalReferenceNotice`]s assembly computed
+/// over the whole selection (module docs above).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImportOutcome {
     schemas: Vec<SchemaModel>,
+    extensions: Vec<Extension>,
     external_reference_notices: Vec<ExternalReferenceNotice>,
 }
 
 impl ImportOutcome {
     pub fn new(
         schemas: Vec<SchemaModel>,
+        extensions: Vec<Extension>,
         external_reference_notices: Vec<ExternalReferenceNotice>,
     ) -> Self {
         Self {
             schemas,
+            extensions,
             external_reference_notices,
         }
     }
@@ -195,6 +220,20 @@ impl ImportOutcome {
     /// selection was given (mirroring [`ExtractionOutcome::schemas`]).
     pub fn schemas(&self) -> &[SchemaModel] {
         &self.schemas
+    }
+
+    /// Every extension the source database had installed at import time
+    /// (`docs/reference/model-files.md`'s Extension section), database-
+    /// scoped — never grouped per schema, matching
+    /// [`super::introspector::ExtractionOutcome::extensions`]. Each
+    /// entry's `install_schema` reference is already corrected against
+    /// the whole selection (module docs above: "Extension resolution").
+    /// This is the `Vec<Extension>` `specs/project-save-load/` task 4's
+    /// canonical writer reads to populate the manifest's own `extensions`
+    /// array — reachable from `ImportOutcome::extensions()`, the same
+    /// outcome the writer already reads `schemas()` from.
+    pub fn extensions(&self) -> &[Extension] {
+        &self.extensions
     }
 
     /// spec.md's Entity extraction exception, made concrete for the whole
@@ -317,7 +356,38 @@ fn assemble(outcome: ExtractionOutcome) -> ImportOutcome {
         .iter()
         .map(|schema| build_schema_model(&graph, schema))
         .collect();
-    ImportOutcome::new(schemas, external_reference_notices)
+    let extensions = resolve_extensions(outcome.schemas(), outcome.extensions());
+    ImportOutcome::new(schemas, extensions, external_reference_notices)
+}
+
+/// Corrects every extension's `install_schema` reference against the
+/// whole selection (module docs above: "Extension resolution" — plain
+/// schema-name membership, not [`CrossReferenceGraph`]).
+fn resolve_extensions(schemas: &[ExtractedSchema], extensions: &[Extension]) -> Vec<Extension> {
+    let selected_schema_names: HashSet<&str> = schemas
+        .iter()
+        .map(|schema| schema.name().as_str())
+        .collect();
+    extensions
+        .iter()
+        .map(|extension| corrected_extension(&selected_schema_names, extension))
+        .collect()
+}
+
+/// A corrected copy of `extension`: `install_schema` set `external: false`
+/// when its qualified name (a bare schema name, model-files.md's Manifest
+/// section) names one of `selected_schema_names`, `true` otherwise; every
+/// other field cloned as-is.
+fn corrected_extension(selected_schema_names: &HashSet<&str>, extension: &Extension) -> Extension {
+    let external = !selected_schema_names.contains(extension.install_schema().qualified_name());
+    Extension::new(
+        extension.id().clone(),
+        extension.name().clone(),
+        extension.version().clone(),
+        extension.relocatable(),
+        extension.install_schema().with_external(external),
+        extension.comment().map(str::to_string),
+    )
 }
 
 /// Registers every relation/routine the whole selection extracted, then
@@ -783,10 +853,10 @@ mod tests {
     use super::*;
     use crate::model::{
         Column, ColumnGenerationRule, Constraint, ConstraintTriggerDetails, DataType,
-        Deferrability, Definition, DeleteAction, Function, Language, MatchType, MaterializedView,
-        ParallelSafety, PartitionMembership, Reference, ReferentialAction, RoutineSecurity,
-        RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel,
-        TriggerTiming, View, ViewColumn, Volatility,
+        Deferrability, Definition, DeleteAction, ExtensionVersion, Function, Language, MatchType,
+        MaterializedView, ParallelSafety, PartitionMembership, Reference, ReferentialAction,
+        RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent,
+        TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
     use crate::ports::fakes::Delivery;
     use crate::reverse_engineering::fakes::FakeIntrospector;
@@ -1096,6 +1166,22 @@ mod tests {
             vec![],
             functions,
             vec![],
+        )
+    }
+
+    /// An extension row as `extensions::discover` (adapter-pg) would
+    /// build it: `install_schema` always `external: false`, the
+    /// established placeholder every adapter-pg query module uses
+    /// (`schemas.rs`'s own `Reference::new(..., false)` precedent) — this
+    /// module's own [`corrected_extension`] is what corrects it.
+    fn extension(extension_name: &str, install_schema_name: &str) -> Extension {
+        Extension::new(
+            id(&format!("ext_{extension_name}")),
+            name(extension_name),
+            ExtensionVersion::new("1.0").unwrap(),
+            true,
+            Reference::new(install_schema_name, false).unwrap(),
+            None,
         )
     }
 
@@ -1986,5 +2072,121 @@ mod tests {
         let import_outcome = captured.lock().unwrap().take().unwrap().unwrap();
         assert!(import_outcome.schemas().is_empty());
         assert!(import_outcome.external_reference_notices().is_empty());
+    }
+
+    #[test]
+    fn an_extraction_outcome_with_no_extensions_assembles_none() {
+        let outcome = ExtractionOutcome::new(vec![extracted_schema(
+            "hr",
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )]);
+        let (orchestrator, fake) =
+            orchestrator_with_scripted_extraction(Ok(outcome), Delivery::Immediate);
+        let (captured, on_complete) = capture_complete();
+
+        let _handle = orchestrator.import(&NullSession, &[], callbacks(on_complete));
+        drop(fake);
+
+        let import_outcome = captured.lock().unwrap().take().unwrap().unwrap();
+        assert!(import_outcome.extensions().is_empty());
+    }
+
+    #[test]
+    fn import_marks_an_extension_internal_when_its_install_schema_was_selected() {
+        // fixtures/acme.sql's own pgcrypto, installed into `public` --
+        // `public` is part of this scripted selection, so it must resolve
+        // internal (model-files.md's Manifest section: "false when that
+        // schema has its own entry in schemas").
+        let outcome = ExtractionOutcome::new(vec![extracted_schema(
+            "public",
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )])
+        .with_extensions(vec![extension("pgcrypto", "public")]);
+        let (orchestrator, fake) =
+            orchestrator_with_scripted_extraction(Ok(outcome), Delivery::Immediate);
+        let (captured, on_complete) = capture_complete();
+
+        let _handle = orchestrator.import(&NullSession, &[], callbacks(on_complete));
+        drop(fake);
+
+        let import_outcome = captured.lock().unwrap().take().unwrap().unwrap();
+        let extensions = import_outcome.extensions();
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].name().as_str(), "pgcrypto");
+        assert!(
+            !extensions[0].install_schema().external(),
+            "public was part of the selection, so this must resolve internal"
+        );
+    }
+
+    #[test]
+    fn import_marks_an_extension_external_when_its_install_schema_was_not_selected() {
+        // fixtures/acme.sql's own citext/pgcrypto/btree_gist: all three
+        // installed into `public`, outside the fixture's own four
+        // imported schemas (model-files.md's Manifest Example) -- the
+        // manifest's own worked example this proves in miniature.
+        let outcome = ExtractionOutcome::new(vec![extracted_schema(
+            "hr",
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )])
+        .with_extensions(vec![extension("citext", "public")]);
+        let (orchestrator, fake) =
+            orchestrator_with_scripted_extraction(Ok(outcome), Delivery::Immediate);
+        let (captured, on_complete) = capture_complete();
+
+        let _handle = orchestrator.import(&NullSession, &[], callbacks(on_complete));
+        drop(fake);
+
+        let import_outcome = captured.lock().unwrap().take().unwrap().unwrap();
+        let extensions = import_outcome.extensions();
+        assert_eq!(extensions.len(), 1);
+        assert!(
+            extensions[0].install_schema().external(),
+            "public was never part of the selection, so this must resolve external"
+        );
+    }
+
+    #[test]
+    fn import_resolves_each_extension_independently_against_the_same_selection() {
+        // Two extensions installed into two different schemas, only one
+        // of which was selected -- proves resolution is per-extension,
+        // not a single blanket verdict for the whole outcome.
+        let outcome = ExtractionOutcome::new(vec![extracted_schema(
+            "public",
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )])
+        .with_extensions(vec![
+            extension("pgcrypto", "public"),
+            extension("postgis", "other_app_schema"),
+        ]);
+        let (orchestrator, fake) =
+            orchestrator_with_scripted_extraction(Ok(outcome), Delivery::Immediate);
+        let (captured, on_complete) = capture_complete();
+
+        let _handle = orchestrator.import(&NullSession, &[], callbacks(on_complete));
+        drop(fake);
+
+        let import_outcome = captured.lock().unwrap().take().unwrap().unwrap();
+        let extensions = import_outcome.extensions();
+        assert_eq!(extensions.len(), 2);
+        let by_name = |n: &str| extensions.iter().find(|e| e.name().as_str() == n).unwrap();
+        assert!(!by_name("pgcrypto").install_schema().external());
+        assert!(by_name("postgis").install_schema().external());
     }
 }

@@ -19,6 +19,14 @@
 //! cargo nextest run -p adapter-pg --features postgres-integration-tests
 //! ```
 //!
+//! `specs/project-save-load/tasks.md` task 3 adds one more test here:
+//! `acme_s_three_real_extensions_are_all_reported_external_since_public_was_never_selected`
+//! proves `ImportOutcome::extensions()` end to end against a real
+//! container — `pg_schema_core::reverse_engineering::orchestrator`'s own
+//! "Extension resolution" doc section, live. See that test's own doc for
+//! why the complementary "internal" case is proven at the `orchestrator.rs`
+//! unit-test layer instead of here.
+//!
 //! ## What "progress event stream", "cancellation token", and "atomic
 //! commit/rollback" concretely mean at this layer
 //!
@@ -391,6 +399,60 @@ fn import_streams_every_phase_and_assembles_the_full_acme_selection_with_on_comp
                 ExtractionProgress::PhaseCompleted { phase: p, .. } if *p == phase
             )),
             "missing PhaseCompleted for {phase:?}"
+        );
+    }
+
+    gateway.disconnect(session);
+}
+
+#[test]
+fn acme_s_three_real_extensions_are_all_reported_external_since_public_was_never_selected() {
+    // specs/project-save-load/tasks.md task 3: fixtures/acme.sql installs
+    // citext/pgcrypto/btree_gist into `public` -- `acme_selection()` above
+    // only ever requests `hr`/`sales`, so `public` is never part of the
+    // selection this file drives, matching model-files.md's own Manifest
+    // Example (all three extensions `external: true`). The complementary
+    // "internal" proof -- an extension whose install schema *was*
+    // selected -- is covered by `orchestrator.rs`'s own
+    // `import_marks_an_extension_internal_when_its_install_schema_was_selected`
+    // unit test, exercising the identical resolution function
+    // (`resolve_extensions`/`corrected_extension`) this end-to-end test
+    // also runs through; a second live Docker round trip for that half
+    // would test no code path this one does not already reach.
+    let (host, port, _container) = start_acme_container();
+    let gateway = TokioPostgresDbGateway::new().unwrap();
+    let orchestrator = real_orchestrator();
+    let session = open_session(&gateway, &definition(&host, port));
+    let (tx, rx) = mpsc::channel();
+
+    let _handle = orchestrator.import(
+        session.as_ref(),
+        &acme_selection(),
+        ImportCallbacks {
+            on_progress: Box::new(|_event| {}),
+            on_warning: Box::new(|_warning| {}),
+            on_complete: Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        },
+    );
+
+    let outcome = rx
+        .recv_timeout(TEST_BOUND)
+        .expect("import must report an outcome within the test bound")
+        .expect("import must succeed against a healthy container");
+
+    let extensions = outcome.extensions();
+    let mut names: Vec<&str> = extensions.iter().map(|e| e.name().as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["btree_gist", "citext", "pgcrypto"]);
+    for extension in extensions {
+        assert_eq!(extension.install_schema().qualified_name(), "public");
+        assert!(
+            extension.install_schema().external(),
+            "{}: public was never part of this file's own acme_selection(), so this must \
+             resolve external",
+            extension.name().as_str()
         );
     }
 
