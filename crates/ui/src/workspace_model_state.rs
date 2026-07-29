@@ -235,6 +235,18 @@ impl WorkspaceModelState {
         self.schemas.iter().map(|schema| schema.name().as_str())
     }
 
+    /// Every retained schema's own full model, in import order — the "genuine
+    /// gap" `specs/diagram-layout/tasks.md` task 24's own brief names (this
+    /// state never exposed the `Vec<SchemaModel>` its own `set_model`
+    /// consumes back out through any accessor until now): `crate::workspace_model`'s
+    /// own `set_model` reads this back, right after storing it above, to
+    /// build each schema's own `pg_schema_core::layout::LayoutGraph` via
+    /// `LayoutGraph::from_schema_model` — a borrow, not a second, wasteful
+    /// clone of potentially large import data.
+    pub fn schemas(&self) -> &[SchemaModel] {
+        &self.schemas
+    }
+
     /// The flattened tree's current row count — the bridge's own
     /// `rowCount()` override.
     pub fn row_count(&self) -> usize {
@@ -606,6 +618,27 @@ mod tests {
         assert!(state.has_model());
         let names: Vec<&str> = state.schema_names().collect();
         assert_eq!(names, ["hr", "sales"]);
+    }
+
+    #[test]
+    fn schemas_returns_the_full_retained_model_in_import_order() {
+        let mut state = WorkspaceModelState::new();
+
+        state.set_model(vec![empty_schema("hr"), empty_schema("sales")]);
+
+        let names: Vec<&str> = state
+            .schemas()
+            .iter()
+            .map(|schema| schema.name().as_str())
+            .collect();
+        assert_eq!(names, ["hr", "sales"]);
+    }
+
+    #[test]
+    fn schemas_is_empty_on_a_fresh_state() {
+        let state = WorkspaceModelState::new();
+
+        assert!(state.schemas().is_empty());
     }
 
     #[test]

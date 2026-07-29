@@ -30,4 +30,5 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 21. `ui`: viewport-based progressive rendering for large schemas
 - [x] 22. `ui`: layout-mode toggle, reset command + confirmation dialog, corrupt-layout warning + view-model tests
 - [x] 23. `app`: end-to-end smoke — import reference DB → diagrams in tabs; arrange, save, reopen, exact restore; wire `commit_table_drag` into `LayoutHistory` so a table move (not just a reset) is undoable, per spec.md's undo-integration acceptance criterion
-- [ ] 24. `README.md` feature summary update
+- [x] 24. `ui`/`app`: mount `DiagramCanvas.qml` into `SchemaWorkspace.qml`'s per-tab content, replacing the placeholder label — derive each schema's `LayoutGraph` from the real imported model and wire a real, per-tab `DiagramLayoutController` so an imported database's diagrams are genuinely visible and interactive in the running app, closing the gap task 23's own smoke test worked around with a synthetic harness rather than the real workspace shell
+- [ ] 25. `README.md` feature summary update

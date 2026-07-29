@@ -68,6 +68,7 @@ fn main() {
         "src/diagram_table_model.rs",
         "src/diagram_connector_model.rs",
         "src/diagram_layout_controller.rs",
+        "src/qobject_variant.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`

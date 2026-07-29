@@ -21,15 +21,27 @@
 //! real delegates (`model.rowKind`/`model.displayText`/...), that its
 //! group labels actually resolve through a real `TranslationBridge`
 //! (`root.tr(model.groupKey)`), that `schemaNames` actually drives a real
-//! `TabBar`'s `Repeater` and the tab-content placeholder's own
-//! `schemaNames[schemaTabBar.currentIndex]` expression (`tabPlaceholderLabel`
-//! below — the one place this codebase indexes a `QList_QString` qproperty
-//! with `[]` in QML, confirmed via `grep -rn "schemaNames\[" crates/ui/qml/
-//! *.qml`), and that `toggleSchema` — invoked here exactly
+//! `TabBar`'s `Repeater`, and that `toggleSchema` — invoked here exactly
 //! as a real click on a schema-kind delegate's own `onClicked` handler
 //! would invoke it (`SchemaWorkspace.qml`'s own body) — actually reaches
 //! the rendered `ListView` after a live `beginResetModel`/`endResetModel`
 //! pair, not merely the underlying Rust state.
+//!
+//! ## Task 24 update
+//!
+//! `SchemaWorkspace.qml`'s own former tab-content placeholder `Label`
+//! (`tabPlaceholderLabel`, and its own `schemaNames[schemaTabBar.currentIndex]`
+//! interpolation expression) is gone — `specs/diagram-layout/tasks.md`
+//! task 24 replaced it with real, per-schema `DiagramCanvas.qml` instances
+//! behind per-tab `Loader`s (`crates/ui/qml/SchemaWorkspace.qml`'s own
+//! "Task 24" module-doc section). `workspace_model` here is never
+//! `configureDiagramLayout`d — this file's own concern is the tabs/tree
+//! surface, not diagram rendering, which `crates/ui/tests/
+//! schema_workspace_diagram_qml.rs` owns instead — so `diagramTabRepeater`'s
+//! own delegates all stay inactive throughout this scenario by design
+//! (`ui::workspace_model`'s own `hasDiagramTab` doc: the harmless degraded
+//! mode every pre-existing shell/tree QML test in this crate, including
+//! this one, relies on).
 //!
 //! `WorkspaceModel::set_model` stands in here for `crate::import_wizard`'s
 //! real hand-off (a plain Rust method, directly callable, since this test
@@ -65,7 +77,7 @@ use std::sync::{Arc, Mutex};
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
     QByteArray, QGuiApplication, QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString,
-    QUrl, QVariant,
+    QUrl,
 };
 
 use pg_schema_core::model::{
@@ -228,7 +240,7 @@ Window {
         for (let i = 0; i < workspace.schemaTabBar.count; i++) {
             root.probe.record(prefix + "-tab-" + i, workspace.schemaTabBar.itemAt(i).text);
         }
-        root.probe.record(prefix + "-tab-placeholder", workspace.tabPlaceholderLabel.text);
+        root.probe.record(prefix + "-diagram-tab-count", workspace.diagramTabRepeater.count.toString());
         root.probe.record(prefix + "-tree-count", workspace.entityTreeView.count.toString());
         for (let i = 0; i < workspace.entityTreeView.count; i++) {
             const item = workspace.entityTreeView.itemAtIndex(i);
@@ -276,29 +288,6 @@ fn recorded(probe: &mut cxx::UniquePtr<QmlSmokeProbe>, key: &str) -> String {
         .pin_mut()
         .recorded(key)
         .unwrap_or_else(|| panic!("probe never recorded a value for {key:?}"))
-}
-
-/// The `workspace-schema-tab-placeholder` catalog message resolved for
-/// `schema_name`, computed through the same `TranslationBridge` the wrapper
-/// QML uses — rather than a hard-coded literal in this file — so the
-/// assertion stays correct regardless of Fluent's own interpolation
-/// formatting (e.g. the bidi-isolation marks it wraps `{ $schemaName }`
-/// with) while still proving `SchemaWorkspace.qml`'s own
-/// `schemaNames[schemaTabBar.currentIndex]` expression picked the right
-/// name.
-fn expected_tab_placeholder(
-    bridge: &mut cxx::UniquePtr<TranslationBridge>,
-    schema_name: &str,
-) -> String {
-    let mut args = QMap::<QMapPair_QString_QVariant>::default();
-    args.insert(
-        QString::from("schemaName"),
-        QVariant::from(&QString::from(schema_name)),
-    );
-    bridge
-        .pin_mut()
-        .tr_with_args(&QString::from("workspace-schema-tab-placeholder"), &args)
-        .to_string()
 }
 
 #[test]
@@ -371,14 +360,10 @@ fn the_real_schema_workspace_renders_tabs_and_a_collapsible_entity_tree() {
     assert_eq!(recorded(&mut probe, "initial-tab-count"), "2");
     assert_eq!(recorded(&mut probe, "initial-tab-0"), "hr");
     assert_eq!(recorded(&mut probe, "initial-tab-1"), "sales");
-    // `schemaTabBar.currentIndex` defaults to `0` ("hr") — proves the
-    // placeholder's own `schemaNames[schemaTabBar.currentIndex]` marshaling
-    // resolved the right name, not an off-by-one or an empty/undefined
-    // value.
-    assert_eq!(
-        recorded(&mut probe, "initial-tab-placeholder"),
-        expected_tab_placeholder(&mut translation_bridge, "hr")
-    );
+    // `workspace_model` here is never `configureDiagramLayout`d (module
+    // doc's own "Task 24 update" section) -- `hasDiagramTab` stays `false`
+    // for both schemas, so every per-tab `Loader` stays inactive by design.
+    assert_eq!(recorded(&mut probe, "initial-diagram-tab-count"), "2");
 
     assert_eq!(recorded(&mut probe, "initial-tree-count"), "7");
     assert_eq!(recorded(&mut probe, "initial-tree-0"), "▾ hr");
@@ -400,10 +385,12 @@ fn the_real_schema_workspace_renders_tabs_and_a_collapsible_entity_tree() {
     assert_eq!(recorded(&mut probe, "after-collapse-tree-1"), "▾ sales");
     assert_eq!(recorded(&mut probe, "after-collapse-tree-2"), "Views (1)");
     assert_eq!(recorded(&mut probe, "after-collapse-tree-3"), "v1");
-    // Collapsing a schema in the entity tree never touches the tab bar's
-    // own `currentIndex` — the placeholder must still name "hr".
+    // Collapsing a schema in the entity tree never touches the tab bar or
+    // the diagram tab `Repeater` — both are driven by `schemaNames` alone,
+    // unaffected by `toggleSchema`'s own tree-only reset.
+    assert_eq!(recorded(&mut probe, "after-collapse-tab-count"), "2");
     assert_eq!(
-        recorded(&mut probe, "after-collapse-tab-placeholder"),
-        expected_tab_placeholder(&mut translation_bridge, "hr")
+        recorded(&mut probe, "after-collapse-diagram-tab-count"),
+        "2"
     );
 }

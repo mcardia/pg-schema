@@ -224,6 +224,90 @@
 //! because it still skips the far more expensive per-connector `A*`
 //! search for every connector the drag did not affect.
 
+//! ## Task 24 addendum: the real, *repeated* per-drag-tick cost
+//!
+//! `crates/ui/src/diagram_layout_controller.rs`'s own "Known limitation, not
+//! fixed by task 23" module-doc section names a cost this module's own
+//! benchmarks above deliberately exclude as "setup"
+//! ([`build_drag_scenario`]'s own doc: "that rebuild is therefore part of
+//! this scenario's *setup*, not part of what either benchmark below
+//! times"): `ui::diagram_canvas_state::compute_drag_reroute` — the function
+//! `DiagramLayoutController::drag_table`/`commit_table_drag` actually call,
+//! once per live-drag tick and once on commit — unconditionally rebuilds
+//! [`VisibilityGraph`] from scratch on *every* call, not once per scenario.
+//! That controller's own module doc explicitly asks whoever mounts
+//! `DiagramCanvas.qml` into a real, running schema tab (`specs/diagram-layout/
+//! tasks.md` task 24, this task) to "land a `compute_drag_reroute` benchmark
+//! at the ~200-table fixture scale ([`large_graph`] — the same one this
+//! module already uses) ... before this interaction path reaches a real
+//! user." [`repeated_drag_tick_cost_at_the_large_fixture_scale`], below, is
+//! that benchmark.
+//!
+//! ### Why this lands here, rather than next to `compute_drag_reroute` itself
+//!
+//! `compute_drag_reroute` lives in `crates/ui`, not `crates/core` — the
+//! obvious place for "a `compute_drag_reroute` benchmark" to live, read
+//! literally. Investigated live rather than assumed: [`large_graph`] is
+//! declared inside [`super::calibration`], and that whole module is gated
+//! `#[cfg(test)]` on its own `mod calibration;` declaration in
+//! `super::super` (`calibration.rs`'s own module doc, "Why this module is
+//! test-only" section) — deliberately, because it depends on
+//! `fixtures-generator`, a `[dev-dependencies]`-only crate this project's
+//! own pure-core guard (`docs/standards/CI.md` gate 2, `cargo tree -e
+//! normal`) keeps out of `crates/core`'s *production* dependency graph.
+//! `#[cfg(test)]` is a compiler attribute internal to the crate that
+//! declares it — it does not propagate across a crate boundary: a `ui`-crate
+//! test binary links against `pg-schema-core` as an ordinary (non-test)
+//! dependency, in which build [`large_graph`] and the whole `calibration`
+//! module simply do not exist, regardless of any `pub`/`pub(super)`
+//! visibility choice on `large_graph` itself. Two alternatives were
+//! considered and rejected: widening `calibration` to a normal, always-
+//! compiled module (or gating it behind a new, non-default Cargo feature
+//! instead of `#[cfg(test)]`) would leak `fixtures-generator` into `core`'s
+//! own production dependency graph (or add a new feature-flag surface) for
+//! the sake of one downstream benchmark — a materially larger, riskier
+//! change than this task's own scope warrants, and not what
+//! `calibration.rs`'s own module doc chose that boundary for; hand-building
+//! a *second*, independent ~200-table fixture inside `crates/ui` would not
+//! actually be "the same ... fixture" the recommendation asks for, only a
+//! same-scale approximation, and would need to be kept in sync with
+//! [`large_graph`] by hand indefinitely. Landing this benchmark here instead
+//! — timing exactly the two engine calls `compute_drag_reroute`'s own body
+//! composes ([`build_visibility_graph`] then [`reroute_incremental`]),
+//! called together, repeatedly, over the identical [`large_graph`] fixture —
+//! measures the identical real cost `compute_drag_reroute` pays on every
+//! tick (that function's own body, read directly: rebuild the placement with
+//! the dragged node's position swapped in, `build_visibility_graph` over it,
+//! then `reroute_incremental`) without duplicating the fixture or widening
+//! any crate boundary. `ui`'s own `#[cfg(test)]` unit tests already prove
+//! `compute_drag_reroute` calls these exact two functions correctly
+//! (`crates/ui/src/diagram_canvas_state.rs`'s own test module); this
+//! benchmark's job is only to measure their *repeated* cost together, at
+//! this feature's own calibrated scale — a `ui`-crate wrapper adds
+//! marshaling, not measurable engine cost, since neither `build_visibility_graph`
+//! nor `reroute_incremental` is reimplemented or altered by that wrapper.
+//!
+//! ### What "repeated" means here, unlike every benchmark above
+//!
+//! [`repeated_drag_tick_cost_at_the_large_fixture_scale`] deliberately does
+//! **not** reuse [`build_drag_scenario`]/[`timed_iterations`] as-is: every
+//! benchmark above times a *single* call per sample, with the visibility
+//! graph already rebuilt once as untimed setup. This benchmark's own timed
+//! closure repeats the *whole* per-tick pipeline — placement-with-swapped-
+//! position, then a fresh [`build_visibility_graph`], then
+//! [`reroute_incremental`] — on every one of [`TIMED_ITERATIONS`] samples,
+//! exactly mirroring a real drag gesture's own repeated ticks against the
+//! same frozen pre-drag baseline (`compute_drag_reroute`'s own doc: "each
+//! tick is independently correct against that fixed baseline", `crate::
+//! diagram_layout_controller`'s own "What gets persisted back onto `self`"
+//! section — a live tick never refreshes the baseline mid-drag). The one
+//! difference from a real gesture: every timed sample here drags the
+//! *same* [`busiest_node`] to the *same* target position, rather than a
+//! smoothly advancing one — irrelevant to the cost being measured, since
+//! neither [`build_visibility_graph`] nor [`reroute_incremental`]'s own
+//! cost depends on how far a node moved, only on the graph's own topology
+//! and obstacle set, which stays fixed across every sample.
+//!
 use super::super::model::EntityId;
 use super::calibration::{large_graph, node_size};
 use super::graph::LayoutGraph;
@@ -244,6 +328,35 @@ use std::time::{Duration, Instant};
 const FULL_PLACEMENT_TARGET: Duration = Duration::from_millis(500);
 /// See the module docs' "Why debug-mode numbers" section.
 const LOCAL_REROUTE_TARGET: Duration = Duration::from_millis(180);
+/// Task 24 addendum — see the module docs' own "Task 24 addendum: the real,
+/// repeated per-drag-tick cost" section for the full reasoning. Recorded
+/// measurement (debug profile, `x86_64`,
+/// `cargo test -p pg-schema-core --lib layout::performance -- --nocapture`):
+/// median 5-sample cost of [`build_visibility_graph`] + [`reroute_incremental`]
+/// together, rebuilt from scratch on every sample, over [`large_graph`] —
+/// ~72ms (samples clustered 69-79ms). Reasoned the same way
+/// [`LOCAL_REROUTE_TARGET`] itself was (module docs' "Why debug-mode
+/// numbers" section): roughly 4.6x the measured ~72ms median — the same
+/// CI-parallel-contention margin [`LOCAL_REROUTE_TARGET`] applied over its
+/// own measured figure — lands at ~331ms; 350ms is the nearest round number
+/// at that margin, comfortably under [`FULL_PLACEMENT_TARGET`]'s one-time
+/// 500ms budget and well inside Nielsen's ~1-second "flow of thought
+/// uninterrupted" band. Worth flagging plainly, not silently absorbed into
+/// a loose target: the ~72ms measured here is real added cost on top of
+/// [`reroute_incremental`] alone's own ~48.7ms measured median just above
+/// (`local_reroute_during_a_simulated_drag_at_100_plus_tables_stays_under_target`'s
+/// own recorded observation) — roughly 23ms, about a third of the total —
+/// attributable entirely to the previously-untimed [`build_visibility_graph`]
+/// rebuild `compute_drag_reroute` now pays on *every* tick, not once per
+/// scenario. That total sits under `DiagramCanvas.qml`'s own ~80ms
+/// `dragThrottle` cadence with real but narrower margin than
+/// `reroute_incremental` alone had — a real, measured number for whoever
+/// (this task's own coordinating session, or a later one) decides whether
+/// the visibility-graph-rebuild-per-tick design debt
+/// (`crates/core/src/layout/visibility.rs`'s own "Construction cost — known
+/// design debt" section) needs to move off this path before a real user's
+/// drag gesture depends on it at scale.
+const REPEATED_DRAG_TICK_TARGET: Duration = Duration::from_millis(350);
 
 /// One untimed warm-up call plus this many timed samples per benchmark —
 /// module docs, "Statistical approach". Odd so [`median_duration`] always
@@ -397,6 +510,65 @@ fn build_drag_scenario() -> DragScenario {
     }
 }
 
+/// The frozen pre-drag baseline one repeated drag tick starts from every
+/// time — module docs' "Task 24 addendum" section, "What 'repeated' means
+/// here". Unlike [`DragScenario`] (which pre-computes the *post*-drag
+/// visibility graph once, as untimed setup), this scenario stops at the
+/// *pre*-drag [`Placement`]/[`NodeSize`] map/baseline [`RoutedConnectorSet`]
+/// — everything [`repeated_drag_tick_cost_at_the_large_fixture_scale`]'s own
+/// timed closure needs to redo the swap-position/rebuild-visibility/re-route
+/// sequence from scratch on every sample, exactly as a real drag tick would.
+struct DragTickScenario {
+    placement: Placement,
+    node_sizes: BTreeMap<EntityId, NodeSize>,
+    desired: Vec<ConnectorKey>,
+    previous: RoutedConnectorSet,
+    moved_id: EntityId,
+    moved_position: Position,
+}
+
+/// Builds [`DragTickScenario`] over [`large_graph`] — the identical
+/// pre-drag setup [`build_drag_scenario`] itself computes (same
+/// [`busiest_node`] pick, same "move by half its own footprint on each
+/// axis" step), stopping one step earlier so the visibility rebuild stays
+/// inside the timed closure rather than this untimed setup.
+fn build_drag_tick_scenario() -> DragTickScenario {
+    let graph = large_graph();
+    let placement = place_packed(&graph);
+    let node_sizes: BTreeMap<EntityId, NodeSize> = graph
+        .nodes()
+        .iter()
+        .map(|n| (n.id().clone(), node_size()))
+        .collect();
+    let before_visibility = build_visibility_graph(&placement, &node_sizes);
+
+    let desired: Vec<ConnectorKey> = graph
+        .edges()
+        .iter()
+        .map(|edge| ConnectorKey::new(edge.from().clone(), edge.to().clone()))
+        .collect();
+    let previous = route_all_from_scratch(&before_visibility, &desired);
+
+    let moved_id = busiest_node(&graph);
+    let original = placement
+        .position_of(&moved_id)
+        .expect("the busiest node was placed by place_packed");
+    let step = node_size();
+    let moved_position = Position::new(
+        original.x + step.width * 0.5,
+        original.y + step.height * 0.5,
+    );
+
+    DragTickScenario {
+        placement,
+        node_sizes,
+        desired,
+        previous,
+        moved_id,
+        moved_position,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +680,61 @@ mod tests {
             "local re-route (median {reroute_median:?}) must be faster than recomputing every \
              connector from scratch over the same post-drag scene (median {full_median:?}) — \
              the whole point of task 10's local-invalidation design"
+        );
+    }
+
+    // --- Task 24: the real, repeated per-drag-tick cost (module docs' own
+    // "Task 24 addendum" section) --------------------------------------------
+
+    #[test]
+    fn repeated_drag_tick_cost_at_the_large_fixture_scale_stays_under_target() {
+        let scenario = build_drag_tick_scenario();
+
+        let (samples, result) = timed_iterations(|| {
+            let updated_positions = scenario.placement.iter().map(|(id, position)| {
+                let position = if *id == scenario.moved_id {
+                    scenario.moved_position
+                } else {
+                    *position
+                };
+                (id.clone(), position)
+            });
+            let updated_placement = Placement::from_positions(updated_positions);
+            let visibility_graph = build_visibility_graph(&updated_placement, &scenario.node_sizes);
+            let changes = vec![NodeChange::Moved(scenario.moved_id.clone())];
+            reroute_incremental(
+                &scenario.desired,
+                &scenario.previous,
+                &visibility_graph,
+                &changes,
+            )
+        });
+
+        // Sanity check first, mirroring every other benchmark's own
+        // precedent in this module: a silently-dropped connector would be a
+        // suspiciously fast, wrong result.
+        assert_eq!(
+            result.len(),
+            scenario.previous.len(),
+            "moving one node must not change how many connectors are routed"
+        );
+
+        let median = median_duration(samples.clone());
+        eprintln!(
+            "layout::performance: repeated per-drag-tick cost (build_visibility_graph + \
+             reroute_incremental together, rebuilt from scratch on every sample — the exact \
+             pair ui::diagram_canvas_state::compute_drag_reroute composes on every real tick) \
+             over the large fixture — samples: {samples:?}, median: {median:?}, target: \
+             {REPEATED_DRAG_TICK_TARGET:?}",
+        );
+        assert!(
+            median < REPEATED_DRAG_TICK_TARGET,
+            "the repeated per-tick cost (build_visibility_graph + reroute_incremental, rebuilt \
+             from scratch every sample) took {median:?} (median of {TIMED_ITERATIONS} timed \
+             samples: {samples:?}), exceeding the {REPEATED_DRAG_TICK_TARGET:?} target — module \
+             docs' own \"Task 24 addendum\" section names why this matters: this is the exact \
+             pair of calls a real drag gesture's own DragHandler-throttled Timer \
+             (crates/ui/qml/DiagramCanvas.qml, ~80ms cadence) pays on every live tick"
         );
     }
 }

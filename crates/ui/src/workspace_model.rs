@@ -16,17 +16,24 @@
 //! `endResetModel` (matching `DefinitionsModel::load`'s own "wholesale
 //! collection replacement" case) rather than `begin/endInsertRows`.
 //!
-//! ## No `configure()` step
+//! ## No `configure()` step for the tree/tab surface itself
 //!
 //! Unlike every other bridge in this crate (`DefinitionsModel`,
-//! `ConnectionManagerBridge`, `ImportWizardBridge`), this one needs no
-//! adapter/port injected at all — `WorkspaceModelState` starts with no
-//! model and no dependency on any driven adapter, exactly the same shape
-//! `crate::undo_bridge::UndoHistoryBridge`'s own "No `configure()` step"
-//! section already documents for the identical reason. `WorkspaceModelRust`
-//! derives `Default` and is immediately safe to use the moment `new()`
-//! returns — no `state()`-style `.expect(...)` panic guard exists anywhere
-//! in this file, because there is no unconfigured state to guard against.
+//! `ConnectionManagerBridge`, `ImportWizardBridge`), the schema tabs +
+//! entity tree half of this bridge needs no adapter/port injected at all —
+//! `WorkspaceModelState` starts with no model and no dependency on any
+//! driven adapter, exactly the same shape `crate::undo_bridge::UndoHistoryBridge`'s
+//! own "No `configure()` step" section already documents for the identical
+//! reason. `WorkspaceModelRust` derives `Default` and is immediately safe
+//! to use the moment `new()` returns — no `state()`-style `.expect(...)`
+//! panic guard exists anywhere in this file, because there is no
+//! unconfigured state to guard against. [`qobject::WorkspaceModel::configure_diagram_layout`]
+//! (module doc's own "Task 24" section, below) is the one, later-added
+//! exception: an *optional* configure step for the diagram half only —
+//! never calling it does not panic or otherwise break the tree/tab surface
+//! this section describes, it simply means no schema ever gets a real
+//! diagram tab built for it (that method's own doc has the full "harmless
+//! degraded mode" contract).
 //!
 //! ## The hand-off: how a successful import's real model reaches this
 //! bridge
@@ -51,6 +58,90 @@
 //! — see that method's own doc for why a re-import's identity-preserving
 //! merge (already implemented at the domain layer,
 //! `pg_schema_core::reverse_engineering::merge`) is not wired in here.
+//!
+//! ## Task 24: one real `DiagramLayoutController` triple per schema, built
+//! ## eagerly, right here
+//!
+//! `specs/diagram-layout/tasks.md` task 24 closes the last real gap named
+//! by both `crates/app/tests/diagram_layout_end_to_end_smoke_integration.rs`'s
+//! own module doc ("no such converter exists anywhere in this codebase...
+//! `WorkspaceModelRust` never exposes the `Vec<SchemaModel>` its own
+//! `set_model` receives back out through any plain Rust accessor") and
+//! `qml/DiagramCanvas.qml`'s own module doc ("mount this behind
+//! `SchemaWorkspace.qml`'s per-tab lazy content area"): `set_model` now
+//! additionally builds one real, `configure`d, `load_graph`-loaded
+//! `DiagramLayoutController`/`DiagramTableModel`/`DiagramConnectorModel`
+//! triple per retained schema (`DiagramTabResources`, below), from that
+//! same schema's own `pg_schema_core::layout::LayoutGraph::from_schema_model`
+//! conversion — and does so **eagerly, for every schema, whether or not the
+//! user ever visits that schema's own tab** — not lazily, on first tab
+//! visit. This is a deliberate design choice, not an oversight, for two
+//! reasons investigated directly against this codebase's own real
+//! constraints (`specs/diagram-layout/tasks.md` task 24's own brief:
+//! "choose and justify your design directly from the real code's own
+//! constraints, don't assume"):
+//!
+//! - **Undo history must survive a tab switch.** `crate::diagram_layout_controller`'s
+//!   own `LayoutHistory`/`layout_snapshot` fields are genuinely per-instance,
+//!   in-memory Rust state (that file's own "in-memory-only persistence
+//!   scope" section) — destroying and recreating a schema's own controller
+//!   every time its tab is revisited would silently discard that schema's
+//!   own undo stack, a real regression against spec.md's own undo-integration
+//!   acceptance criterion for whichever schema tab is not currently focused.
+//!   Constructing every schema's own controller once, here, and retaining it
+//!   (in this struct's own `diagram_tabs` field) for as long as this
+//!   `WorkspaceModel` instance lives (the whole session, until the next
+//!   import replaces it wholesale) sidesteps the problem entirely: a tab's
+//!   own QML `DiagramCanvas.qml` surface may still mount lazily
+//!   (`qml/SchemaWorkspace.qml`'s own per-tab `Loader`), but the real
+//!   controller behind it — and its own `LayoutHistory` — is never destroyed
+//!   by that Loader's own activity.
+//! - **A pending corrupt-layout-data recovery warning must not depend on
+//!   whether the user ever opens that tab.** spec.md's own persistence
+//!   exception is unconditional: "Missing or corrupt layout data: automatic
+//!   layout with a warning — never a crash" — not "a warning, if the user
+//!   happens to open that schema's own tab." A `LayoutStore::load` failure
+//!   surfaces at `configure_layout_store` time (`crate::diagram_layout_controller`'s
+//!   own doc); if the controller triple itself were only ever constructed
+//!   lazily, on first tab visit, a schema the user never opens would never
+//!   even *attempt* that load, let alone surface its warning — the identical
+//!   "might never actually mount" race `ConnectionManager.qml`'s own
+//!   `main.qml` fix (commit `99b6b99`) already solved once for the
+//!   connection-management surface, but with no way to detect it at all
+//!   this time, since nothing would have run yet to detect. Building every
+//!   schema's own controller here, unconditionally, the moment a real
+//!   import lands, is what makes `qml/SchemaWorkspace.qml`'s own
+//!   peek-then-mount fix (that file's own module doc) possible at all:
+//!   `diagramLayoutControllerHasRecoveryWarning` below has something real to
+//!   peek at for every schema, regardless of which tab, if any, the user has
+//!   actually visited. (No real `LayoutStore` adapter exists in this
+//!   codebase yet — `specs/project-save-load/` is 0/14 — so
+//!   `configure_layout_store` is not wired into this file's own production
+//!   `rebuild_diagram_tabs` today; this section documents the design this
+//!   task deliberately keeps ready for when it is.)
+//!
+//! Only the diagram's own rendering surface — `qml/DiagramCanvas.qml`,
+//! genuinely expensive to keep instantiated for a schema nobody is looking
+//! at (a `Repeater` of `Rectangle`/`Shape` items per table/connector) — stays
+//! lazy, behind `qml/SchemaWorkspace.qml`'s own per-tab `Loader`; the engine
+//! computation and its own retained state do not.
+//!
+//! `diagramLayoutControllerFor`/`diagramTableModelFor`/`diagramConnectorModelFor`
+//! are how `qml/SchemaWorkspace.qml`'s own per-tab `Loader` reaches a given
+//! schema's own already-built triple *after* the engine has already loaded
+//! — `QQmlApplicationEngine::set_initial_properties` (`crates/app/src/
+//! bootstrap.rs`'s own mechanism) only ever satisfies the *root* document's
+//! own required properties, once, before `load()`; it has no equivalent for
+//! a value QML discovers dynamically, later, at a schema count only known
+//! after a real import. Each invokable wraps the real object in a `QVariant`
+//! via `crate::qobject_variant::qobject_to_qvariant_cpp_owned` — **not**
+//! the plain `qobject_to_qvariant` `crates/app/src/bootstrap.rs` uses for
+//! the five QObjects it hands `main.qml` at startup: `qobject_variant.rs`'s
+//! own module doc has the full, live-confirmed rationale (a real
+//! double-free, root-caused via `gdb`) for why a `Q_INVOKABLE` method's own
+//! return value needs an explicit `QQmlEngine::CppOwnership` this file's
+//! own controller/model objects — parent-less, Rust-`UniquePtr`-owned —
+//! would not otherwise receive.
 
 use std::pin::Pin;
 
@@ -133,6 +224,66 @@ pub mod qobject {
         #[cxx_name = "toggleSchema"]
         #[qinvokable]
         fn toggle_schema(self: Pin<&mut WorkspaceModel>, schema_index: i32);
+
+        /// Task 24: the schema at `schema_index`'s own already-`configure`d,
+        /// already-`load_graph`-loaded `DiagramLayoutController`, wrapped as
+        /// a `QVariant` — module doc's own "Task 24" section. An invalid
+        /// (default) `QVariant` for an out-of-range `schema_index` or a
+        /// `WorkspaceModel` never `configureDiagramLayout`d.
+        #[cxx_name = "diagramLayoutControllerFor"]
+        #[qinvokable]
+        fn diagram_layout_controller_for(
+            self: Pin<&mut WorkspaceModel>,
+            schema_index: i32,
+        ) -> QVariant;
+
+        /// Task 24: the same schema's own sibling `DiagramTableModel` —
+        /// mirrors [`Self::diagram_layout_controller_for`] exactly.
+        #[cxx_name = "diagramTableModelFor"]
+        #[qinvokable]
+        fn diagram_table_model_for(self: Pin<&mut WorkspaceModel>, schema_index: i32) -> QVariant;
+
+        /// Task 24: the same schema's own sibling `DiagramConnectorModel` —
+        /// mirrors [`Self::diagram_layout_controller_for`] exactly.
+        #[cxx_name = "diagramConnectorModelFor"]
+        #[qinvokable]
+        fn diagram_connector_model_for(
+            self: Pin<&mut WorkspaceModel>,
+            schema_index: i32,
+        ) -> QVariant;
+
+        /// Task 24: non-consuming peek at whether the schema at
+        /// `schema_index`'s own `DiagramLayoutController` currently has a
+        /// pending corrupt-layout-data recovery warning — module doc's own
+        /// "Task 24" section, and `qml/SchemaWorkspace.qml`'s own module
+        /// doc, explain why this exists at this granularity (one peek per
+        /// schema, not one shared boolean): mirrors `crate::diagram_layout_controller::
+        /// qobject::DiagramLayoutController::has_recovery_warning`'s own
+        /// contract exactly, including returning `false` for an
+        /// out-of-range `schema_index` or a controller with no `LayoutStore`
+        /// configured.
+        #[cxx_name = "diagramLayoutControllerHasRecoveryWarning"]
+        #[qinvokable]
+        fn diagram_layout_controller_has_recovery_warning(
+            self: &WorkspaceModel,
+            schema_index: i32,
+        ) -> bool;
+
+        /// Task 24: whether a real diagram tab was actually built for the
+        /// schema at `schema_index` — `false` for an out-of-range index, or
+        /// for *any* index at all on a `WorkspaceModel` never
+        /// `configureDiagramLayout`d (module doc's own "Task 24" section:
+        /// the harmless degraded mode `configureDiagramLayout`'s own doc
+        /// names). `qml/SchemaWorkspace.qml`'s own per-tab `Loader` guards
+        /// its own `active` binding on this call, so `DiagramCanvas.qml` is
+        /// never instantiated with an invalid `layoutController`/
+        /// `tableModel`/`connectorModel` — every existing shell/tree QML
+        /// test in this crate mounts `SchemaWorkspace.qml` over a
+        /// `WorkspaceModel` that is never wired to a real diagram, and must
+        /// keep working exactly as before this task.
+        #[cxx_name = "hasDiagramTab"]
+        #[qinvokable]
+        fn has_diagram_tab(self: &WorkspaceModel, schema_index: i32) -> bool;
     }
 
     // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` — the module
@@ -198,11 +349,18 @@ pub mod qobject {
 }
 
 use cxx_qt::CxxQtType;
+use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QByteArray, QHash, QModelIndex, QString, QVariant};
 
+use pg_schema_core::layout::LayoutGraph;
 use pg_schema_core::model::SchemaModel;
 
+use crate::diagram_canvas_state::LayoutJobSubmitter;
+use crate::diagram_connector_model::qobject::DiagramConnectorModel;
+use crate::diagram_layout_controller::qobject::DiagramLayoutController;
+use crate::diagram_table_model::qobject::DiagramTableModel;
+use crate::qobject_variant;
 use crate::workspace_model_state::WorkspaceModelState;
 
 // `WorkspaceModel`'s declared `#[base = QAbstractListModel]` only gets
@@ -231,14 +389,110 @@ mod role {
     pub(super) const SCHEMA_INDEX: i32 = 262;
 }
 
+/// One schema tab's own real diagram resources — module doc's own "Task 24"
+/// section. Constructed, `configure`d, and `load_graph`-loaded once, eagerly,
+/// by [`qobject::WorkspaceModel::rebuild_diagram_tabs`], for every schema a
+/// fresh import produces; never re-created on a tab switch, only ever on the
+/// next `set_model` (a fresh or re-import) — see
+/// [`WorkspaceModelRust::diagram_tabs_graveyard`]'s own doc for why a
+/// superseded generation is *retired*, not dropped, unlike the flattened
+/// tree rows' own "wholesale content replacement" policy this file's module
+/// doc otherwise establishes.
+struct DiagramTabResources {
+    controller: cxx::UniquePtr<DiagramLayoutController>,
+    table_model: cxx::UniquePtr<DiagramTableModel>,
+    connector_model: cxx::UniquePtr<DiagramConnectorModel>,
+}
+
 /// The backing Rust struct for [`qobject::WorkspaceModel`]. See the module
 /// doc's "No `configure()` step" section for why this is unconditionally
-/// `Default`-constructible and immediately usable.
+/// `Default`-constructible and immediately usable. `diagram_layout_submit`/
+/// `diagram_tabs`/`diagram_tabs_graveyard` back module doc's own "Task 24"
+/// section: the first is set once, by [`qobject::WorkspaceModel::configure_diagram_layout`]
+/// (`crates/app/src/bootstrap.rs`'s own composition-root call, mirroring
+/// `crate::import_wizard::qobject::ImportWizardBridge::configure`'s
+/// identical "wire a port in ahead of any real caller" shape); `diagram_tabs`
+/// is rebuilt by every [`qobject::WorkspaceModel::set_model`] call, and
+/// `diagram_tabs_graveyard` is what makes that rebuild memory-safe.
+///
+/// ## Why a superseded generation is retired, not dropped —
+/// ## `diagram_tabs_graveyard`
+///
+/// `qml/SchemaWorkspace.qml`'s own per-tab `Loader` hands each `DiagramCanvas.qml`
+/// instance a *direct*, persistent reference to one schema's own real
+/// `DiagramLayoutController`/`DiagramTableModel`/`DiagramConnectorModel` —
+/// bound once, at that `Loader`'s own activation, and never re-evaluated
+/// (module doc's own "Task 24" section: this is deliberate, so the
+/// underlying controller — and its own `LayoutHistory` — survives a tab
+/// switch). A real user *can* trigger a second import while an earlier
+/// one's own diagram tabs are already mounted and visible (`qml/main.qml`'s
+/// own "Import…" menu entry carries no guard against this); dropping
+/// `diagram_tabs` outright on that second `set_model` call would destroy
+/// the underlying C++ `QObject`s an already-mounted `DiagramCanvas.qml`
+/// instance may still hold a live, bound reference to — a genuine
+/// use-after-free, not merely stale data. `WorkspaceModelState::set_model`'s
+/// own doc already accepts, for the entity tree, that "a second successful
+/// import ... simply replaces whatever was retained before" with no special
+/// care for what was previously displayed — but the tree's own exposure
+/// (`QAbstractListModel::data()`, re-queried on demand, invalidated via
+/// `beginResetModel`/`endResetModel`) never hands a raw, retained object
+/// pointer to QML the way this bridge's own diagram-tab getters do, so that
+/// policy's own "no special care needed" reasoning does not carry over
+/// unchanged. Rather than build new, untested QML-side reactive machinery to
+/// force every `Loader` inactive *before* the Rust side destroys anything
+/// (a real fix, but one this task's own brief never names as in scope, and
+/// one this task does not have a dedicated test for) — this bridge instead
+/// keeps every superseded `Vec<DiagramTabResources>` alive here, in
+/// `diagram_tabs_graveyard`, for the remainder of the process's life. This
+/// trades a bounded, rare-event memory retention (one prior generation's
+/// worth of `DiagramLayoutController`/model triples per re-import — a real
+/// but infrequent, user-initiated action, never a hot path) for eliminating
+/// the crash-class risk entirely: an already-mounted `DiagramCanvas.qml`
+/// instance that outlives a re-import keeps pointing at real, live,
+/// never-freed objects — merely the *previous* import's own stale diagram,
+/// a cosmetic gap consistent with (not worse than) the entity tree's own
+/// already-accepted "re-import is a wholesale replacement" policy, rather
+/// than a memory-safety one. Nothing in this bridge ever reads
+/// `diagram_tabs_graveyard` back out; it exists solely for its own `Drop`
+/// impl to run once, at process exit, alongside every other field this
+/// struct retains.
 #[derive(Default)]
 pub struct WorkspaceModelRust {
     state: WorkspaceModelState,
     has_model: bool,
     schema_names: qobject::QList_QString,
+    diagram_layout_submit: Option<LayoutJobSubmitter>,
+    diagram_tabs: Vec<DiagramTabResources>,
+    diagram_tabs_graveyard: Vec<Vec<DiagramTabResources>>,
+}
+
+/// Shared bounds-checked lookup for the three `diagramLayoutControllerFor`/
+/// `diagramTableModelFor`/`diagramConnectorModelFor` invokables below — a
+/// negative or out-of-range `schema_index` (including one presented before
+/// any `set_model` has ever run, leaving `diagram_tabs` empty) returns
+/// `None` uniformly, rather than each call site re-deriving the identical
+/// `i32`-to-`usize` conversion and bounds check three times over. Takes the
+/// already-`rust_mut()`-projected backing struct directly (not `Pin<&mut
+/// qobject::WorkspaceModel>`) so every call site still does its own
+/// `self.as_mut().rust_mut()` reborrow inline, matching this file's own
+/// established idiom elsewhere.
+fn diagram_tab_at(
+    rust: &mut WorkspaceModelRust,
+    schema_index: i32,
+) -> Option<&mut DiagramTabResources> {
+    let schema_index = usize::try_from(schema_index).ok()?;
+    rust.diagram_tabs.get_mut(schema_index)
+}
+
+/// Installs `new_tabs` as `rust.diagram_tabs`, retiring whatever generation
+/// was there before into `rust.diagram_tabs_graveyard` rather than dropping
+/// it outright — [`WorkspaceModelRust::diagram_tabs_graveyard`]'s own doc
+/// has the full memory-safety rationale (a re-import must never destroy a
+/// `DiagramLayoutController`/model an already-mounted `qml/DiagramCanvas.qml`
+/// instance may still hold a live, bound reference to).
+fn retire_diagram_tabs(rust: &mut WorkspaceModelRust, new_tabs: Vec<DiagramTabResources>) {
+    let previous = std::mem::replace(&mut rust.diagram_tabs, new_tabs);
+    rust.diagram_tabs_graveyard.push(previous);
 }
 
 impl qobject::WorkspaceModel {
@@ -271,6 +525,148 @@ impl qobject::WorkspaceModel {
         unsafe {
             self.as_mut().end_reset_model();
         }
+        self.as_mut().rebuild_diagram_tabs();
+    }
+
+    /// Wires this bridge to `submit` — module doc's own "Task 24" section.
+    /// Plain Rust method, never exposed to QML: [`LayoutJobSubmitter`] is
+    /// not a QML-representable type, mirroring `crate::diagram_layout_controller::
+    /// qobject::DiagramLayoutController::configure`'s identical stance.
+    /// Safe to call before or after any `set_model`: [`Self::rebuild_diagram_tabs`]
+    /// always reads `diagram_layout_submit` fresh. A `WorkspaceModel` this
+    /// is never called on (every existing shell/tree QML test in this
+    /// crate, none of which needs a real diagram) simply builds no diagram
+    /// tabs at all on import — a real, but harmless, degraded mode, never a
+    /// panic.
+    pub fn configure_diagram_layout(mut self: Pin<&mut Self>, submit: LayoutJobSubmitter) {
+        self.as_mut().rust_mut().diagram_layout_submit = Some(submit);
+    }
+
+    /// (Re)builds `diagram_tabs` from scratch, one real, `configure`d,
+    /// `load_graph`-loaded triple per schema `state` now retains — module
+    /// doc's own "Task 24" section has the full design and its rationale.
+    /// Builds nothing (an empty `diagram_tabs`) when [`Self::configure_diagram_layout`]
+    /// was never called — the harmless degraded mode that method's own doc
+    /// names.
+    fn rebuild_diagram_tabs(mut self: Pin<&mut Self>) {
+        let Some(submit) = self.diagram_layout_submit.clone() else {
+            retire_diagram_tabs(self.as_mut().rust_mut().get_mut(), Vec::new());
+            return;
+        };
+
+        let mut tabs = Vec::new();
+        for schema in self.state.schemas() {
+            let graph = LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
+                // A caller bug, not a real-data possibility (`LayoutGraph::
+                // from_schema_model`'s own doc: "schema's own entity ids are
+                // already unique... cannot actually occur here") — degraded,
+                // never a panic, per docs/standards/logging-errors.md's
+                // "no unwrap/expect/panic! on production paths".
+                tracing::warn!(
+                    %error,
+                    schema = %schema.name().as_str(),
+                    "diagram-layout: failed to build a LayoutGraph for a real imported schema; \
+                     that schema's own diagram tab renders empty",
+                );
+                LayoutGraph::new()
+            });
+
+            let mut controller = DiagramLayoutController::new();
+            let mut table_model = DiagramTableModel::new();
+            let mut connector_model = DiagramConnectorModel::new();
+            controller.pin_mut().configure(
+                submit.clone(),
+                table_model.pin_mut().qt_thread(),
+                connector_model.pin_mut().qt_thread(),
+            );
+            controller.pin_mut().load_graph(graph);
+
+            tabs.push(DiagramTabResources {
+                controller,
+                table_model,
+                connector_model,
+            });
+        }
+
+        retire_diagram_tabs(self.as_mut().rust_mut().get_mut(), tabs);
+    }
+
+    /// Task 24: see the bridge's own `diagramLayoutControllerFor` doc.
+    pub fn diagram_layout_controller_for(mut self: Pin<&mut Self>, schema_index: i32) -> QVariant {
+        let Some(resources) = diagram_tab_at(self.as_mut().rust_mut().get_mut(), schema_index)
+        else {
+            return QVariant::default();
+        };
+        qobject_variant::qobject_to_qvariant_cpp_owned(resources.controller.pin_mut().upcast_pin())
+    }
+
+    /// Task 24: see the bridge's own `diagramTableModelFor` doc.
+    pub fn diagram_table_model_for(mut self: Pin<&mut Self>, schema_index: i32) -> QVariant {
+        let Some(resources) = diagram_tab_at(self.as_mut().rust_mut().get_mut(), schema_index)
+        else {
+            return QVariant::default();
+        };
+        qobject_variant::qobject_to_qvariant_cpp_owned(resources.table_model.pin_mut().upcast_pin())
+    }
+
+    /// Task 24: see the bridge's own `diagramConnectorModelFor` doc.
+    pub fn diagram_connector_model_for(mut self: Pin<&mut Self>, schema_index: i32) -> QVariant {
+        let Some(resources) = diagram_tab_at(self.as_mut().rust_mut().get_mut(), schema_index)
+        else {
+            return QVariant::default();
+        };
+        qobject_variant::qobject_to_qvariant_cpp_owned(
+            resources.connector_model.pin_mut().upcast_pin(),
+        )
+    }
+
+    /// Task 24: see the bridge's own `diagramLayoutControllerHasRecoveryWarning`
+    /// doc.
+    pub fn diagram_layout_controller_has_recovery_warning(&self, schema_index: i32) -> bool {
+        let Ok(schema_index) = usize::try_from(schema_index) else {
+            return false;
+        };
+        self.diagram_tabs
+            .get(schema_index)
+            .is_some_and(|resources| resources.controller.has_recovery_warning())
+    }
+
+    /// Task 24: see the bridge's own `hasDiagramTab` doc.
+    pub fn has_diagram_tab(&self, schema_index: i32) -> bool {
+        let Ok(schema_index) = usize::try_from(schema_index) else {
+            return false;
+        };
+        self.diagram_tabs.get(schema_index).is_some()
+    }
+
+    /// Task 24: mutable, Rust-typed access to one schema tab's own real
+    /// `DiagramLayoutController` — not `#[qinvokable]` (QML never needs raw
+    /// Rust-typed access; `diagramLayoutControllerFor` above already hands
+    /// it the real object, `QVariant`-wrapped). Exists so a caller that
+    /// already holds the real Rust type — this crate's own QML integration
+    /// tests, wiring a `FakeLayoutStore` onto one schema's own controller
+    /// via its real `configure_layout_store` before ever mounting any QML —
+    /// can reach it, mirroring `crate::diagram_layout_controller::qobject::
+    /// DiagramLayoutController::layout_snapshot`'s own identical "plain
+    /// `pub fn` for a caller that already holds the real Rust type"
+    /// rationale.
+    pub fn diagram_layout_controller_mut(
+        self: Pin<&mut Self>,
+        schema_index: usize,
+    ) -> Option<Pin<&mut DiagramLayoutController>> {
+        let Ok(schema_index) = i32::try_from(schema_index) else {
+            return None;
+        };
+        // Moves `self` directly (the sole use in this function) rather than
+        // reborrowing via `.as_mut()`: this method's own return type must
+        // carry `self`'s *external* lifetime all the way out, which a
+        // `.as_mut()` reborrow (bounded by the local `self` binding's own
+        // scope) cannot provide — unlike `diagram_layout_controller_for`/
+        // `diagram_table_model_for`/`diagram_connector_model_for` above,
+        // which reborrow freely because their own return type (`QVariant`)
+        // is owned, carrying no borrowed lifetime out at all.
+        diagram_tab_at(self.rust_mut().get_mut(), schema_index)
+            .map(|resources| resources.controller.pin_mut())
     }
 
     /// Toggles the schema at `schema_index`'s expanded/collapsed state and
@@ -334,5 +730,368 @@ impl qobject::WorkspaceModel {
             role::SCHEMA_INDEX => QVariant::from(&row.schema_index),
             _ => QVariant::default(),
         }
+    }
+}
+
+// --- Task 24: diagram-tab construction/wiring tests over the real
+// #[qobject], constructed directly with no QGuiApplication — mirrors
+// `crate::diagram_layout_controller`'s own identically-shaped, identically-
+// justified precedent (that file's own test-module doc: every method
+// exercised below is purely synchronous, since none of it routes through
+// `CxxQtThread::queue(...)` actually being *dispatched* — `load_graph`
+// itself already sets `DiagramLayoutControllerRust::graph` synchronously,
+// before ever submitting a job, `crate::diagram_layout_controller::qobject::
+// DiagramLayoutController::load_graph`'s own doc). Proving that the *real*
+// rows a loaded graph produces actually reach `DiagramTableModel`/
+// `DiagramConnectorModel` needs a real, running Qt event loop — that full,
+// rendered proof lives in `crates/ui/tests/schema_workspace_diagram_qml.rs`
+// instead (this module's own scope is the wiring: how many tabs get built,
+// which schema's own triple `diagramLayoutControllerFor`/etc. hand back,
+// and the recovery-warning peek's own bounds/gating — not re-proving
+// `pg_schema_core::layout::LayoutGraph::from_schema_model`'s own conversion
+// correctness, already covered end to end by `crates/core/src/layout/
+// graph.rs`'s own tests). ------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use pg_schema_core::layout::{LayoutSnapshot, LayoutStore, LayoutStoreError};
+    use pg_schema_core::model::{EntityId, ObjectName, RowSecurity, Table};
+    use pg_schema_core::ports::CancellationHandle;
+
+    /// A schema with one table per name in `table_names`, no FKs, no other
+    /// entity kinds — this module's own tests care about *how many* diagram
+    /// tabs `set_model` builds and which schema each one belongs to, not
+    /// about `LayoutGraph::from_schema_model`'s own conversion correctness
+    /// (already covered by `crates/core/src/layout/graph.rs`'s own tests),
+    /// so a minimal, FK-free fixture is enough.
+    fn schema_model(schema_name: &str, table_names: &[&str]) -> SchemaModel {
+        let tables = table_names
+            .iter()
+            .map(|table_name| {
+                Table::new(
+                    EntityId::new(format!("tbl_{schema_name}_{table_name}")).unwrap(),
+                    ObjectName::new(*table_name).unwrap(),
+                    None,
+                    false,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    RowSecurity::new(false, false),
+                    vec![],
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        SchemaModel::new(
+            EntityId::new(format!("sch_{schema_name}")).unwrap(),
+            ObjectName::new(schema_name).unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    struct NoopHandle;
+    impl CancellationHandle for NoopHandle {
+        fn cancel(&self) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// A synchronous fake [`LayoutJobSubmitter`]: calls `compute` and
+    /// `on_complete` inline, on the calling thread — mirrors
+    /// `crate::diagram_canvas_state`'s own identically-shaped, identically-
+    /// justified `synchronous_submitter` fixture (that module's own test
+    /// module doc: proves the real wiring without needing any real
+    /// background runtime or Qt machinery). Local, not reused: `crate::
+    /// diagram_canvas_state`'s own copy is `cfg(test)`-private to that
+    /// file's own test module, this crate's own established "cannot be
+    /// reused directly … stays local" precedent (`crate::test_support`'s
+    /// own module doc).
+    fn synchronous_submitter() -> LayoutJobSubmitter {
+        Arc::new(|compute, on_complete| {
+            on_complete(compute());
+            Box::new(NoopHandle)
+        })
+    }
+
+    /// A `LayoutStore` test double — mirrors `crate::diagram_layout_controller`'s
+    /// own local, identically-shaped fixture (that file's own doc: "cannot
+    /// be reused directly … stays local").
+    struct FakeLayoutStore {
+        recovery_warning: Mutex<Option<String>>,
+    }
+
+    impl LayoutStore for FakeLayoutStore {
+        fn load(&self) -> Result<LayoutSnapshot, LayoutStoreError> {
+            Ok(LayoutSnapshot::new())
+        }
+
+        fn save(&self, _snapshot: &LayoutSnapshot) -> Result<(), LayoutStoreError> {
+            Ok(())
+        }
+
+        fn take_recovery_warning(&self) -> Option<String> {
+            self.recovery_warning.lock().unwrap().take()
+        }
+
+        fn has_recovery_warning(&self) -> bool {
+            self.recovery_warning.lock().unwrap().is_some()
+        }
+    }
+
+    // --- diagram_layout_controller_for / diagram_table_model_for /
+    // diagram_connector_model_for -------------------------------------------
+
+    #[test]
+    fn a_fresh_workspace_model_hands_out_no_diagram_tabs() {
+        let mut model = qobject::WorkspaceModel::new();
+
+        assert!(!model.pin_mut().diagram_layout_controller_for(0).is_valid());
+        assert!(!model.pin_mut().diagram_table_model_for(0).is_valid());
+        assert!(!model.pin_mut().diagram_connector_model_for(0).is_valid());
+    }
+
+    #[test]
+    fn set_model_without_configure_diagram_layout_builds_no_diagram_tabs() {
+        let mut model = qobject::WorkspaceModel::new();
+
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+
+        assert!(
+            !model.pin_mut().diagram_layout_controller_for(0).is_valid(),
+            "a WorkspaceModel never wired to a real LayoutJobSubmitter must degrade harmlessly, \
+             not panic"
+        );
+    }
+
+    #[test]
+    fn configure_diagram_layout_then_set_model_builds_one_triple_per_schema() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+
+        assert!(model.pin_mut().diagram_layout_controller_for(0).is_valid());
+        assert!(model.pin_mut().diagram_table_model_for(0).is_valid());
+        assert!(model.pin_mut().diagram_connector_model_for(0).is_valid());
+        assert!(model.pin_mut().diagram_layout_controller_for(1).is_valid());
+        assert!(
+            !model.pin_mut().diagram_layout_controller_for(2).is_valid(),
+            "only two schemas were imported"
+        );
+    }
+
+    #[test]
+    fn a_negative_schema_index_is_treated_the_same_as_out_of_range() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+
+        assert!(!model.pin_mut().diagram_layout_controller_for(-1).is_valid());
+        assert!(!model.pin_mut().diagram_table_model_for(-1).is_valid());
+        assert!(!model.pin_mut().diagram_connector_model_for(-1).is_valid());
+    }
+
+    // --- has_diagram_tab ------------------------------------------------
+
+    #[test]
+    fn has_diagram_tab_is_false_before_any_configure_diagram_layout_call() {
+        let mut model = qobject::WorkspaceModel::new();
+
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+
+        assert!(
+            !model.has_diagram_tab(0),
+            "qml/SchemaWorkspace.qml's own per-tab Loader relies on this to never instantiate \
+             DiagramCanvas.qml with an invalid controller"
+        );
+    }
+
+    #[test]
+    fn has_diagram_tab_is_true_only_for_in_range_schemas_after_a_real_import() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+
+        assert!(model.has_diagram_tab(0));
+        assert!(model.has_diagram_tab(1));
+        assert!(!model.has_diagram_tab(2));
+        assert!(!model.has_diagram_tab(-1));
+    }
+
+    #[test]
+    fn diagram_layout_controller_for_is_stable_across_calls_and_distinct_per_schema() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+
+        let first_call = model.pin_mut().diagram_layout_controller_for(0);
+        let second_call = model.pin_mut().diagram_layout_controller_for(0);
+        assert_eq!(
+            first_call, second_call,
+            "the same schema's own controller must be the identical object on repeat calls -- \
+             never re-created, so LayoutHistory/layout_snapshot survive a tab switch"
+        );
+
+        let other_schema = model.pin_mut().diagram_layout_controller_for(1);
+        assert_ne!(
+            first_call, other_schema,
+            "different schemas must each get their own distinct controller"
+        );
+    }
+
+    #[test]
+    fn a_re_import_replaces_the_previous_diagram_tabs_wholesale() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+        assert!(model.pin_mut().diagram_layout_controller_for(1).is_valid());
+
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("finance", &["invoices"])]);
+
+        assert!(model.pin_mut().diagram_layout_controller_for(0).is_valid());
+        assert!(
+            !model.pin_mut().diagram_layout_controller_for(1).is_valid(),
+            "the re-import only carried one schema"
+        );
+    }
+
+    #[test]
+    fn a_re_import_retires_the_previous_diagram_tabs_generation_instead_of_dropping_it() {
+        // `WorkspaceModelRust::diagram_tabs_graveyard`'s own doc has the
+        // full memory-safety rationale: a superseded generation is *moved*
+        // into the graveyard, never dropped outright, so an already-mounted
+        // `qml/DiagramCanvas.qml` instance that still holds a live,
+        // `required property`-bound reference to a previous import's own
+        // controller/model triple never has it destroyed out from under it
+        // (a genuine use-after-free otherwise). This test proves the
+        // structural half of that guarantee directly against the retained
+        // private field (this test module is a descendant of the same
+        // module `WorkspaceModelRust` is declared in, per ordinary Rust
+        // privacy rules) — the runtime half (no crash on a real re-import
+        // while a real Loader is active) is exactly what a use-after-free
+        // would otherwise violate, which a safe-Rust unit test cannot
+        // itself force or detect; this assertion is the closest positive,
+        // white-box proof available that the mitigation's own mechanism
+        // (retire, never drop-in-place) is actually wired in.
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("finance", &["invoices"])]);
+
+        // Two retired generations: the initial (empty) one `diagram_tabs`
+        // started with, replaced by the first real import's own set_model
+        // call, and the first import's own one-schema generation, replaced
+        // by the second (the "re-import") — neither was ever dropped
+        // outright, both are still sitting in the graveyard.
+        assert_eq!(model.diagram_tabs_graveyard.len(), 2);
+        assert!(model.diagram_tabs_graveyard[0].is_empty());
+        assert_eq!(
+            model.diagram_tabs_graveyard[1].len(),
+            1,
+            "the retired generation must still carry its own one schema's own real controller \
+             triple, not an emptied stand-in"
+        );
+        // And the current, live generation is exactly the re-import's own
+        // one schema — the graveyard holds the *old* generations
+        // additionally, never in place of the current one.
+        assert_eq!(model.diagram_tabs.len(), 1);
+    }
+
+    // --- diagram_layout_controller_has_recovery_warning ---------------------
+
+    #[test]
+    fn diagram_layout_controller_has_recovery_warning_peeks_at_the_right_schemas_own_controller() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+
+        let store: Arc<dyn LayoutStore> = Arc::new(FakeLayoutStore {
+            recovery_warning: Mutex::new(Some("layout.json was corrupt".to_string())),
+        });
+        model
+            .pin_mut()
+            .diagram_layout_controller_mut(1)
+            .unwrap()
+            .configure_layout_store(store);
+
+        assert!(
+            !model.diagram_layout_controller_has_recovery_warning(0),
+            "schema 0's own controller was never configured with a store at all"
+        );
+        assert!(model.diagram_layout_controller_has_recovery_warning(1));
+
+        // Non-consuming: a second peek still sees the same pending warning.
+        assert!(model.diagram_layout_controller_has_recovery_warning(1));
+    }
+
+    #[test]
+    fn diagram_layout_controller_has_recovery_warning_is_false_out_of_range() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+
+        assert!(!model.diagram_layout_controller_has_recovery_warning(5));
+        assert!(!model.diagram_layout_controller_has_recovery_warning(-1));
     }
 }

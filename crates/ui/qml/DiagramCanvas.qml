@@ -259,16 +259,20 @@ import PgSchema.ConnectionManagement 1.0
 // drain-and-display idiom `ConnectionManager.qml`'s own
 // `configRecoveryNotice` already establishes for the identical
 // missing-or-corrupt-data recovery shape, applied here directly (`take`,
-// not `has`) because this component, unlike `ConnectionManager.qml`, is
-// never hosted behind a lazy `Loader` today — it is always eagerly
-// instantiated wherever it is used, so there is no "might never actually
-// mount" race for a peek-based `has` to guard against. `crate::diagram_layout_controller`'s
-// own `hasRecoveryWarning` exists anyway, mirroring the take/has pair's
-// full established shape, for whenever `specs/diagram-layout/tasks.md` task
-// 23's own deferred "mount this behind `SchemaWorkspace.qml`'s per-tab lazy
-// content area" lands and reopens the identical race
-// `ConnectionManager.qml`'s own `main.qml` fix (commit `99b6b99`) already
-// solved once for the connection-management surface.
+// not `has`). This component IS now hosted behind a lazy `Loader` —
+// `specs/diagram-layout/tasks.md` task 24 mounted it behind
+// `SchemaWorkspace.qml`'s own per-tab `diagramTabRepeater` — which reopens
+// the identical "might never actually mount" race `ConnectionManager.qml`'s
+// own `main.qml` fix (commit `99b6b99`) already solved once for the
+// connection-management surface. The one-shot `take` here stays safe
+// because task 24 handles the race one layer up, not inside this file:
+// each `Loader`'s own `Component.onCompleted` (`SchemaWorkspace.qml`)
+// peeks `WorkspaceModel::diagramLayoutControllerHasRecoveryWarning` — the
+// `crate::diagram_layout_controller`'s own peek-based `hasRecoveryWarning`
+// this paragraph used to describe as unused — and force-activates the
+// Loader if a warning is pending on a tab the user hasn't visited yet, so
+// by the time this component's own `Component.onCompleted` below ever
+// runs and calls `take`, the Loader is guaranteed already active.
 //
 // ## Task 22 amendment: a real Undo control, and making the mode/undo
 // ## surface genuinely reactive

@@ -207,8 +207,6 @@ workspace-tree-group-materialized-views = Materialized views
 workspace-tree-group-functions = Functions
 workspace-tree-group-procedures = Procedures
 
-workspace-schema-tab-placeholder = Diagram rendering for { $schemaName } is provided by a later feature.
-
 ## diagram-layout-* — DiagramCanvas.qml's own layout-mode toggle, reset
 ## command, undo control, and confirmation dialog (specs/diagram-layout/
 ## tasks.md task 22).

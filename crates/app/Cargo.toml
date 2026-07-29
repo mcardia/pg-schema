@@ -49,6 +49,20 @@ cxx-qt-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# `crates/ui`'s own `test-support`-gated `QmlSmokeProbe`
+# (`ui::qml_smoke_probe`) -- `specs/diagram-layout/tasks.md` task 24's own
+# `tests/diagram_layout_real_workspace_integration.rs` needs it to read
+# real, rendered QML-tree state (`SchemaWorkspace.qml`'s own
+# `diagramTabRepeater`/`Loader`/`DiagramCanvas` structure) back into Rust
+# for assertions -- no `#[qml_element]` bridge exposes that purely-QML
+# structural state any other way, and every one of `crates/ui`'s own QML
+# tests already establishes `QmlSmokeProbe` as this codebase's one, sole
+# mechanism for exactly this need. Mirrors `crates/ui/Cargo.toml`'s own
+# self-dependency comment: the workspace's `resolver = "3"` scopes this
+# feature activation to `app`'s own test builds only (`cargo test -p app`/
+# `cargo nextest run -p app`) -- a plain `cargo build -p app --release`
+# never activates it, since nothing in that build graph requests it.
+ui = { path = "../ui", features = ["test-support"] }
 # The Docker-gated smoke test's own "control connection" idiom (applying
 # `fixtures/acme.sql` before the real import runs) -- mirrors
 # `crates/adapter-pg/tests/import_orchestrator_integration.rs`'s identical

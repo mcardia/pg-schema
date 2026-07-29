@@ -170,8 +170,6 @@ workspace-tree-group-materialized-views = Visões materializadas
 workspace-tree-group-functions = Funções
 workspace-tree-group-procedures = Procedimentos
 
-workspace-schema-tab-placeholder = A renderização do diagrama para { $schemaName } é fornecida por um recurso futuro.
-
 ## diagram-layout-* — mirrors en.ftl's DiagramCanvas.qml layout-mode toggle,
 ## reset command, undo control, and confirmation dialog
 ## (specs/diagram-layout/tasks.md task 22).

@@ -317,9 +317,33 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
     // The schema tabs + entity tree bridge (`specs/reverse-engineering/
     // tasks.md` task 22): constructed before `import_wizard_bridge` below,
     // so its own `qt_thread()` handle already exists to hand over. No
-    // `configure()` call -- `ui::workspace_model`'s own "No `configure()`
-    // step" doc.
+    // `configure()` call for the tree/tab surface itself -- `ui::workspace_model`'s
+    // own "No `configure()` step" doc.
     let mut workspace_model = WorkspaceModel::new();
+
+    // `specs/diagram-layout/tasks.md` task 24: wires `workspace_model`'s own
+    // per-schema diagram-tab construction (`ui::workspace_model`'s own "Task
+    // 24" module-doc section) to the real `layout_jobs::LayoutJobRunner`
+    // already sitting on `composition` (task 18) -- the same wrapping idiom
+    // `crate::composition`'s own
+    // `layout_job_runner_delivers_a_real_diagram_layout_outcome_through_submit_layout_job`
+    // test and `crates/app/tests/diagram_layout_end_to_end_smoke_integration.rs`'s
+    // own `real_submitter` helper already establish: `Arc::clone(&composition.layout_jobs)`,
+    // wrapped as `Arc::new(move |compute, on_complete| layout_jobs.submit(compute, on_complete))`.
+    // From this point on, every real import's own `WorkspaceModel::set_model`
+    // call builds a real, `configure`d, `load_graph`-loaded
+    // `DiagramLayoutController`/`DiagramTableModel`/`DiagramConnectorModel`
+    // triple per schema -- reachable from QML via `qml/SchemaWorkspace.qml`'s
+    // own per-tab `Loader`, which calls `workspaceModel.diagramLayoutControllerFor(...)`/
+    // `diagramTableModelFor(...)`/`diagramConnectorModelFor(...)`.
+    {
+        let layout_jobs = Arc::clone(&composition.layout_jobs);
+        let diagram_layout_submitter: ui::diagram_canvas_state::LayoutJobSubmitter =
+            Arc::new(move |compute, on_complete| layout_jobs.submit(compute, on_complete));
+        workspace_model
+            .pin_mut()
+            .configure_diagram_layout(diagram_layout_submitter);
+    }
 
     // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
     // 21): reuses the exact `SessionRegistry` instance

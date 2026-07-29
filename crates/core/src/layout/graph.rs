@@ -47,7 +47,9 @@
 //! before that algorithm's own shape is decided, would guess at a design
 //! this task is not chartered to make.
 
-use super::super::model::{CrossReferenceGraph, CrossReferenceKind, EntityId};
+use super::super::model::{
+    ConstraintKind, CrossReferenceGraph, CrossReferenceKind, EntityId, SchemaModel,
+};
 use thiserror::Error;
 
 /// Which of diagram-layout's node-set entity kinds a [`LayoutNode`]
@@ -277,12 +279,99 @@ impl LayoutGraph {
 
         Ok(graph)
     }
+
+    /// Builds a layout graph for one schema diagram directly from an
+    /// already-imported [`SchemaModel`] — the counterpart to
+    /// [`LayoutGraph::from_cross_references`] for a caller that only has
+    /// the assembled model in hand, not the whole import's
+    /// `CrossReferenceGraph` (`specs/diagram-layout/tasks.md` task 24: a
+    /// real running app's `ui::workspace_model` retains the imported
+    /// `Vec<SchemaModel>`, never the `CrossReferenceGraph`
+    /// `reverse_engineering::orchestrator::assemble` computes and discards
+    /// once assembly finishes). This needs nothing beyond `schema` itself:
+    /// every FK constraint's own `referenced_table` field already carries a
+    /// fully resolved [`super::super::model::Reference`] (`external`
+    /// computed, `qualifiedName` corrected) by that same assembly step
+    /// (`reverse_engineering::orchestrator::corrected_constraint`) — an
+    /// external FK (`reference.external()`) is skipped exactly like
+    /// [`LayoutGraph::from_cross_references`]'s own "target does not
+    /// resolve to a node in `nodes`" case, and so is one whose (internal)
+    /// target simply is not one of *this* schema's own nodes — a
+    /// cross-schema FK, resolved internal to the whole import but not part
+    /// of this one diagram's own node set, the identical distinction that
+    /// function's own docs describe.
+    ///
+    /// Node set: every table, view, and materialized view `schema` carries
+    /// (diagram-layout's own node set, model-files.md's Layout data
+    /// section), in that order — a zero-table schema produces an empty
+    /// graph, not an error (spec.md's own placement-engine exception).
+    /// Never fails in practice: `schema`'s own entity ids are already
+    /// unique (each minted once, by import assembly), so
+    /// [`LayoutGraphError::DuplicateNode`] cannot actually occur here —
+    /// this still returns a `Result` rather than panicking, mirroring
+    /// [`LayoutGraph::from_cross_references`]'s own identical stance for
+    /// the identical reason (a caller bug, not a data-shape possibility).
+    pub fn from_schema_model(schema: &SchemaModel) -> Result<Self, LayoutGraphError> {
+        let mut graph = Self::new();
+        let qualified_name =
+            |object_name: &str| format!("{}.{}", schema.name().as_str(), object_name);
+
+        for table in schema.tables() {
+            graph.add_node(LayoutNode::new(
+                table.id().clone(),
+                qualified_name(table.name().as_str()),
+                NodeKind::Table,
+            ))?;
+        }
+        for view in schema.views() {
+            graph.add_node(LayoutNode::new(
+                view.id().clone(),
+                qualified_name(view.name().as_str()),
+                NodeKind::View,
+            ))?;
+        }
+        for materialized_view in schema.materialized_views() {
+            graph.add_node(LayoutNode::new(
+                materialized_view.id().clone(),
+                qualified_name(materialized_view.name().as_str()),
+                NodeKind::MaterializedView,
+            ))?;
+        }
+
+        for table in schema.tables() {
+            let from_id = table.id().clone();
+            for constraint in table.constraints() {
+                let ConstraintKind::ForeignKey {
+                    referenced_table, ..
+                } = constraint.kind()
+                else {
+                    continue;
+                };
+                if referenced_table.external() {
+                    continue;
+                }
+                let Some(to_id) = graph
+                    .node_by_qualified_name(referenced_table.qualified_name())
+                    .map(|node| node.id().clone())
+                else {
+                    continue;
+                };
+                graph.add_edge(from_id.clone(), to_id)?;
+            }
+        }
+
+        Ok(graph)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::EntityNamespace;
+    use crate::model::{
+        Constraint, DataType, Deferrability, Definition, DeleteAction, EntityNamespace, MatchType,
+        MaterializedView, ObjectName, Reference, ReferentialAction, RowSecurity, Table, View,
+        ViewColumn,
+    };
 
     fn id(value: &str) -> EntityId {
         EntityId::new(value).unwrap()
@@ -621,5 +710,251 @@ mod tests {
             graph.node(&id("mvw_mv_stock_summary")).unwrap().kind(),
             NodeKind::MaterializedView
         );
+    }
+
+    // --- from_schema_model (`specs/diagram-layout/tasks.md` task 24) -----
+
+    fn name(value: &str) -> ObjectName {
+        ObjectName::new(value).unwrap()
+    }
+
+    /// A foreign-key constraint on `columns` referencing `reference`,
+    /// otherwise the most inert values every field allows — mirrors
+    /// `crate::model::constraint`'s own test fixtures.
+    fn foreign_key(columns: &[&str], reference: Reference) -> Constraint {
+        Constraint::new(
+            id(&format!("con_fk_{}", columns.join("_"))),
+            name(&format!("fk_{}", columns.join("_"))),
+            ConstraintKind::ForeignKey {
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                referenced_table: reference,
+                referenced_columns: vec!["id".to_string()],
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        )
+    }
+
+    /// A table named `value`, with no constraints beyond whatever
+    /// `constraints` supplies — mirrors `ui::workspace_model_state`'s own
+    /// `table()` test fixture, extended with a `constraints` parameter this
+    /// module's own tests need.
+    fn table_with_constraints(value: &str, constraints: Vec<Constraint>) -> Table {
+        Table::new(
+            id(&format!("tbl_{value}")),
+            name(value),
+            None,
+            false,
+            vec![],
+            constraints,
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        )
+    }
+
+    fn view(value: &str) -> View {
+        View::new(
+            id(&format!("vw_{value}")),
+            name(value),
+            vec![ViewColumn::new(
+                name("x"),
+                DataType::new("integer").unwrap(),
+                None,
+            )],
+            Definition::new("SELECT 1").unwrap(),
+            vec![],
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn materialized_view(value: &str) -> MaterializedView {
+        MaterializedView::new(
+            id(&format!("mvw_{value}")),
+            name(value),
+            vec![ViewColumn::new(
+                name("x"),
+                DataType::new("integer").unwrap(),
+                None,
+            )],
+            Definition::new("SELECT 1").unwrap(),
+            vec![],
+            true,
+            vec![],
+            None,
+        )
+    }
+
+    /// A flat, no-frills schema fixture — mirrors
+    /// `ui::workspace_model_state`'s own identically-shaped `schema()` test
+    /// helper.
+    #[allow(clippy::too_many_arguments)]
+    fn schema(
+        schema_name: &str,
+        tables: Vec<Table>,
+        views: Vec<View>,
+        materialized_views: Vec<MaterializedView>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(&format!("sch_{schema_name}")),
+            name(schema_name),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            views,
+            materialized_views,
+            vec![],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn from_schema_model_on_an_empty_schema_produces_an_empty_graph_not_an_error() {
+        let model = schema("empty", vec![], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 0);
+        assert_eq!(graph.edge_count(), 0);
+    }
+
+    #[test]
+    fn from_schema_model_builds_a_node_for_every_table_view_and_materialized_view() {
+        let model = schema(
+            "hr",
+            vec![table_with_constraints("employees", vec![])],
+            vec![view("v_employees")],
+            vec![materialized_view("mv_employees")],
+        );
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 3);
+        assert_eq!(
+            graph.node(&id("tbl_employees")).unwrap().qualified_name(),
+            "hr.employees"
+        );
+        assert_eq!(
+            graph.node(&id("tbl_employees")).unwrap().kind(),
+            NodeKind::Table
+        );
+        assert_eq!(
+            graph.node(&id("vw_v_employees")).unwrap().kind(),
+            NodeKind::View
+        );
+        assert_eq!(
+            graph.node(&id("mvw_mv_employees")).unwrap().kind(),
+            NodeKind::MaterializedView
+        );
+    }
+
+    #[test]
+    fn from_schema_model_builds_an_edge_for_an_internal_foreign_key() {
+        let departments = table_with_constraints("departments", vec![]);
+        let employees = table_with_constraints(
+            "employees",
+            vec![foreign_key(
+                &["department_id"],
+                Reference::new("hr.departments", false).unwrap(),
+            )],
+        );
+        let model = schema("hr", vec![departments, employees], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 2);
+        assert_eq!(graph.edge_count(), 1);
+        assert_eq!(graph.edges()[0].from(), &id("tbl_employees"));
+        assert_eq!(graph.edges()[0].to(), &id("tbl_departments"));
+    }
+
+    #[test]
+    fn from_schema_model_skips_an_external_foreign_key() {
+        let orders = table_with_constraints(
+            "orders",
+            vec![foreign_key(
+                &["legacy_customer_id"],
+                Reference::new("other_app.legacy_customers", true).unwrap(),
+            )],
+        );
+        let model = schema("sales", vec![orders], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 1);
+        assert_eq!(graph.edge_count(), 0);
+    }
+
+    #[test]
+    fn from_schema_model_skips_an_internal_foreign_key_whose_target_is_on_a_different_schemas_own_diagram()
+     {
+        // "hr.employees" resolved internal to the whole import (external:
+        // false) but this diagram's own node set — schema "sales" alone —
+        // has no node for it: the identical cross-schema-FK distinction
+        // `LayoutGraph::from_cross_references`'s own module docs describe.
+        let customers = table_with_constraints(
+            "customers",
+            vec![foreign_key(
+                &["account_manager"],
+                Reference::new("hr.employees", false).unwrap(),
+            )],
+        );
+        let model = schema("sales", vec![customers], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 1);
+        assert_eq!(graph.edge_count(), 0);
+    }
+
+    #[test]
+    fn from_schema_model_builds_a_self_referencing_edge() {
+        let employees = table_with_constraints(
+            "employees",
+            vec![foreign_key(
+                &["manager_id"],
+                Reference::new("hr.employees", false).unwrap(),
+            )],
+        );
+        let model = schema("hr", vec![employees], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.edge_count(), 1);
+        assert_eq!(graph.edges()[0].from(), graph.edges()[0].to());
+    }
+
+    #[test]
+    fn from_schema_model_ignores_a_non_foreign_key_constraint() {
+        let employees = table_with_constraints(
+            "employees",
+            vec![Constraint::new(
+                id("con_pk_employees"),
+                name("pk_employees"),
+                ConstraintKind::PrimaryKey {
+                    columns: vec!["id".to_string()],
+                    include: vec![],
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+        );
+        let model = schema("hr", vec![employees], vec![], vec![]);
+
+        let graph = LayoutGraph::from_schema_model(&model).unwrap();
+
+        assert_eq!(graph.node_count(), 1);
+        assert_eq!(graph.edge_count(), 0);
     }
 }

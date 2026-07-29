@@ -142,6 +142,7 @@ pub mod import_wizard_state;
 pub mod qml_smoke_probe;
 #[cfg(feature = "test-support")]
 pub mod qml_test_qobject_variant;
+pub mod qobject_variant;
 #[cfg(test)]
 mod test_support;
 pub mod undo_bridge;

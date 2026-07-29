@@ -1,19 +1,38 @@
-//! Regression fence for the `schemaTabBar.currentIndex` clamp fix in
-//! `crates/ui/qml/SchemaWorkspace.qml`'s own `tabPlaceholderLabel.text`
-//! binding (`specs/reverse-engineering/tasks.md` task 23's own diff) —
-//! raised by the task's own cascade validation pass as a coverage gap:
-//! that fix guards a transient `TabBar.currentIndex === -1` read that only
-//! occurs during a *live* empty-to-populated transition against an
-//! already-mounted `SchemaWorkspace` (the exact shape `main.qml` itself
-//! always presents it in — mounted once, eagerly, well before any import
-//! ever runs), and until this file, only the Docker-gated
+//! Regression fence for a *live*, empty-to-populated `schemaNamesChanged`
+//! transition against an already-mounted `SchemaWorkspace` (`specs/reverse-
+//! engineering/tasks.md` task 23's own diff — raised by that task's own
+//! cascade validation pass as a coverage gap; only the Docker-gated
 //! `crates/app/tests/end_to_end_smoke_integration.rs` (behind
-//! `postgres-integration-tests`, opt-in) ever drove that transition.
-//! `crates/ui/tests/workspace_model_qml.rs`'s own smoke test always calls
-//! `WorkspaceModel::set_model(...)` *before* the QML is ever loaded, so it
-//! starts pre-populated and never exercises this transition at all — this
-//! file closes that gap in the fast, always-on, no-Docker-needed default
-//! test loop instead.
+//! `postgres-integration-tests`, opt-in) drove that transition before this
+//! file). `crates/ui/tests/workspace_model_qml.rs`'s own smoke test always
+//! calls `WorkspaceModel::set_model(...)` *before* the QML is ever loaded,
+//! so it starts pre-populated and never exercises this transition at all —
+//! this file closes that gap in the fast, always-on, no-Docker-needed
+//! default test loop instead.
+//!
+//! ## Task 24 update: what this file now guards
+//!
+//! Originally (task 23) this file fenced an un-clamped `TabBar.currentIndex
+//! === -1` read inside `SchemaWorkspace.qml`'s own tab-content *placeholder*
+//! `Label` — a real Fluent interpolation error, `names[-1]` handed to
+//! `trWithArgs` as an `undefined` `schemaName`. `specs/diagram-layout/
+//! tasks.md` task 24 replaced that whole placeholder with real, per-schema
+//! `DiagramCanvas.qml` instances behind per-tab `Loader`s
+//! (`crates/ui/qml/SchemaWorkspace.qml`'s own "Task 24" module-doc
+//! section) — the specific `names[index]` string-interpolation call this
+//! file's own original regression targeted no longer exists anywhere in
+//! that file. What *does* still reference `schemaTabBar.currentIndex`
+//! during the identical transient window is each per-tab `Loader`'s own
+//! `active`/`visible` bindings (`diagramLoader.index === schemaTabBar.currentIndex`)
+//! — a plain numeric comparison, not a string-interpolation array index, so
+//! a transient `-1` simply matches no `Loader` (every one stays inactive
+//! for that one evaluation) rather than raising an interpolation error. This
+//! file's own scenario — a genuine, separate-thread `set_model` hand-off
+//! arriving on an already-mounted, previously-empty `SchemaWorkspace` — is
+//! still the right one to drive that exact transient window through real
+//! QML end to end, so it is kept, retargeted at the surface that actually
+//! owns it now: `diagramTabRepeater` settles to the correct tab count, with
+//! no crash and no timeout, across the live transition.
 //!
 //! ## Reproducing the real hand-off, not a shortcut
 //!
@@ -41,28 +60,19 @@
 //!
 //! ## What this test actually observes
 //!
-//! `SchemaWorkspace.qml`'s own comment on the clamp names the failure mode
-//! precisely: an un-clamped `schemaTabBar.currentIndex` briefly reads `-1`
-//! for the one binding re-evaluation the `schemaNamesChanged` signal fires
-//! before `TabBar` itself settles `currentIndex` to `0` on a later pass,
-//! and indexing `names[-1]` hands `trWithArgs` an `undefined` `schemaName`
-//! argument — which `ui::i18n::resolver::Resolver` reports as a
-//! `tracing::error!`-level interpolation failure
-//! (`Resolver::report_interpolation_error`) and tallies on its own,
-//! deliberately never-deduplicated `interpolation_error_count()` (its own
-//! doc: "deliberately not deduplicated"). That counter is the existing,
-//! already-built observation path this test reads — rather than adding a
-//! new, QML-side probe purely to re-detect a fact `Resolver` already
-//! tracks for exactly this purpose (the "existing bridge property" bias
-//! `crates/app/tests/cold_start_integration.rs`'s own module doc names
-//! explicitly for an unrelated case) — because it is durable across the
-//! whole live transition regardless of which exact event-loop turn this
-//! test's own `Timer`s happen to sample, unlike trying to catch the
-//! transient `-1` read's own text value directly. With the clamp in place,
-//! this count must stay `0` for the whole scenario; removing the clamp
-//! reintroduces the exact `Resolver error: Unknown variable: $schemaName`
-//! failure `crates/app/tests/end_to_end_smoke_integration.rs` first
-//! surfaced, which would then push this count to at least `1`.
+//! `workspaceModel` here is never `configureDiagramLayout`d — this
+//! scenario's own concern is the live tab-count/`Loader` transition itself,
+//! not diagram rendering — so `hasDiagramTab` stays `false` for every
+//! schema throughout, and every per-tab `Loader` stays inactive by design
+//! (`ui::workspace_model`'s own `hasDiagramTab` doc: the harmless degraded
+//! mode every pre-existing shell/tree QML test in this crate already
+//! relies on). What this test actually proves is that the live transition
+//! settles `diagramTabRepeater.count` from `0` to `1` cleanly, with no
+//! crash and no timeout, even though `diagramTabRepeater`'s own delegates'
+//! `active`/`visible` bindings are evaluated through the identical
+//! transient `schemaTabBar.currentIndex === -1` window the original
+//! (task-23-era) interpolation-error regression this file guarded came
+//! from.
 //!
 //! ## Why `app.exec()` + `Qt.quit()`, not a manual event-pump
 //!
@@ -81,7 +91,7 @@ use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{
     QByteArray, QGuiApplication, QMap, QMapPair_QString_QVariant, QQmlApplicationEngine, QString,
-    QUrl, QVariant,
+    QUrl,
 };
 
 use pg_schema_core::model::{EntityId, ObjectName, RowSecurity, SchemaModel, Table};
@@ -105,17 +115,11 @@ impl LanguageOverridePersister for NoopPersister {
 }
 
 /// Builds a real, `configure`d `TranslationBridge` over the real shipped
-/// catalogs, and hands back the `Arc<Resolver>` it was built with.
-/// Mirrors `crates/ui/tests/workspace_model_qml.rs`'s own
-/// `configured_translation_bridge` (duplicated, same rationale as
-/// [`NoopPersister`] above), except it also returns the resolver:
-/// `TranslationBridge::configure` takes it by `Arc`, so cloning it before
-/// the call keeps a second handle onto the exact same, shared resolver the
-/// bridge itself uses — this test's own regression assertion reads
-/// `Resolver::interpolation_error_count()` directly off that handle after
-/// the scenario runs (module doc's own "What this test actually observes"
-/// section).
-fn configured_translation_bridge() -> (cxx::UniquePtr<TranslationBridge>, Arc<Resolver>) {
+/// catalogs — mirrors `crates/ui/tests/workspace_model_qml.rs`'s own
+/// identically-shaped, identically-justified `configured_translation_bridge`
+/// (duplicated rather than shared across files, this crate's own
+/// established convention for its QML test fixtures).
+fn configured_translation_bridge() -> cxx::UniquePtr<TranslationBridge> {
     let registry = Arc::new(CatalogRegistry::discover(&shipped_catalogs(), None));
     let resolver = Arc::new(Resolver::new());
     let persister: Arc<dyn LanguageOverridePersister> = Arc::new(NoopPersister);
@@ -123,12 +127,12 @@ fn configured_translation_bridge() -> (cxx::UniquePtr<TranslationBridge>, Arc<Re
     let mut bridge = TranslationBridge::new();
     bridge.pin_mut().configure(
         registry,
-        Arc::clone(&resolver),
+        resolver,
         LanguageOverride::Specific("en".to_string()),
         None,
         persister,
     );
-    (bridge, resolver)
+    bridge
 }
 
 fn id(value: &str) -> EntityId {
@@ -222,9 +226,9 @@ Window {
     // "give it a real window to settle" rationale
     // `crates/ui/tests/workspace_model_qml.rs`'s own identical `Timer`s
     // rely on: `schemaTabBar.currentIndex` needs a later pass to settle
-    // away from its transient `-1` (`SchemaWorkspace.qml`'s own
-    // `tabPlaceholderLabel.text` comment) -- exactly the window this test
-    // exists to drive the real binding through.
+    // away from its transient `-1` -- exactly the window this test exists
+    // to drive `diagramTabRepeater`'s own delegates' `active`/`visible`
+    // bindings through.
     Timer {
         id: settleTimer
         interval: 100
@@ -232,7 +236,7 @@ Window {
         repeat: false
         onTriggered: {
             root.probe.record("final-tab-count", workspace.schemaTabBar.count.toString());
-            root.probe.record("final-placeholder", workspace.tabPlaceholderLabel.text);
+            root.probe.record("final-diagram-tab-count", workspace.diagramTabRepeater.count.toString());
             Qt.quit();
         }
     }
@@ -243,7 +247,7 @@ Window {
     Component.onCompleted: {
         root.probe.record("initial-has-model", root.workspaceModel.hasModel.toString());
         root.probe.record("initial-tab-count", workspace.schemaTabBar.count.toString());
-        root.probe.record("initial-placeholder", workspace.tabPlaceholderLabel.text);
+        root.probe.record("initial-diagram-tab-count", workspace.diagramTabRepeater.count.toString());
     }
 }
 "#;
@@ -255,29 +259,8 @@ fn recorded(probe: &mut cxx::UniquePtr<QmlSmokeProbe>, key: &str) -> String {
         .unwrap_or_else(|| panic!("probe never recorded a value for {key:?}"))
 }
 
-/// The `workspace-schema-tab-placeholder` catalog message resolved for
-/// `schema_name`, computed through the same `TranslationBridge` the
-/// wrapper QML uses — mirrors
-/// `crates/ui/tests/workspace_model_qml.rs`'s own identically-shaped
-/// `expected_tab_placeholder` (duplicated, same rationale as
-/// [`NoopPersister`] above).
-fn expected_tab_placeholder(
-    bridge: &mut cxx::UniquePtr<TranslationBridge>,
-    schema_name: &str,
-) -> String {
-    let mut args = QMap::<QMapPair_QString_QVariant>::default();
-    args.insert(
-        QString::from("schemaName"),
-        QVariant::from(&QString::from(schema_name)),
-    );
-    bridge
-        .pin_mut()
-        .tr_with_args(&QString::from("workspace-schema-tab-placeholder"), &args)
-        .to_string()
-}
-
 #[test]
-fn set_model_arriving_live_on_an_already_mounted_empty_workspace_never_hits_an_interpolation_error()
+fn set_model_arriving_live_on_an_already_mounted_empty_workspace_settles_the_diagram_tabs_cleanly()
 {
     // SAFETY: this is the only `#[test]` in this file, compiled to its own
     // standalone test binary/process under both `cargo-nextest` and plain
@@ -298,7 +281,7 @@ fn set_model_arriving_live_on_an_already_mounted_empty_workspace_never_hits_an_i
     let mut workspace_model = WorkspaceModel::new();
     let workspace_model_thread = workspace_model.pin_mut().qt_thread();
 
-    let (mut translation_bridge, resolver) = configured_translation_bridge();
+    let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -370,31 +353,19 @@ fn set_model_arriving_live_on_an_already_mounted_empty_workspace_never_hits_an_i
     assert_eq!(recorded(&mut probe, "initial-has-model"), "false");
     assert_eq!(recorded(&mut probe, "initial-tab-count"), "0");
     assert_eq!(
-        recorded(&mut probe, "initial-placeholder"),
-        "",
-        "an empty workspace shows no tab placeholder text at all \
-         (SchemaWorkspace.qml's own `schemaTabBar.count > 0` guard)"
+        recorded(&mut probe, "initial-diagram-tab-count"),
+        "0",
+        "an empty workspace has no diagram tabs at all"
     );
 
     // --- Settled after the live transition -----------------------------------
-    assert_eq!(recorded(&mut probe, "final-tab-count"), "1");
-    assert_eq!(
-        recorded(&mut probe, "final-placeholder"),
-        expected_tab_placeholder(&mut translation_bridge, "hr"),
-        "the placeholder must resolve the real schema name once the live import settles"
-    );
-
     // The regression fence itself (module doc's own "What this test
-    // actually observes" section): with `SchemaWorkspace.qml`'s
-    // `schemaTabBar.currentIndex` clamp in place, this live transition
-    // must never produce a translation interpolation error, even though it
-    // drives the binding through the one transient `currentIndex === -1`
-    // evaluation that clamp exists to guard.
-    assert_eq!(
-        resolver.interpolation_error_count(),
-        0,
-        "the live empty-to-populated transition must never hit a translation interpolation \
-         error — a nonzero count means the `schemaTabBar.currentIndex` clamp in \
-         SchemaWorkspace.qml regressed"
-    );
+    // actually observes" section): the live transition must settle
+    // `diagramTabRepeater` to exactly one tab, with no crash and no
+    // timeout, even though its own delegates' `active`/`visible` bindings
+    // are evaluated through the identical transient `schemaTabBar.currentIndex
+    // === -1` window the original interpolation-error regression this file
+    // guarded (task 23) came from.
+    assert_eq!(recorded(&mut probe, "final-tab-count"), "1");
+    assert_eq!(recorded(&mut probe, "final-diagram-tab-count"), "1");
 }
