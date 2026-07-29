@@ -1268,40 +1268,233 @@ needs to cover every node in the model to be valid.
 
 ---
 
+## Manifest
+
+- **Owning feature:** `specs/project-save-load/` (task 1 defines this shape; ADR-007 names the manifest itself as one of the three file kinds). The atomic-write protocol that treats this file as the save's commit point is `crates/adapter-fs`'s concern (`specs/project-save-load/tasks.md` task 9) — this document fixes only its content.
+- **Location:** `manifest.json`, directly under the project directory's own root (Project directory overview above) — never nested in a subdirectory, so a human or a tool opening a project directory finds it immediately.
+- **Purpose:** the project directory's table of contents and its only database-scoped state: which per-schema model files and which layout file currently make up the project, plus every extension the source database had installed at import time (Extension above explains why extensions live here and not in a per-schema file).
+- **Written/read by:** `crates/core`'s `project/` writer and reader (plan.md's Technical approach), through `crates/adapter-fs`'s atomic multi-file protocol.
+
+### File layout convention
+
+The per-schema model files this manifest's `schemas` array points at live under a `schemas/` subdirectory, one file per schema, named after the schema's own unqualified name (`schemas/hr.json`, `schemas/sales.json`, …) — kept out of the project root so the root stays exactly three predictable entries (`manifest.json`, `layout.json`, `schemas/`) regardless of how many schemas a project imports. This is the writer's own convention for a project it creates; a reader locates every file through the manifest's own `path` fields below, never by re-deriving a path from a schema name, so an externally authored or hand-edited manifest is free to lay files out differently as long as every `path` it declares resolves.
+
+### Shape
+
+Top-level object:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `formatVersion` | integer | yes | `1` is the only value this document currently defines. |
+| `schemas` | array of Schema file entry | yes | One entry per per-schema model file currently in the project (Per-schema model file above). May be empty — a freshly created project with nothing imported yet. Order must be deterministic and stable across saves (Modeling conventions above; ADR-007 rule 2) so an unrelated change never reorders it; the exact ordering key is the writer's own choice, the same way this document leaves entity-array ordering unspecified elsewhere for arrays with no PostgreSQL-inherent order. |
+| `layoutFile` | string, non-blank | yes | The project's one layout file, as a path relative to the project directory's own root (Path convention below). Always exactly one — never an array (Project directory overview above: "a separate layout file"). |
+| `extensions` | array of Extension entry | yes | Every extension installed in the source database at import time (Extension above), **excluding** any extension whose `installSchema` is a system schema — the identical `nspname !~ '^pg_' AND nspname <> 'information_schema'` rule reverse engineering's own schema-listing query already applies when deciding which schemas are even offered for import (`crates/adapter-pg/src/introspection/schemas.rs`), applied here to `pg_extension.extnamespace` instead of to a schema being listed. This excludes `plpgsql` — installed in `pg_catalog` on every PostgreSQL database by default, never a DBA's own choice the way `citext`/`pgcrypto`/`btree_gist` are — while still recording an extension installed in `public` or any other real, non-system schema, whether or not that schema was among the ones actually imported (Example below: `fixtures/acme.sql` installs three extensions into `public`, a real schema outside its own four imported schemas, all three correctly present with `external: true`). Without this carve-out, every single project's manifest would carry an identical, permanent, zero-information `plpgsql` entry. May be empty. Same ordering rule as `schemas` above. |
+
+Schema file entry:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string, non-blank | yes | Matches that schema's own `id` field inside its model file (Identity above) — lets a reader index every schema, and detect a missing or unexpected file, before opening each one. |
+| `name` | string, non-blank | yes | Matches that schema's own `name` field inside its model file, mirrored here for inspection without opening the file; `path`, not this field, is authoritative for locating it. |
+| `path` | string, non-blank | yes | The file's location (Path convention below). |
+
+Extension entry — the facts Extension above already commits to, given field names and a worked example here:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string, non-blank | yes | Identity (Identity above), stable across re-imports like every other entity this document describes. |
+| `name` | string, non-blank | yes | `pg_extension.extname`. |
+| `version` | string, non-blank | yes | `pg_extension.extversion` — PostgreSQL's own opaque version string (e.g. `1.7`); never assumed to be semantic-versioning-comparable. |
+| `relocatable` | boolean | yes | `pg_extension.extrelocatable` — whether `ALTER EXTENSION ... SET SCHEMA` is legal for this extension. |
+| `installSchema` | reference | yes | The schema this extension is installed into (`pg_extension.extnamespace`), using the reference shape (Modeling conventions: References between entities above). `qualifiedName` here names the schema itself — the one case in this document where a reference points at a schema rather than at an object inside one, so it carries no `.object` suffix. `external` follows the same rule as everywhere else: `false` when that schema has its own entry in `schemas` above, `true` when it does not (e.g. an extension installed into `public` on a project that never imported `public`). |
+| `comment` | string, nullable | yes | `COMMENT ON EXTENSION`, or `null`. |
+
+Every path this shape carries (`schemas[].path`, `layoutFile`) is relative to the project directory's own root, forward-slash-separated regardless of host platform, never absolute, and never containing a `..` segment — a project directory must stay self-contained and relocatable (moving or copying the whole directory, one of ADR-007's own stated trade-offs of choosing a directory over a single file), which an absolute or escaping path would break.
+
+### Invariants
+
+- `schemas[].path` and `layoutFile` are unique across the whole manifest — no two entries name the same file.
+- `schemas[].id` is unique across the array, and, once the file at `path` is opened, equals that file's own top-level `id` (and `schemas[].name` its own top-level `name`) — a cross-file check the reader's semantic pass performs (plan.md: "cross-references resolve, identities unique"; `specs/project-save-load/tasks.md` task 6), not expressible inside any one file's own JSON Schema.
+- `extensions[].id` is unique across the array.
+- No field anywhere in this shape names a database connection (below) — the acceptance-criterion invariant this section exists to satisfy by construction, not by a rule a validator checks.
+
+### No project-name or project-identity field
+
+This shape adds no project name, title, or other project-level identity field. Nothing in this corpus backs one: the recent-projects list `specs/project-save-load/spec.md` describes, and `docs/reference/app-config.md`'s own Reserved sections registers for this feature, is explicitly "paths-only"; `crates/core` defines no `ProjectId` or equivalent type anywhere; and no acceptance criterion or functional requirement in `specs/project-save-load/spec.md` names a display identity distinct from the project directory's own path. The directory path is the project's identity, exactly as far as this corpus currently needs one to go — adding an unused field would be exactly the invention this document exists to avoid. A future feature that needs a user-facing display name distinct from the path is free to add one later, through the ordinary amendment protocol (AGENTS.md), with its own `formatVersion` bump (Versioning policy below).
+
+### No connection reference
+
+This shape names no database connection — not a connection name, id, host, port, or any other detail. spec.md's acceptance criterion ("a project references a connection by name only") is a constraint any such field would have to honor, not a requirement that one exist, and nothing else in this corpus backs one: `specs/reverse-engineering/spec.md`'s re-import functional requirement describes re-import as an action against whichever connection is live in the current session, never an automatic reconnection driven by a project-remembered connection; the recent-projects list is paths-only (above); and no link from a project to a `ConnectionDefinition` exists anywhere in `crates/core`. None is added here, for the same reason as the project-identity field above.
+
+Should a future feature add one, the shape is already fixed by the corpus this document does not override: it must carry `docs/reference/app-config.md`'s `ConnectionDefinition.name` (the stable, user-facing `ConnectionName`) — never its `id` (`DefinitionId`, a locally minted integer with no meaning outside one machine's own `connections.json`), and never `host`, `port`, `user`, `tlsMode`, or any keyring-backed secret, exactly the boundary spec.md's acceptance criterion and ADR-004 hold. Stated here once so a future feature does not have to re-derive it.
+
+### Example
+
+Drawn from `fixtures/acme.sql` (four schemas; `citext`, `pgcrypto`, and `btree_gist`, all installed into `public` — outside the fixture's own four imported schemas, hence `external: true`; confirmed live against the fixture's own `pg_extension` rows).
+
+```json
+{
+  "formatVersion": 1,
+  "schemas": [
+    { "id": "sch_audit", "name": "audit", "path": "schemas/audit.json" },
+    { "id": "sch_hr", "name": "hr", "path": "schemas/hr.json" },
+    { "id": "sch_inventory", "name": "inventory", "path": "schemas/inventory.json" },
+    { "id": "sch_sales", "name": "sales", "path": "schemas/sales.json" }
+  ],
+  "layoutFile": "layout.json",
+  "extensions": [
+    {
+      "id": "ext_citext",
+      "name": "citext",
+      "version": "1.6",
+      "relocatable": true,
+      "installSchema": { "qualifiedName": "public", "external": true },
+      "comment": "data type for case-insensitive character strings"
+    },
+    {
+      "id": "ext_pgcrypto",
+      "name": "pgcrypto",
+      "version": "1.3",
+      "relocatable": true,
+      "installSchema": { "qualifiedName": "public", "external": true },
+      "comment": "cryptographic functions"
+    },
+    {
+      "id": "ext_btree_gist",
+      "name": "btree_gist",
+      "version": "1.7",
+      "relocatable": true,
+      "installSchema": { "qualifiedName": "public", "external": true },
+      "comment": "support for indexing common datatypes in GiST"
+    }
+  ]
+}
+```
+
+### JSON Schema
+
+Not yet published — Project directory overview above already explains why: task 2 authors every file kind's schema together, once this section, Layout file below, and Versioning policy below all exist.
+
+---
+
+## Layout file
+
+- **Owning feature:** `specs/project-save-load/` (task 1 defines the file itself; ADR-010 and `specs/diagram-layout/` task 1 already fix the data it carries, Layout data above).
+- **Location:** `layout.json`, directly under the project directory's own root, alongside `manifest.json` (Manifest above).
+- **Purpose:** the file mechanics around Layout data above's already-fixed content — the envelope Layout data left open ("the exact grouping mechanism … is an envelope decision left to project-save-load task 1"), plus `formatVersion`. This section adds no new field to Node position or Layout-mode flag above and restates neither table.
+- **Written/read by:** `crates/core`'s `project/` writer and reader for the file itself; `crates/core`'s `LayoutStore` (`specs/diagram-layout/tasks.md` task 11) for the data it wraps.
+
+### Shape
+
+Top-level object:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `formatVersion` | integer | yes | `1` is the only value this document currently defines. |
+| `layoutMode` | string enum | yes | Layout-mode flag above — one value for the whole project, never per schema. |
+| `schemas` | array of Schema layout group | yes | Node positions grouped per schema (Layout data above fixes that this grouping exists; this table fixes its envelope). A schema with no positioned nodes yet may have its whole group omitted — equivalent to an empty `nodes` array below, and the ordinary case right after a fresh import (Layout data above: "A node with no entry yet … is not an error"). Same ordering rule as Manifest's `schemas` above: deterministic and stable across saves, exact key left to the writer. |
+
+Schema layout group:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `schemaId` | string, non-blank | yes | The `id` of the schema this group belongs to — matches that schema's own `id` inside its model file and the manifest's `schemas[].id` (Manifest above). |
+| `nodes` | array of Node position | yes | Layout data → Node position above defines this shape field by field; not repeated here. May be empty. |
+
+### Invariants
+
+- `schemaId` is unique across the `schemas` array — one group per schema, never split across two.
+- A `schemaId` naming a schema no longer in the project (removed since this layout file was last written) is not an error at the file-parsing level, symmetrically with a missing node position (Layout data above) — the reader simply has nothing to attach that group's positions to and drops them, the same tolerant posture Layout data above already applies to a node with no entry.
+- `nodeId` (Node position above) is unique within one schema group and never repeated across two different groups — a node belongs to exactly one schema.
+
+### Example
+
+```json
+{
+  "formatVersion": 1,
+  "layoutMode": "preserve",
+  "schemas": [
+    {
+      "schemaId": "sch_hr",
+      "nodes": []
+    },
+    {
+      "schemaId": "sch_sales",
+      "nodes": [
+        { "nodeId": "tbl_sales_orders", "x": 240.0, "y": 96.0, "userOwned": true }
+      ]
+    }
+  ]
+}
+```
+
+### JSON Schema
+
+Not yet published — same reason as Manifest above: task 2 authors it once this section, Manifest above, and Versioning policy below all exist.
+
+---
+
+## Versioning policy
+
+ADR-007's Follow-ups commits this document to "the versioning policy (tolerant of unknown fields, strict on known fields)" — the full text Modeling conventions above and Layout data above already point at without spelling out. It governs every file kind this document defines — the per-schema model file, the Manifest above, and the Layout file above — uniformly.
+
+### Unknown-field tolerance and round-trip
+
+Every JSON object in a project file — a file's own top-level object, and every nested entity object at any depth (a table, a column, a constraint, an index element, …) — may carry fields this document does not define for that object. A reader never refuses a file solely because it contains such fields (contrast Strict on known fields below, which governs fields this document *does* define); each unrecognized field is captured verbatim, key and value exactly as written, and attached to the in-memory representation of the object it was found on.
+
+An attached unknown field survives every subsequent save unconditionally, re-emitted on that same object, for as long as:
+
+1. the object it is attached to still exists in the model being saved (an object the user deletes takes every field attached to it along with it — there is nothing left to write); and
+2. no version migration has restructured that object's own shape since the field was captured (Migration of older supported versions below) — ordinary edits elsewhere in the project, including edits to sibling fields of that very same object, never touch it.
+
+This is an unconditional default, not a best-effort one: a file an external editor adds a field to, saved and reopened through this app without the object that field lives on ever being touched, gets that field back byte-for-byte, across as many open/close cycles as the object goes untouched. This is what spec.md's acceptance criterion requires ("unknown fields are tolerated … and survive the next save where the policy says so") and what an editor or MCP tool drafting a future version of the format ahead of this app's own support for it needs to trust.
+
+Canonical placement: an object's unknown fields are serialized after every field this document defines for that object kind, ordered by key name (byte-wise, not locale-aware) among themselves — keeping the canonical-serialization rule (Modeling conventions above; ADR-007 rule 2) well defined even in the presence of fields this document does not itself order.
+
+Migration is the one case an unknown field can legitimately be dropped: when a file loads at an older, still-supported `formatVersion` and is migrated forward (Migration of older supported versions below), and the migration step that runs replaces the shape of the specific object the field is attached to — not merely renames or adds sibling fields around it, the ordinary case, where the field is carried through unchanged — it becomes that migration function's call whether the field still makes sense against the new shape. The default, absent a documented reason otherwise, is still to carry it forward unchanged; a migration that deliberately drops it must record that decision in this document's own migration note for that version bump, the same way `docs/reference/app-config.md`'s Versioning policy requires a migration note for any shape change. A silent drop is a defect; an intentional one is a line in that future note, not a silent behavior change.
+
+### Strict on known fields
+
+A field this document defines for an object, if present, must satisfy its declared type, nullability, and enum/pattern constraints — a violation refuses the whole load, naming the file and the JSON path to the offending field (spec.md's Strict validated loading acceptance criterion: "refused with an actionable error naming the file and the JSON path to the offending field"). This document fixes only the requirement and its outcome; the reader's two validation passes — JSON Schema validation per file, then semantic validation over the assembled project — and the exact path notation they report are `specs/project-save-load/tasks.md` tasks 5 and 6's to implement, not re-derived here. A schema or semantic violation aborts the load entirely (never a partially loaded project) and leaves the currently open project, if any, untouched — spec.md's own Strict validated loading exception, cited rather than restated.
+
+### Migration of older supported versions
+
+"Supported," for a file kind's `formatVersion`, means every value from that kind's first published version (`1`) up to the running app's own current value, inclusive. This document sets no floor below which an older version stops loading; dropping support for a version is a deliberate, separately authored decision (an ADR amendment), never an implicit consequence of a later version shipping — and if one is ever set, a version below that floor is refused the same way Refusal of a newer formatVersion below refuses one above the ceiling. Each entity section's shape above currently defines exactly one version (`1`) for every file kind; the day a shape changes, its section gains a migration note describing the prior shape and the exact transform to the new one, the same discipline `docs/reference/app-config.md`'s own Versioning policy requires of its files.
+
+Migration runs at load time, before the loaded project becomes the working in-memory state: a file declaring an older supported `formatVersion` is read against its own version's schema, then passed through that version's migration function(s) in sequence up to the current version, producing an in-memory model shaped like the current version regardless of what the file on disk still says. The on-disk file is not rewritten as a side effect of loading — it keeps declaring its original, older `formatVersion` until the user performs an ordinary save, at which point the canonical writer (which always stamps the current `formatVersion`, Modeling conventions above) naturally produces the migrated file. This is exactly spec.md's own wording: "Older supported versions load and are migrated forward on the next save" — the load already normalized the in-memory state; "on the next save" names when the *on-disk* artifact catches up, not a second, separate migration pass.
+
+"Reported to the user" (spec.md, same exception) is a load-time outcome, not a save-time one: a load that ran at least one migration step for at least one file returns, alongside the loaded project, a migration report — one entry per migrated file, naming the file and its `fromVersion`/`toVersion` — for the app layer to surface as a non-blocking informational notice once loading completes, the same notice pattern this corpus already uses for other load-time, non-fatal facts (e.g. reverse-engineering's external-reference notice, `specs/reverse-engineering/spec.md`). The exact presentation — toast, banner, dialog — is `specs/project-save-load/tasks.md` task 13's to decide, not fixed here.
+
+### Refusal of a newer formatVersion
+
+A file's `formatVersion` is the first thing a reader inspects, before running JSON Schema validation against it: if the value is greater than that file kind's own current version, the load is refused immediately — the reader does not attempt schema or semantic validation against a shape it does not understand, and does not guess. The error names the file, its declared `formatVersion`, and the highest `formatVersion` this app version supports for that file kind (spec.md's Strict validated loading exception: "refusal with a clear version message").
+
+Unlike `docs/reference/app-config.md`'s handling of the same situation for app-level config — where a too-new file is backed up and that concern silently resets to its empty/default state — a project file is never backed up, discarded, or defaulted this way: it is the user's own data, not a regenerable app-owned concern, so refusal here means the load is aborted outright and the currently open project, if any, stays exactly as it was (spec.md's Strict validated loading exception, same as any other schema/semantic violation above) — there is no fallback state for a project to reset to. As with any other violation, one file's refusal aborts the whole project load: Strict on known fields above already establishes that only a fully valid project ever becomes the working state, and a too-new `formatVersion` is treated identically.
+
+### Why this policy is more permissive than app-level config
+
+This project-file versioning policy — tolerant of unrecognized fields, strict only on the fields it defines — is deliberately more permissive than `docs/reference/app-config.md`'s own policy for files under `configdir`, which rejects any field it does not recognize outright, even for a purely additive change. `docs/reference/app-config.md`'s own Versioning policy section already states the contrast from its side: its stricter posture is "a deliberate divergence from the more tolerant 'unknown fields allowed' posture ADR-007 sketches for project files." The reason is not inconsistency but a different threat and usage model for each surface: `configdir` is a small, security-adjacent, app-owned area no external actor is expected to hand-edit; a project directory is the opposite by design — spec.md names "External editors of project files (humans, AIs, MCP tooling)" as a first-class actor, and ADR-007's own AI-friendliness driver exists specifically so a project can be productively edited by tools this app's own version predates. A reader that rejected any field it did not personally recognize would defeat that goal the first time a newer app version, or a well-behaved external tool, added a field this version has never heard of. `docs/reference/app-config.md`'s own reasoning for its stricter choice is not repeated here — see its Versioning policy section directly.
+
+---
+
 ## Reserved sections (registered by later features)
 
-These file kinds and sections are committed by name in ADR-007 and the
-owning feature's spec/plan but not defined here — appended by the feature
-that needs them, following `docs/reference/app-config.md`'s extension-point
-pattern (owning feature, shape table, invariants, example):
+Manifest, Layout file, and the full versioning-policy text — all three
+previously reserved here for `specs/project-save-load/` task 1 — are now
+defined above (Manifest, Layout file, Versioning policy). One item from
+ADR-007's four standing rules remains reserved:
 
-- **Manifest** — owned by `specs/project-save-load/` (task 1). Lists the
-  project's schema and layout files, carries project-level metadata, and
-  records the database-scoped extension facts the Extension section above
-  commits to (name, version, relocatability, install-target schema,
-  comment) — extensions are not a per-schema array in this document
-  (Extension above explains why).
-- **Layout file** — the data it carries (node positions and user-owned
-  markers grouped per schema, and the per-model layout-mode flag) is fixed
-  by Layout data above (`specs/diagram-layout/` task 1; ADR-010). The file
-  itself — name, top-level structure, and versioning — remains reserved for
-  `specs/project-save-load/` (task 1: field-by-field reference alongside
-  the manifest and this document).
-- **Full versioning-policy text** (migration on load, the precise
-  unknown-field-tolerance procedure) — owned by `specs/project-save-load/`
-  (task 1); ADR-007's Follow-ups names the two-line policy this document
-  currently only points at ("tolerant of unknown fields, strict on known
-  fields").
 - **Published JSON Schemas** — owned by `specs/project-save-load/` (task 2),
-  for every file kind at once, once the sections above exist (Project
-  directory overview above explains why not sooner).
+  for every file kind at once, now that the manifest, layout-file, and
+  versioning-policy sections above all exist (Project directory overview
+  above explains why not sooner).
 
-None of these four items' file names or starting `formatVersion` are
-decided by this document, and — except where Layout data above already
-fixes the layout file's own content — neither is any other shape. A
-feature adding or completing one of them appends a new section here, in the
-same style as Entity type reference above, rather than defining it in its
-own spec or plan (AGENTS.md: reference docs own file/data shapes).
+Its file naming and `formatVersion`-selection behavior on load already
+follow Versioning policy above; its own shape — which files it publishes,
+what each validates — is task 2's to add, following
+`docs/reference/app-config.md`'s extension-point pattern (owning feature,
+shape table, invariants, example) rather than defining it in its own spec
+or plan (AGENTS.md: reference docs own file/data shapes).
 
 ---
 
@@ -1310,7 +1503,7 @@ own spec or plan (AGENTS.md: reference docs own file/data shapes).
 - ADR-007 — Model/project file format: the directory-of-JSON decision, the
   three file kinds, canonical serialization, the published-JSON-Schema and
   strict-reader rules this document's shapes exist to serve, and the
-  versioning-policy Follow-up this document only points at.
+  versioning-policy Follow-up Versioning policy above fulfills.
 - ADR-003 — Tactical DDD + hexagonal architecture: "PostgreSQL terminology
   is used verbatim for domain type names" — the basis for `dataType`'s
   canonical-string convention and every field name's PostgreSQL vocabulary.
@@ -1326,6 +1519,10 @@ own spec or plan (AGENTS.md: reference docs own file/data shapes).
   only" above (`nullsNotDistinct`, `securityInvoker`), and the source of
   the ownership/ACL corpus inconsistency recorded in What this shape
   deliberately does not carry above.
+- ADR-004 — Secret storage: Freedesktop Secret Service with the Flatpak
+  Secret portal; the basis for the Manifest section's no-connection-
+  reference decision above (no field in any project file ever names a
+  host, port, user, `tlsMode`, or credential).
 - `specs/reverse-engineering/spec.md` — FR-002's entity-type coverage list
   (acceptance criterion 2) and the Entity extraction / Model handoff
   functional requirements this document's shapes and reference convention
@@ -1334,8 +1531,15 @@ own spec or plan (AGENTS.md: reference docs own file/data shapes).
   feature's touchpoint and contract.
 - `specs/diagram-layout/spec.md` — the Layout persistence and Layout-mode
   flag functional requirements Layout data above fixes the shape for.
+- `specs/project-save-load/spec.md` — the acceptance criteria and
+  functional requirements (Format versioning policy, connection-by-
+  name-only, Format reference authority) the Manifest, Layout file, and
+  Versioning policy sections above satisfy.
+- `specs/project-save-load/plan.md` — registers this document as the
+  touchpoint these three sections complete.
 - `fixtures/acme.sql` — the reference database every worked example in
-  Entity type reference above is drawn from.
+  Entity type reference above, and the Manifest section's own extension
+  example, is drawn from.
 - `docs/reference/app-config.md` — the camelCase field-naming and
   extension-point conventions this document follows for consistency across
   every reference doc in `docs/reference/`.
