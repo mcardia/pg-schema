@@ -8,12 +8,25 @@ publish.workspace = true
 description = "Schema model, diff/DDL engine, layout and orthogonal-routing engine, snapshot undo/redo; defines the ports"
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = "0.8.2"
 fixtures-generator = { path = "../../fixtures/generator" }
 proptest = "1.11.0"
+# `preserve_order` only sharpens this crate's own tests: it makes
+# `serde_json::Value::as_object().keys()` report a parsed object's keys in
+# on-the-wire order instead of alphabetically re-sorted, which is what
+# `project`'s own key-order assertions need (`crates/core/src/project/`).
+# It has no effect on `write_project`'s own output — the writer never
+# builds a `serde_json::Value`/`Map`, only ordinary derived structs, whose
+# field order is fixed by declaration order regardless of this feature
+# (`project`'s own module docs). Declared only here, under
+# `[dev-dependencies]`, so it never reaches a downstream consumer's build
+# of this crate as a library.
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [[bench]]
 name = "clone_vs_im"

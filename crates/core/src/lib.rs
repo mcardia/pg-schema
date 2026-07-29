@@ -9,11 +9,15 @@
 //! detail which entity types have landed so far) — `reverse_engineering`,
 //! the domain service that imports a live database into that model
 //! (`reverse_engineering`'s own docs detail how far that service has
-//! landed so far) — and `layout`, the ADR-010 in-house diagram-layout
+//! landed so far) — `layout`, the ADR-010 in-house diagram-layout
 //! domain (placement, orthogonal routing, quality metrics; `layout`'s own
-//! docs detail how far it has landed so far). Zero Qt and zero tokio
-//! dependencies — the ADR-003 pure-core guard (docs/standards/TESTING.md)
-//! fails the build otherwise.
+//! docs detail how far it has landed so far) — and `project`, the ADR-007
+//! project-directory serialization domain (`project`'s own docs detail how
+//! far it has landed so far). Zero Qt and zero tokio dependencies — the
+//! ADR-003 pure-core guard (docs/standards/TESTING.md) fails the build
+//! otherwise; `serde`/`serde_json` are the one addition this domain needed
+//! (`project`'s own module docs explain why), neither of which is Qt or
+//! tokio.
 
 pub mod connection;
 pub mod credentials;
@@ -21,6 +25,7 @@ pub mod history;
 pub mod layout;
 pub mod model;
 pub mod ports;
+pub mod project;
 pub mod reverse_engineering;
 pub mod session;
 pub mod workspace_state;

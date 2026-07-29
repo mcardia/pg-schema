@@ -10,7 +10,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 1. Docs: complete `docs/reference/model-files.md` — manifest, per-schema model file, and layout file field-by-field reference + versioning policy text
 - [x] 2. Docs: author the JSON Schemas in `docs/reference/` for every file kind, matching the reference
 - [x] 3. `core`/`adapter-pg`: extension introspection — a new `Extension` domain type (`crate::model`) and a `pg_extension` query (non-system-schema filter, matching the manifest's own documented `nspname !~ '^pg_' AND nspname <> 'information_schema'` rule), wired into the import/save pipeline so the manifest's `extensions` array has a real source; deliberately deferred by reverse-engineering to this feature (`crates/adapter-pg/src/introspection.rs`'s own module doc, commit `2683d45`) but never scheduled here until this task closes the gap
-- [ ] 4. Core `project/`: canonical writer — file-set output with stable key order, fixed indentation, deterministic entity ordering, `formatVersion` stamping
+- [x] 4. Core `project/`: canonical writer — file-set output with stable key order, fixed indentation, deterministic entity ordering, `formatVersion` stamping
 - [ ] 5. Core: writer minimal-diff guarantees — per-schema file granularity, layout isolation, byte-identical resave, no connection details in output
 - [ ] 6. Core: reader pass 1 — JSON Schema validation per file (schemas embedded at build time) with file + JSON path errors
 - [ ] 7. Core: reader pass 2 — semantic validation over the assembled project (cross-references, identity uniqueness); save→load round-trip equality
