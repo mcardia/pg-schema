@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pg-schema project manifest (manifest.json)",
+  "description": "Validates a project directory's manifest.json at formatVersion 1: the schema/layout file listing plus database-scoped extension facts, per docs/reference/model-files.md's Manifest section (ADR-007). No \"additionalProperties\": false anywhere, at any depth, for the same reason as model-file.schema.json: model-files.md's Versioning policy is tolerant of unknown fields on every JSON object in a project file without exception. The manifest's own path-safety invariant ('never absolute, never containing a .. segment') is enforced instead as a pattern constraint on the known path-bearing fields (schemas[].path, layoutFile) - a 'strict on known fields' concern, not an additionalProperties-closing one. Cross-entry uniqueness invariants (schemas[].id, schemas[].path, extensions[].id all unique; schemas[].id matching the referenced file's own id) are explicitly assigned by model-files.md to the reader's semantic pass ('not expressible inside any one file's own JSON Schema') and are therefore not encoded here.",
+  "type": "object",
+  "required": ["formatVersion", "schemas", "layoutFile", "extensions"],
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "1 is the only value model-files.md currently defines for this file kind."
+    },
+    "schemas": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/schemaFileEntry" },
+      "description": "One entry per per-schema model file currently in the project. May be empty."
+    },
+    "layoutFile": {
+      "$ref": "#/$defs/relativePath",
+      "description": "The project's one layout file, relative to the project directory's own root. Always exactly one - never an array."
+    },
+    "extensions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/extensionEntry" },
+      "description": "Every extension installed in the source database at import time, excluding system-schema-installed extensions (e.g. plpgsql). May be empty."
+    }
+  },
+  "$defs": {
+    "nonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$)).+$",
+      "description": "Relative to the project directory's own root, forward-slash-separated regardless of host platform, never absolute, and never containing a '..' path segment (Manifest: 'Every path this shape carries ... is relative to the project directory's own root ... never absolute, and never containing a .. segment')."
+    },
+    "reference": {
+      "type": "object",
+      "required": ["qualifiedName", "external"],
+      "properties": {
+        "qualifiedName": { "$ref": "#/$defs/nonBlankString" },
+        "external": { "type": "boolean" }
+      }
+    },
+    "schemaFileEntry": {
+      "type": "object",
+      "required": ["id", "name", "path"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonBlankString",
+          "description": "Matches that schema's own id field inside its model file."
+        },
+        "name": {
+          "$ref": "#/$defs/nonBlankString",
+          "description": "Matches that schema's own name field inside its model file; path, not this field, is authoritative for locating it."
+        },
+        "path": { "$ref": "#/$defs/relativePath" }
+      }
+    },
+    "extensionEntry": {
+      "type": "object",
+      "required": ["id", "name", "version", "relocatable", "installSchema", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString", "description": "pg_extension.extname." },
+        "version": {
+          "$ref": "#/$defs/nonBlankString",
+          "description": "pg_extension.extversion - PostgreSQL's own opaque version string, never assumed semantic-versioning-comparable."
+        },
+        "relocatable": { "type": "boolean" },
+        "installSchema": {
+          "$ref": "#/$defs/reference",
+          "description": "The schema this extension is installed into. qualifiedName names the schema itself (no .object suffix)."
+        },
+        "comment": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

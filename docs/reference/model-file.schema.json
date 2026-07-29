@@ -1,0 +1,470 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pg-schema per-schema model file (schemas/<name>.json)",
+  "description": "Validates one project's per-schema model file at formatVersion 1 - every table, column, constraint, index, view, materialized view, function, procedure, trigger, sequence, data type, and RLS policy a database schema contains, per docs/reference/model-files.md (ADR-007). Deliberately does not set \"additionalProperties\": false anywhere, at any depth: model-files.md's Versioning policy > Unknown-field tolerance and round-trip section states the reader posture is 'tolerant of unknown fields, strict on known fields' for every JSON object in a project file, top-level and nested, without exception - closing any object here would contradict that policy. 'Strict on known fields' is expressed instead as type/nullability/enum/pattern constraints on the fields this document does define. Cross-field and cross-array invariants model-files.md explicitly assigns to the reader's semantic pass (uniqueness, cross-references) rather than to JSON Schema are not encoded here either.",
+  "type": "object",
+  "required": [
+    "formatVersion",
+    "id",
+    "name",
+    "comment",
+    "sequences",
+    "enumTypes",
+    "domainTypes",
+    "compositeTypes",
+    "tables",
+    "views",
+    "materializedViews",
+    "functions",
+    "procedures"
+  ],
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "1 is the only value model-files.md currently defines for this file kind."
+    },
+    "id": { "$ref": "#/$defs/nonBlankString" },
+    "name": { "$ref": "#/$defs/nonBlankString" },
+    "comment": { "type": ["string", "null"] },
+    "sequences": { "type": "array", "items": { "$ref": "#/$defs/sequence" } },
+    "enumTypes": { "type": "array", "items": { "$ref": "#/$defs/enumType" } },
+    "domainTypes": { "type": "array", "items": { "$ref": "#/$defs/domainType" } },
+    "compositeTypes": { "type": "array", "items": { "$ref": "#/$defs/compositeType" } },
+    "tables": { "type": "array", "items": { "$ref": "#/$defs/table" } },
+    "views": { "type": "array", "items": { "$ref": "#/$defs/view" } },
+    "materializedViews": { "type": "array", "items": { "$ref": "#/$defs/materializedView" } },
+    "functions": { "type": "array", "items": { "$ref": "#/$defs/function" } },
+    "procedures": { "type": "array", "items": { "$ref": "#/$defs/procedure" } }
+  },
+  "$defs": {
+    "nonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "A non-blank string per model-files.md's Identity and per-field 'string, non-blank' typing."
+    },
+    "int64": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807,
+      "description": "64-bit signed integer (bigint range). model-files.md's '64-bit integer fields' convention requires every reader and writer to parse and produce this as an i64, never routed through a double."
+    },
+    "reference": {
+      "type": "object",
+      "required": ["qualifiedName", "external"],
+      "properties": {
+        "qualifiedName": { "$ref": "#/$defs/nonBlankString" },
+        "external": { "type": "boolean" }
+      },
+      "description": "Modeling conventions > References between entities: a pointer to another entity within the model, by schema.object[.column] name, never by id."
+    },
+    "referenceOrNull": {
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/reference" }]
+    },
+    "enumType": {
+      "type": "object",
+      "required": ["id", "name", "values", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "values": { "type": "array", "items": { "type": "string" } },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "domainCheckConstraint": {
+      "type": "object",
+      "required": ["name", "expression", "notValid"],
+      "properties": {
+        "name": { "type": ["string", "null"] },
+        "expression": { "type": "string" },
+        "notValid": { "type": "boolean" }
+      }
+    },
+    "domainType": {
+      "type": "object",
+      "required": [
+        "id", "name", "baseType", "collation", "notNull",
+        "defaultExpression", "checkConstraints", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "baseType": { "$ref": "#/$defs/nonBlankString" },
+        "collation": { "type": ["string", "null"] },
+        "notNull": { "type": "boolean" },
+        "defaultExpression": { "type": ["string", "null"] },
+        "checkConstraints": { "type": "array", "items": { "$ref": "#/$defs/domainCheckConstraint" } },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "compositeAttribute": {
+      "type": "object",
+      "required": ["name", "dataType", "collation", "comment"],
+      "properties": {
+        "name": { "type": "string" },
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "collation": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "compositeType": {
+      "type": "object",
+      "required": ["id", "name", "attributes", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "attributes": { "type": "array", "items": { "$ref": "#/$defs/compositeAttribute" } },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "sequence": {
+      "type": "object",
+      "required": [
+        "id", "name", "dataType", "unlogged", "startValue", "incrementBy",
+        "minValue", "maxValue", "cacheSize", "cycle", "ownedBy", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "unlogged": { "type": "boolean" },
+        "startValue": { "$ref": "#/$defs/int64" },
+        "incrementBy": { "$ref": "#/$defs/int64" },
+        "minValue": { "$ref": "#/$defs/int64" },
+        "maxValue": { "$ref": "#/$defs/int64" },
+        "cacheSize": { "$ref": "#/$defs/int64" },
+        "cycle": { "type": "boolean" },
+        "ownedBy": { "$ref": "#/$defs/referenceOrNull" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "identitySequence": {
+      "type": "object",
+      "required": [
+        "dataType", "unlogged", "startValue", "incrementBy",
+        "minValue", "maxValue", "cacheSize", "cycle"
+      ],
+      "properties": {
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "unlogged": { "type": "boolean" },
+        "startValue": { "$ref": "#/$defs/int64" },
+        "incrementBy": { "$ref": "#/$defs/int64" },
+        "minValue": { "$ref": "#/$defs/int64" },
+        "maxValue": { "$ref": "#/$defs/int64" },
+        "cacheSize": { "$ref": "#/$defs/int64" },
+        "cycle": { "type": "boolean" }
+      },
+      "description": "Column's identitySequence sub-object: the same five 64-bit fields and cycle as Sequence, minus id/name/ownedBy/comment (not an independently identified or owned entity, model-files.md 'One object, one place')."
+    },
+    "column": {
+      "type": "object",
+      "required": [
+        "id", "name", "dataType", "collation", "notNull", "defaultExpression",
+        "identityGeneration", "identitySequence", "generatedExpression", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "collation": { "type": ["string", "null"] },
+        "notNull": { "type": "boolean" },
+        "defaultExpression": { "type": ["string", "null"] },
+        "identityGeneration": { "type": ["string", "null"], "enum": ["always", "byDefault", null] },
+        "identitySequence": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/identitySequence" }] },
+        "generatedExpression": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "identityGeneration": { "type": "null" } },
+            "required": ["identityGeneration"]
+          },
+          "then": {
+            "properties": { "identitySequence": { "type": "null" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "identityGeneration": { "type": "string" } },
+            "required": ["identityGeneration"]
+          },
+          "then": {
+            "properties": { "identitySequence": { "type": "object" } }
+          }
+        }
+      ],
+      "description": "identitySequence is present exactly when identityGeneration is non-null, null otherwise (model-files.md Column: 'Present exactly when identityGeneration is non-null; null otherwise')."
+    },
+    "indexColumnElement": {
+      "type": "object",
+      "required": [
+        "column", "expression", "operatorClass", "operatorClassParameters",
+        "sortOrder", "nullsOrder", "collation"
+      ],
+      "properties": {
+        "column": { "type": ["string", "null"] },
+        "expression": { "type": ["string", "null"] },
+        "operatorClass": { "type": ["string", "null"] },
+        "operatorClassParameters": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "string" },
+          "description": "A flat string-to-string map of the operator class's own PostgreSQL 13+ parameters (e.g. {\"siglen\": \"32\"}). additionalProperties here types the map's open key set, unrelated to the file-tolerance policy."
+        },
+        "sortOrder": { "type": ["string", "null"], "enum": ["asc", "desc", null] },
+        "nullsOrder": { "type": ["string", "null"], "enum": ["first", "last", null] },
+        "collation": { "type": ["string", "null"] }
+      }
+    },
+    "exclusionElement": {
+      "type": "object",
+      "required": [
+        "column", "expression", "operatorClass", "operatorClassParameters",
+        "sortOrder", "nullsOrder", "collation", "operator"
+      ],
+      "properties": {
+        "column": { "type": ["string", "null"] },
+        "expression": { "type": ["string", "null"] },
+        "operatorClass": { "type": ["string", "null"] },
+        "operatorClassParameters": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "string" }
+        },
+        "sortOrder": { "type": ["string", "null"], "enum": ["asc", "desc", null] },
+        "nullsOrder": { "type": ["string", "null"], "enum": ["first", "last", null] },
+        "collation": { "type": ["string", "null"] },
+        "operator": { "type": "string" }
+      },
+      "description": "The identical per-element shape as indexColumnElement, plus operator (Constraint > exclusion)."
+    },
+    "constraint": {
+      "type": "object",
+      "required": ["id", "name", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "kind": { "type": "string", "enum": ["primaryKey", "unique", "foreignKey", "check", "exclusion"] },
+        "columns": { "type": "array", "items": { "type": "string" } },
+        "include": { "type": "array", "items": { "type": "string" } },
+        "deferrable": { "type": "boolean" },
+        "initiallyDeferred": { "type": "boolean" },
+        "nullsNotDistinct": { "type": "boolean" },
+        "referencedTable": { "$ref": "#/$defs/reference" },
+        "referencedColumns": { "type": "array", "items": { "type": "string" } },
+        "onDelete": { "type": "string", "enum": ["noAction", "restrict", "cascade", "setNull", "setDefault"] },
+        "onDeleteSetColumns": { "type": ["array", "null"], "items": { "type": "string" } },
+        "onUpdate": { "type": "string", "enum": ["noAction", "restrict", "cascade", "setNull", "setDefault"] },
+        "matchType": { "type": "string", "enum": ["simple", "full", "partial"] },
+        "notValid": { "type": "boolean" },
+        "expression": { "$ref": "#/$defs/nonBlankString" },
+        "noInherit": { "type": "boolean" },
+        "using": { "$ref": "#/$defs/nonBlankString" },
+        "elements": { "type": "array", "items": { "$ref": "#/$defs/exclusionElement" } },
+        "predicate": { "type": ["string", "null"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "primaryKey" } }, "required": ["kind"] },
+          "then": { "required": ["columns", "include", "deferrable", "initiallyDeferred"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "unique" } }, "required": ["kind"] },
+          "then": { "required": ["columns", "include", "nullsNotDistinct", "deferrable", "initiallyDeferred"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "foreignKey" } }, "required": ["kind"] },
+          "then": {
+            "required": [
+              "columns", "referencedTable", "referencedColumns", "onDelete",
+              "onDeleteSetColumns", "onUpdate", "matchType", "deferrable",
+              "initiallyDeferred", "notValid"
+            ]
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "check" } }, "required": ["kind"] },
+          "then": { "required": ["expression", "notValid", "noInherit"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "exclusion" } }, "required": ["kind"] },
+          "then": { "required": ["using", "elements", "predicate", "include", "deferrable", "initiallyDeferred"] }
+        }
+      ],
+      "description": "One shape with a kind discriminator (Constraint). Each kind's extra fields are conditionally required via if/then rather than a closed oneOf, so a field belonging to a different kind is tolerated rather than rejected outright, consistent with the file-wide tolerant-unknown-fields policy."
+    },
+    "index": {
+      "type": "object",
+      "required": ["id", "name", "unique", "method", "columns", "include", "nullsNotDistinct", "predicate"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "unique": { "type": "boolean" },
+        "method": { "$ref": "#/$defs/nonBlankString" },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/indexColumnElement" } },
+        "include": { "type": "array", "items": { "type": "string" } },
+        "nullsNotDistinct": { "type": "boolean" },
+        "predicate": { "type": ["string", "null"] }
+      }
+    },
+    "viewColumn": {
+      "type": "object",
+      "required": ["name", "dataType", "comment"],
+      "properties": {
+        "name": { "type": "string" },
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "view": {
+      "type": "object",
+      "required": [
+        "id", "name", "columns", "definition", "dependencies",
+        "checkOption", "securityBarrier", "securityInvoker", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/viewColumn" } },
+        "definition": { "$ref": "#/$defs/nonBlankString" },
+        "dependencies": { "type": "array", "items": { "$ref": "#/$defs/reference" } },
+        "checkOption": { "type": ["string", "null"], "enum": ["cascaded", "local", null] },
+        "securityBarrier": { "type": "boolean" },
+        "securityInvoker": { "type": "boolean" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "materializedView": {
+      "type": "object",
+      "required": ["id", "name", "columns", "definition", "dependencies", "populated", "indexes", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/viewColumn" } },
+        "definition": { "$ref": "#/$defs/nonBlankString" },
+        "dependencies": { "type": "array", "items": { "$ref": "#/$defs/reference" } },
+        "populated": { "type": "boolean" },
+        "indexes": { "type": "array", "items": { "$ref": "#/$defs/index" } },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "argument": {
+      "type": "object",
+      "required": ["name", "dataType", "mode", "defaultExpression"],
+      "properties": {
+        "name": { "type": ["string", "null"] },
+        "dataType": { "$ref": "#/$defs/nonBlankString" },
+        "mode": { "type": "string", "enum": ["in", "out", "inout", "variadic", "table"] },
+        "defaultExpression": { "type": ["string", "null"] }
+      }
+    },
+    "function": {
+      "type": "object",
+      "required": [
+        "id", "name", "arguments", "returnType", "returnsSet", "language",
+        "volatility", "security", "configParameters", "strict", "parallelSafety",
+        "leakproof", "estimatedCost", "estimatedRows", "sourceCode", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "arguments": { "type": "array", "items": { "$ref": "#/$defs/argument" } },
+        "returnType": { "$ref": "#/$defs/nonBlankString" },
+        "returnsSet": { "type": "boolean" },
+        "language": { "$ref": "#/$defs/nonBlankString" },
+        "volatility": { "type": "string", "enum": ["immutable", "stable", "volatile"] },
+        "security": { "type": "string", "enum": ["invoker", "definer"] },
+        "configParameters": { "type": "array", "items": { "$ref": "#/$defs/nonBlankString" } },
+        "strict": { "type": "boolean" },
+        "parallelSafety": { "type": "string", "enum": ["safe", "restricted", "unsafe"] },
+        "leakproof": { "type": "boolean" },
+        "estimatedCost": { "type": "number" },
+        "estimatedRows": { "type": "number" },
+        "sourceCode": { "$ref": "#/$defs/nonBlankString" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "procedure": {
+      "type": "object",
+      "required": ["id", "name", "arguments", "language", "security", "configParameters", "sourceCode", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "arguments": { "type": "array", "items": { "$ref": "#/$defs/argument" } },
+        "language": { "$ref": "#/$defs/nonBlankString" },
+        "security": { "type": "string", "enum": ["invoker", "definer"] },
+        "configParameters": { "type": "array", "items": { "$ref": "#/$defs/nonBlankString" } },
+        "sourceCode": { "$ref": "#/$defs/nonBlankString" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "required": [
+        "id", "name", "timing", "events", "level", "function", "arguments",
+        "columns", "whenExpression", "oldTransitionTableName", "newTransitionTableName",
+        "enabled", "isConstraintTrigger", "deferrable", "initiallyDeferred",
+        "constraintTable", "comment"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "timing": { "type": "string", "enum": ["before", "after", "insteadOf"] },
+        "events": { "type": "array", "items": { "type": "string", "enum": ["insert", "update", "delete", "truncate"] } },
+        "level": { "type": "string", "enum": ["row", "statement"] },
+        "function": { "$ref": "#/$defs/reference" },
+        "arguments": { "type": "array", "items": { "type": "string" } },
+        "columns": { "type": ["array", "null"], "items": { "type": "string" } },
+        "whenExpression": { "type": ["string", "null"] },
+        "oldTransitionTableName": { "type": ["string", "null"] },
+        "newTransitionTableName": { "type": ["string", "null"] },
+        "enabled": { "type": "boolean" },
+        "isConstraintTrigger": { "type": "boolean" },
+        "deferrable": { "type": "boolean" },
+        "initiallyDeferred": { "type": "boolean" },
+        "constraintTable": { "$ref": "#/$defs/referenceOrNull" },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "rlsPolicy": {
+      "type": "object",
+      "required": ["id", "name", "permissive", "command", "roles", "usingExpression", "withCheckExpression", "comment"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "permissive": { "type": "boolean" },
+        "command": { "type": "string", "enum": ["all", "select", "insert", "update", "delete"] },
+        "roles": { "type": "array", "items": { "$ref": "#/$defs/nonBlankString" } },
+        "usingExpression": { "type": ["string", "null"] },
+        "withCheckExpression": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "table": {
+      "type": "object",
+      "required": [
+        "id", "name", "comment", "unlogged", "columns", "constraints", "indexes",
+        "triggers", "rowSecurityEnabled", "rowSecurityForced", "rlsPolicies",
+        "partitionStrategy", "partitionKey", "partitionOf", "partitionBound", "isDefaultPartition"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonBlankString" },
+        "name": { "$ref": "#/$defs/nonBlankString" },
+        "comment": { "type": ["string", "null"] },
+        "unlogged": { "type": "boolean" },
+        "columns": { "type": "array", "items": { "$ref": "#/$defs/column" } },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/constraint" } },
+        "indexes": { "type": "array", "items": { "$ref": "#/$defs/index" } },
+        "triggers": { "type": "array", "items": { "$ref": "#/$defs/trigger" } },
+        "rowSecurityEnabled": { "type": "boolean" },
+        "rowSecurityForced": { "type": "boolean" },
+        "rlsPolicies": { "type": "array", "items": { "$ref": "#/$defs/rlsPolicy" } },
+        "partitionStrategy": { "type": ["string", "null"], "enum": ["range", "list", "hash", null] },
+        "partitionKey": { "type": ["array", "null"], "items": { "type": "string" } },
+        "partitionOf": { "$ref": "#/$defs/referenceOrNull" },
+        "partitionBound": { "type": ["string", "null"] },
+        "isDefaultPartition": { "type": "boolean" }
+      }
+    }
+  }
+}

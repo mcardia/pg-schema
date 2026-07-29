@@ -8,7 +8,7 @@ audience: [engineering, AI agents]
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
 - [x] 1. Docs: complete `docs/reference/model-files.md` — manifest, per-schema model file, and layout file field-by-field reference + versioning policy text
-- [ ] 2. Docs: author the JSON Schemas in `docs/reference/` for every file kind, matching the reference
+- [x] 2. Docs: author the JSON Schemas in `docs/reference/` for every file kind, matching the reference
 - [ ] 3. Core `project/`: canonical writer — file-set output with stable key order, fixed indentation, deterministic entity ordering, `formatVersion` stamping
 - [ ] 4. Core: writer minimal-diff guarantees — per-schema file granularity, layout isolation, byte-identical resave, no connection details in output
 - [ ] 5. Core: reader pass 1 — JSON Schema validation per file (schemas embedded at build time) with file + JSON path errors

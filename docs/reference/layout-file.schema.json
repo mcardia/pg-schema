@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pg-schema project layout file (layout.json)",
+  "description": "Validates a project directory's layout.json at formatVersion 1: node positions grouped per schema plus the one project-wide layout-mode flag, per docs/reference/model-files.md's Layout data and Layout file sections (ADR-010, ADR-007). No \"additionalProperties\": false anywhere, at any depth, for the same reason as model-file.schema.json and manifest.schema.json: model-files.md's Versioning policy is tolerant of unknown fields on every JSON object in a project file without exception. A reader that cannot make sense of this file at all (absent, unparsable, or failing validation) discards it and reruns the placement engine rather than refusing to load the project (model-files.md Layout data: 'Missing or corrupt layout data: automatic layout with a warning - never a crash') - that fallback is a reader behavior, not something this schema encodes. Cross-array uniqueness invariants (schemaId unique across schemas; nodeId unique within a group and never repeated across groups) are explicitly assigned by model-files.md to the reader's semantic/tolerant handling, not expressible inside one file's own JSON Schema, and are therefore not encoded here.",
+  "type": "object",
+  "required": ["formatVersion", "layoutMode", "schemas"],
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "1 is the only value model-files.md currently defines for this file kind."
+    },
+    "layoutMode": {
+      "type": "string",
+      "enum": ["preserve", "automatic"],
+      "description": "One value for the whole project, never per schema (Layout-mode flag)."
+    },
+    "schemas": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/schemaLayoutGroup" },
+      "description": "Node positions grouped per schema. A schema with no positioned nodes yet may have its whole group omitted from this array entirely."
+    }
+  },
+  "$defs": {
+    "nonBlankString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "nodePosition": {
+      "type": "object",
+      "required": ["nodeId", "x", "y", "userOwned"],
+      "properties": {
+        "nodeId": {
+          "$ref": "#/$defs/nonBlankString",
+          "description": "The id of the table, view, or materialized view this position belongs to - never a qualifiedName reference."
+        },
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "userOwned": {
+          "type": "boolean",
+          "description": "true once the user has dragged this node; false for a position the placement engine computed and the user has never touched."
+        }
+      }
+    },
+    "schemaLayoutGroup": {
+      "type": "object",
+      "required": ["schemaId", "nodes"],
+      "properties": {
+        "schemaId": {
+          "$ref": "#/$defs/nonBlankString",
+          "description": "Matches that schema's own id inside its model file and the manifest's schemas[].id."
+        },
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nodePosition" },
+          "description": "May be empty."
+        }
+      }
+    }
+  }
+}

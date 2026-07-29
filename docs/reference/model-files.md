@@ -48,19 +48,21 @@ document fixes, independent of file naming, is the JSON *content* of file
 kind 2 — the per-schema model file — field by field, for every entity type
 in FR-002's coverage list.
 
-**No JSON Schema ships with this task.** ADR-007 rule 1 pairs a written
-format specification with a published JSON Schema, but `specs/project-save-load/`
-task 2 authors the schemas "for every file kind, matching the reference" —
-after the manifest and layout sections exist alongside this one, so all
-three file kinds get their schemas together against a stable, complete
-reference rather than a partial one revised twice. Publishing a schema for
-only the model file now, ahead of the manifest and layout shapes it will
-need to cross-reference (a schema file per model, referenced by the
-manifest's own schema), would either omit that cross-reference or invent
-manifest details this document does not own. This document is written with
-enough field-by-field precision — types, required/nullable status, enum
-value sets — that authoring the schema from it is mechanical once that task
-starts.
+**Published JSON Schemas.** ADR-007 rule 1 pairs a written format
+specification with a published JSON Schema; `specs/project-save-load/` task
+2 authored all three file kinds' schemas together, once the manifest and
+layout sections below existed alongside this one, against a stable,
+complete reference rather than a partial one revised twice. Each schema is
+self-contained — `docs/reference/model-file.schema.json` (this document's
+own subject, the per-schema model file), `docs/reference/manifest.schema.json`
+(Manifest below), and `docs/reference/layout-file.schema.json` (Layout file
+below) — with its own local `$defs` and no cross-file `$ref` between them:
+the manifest never embeds a model file's content, only a path to it
+(Manifest below), so none of the three actually needs to reference
+another's internal shape. All three validate at `formatVersion: 1` and,
+per Versioning policy below, never set `additionalProperties: false` at
+any depth — the tolerant-unknown-fields posture applies uniformly to every
+object these schemas describe.
 
 ---
 
@@ -1373,7 +1375,7 @@ Drawn from `fixtures/acme.sql` (four schemas; `citext`, `pgcrypto`, and `btree_g
 
 ### JSON Schema
 
-Not yet published — Project directory overview above already explains why: task 2 authors every file kind's schema together, once this section, Layout file below, and Versioning policy below all exist.
+Published at `docs/reference/manifest.schema.json`; validates every `manifest.json` file at `formatVersion: 1` per Versioning policy below's strict-on-known-fields rule. Does not set `additionalProperties: false` anywhere, at any depth — Versioning policy below's unknown-field tolerance applies uniformly to this file kind too; the manifest's own path-safety invariant (Every path this shape carries above) is instead enforced as a pattern constraint on `schemas[].path` and `layoutFile`, and the uniqueness invariants above are left to the reader's semantic pass, exactly as those invariants already state.
 
 ---
 
@@ -1430,7 +1432,7 @@ Schema layout group:
 
 ### JSON Schema
 
-Not yet published — same reason as Manifest above: task 2 authors it once this section, Manifest above, and Versioning policy below all exist.
+Published at `docs/reference/layout-file.schema.json`; validates every `layout.json` file at `formatVersion: 1` per Versioning policy below's strict-on-known-fields rule. Same tolerant posture as Manifest above's schema: no `additionalProperties: false` anywhere, and the cross-array uniqueness invariants above are left to the reader, not this schema.
 
 ---
 
@@ -1479,22 +1481,15 @@ This project-file versioning policy — tolerant of unrecognized fields, strict 
 
 ## Reserved sections (registered by later features)
 
-Manifest, Layout file, and the full versioning-policy text — all three
-previously reserved here for `specs/project-save-load/` task 1 — are now
-defined above (Manifest, Layout file, Versioning policy). One item from
-ADR-007's four standing rules remains reserved:
-
-- **Published JSON Schemas** — owned by `specs/project-save-load/` (task 2),
-  for every file kind at once, now that the manifest, layout-file, and
-  versioning-policy sections above all exist (Project directory overview
-  above explains why not sooner).
-
-Its file naming and `formatVersion`-selection behavior on load already
-follow Versioning policy above; its own shape — which files it publishes,
-what each validates — is task 2's to add, following
-`docs/reference/app-config.md`'s extension-point pattern (owning feature,
-shape table, invariants, example) rather than defining it in its own spec
-or plan (AGENTS.md: reference docs own file/data shapes).
+Manifest, Layout file, the full versioning-policy text, and the published
+JSON Schemas — all four of ADR-007's standing rules previously reserved
+here — are now defined above: Manifest, Layout file, Versioning policy, and
+each file kind's own JSON Schema subsection (Project directory overview
+above for the per-schema model file's `docs/reference/model-file.schema.json`;
+Manifest above for `docs/reference/manifest.schema.json`; Layout file above
+for `docs/reference/layout-file.schema.json`). Nothing remains reserved:
+this document and its three published schemas together satisfy ADR-007
+rule 1 for every file kind ADR-007 names.
 
 ---
 
