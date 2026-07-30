@@ -1,0 +1,1124 @@
+//! Reader pass 2 (`specs/project-save-load/tasks.md` task 7): semantic
+//! validation over the *assembled* project, and the assembly itself --
+//! everything `super::reader`'s own module docs deferred: "the reader's
+//! two validation passes -- JSON Schema validation per file, then
+//! semantic validation over the assembled project ... the second pass is
+//! task 7's."
+//!
+//! ## Scope: this is pass 2, starting from pass 1's own output
+//!
+//! [`load_project`] takes the already-schema-valid [`serde_json::Value`]
+//! each of `super::reader::validate_project_file`'s callers already
+//! produced -- one call per file, exactly as `docs/reference/model-files.md`'s
+//! Versioning policy fixes ("JSON Schema validation per file, then
+//! semantic validation over the assembled project"): this module never
+//! re-parses a raw string, and never re-checks a rule pass 1's own
+//! embedded JSON Schemas already enforce (a field's type, nullability, or
+//! enum/pattern constraint). What pass 1 *cannot* express -- because it
+//! validates one file in isolation -- is this module's entire job:
+//!
+//! - Deserializing each schema-valid file into real `crate::model`/
+//!   `crate::layout` domain values (`super::manifest`/`super::model_file`/
+//!   `super::layout_file`'s own new read sides -- this module is their
+//!   caller, not where that conversion logic itself lives).
+//! - The cross-file/cross-array invariants Manifest: Invariants and
+//!   Layout file: Invariants name explicitly as "the reader's semantic
+//!   pass['s]" job: a manifest's `schemas[].id`/`.name` matching the
+//!   referenced file's own top-level `id`/`name`; `schemas[].path`/
+//!   `layoutFile` uniqueness; `extensions[].id` uniqueness; the layout
+//!   file's `schemaId` uniqueness and `nodeId` uniqueness within and
+//!   across groups.
+//! - Assembling the fully loaded, in-memory project ([`LoadedProject`]).
+//!
+//! ## Tolerant vs. fatal, per Layout file: Invariants' own words
+//!
+//! A `schemaId` naming a schema no longer in the project is explicitly
+//! *not* an error at this level (model-files.md's own words: "the reader
+//! simply has nothing to attach that group's positions to and drops
+//! them, the same tolerant posture ... a node with no entry ... already
+//! applies") -- this module drops such a group's positions silently
+//! (`load_project`'s own doc comment explains why no `tracing::warn!`
+//! call is made here), it never refuses the load over it. Every other
+//! invariant this module checks -- `schemaId`/`nodeId` uniqueness, the
+//! manifest's own three invariants -- has no such carve-out in
+//! model-files.md and refuses the whole load (spec.md's own acceptance
+//! criterion: "never a partially loaded project").
+//!
+//! ## Why [`LoadedProject`] is a new type, not a reused [`super::ProjectWriteInput`]
+//!
+//! `super::writer::ProjectWriteInput` bundles borrowed slices
+//! (`&'a [SchemaModel]`, `&'a [Extension]`, `&'a LayoutSnapshot`) over
+//! data the *caller* already owns -- exactly backwards for a reader, which
+//! has just parsed and now uniquely owns every value it produced. Rather
+//! than force a caller to store the parsed pieces somewhere else first
+//! just to satisfy borrows this type never needed, [`LoadedProject`] owns
+//! its three fields outright (`Vec<SchemaModel>`, `Vec<Extension>`,
+//! `LayoutSnapshot`) -- the natural target the module docs on task 7 named
+//! directly ("a reader must own what it just parsed").
+//!
+//! ## Error type: a new shape, not a reuse of [`super::ProjectFileReadError`]
+//!
+//! [`super::ProjectFileReadError`] names one file and a single JSON path
+//! inside it -- exactly pass 1's own shape, over one file in isolation.
+//! Every failure mode this module reports is different in kind: a
+//! duplicate spans two array entries (sometimes across two different
+//! files, e.g. a manifest entry and the schema file it points at), so
+//! [`ProjectSemanticError`]'s variants name whichever files/entries a
+//! violation actually involves, following [`super::ProjectFileReadError`]'s
+//! own conventions only where they still apply (typed, machine-readable
+//! fields -- docs/standards/logging-errors.md -- and a fixed, well-known
+//! file identity for the two singleton files, `manifest.json`/
+//! `layout.json`, exactly as `super::manifest`/`super::layout_file`
+//! already fix those names).
+
+use std::collections::{HashMap, HashSet};
+
+use thiserror::Error;
+
+use crate::layout::LayoutSnapshot;
+use crate::model::{Extension, SchemaModel};
+
+use super::reader::FileKind;
+use super::{layout_file, manifest, model_file};
+
+/// The fully loaded, in-memory project (module docs above): every
+/// schema's [`SchemaModel`], every database-scoped [`Extension`], and the
+/// assembled [`LayoutSnapshot`] -- the exact three-part shape
+/// [`super::ProjectWriteInput`] takes as its *input*, now owned rather
+/// than borrowed (module docs above).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedProject {
+    schemas: Vec<SchemaModel>,
+    extensions: Vec<Extension>,
+    layout: LayoutSnapshot,
+}
+
+impl LoadedProject {
+    /// Every schema this project contains, in the manifest's own
+    /// deterministic order (`super::manifest`'s own module docs).
+    pub fn schemas(&self) -> &[SchemaModel] {
+        &self.schemas
+    }
+
+    /// Every non-system extension the source database had installed at
+    /// import time (model-files.md's Extension section).
+    pub fn extensions(&self) -> &[Extension] {
+        &self.extensions
+    }
+
+    /// The assembled diagram layout: every node position the layout file
+    /// declared for a node that still belongs to a schema in this
+    /// project, plus the one project-wide layout-mode flag.
+    pub fn layout(&self) -> &LayoutSnapshot {
+        &self.layout
+    }
+}
+
+/// Reader pass 2's own failure modes (module docs above). Every variant
+/// carries machine-readable parameters, never pre-rendered user text
+/// (docs/standards/logging-errors.md) -- a caller maps this to an i18n
+/// key, exactly as `super::manifest::UnsafeSchemaNameError`'s own module
+/// docs already establish for this crate's other typed errors.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProjectSemanticError {
+    /// A file that already passed pass-1 schema validation could not be
+    /// turned into domain values -- the defensive case
+    /// `super::manifest`/`super::model_file`/`super::layout_file`'s own
+    /// read-side module docs name: it should never actually happen
+    /// against genuinely schema-valid input, but is reported as a typed
+    /// error rather than an `expect`-triggered panic
+    /// (docs/standards/logging-errors.md's narrow true-invariant
+    /// permission does not cover a validator-library bug or a
+    /// version-skewed schema at runtime).
+    #[error("{file_identity}: failed to interpret contents as a {kind}: {reason}", kind = kind.label())]
+    Malformed {
+        file_identity: String,
+        kind: FileKind,
+        reason: String,
+    },
+
+    /// The manifest declares a `schemas[].path` for which no file
+    /// contents were supplied to [`load_project`].
+    #[error(
+        "manifest.json: schemas[] entry declares path {path:?}, but no file contents were supplied for it"
+    )]
+    MissingSchemaFile { path: String },
+
+    /// Manifest: Invariants -- "`schemas[].id` is unique across the
+    /// array".
+    #[error("manifest.json: schemas[].id {id:?} appears more than once")]
+    DuplicateSchemaId { id: String },
+
+    /// Manifest: Invariants -- "`schemas[].path` and `layoutFile` are
+    /// unique across the whole manifest".
+    #[error(
+        "manifest.json: path {path:?} is used by more than one entry (schemas[].path and layoutFile must all be unique)"
+    )]
+    DuplicatePath { path: String },
+
+    /// Manifest: Invariants -- "once the file at `path` is opened,
+    /// equals that file's own top-level `id`".
+    #[error(
+        "manifest.json: schemas[] entry at {file_path:?} declares id {manifest_id:?}, but that file's own top-level id is {file_id:?}"
+    )]
+    SchemaIdMismatch {
+        file_path: String,
+        manifest_id: String,
+        file_id: String,
+    },
+
+    /// Manifest: Invariants -- "`schemas[].name` [equals] its own
+    /// top-level `name`".
+    #[error(
+        "manifest.json: schemas[] entry at {file_path:?} declares name {manifest_name:?}, but that file's own top-level name is {file_name:?}"
+    )]
+    SchemaNameMismatch {
+        file_path: String,
+        manifest_name: String,
+        file_name: String,
+    },
+
+    /// Manifest: Invariants -- "`extensions[].id` is unique across the
+    /// array".
+    #[error("manifest.json: extensions[].id {id:?} appears more than once")]
+    DuplicateExtensionId { id: String },
+
+    /// Layout file: Invariants -- "`schemaId` is unique across the
+    /// `schemas` array".
+    #[error("layout.json: schemas[].schemaId {schema_id:?} appears more than once")]
+    DuplicateLayoutSchemaId { schema_id: String },
+
+    /// Layout file: Invariants -- "`nodeId` is unique within one schema
+    /// group and never repeated across two different groups".
+    #[error("layout.json: nodeId {node_id:?} appears more than once across schemas[] node groups")]
+    DuplicateNodeId { node_id: String },
+}
+
+fn malformed(file_identity: &str, kind: FileKind, reason: String) -> ProjectSemanticError {
+    ProjectSemanticError::Malformed {
+        file_identity: file_identity.to_string(),
+        kind,
+        reason,
+    }
+}
+
+/// Reader pass 2 (module docs above): assembles a [`LoadedProject`] from
+/// `manifest`'s own already-schema-valid contents, `schema_files` (every
+/// per-schema model file the manifest's own `schemas[].path` entries
+/// name, keyed by that exact path -- pass 1 has already validated each
+/// one against `model-file.schema.json`), and `layout`'s own
+/// already-schema-valid contents.
+///
+/// Every check runs before this function returns `Ok` at all -- no
+/// partial [`LoadedProject`] is ever produced (spec.md's own acceptance
+/// criterion: "never a partially loaded project"). Checks that can be
+/// performed cheaply up front (manifest-only invariants) run before this
+/// function opens a single schema file; the manifest/file cross-check
+/// (`schemas[].id`/`.name` against each file's own top-level `id`/`name`)
+/// runs per schema as each is parsed.
+pub fn load_project(
+    manifest: serde_json::Value,
+    schema_files: &HashMap<String, serde_json::Value>,
+    layout: serde_json::Value,
+) -> Result<LoadedProject, ProjectSemanticError> {
+    let parsed_manifest = manifest::manifest_from_value(manifest)
+        .map_err(|reason| malformed("manifest.json", FileKind::Manifest, reason))?;
+
+    // Manifest: Invariants -- "schemas[].path and layoutFile are unique
+    // across the whole manifest".
+    let mut seen_paths: HashSet<&str> = HashSet::new();
+    for path in parsed_manifest
+        .schemas
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .chain(std::iter::once(parsed_manifest.layout_file.as_str()))
+    {
+        if !seen_paths.insert(path) {
+            return Err(ProjectSemanticError::DuplicatePath {
+                path: path.to_string(),
+            });
+        }
+    }
+
+    // Manifest: Invariants -- "schemas[].id is unique across the array".
+    let mut seen_schema_ids: HashSet<&str> = HashSet::new();
+    for entry in &parsed_manifest.schemas {
+        if !seen_schema_ids.insert(entry.id.as_str()) {
+            return Err(ProjectSemanticError::DuplicateSchemaId {
+                id: entry.id.as_str().to_string(),
+            });
+        }
+    }
+
+    // Manifest: Invariants -- "extensions[].id is unique across the
+    // array".
+    let mut seen_extension_ids: HashSet<&str> = HashSet::new();
+    for extension in &parsed_manifest.extensions {
+        if !seen_extension_ids.insert(extension.id().as_str()) {
+            return Err(ProjectSemanticError::DuplicateExtensionId {
+                id: extension.id().as_str().to_string(),
+            });
+        }
+    }
+
+    // Parse every schema file the manifest declares, and cross-check each
+    // one against its own manifest entry -- Manifest: Invariants: "once
+    // the file at `path` is opened, equals that file's own top-level
+    // `id`" (and `name`).
+    let mut schemas = Vec::with_capacity(parsed_manifest.schemas.len());
+    for entry in &parsed_manifest.schemas {
+        let file_value = schema_files
+            .get(entry.path.as_str())
+            .ok_or_else(|| ProjectSemanticError::MissingSchemaFile {
+                path: entry.path.clone(),
+            })?
+            .clone();
+        let schema = model_file::schema_model_from_value(file_value)
+            .map_err(|reason| malformed(&entry.path, FileKind::ModelFile, reason))?;
+
+        if schema.id() != &entry.id {
+            return Err(ProjectSemanticError::SchemaIdMismatch {
+                file_path: entry.path.clone(),
+                manifest_id: entry.id.as_str().to_string(),
+                file_id: schema.id().as_str().to_string(),
+            });
+        }
+        if schema.name() != &entry.name {
+            return Err(ProjectSemanticError::SchemaNameMismatch {
+                file_path: entry.path.clone(),
+                manifest_name: entry.name.as_str().to_string(),
+                file_name: schema.name().as_str().to_string(),
+            });
+        }
+
+        schemas.push(schema);
+    }
+
+    let parsed_layout = layout_file::layout_file_from_value(layout)
+        .map_err(|reason| malformed("layout.json", FileKind::LayoutFile, reason))?;
+
+    // Layout file: Invariants -- "schemaId is unique across the schemas
+    // array".
+    let mut seen_layout_schema_ids = HashSet::new();
+    for group in &parsed_layout.schemas {
+        if !seen_layout_schema_ids.insert(&group.schema_id) {
+            return Err(ProjectSemanticError::DuplicateLayoutSchemaId {
+                schema_id: group.schema_id.as_str().to_string(),
+            });
+        }
+    }
+
+    // Layout file: Invariants -- "nodeId is unique within one schema
+    // group and never repeated across two different groups".
+    let mut seen_node_ids = HashSet::new();
+    for group in &parsed_layout.schemas {
+        for node in &group.nodes {
+            if !seen_node_ids.insert(node.entity_id()) {
+                return Err(ProjectSemanticError::DuplicateNodeId {
+                    node_id: node.entity_id().as_str().to_string(),
+                });
+            }
+        }
+    }
+
+    // Layout file: Invariants -- a `schemaId` naming a schema no longer
+    // in the project is tolerant, not fatal (module docs above): drop
+    // that group's positions, never refuse the load over it. No
+    // `tracing::warn!` call here: `crates/core` stays pure (this crate
+    // does not depend on `tracing` at all today), matching
+    // docs/standards/logging-errors.md's own "pure functions log
+    // sparingly; results carry data instead" rule for this layer and
+    // `crate::layout::LayoutStore`'s established precedent for the
+    // identical shape of problem (its own one-shot
+    // `take_recovery_warning` channel) -- surfacing this as a WARN, if a
+    // future task decides it should be, is a caller-side concern once
+    // this crate actually needs one, not added pre-emptively here
+    // (YAGNI).
+    let mut layout = LayoutSnapshot::new();
+    layout.set_layout_mode(parsed_layout.layout_mode);
+    for group in parsed_layout.schemas {
+        let is_known = schemas.iter().any(|schema| schema.id() == &group.schema_id);
+        if !is_known {
+            continue;
+        }
+        for node in group.nodes {
+            layout.set_position(node);
+        }
+    }
+
+    Ok(LoadedProject {
+        schemas,
+        extensions: parsed_manifest.extensions,
+        layout,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{LayoutMode, NodePosition, Position};
+    use crate::model::{EntityId, ExtensionVersion, ObjectName, Reference, RowSecurity, Table};
+    use crate::project::{ProjectWriteInput, validate_project_file, write_project};
+
+    fn id(value: &str) -> EntityId {
+        EntityId::new(value).unwrap()
+    }
+
+    fn name(value: &str) -> ObjectName {
+        ObjectName::new(value).unwrap()
+    }
+
+    fn empty_schema(schema_id: &str, schema_name: &str) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// Builds real writer output for `schemas`/`extensions`/`layout`, runs
+    /// every file through pass 1, and returns exactly the inputs
+    /// [`load_project`] takes -- the harness every test below shares.
+    fn real_project_files(
+        schemas: &[SchemaModel],
+        extensions: &[Extension],
+        layout: &LayoutSnapshot,
+    ) -> (
+        serde_json::Value,
+        HashMap<String, serde_json::Value>,
+        serde_json::Value,
+    ) {
+        let input = ProjectWriteInput::new(schemas, extensions, layout);
+        let file_set = write_project(&input).unwrap();
+
+        let manifest =
+            validate_project_file("manifest.json", FileKind::Manifest, file_set.manifest())
+                .unwrap();
+
+        let schema_files = file_set
+            .schemas()
+            .iter()
+            .map(|schema_file| {
+                let value = validate_project_file(
+                    schema_file.path(),
+                    FileKind::ModelFile,
+                    schema_file.contents(),
+                )
+                .unwrap();
+                (schema_file.path().to_string(), value)
+            })
+            .collect();
+
+        let layout_value =
+            validate_project_file("layout.json", FileKind::LayoutFile, file_set.layout()).unwrap();
+
+        (manifest, schema_files, layout_value)
+    }
+
+    #[test]
+    fn loads_a_minimal_project_successfully() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        assert_eq!(loaded.schemas().len(), 1);
+        assert_eq!(loaded.schemas()[0].name().as_str(), "hr");
+        assert!(loaded.extensions().is_empty());
+        assert_eq!(loaded.layout().layout_mode(), LayoutMode::Preserve);
+    }
+
+    #[test]
+    fn a_manifest_id_mismatch_against_the_referenced_files_own_id_is_refused() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        manifest["schemas"][0]["id"] = serde_json::json!("sch_wrong");
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::SchemaIdMismatch {
+                manifest_id,
+                file_id,
+                ..
+            } => {
+                assert_eq!(manifest_id, "sch_wrong");
+                assert_eq!(file_id, "sch_hr");
+            }
+            other => panic!("expected SchemaIdMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_manifest_name_mismatch_against_the_referenced_files_own_name_is_refused() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        manifest["schemas"][0]["name"] = serde_json::json!("not_hr");
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::SchemaNameMismatch {
+                manifest_name,
+                file_name,
+                ..
+            } => {
+                assert_eq!(manifest_name, "not_hr");
+                assert_eq!(file_name, "hr");
+            }
+            other => panic!("expected SchemaNameMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_schema_ids_in_the_manifest_are_refused() {
+        let schemas = vec![
+            empty_schema("sch_hr", "hr"),
+            empty_schema("sch_sales", "sales"),
+        ];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        let duplicate_id = manifest["schemas"][0]["id"].clone();
+        manifest["schemas"][1]["id"] = duplicate_id;
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProjectSemanticError::DuplicateSchemaId { .. }
+        ));
+    }
+
+    #[test]
+    fn a_schema_path_reused_as_the_layout_file_path_is_refused() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        let schema_path = manifest["schemas"][0]["path"].clone();
+        manifest["layoutFile"] = schema_path;
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        assert!(matches!(error, ProjectSemanticError::DuplicatePath { .. }));
+    }
+
+    #[test]
+    fn duplicate_extension_ids_in_the_manifest_are_refused() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let extensions = vec![
+            Extension::new(
+                id("ext_citext"),
+                name("citext"),
+                ExtensionVersion::new("1.6").unwrap(),
+                true,
+                Reference::new("public", true).unwrap(),
+                None,
+            ),
+            Extension::new(
+                id("ext_pgcrypto"),
+                name("pgcrypto"),
+                ExtensionVersion::new("1.3").unwrap(),
+                true,
+                Reference::new("public", true).unwrap(),
+                None,
+            ),
+        ];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) =
+            real_project_files(&schemas, &extensions, &layout);
+
+        let mut manifest = manifest;
+        let duplicate_id = manifest["extensions"][0]["id"].clone();
+        manifest["extensions"][1]["id"] = duplicate_id;
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProjectSemanticError::DuplicateExtensionId { .. }
+        ));
+    }
+
+    #[test]
+    fn a_missing_schema_file_is_refused() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, _schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let empty_files: HashMap<String, serde_json::Value> = HashMap::new();
+
+        let error = load_project(manifest, &empty_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::MissingSchemaFile { path } => {
+                assert_eq!(path, "schemas/hr.json");
+            }
+            other => panic!("expected MissingSchemaFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_layout_schema_ids_are_refused() {
+        let schemas = vec![
+            empty_schema("sch_hr", "hr"),
+            empty_schema("sch_sales", "sales"),
+        ];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut layout_value = layout_value;
+        let duplicate_id = layout_value["schemas"][0]["schemaId"].clone();
+        layout_value["schemas"][1]["schemaId"] = duplicate_id;
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProjectSemanticError::DuplicateLayoutSchemaId { .. }
+        ));
+    }
+
+    #[test]
+    fn duplicate_node_ids_across_two_layout_groups_are_refused() {
+        let table = Table::new(
+            id("tbl_shared"),
+            name("shared"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let sales = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let hr = empty_schema("sch_hr", "hr");
+        let schemas = vec![sales, hr];
+        let mut layout = LayoutSnapshot::new();
+        layout.set_position(NodePosition::new(
+            id("tbl_shared"),
+            Position::new(1.0, 2.0),
+            true,
+        ));
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        // The writer never produces this shape itself (a node id is only
+        // ever grouped under its one real owning schema) -- this
+        // reproduces an externally hand-edited file that duplicates a
+        // node position into a second schema's group, the case Layout
+        // file: Invariants forbids.
+        // The manifest's own name-ordering (`writer`'s own module docs)
+        // puts `hr` before `sales`; the real node position landed in
+        // `sales`'s own group (`schemas[1]`) -- duplicate it into `hr`'s
+        // (`schemas[0]`, empty in the real writer output).
+        let mut layout_value = layout_value;
+        let node = layout_value["schemas"][1]["nodes"][0].clone();
+        layout_value["schemas"][0]["nodes"] = serde_json::json!([node]);
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProjectSemanticError::DuplicateNodeId { .. }
+        ));
+    }
+
+    #[test]
+    fn a_stale_layout_schema_id_is_dropped_tolerantly_not_refused() {
+        // Layout file: Invariants -- "A schemaId naming a schema no
+        // longer in the project ... is not an error at the
+        // file-parsing level ... the reader simply has nothing to attach
+        // that group's positions to and drops them."
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut layout_value = layout_value;
+        layout_value["schemas"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "schemaId": "sch_long_gone",
+                "nodes": [
+                    { "nodeId": "tbl_long_gone", "x": 0.0, "y": 0.0, "userOwned": false }
+                ]
+            }));
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        assert_eq!(loaded.layout().node_count(), 0);
+    }
+
+    #[test]
+    fn a_malformed_manifest_is_reported_as_a_typed_error_not_a_panic() {
+        let manifest = serde_json::json!({
+            "schemas": "not an array",
+            "layoutFile": "layout.json",
+            "extensions": [],
+        });
+
+        let error = load_project(manifest, &HashMap::new(), serde_json::json!({})).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProjectSemanticError::Malformed {
+                kind: FileKind::Manifest,
+                ..
+            }
+        ));
+    }
+
+    // ---------------------------------------------------------------
+    // Save -> load round-trip equality -- the task's own explicit second
+    // half (spec.md's acceptance criterion: "the resulting model and
+    // layout equal the saved state exactly").
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn a_rich_project_round_trips_through_write_and_load_exactly() {
+        use crate::model::{
+            AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, CheckOption, Column,
+            ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType,
+            Constraint, ConstraintKind, DataType, Deferrability, Definition, DomainCheckConstraint,
+            DomainType, EnumType, ExclusionElement, Function, IdentityGeneration, IdentitySequence,
+            Index, IndexColumn, Language, MatchType, MaterializedView, ParallelSafety,
+            PartitionMembership, PartitionStrategy, Partitioning, PolicyCommand, Procedure,
+            ReferentialAction, RlsPolicy, RoutineSecurity, Sequence, SourceCode, Trigger,
+            TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+        };
+
+        let dt = |s: &str| DataType::new(s).unwrap();
+
+        let orders_pk = Constraint::new(
+            id("con_orders_pkey"),
+            name("orders_pkey"),
+            ConstraintKind::PrimaryKey {
+                columns: vec!["order_id".to_string()],
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let orders_customer_fk = Constraint::new(
+            id("con_orders_customer_fk"),
+            name("orders_customer_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["customer_id".to_string()],
+                referenced_table: Reference::new("sales.customers", false).unwrap(),
+                referenced_columns: vec!["customer_id".to_string()],
+                on_delete: crate::model::DeleteAction::Cascade,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let orders_check = Constraint::new(
+            id("con_orders_total_check"),
+            name("orders_total_check"),
+            ConstraintKind::Check(CheckConstraintDetails::new("total >= 0", false, false).unwrap()),
+        );
+        // Cascade review (project-save-load task 7 amendment): the
+        // ConstraintKindRead::Unique read arm was never deserialized in
+        // any test -- only PrimaryKey/ForeignKey/Check were exercised via
+        // this fixture.
+        let orders_unique = Constraint::new(
+            id("con_orders_order_customer_unique"),
+            name("orders_order_customer_unique"),
+            ConstraintKind::Unique {
+                columns: vec!["order_id".to_string(), "customer_id".to_string()],
+                include: vec![],
+                nulls_not_distinct: true,
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        // Same amendment: the ConstraintKindRead::Exclusion read arm was
+        // never deserialized in any test either.
+        let orders_no_overlap_excl = Constraint::new(
+            id("con_orders_no_overlap"),
+            name("orders_no_overlap_excl"),
+            ConstraintKind::Exclusion {
+                using: AccessMethod::new("gist").unwrap(),
+                elements: vec![ExclusionElement::new(
+                    ColumnOrExpression::Column("customer_id".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "=",
+                )],
+                predicate: None,
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        // Same amendment: the fixture's only foreign key used
+        // DeleteAction::Cascade, which carries no columns payload, so the
+        // Some(columns) read path for the SetNull/SetDefault arms was
+        // never exercised -- a second foreign key with a real, non-empty
+        // onDeleteSetColumns payload closes that gap without disturbing
+        // the existing Cascade coverage above.
+        let orders_warehouse_fk = Constraint::new(
+            id("con_orders_warehouse_fk"),
+            name("orders_warehouse_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["warehouse_id".to_string()],
+                referenced_table: Reference::new("sales.warehouses", false).unwrap(),
+                referenced_columns: vec!["warehouse_id".to_string()],
+                on_delete: crate::model::DeleteAction::SetNull {
+                    columns: Some(vec!["warehouse_id".to_string()]),
+                },
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let orders_index = Index::new(
+            id("idx_orders_customer"),
+            name("orders_customer_idx"),
+            false,
+            AccessMethod::new("btree").unwrap(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Column("customer_id".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )],
+            vec![],
+            false,
+            None,
+        );
+        let orders_trigger = Trigger::new(
+            id("trg_orders_audit"),
+            name("orders_audit"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert, TriggerEvent::Update],
+            TriggerLevel::Row,
+            Reference::new("audit.log_change", true).unwrap(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let orders_policy = RlsPolicy::new(
+            id("pol_orders_owner"),
+            name("orders_owner"),
+            true,
+            PolicyCommand::Select,
+            vec!["acme_sales".to_string()],
+            Some("true".to_string()),
+            None,
+            None,
+        );
+        let orders_table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            Some("Sales orders".to_string()),
+            false,
+            vec![
+                Column::new(
+                    id("col_order_id"),
+                    name("order_id"),
+                    dt("integer"),
+                    None,
+                    true,
+                    ColumnGenerationRule::Identity(
+                        IdentityGeneration::Always,
+                        IdentitySequence::new(
+                            dt("integer"),
+                            false,
+                            1,
+                            1,
+                            1,
+                            2_147_483_647,
+                            1,
+                            false,
+                        ),
+                    ),
+                    None,
+                ),
+                Column::new(
+                    id("col_customer_id"),
+                    name("customer_id"),
+                    dt("integer"),
+                    None,
+                    true,
+                    ColumnGenerationRule::None,
+                    None,
+                ),
+                Column::new(
+                    id("col_total"),
+                    name("total"),
+                    dt("numeric(12,2)"),
+                    None,
+                    false,
+                    ColumnGenerationRule::DefaultExpression("0".to_string()),
+                    None,
+                ),
+                // Backs orders_warehouse_fk's real onDeleteSetColumns
+                // payload above (module docs on that constraint).
+                Column::new(
+                    id("col_warehouse_id"),
+                    name("warehouse_id"),
+                    dt("integer"),
+                    None,
+                    false,
+                    ColumnGenerationRule::None,
+                    None,
+                ),
+            ],
+            vec![
+                orders_pk,
+                orders_customer_fk,
+                orders_check,
+                orders_unique,
+                orders_no_overlap_excl,
+                orders_warehouse_fk,
+            ],
+            vec![orders_index],
+            vec![orders_trigger],
+            RowSecurity::new(true, false),
+            vec![orders_policy],
+            None,
+            None,
+        );
+
+        // Cascade review (project-save-load task 7 amendment): View's
+        // checkOption enum parse (check_option_from_str) was never
+        // exercised -- the fixture's only view had checkOption: null.
+        let orders_view = View::new(
+            id("vw_recent_orders"),
+            name("v_recent_orders"),
+            vec![ViewColumn::new(name("order_id"), dt("integer"), None)],
+            Definition::new("SELECT order_id FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            Some(CheckOption::Cascaded),
+            false,
+            false,
+            None,
+        );
+
+        let invoice_seq = Sequence::new(
+            id("seq_invoice_number"),
+            name("invoice_number_seq"),
+            dt("bigint"),
+            false,
+            10_000,
+            1,
+            1,
+            9_223_372_036_854_775_807,
+            20,
+            false,
+            None,
+            None,
+        );
+
+        let role_enum = EnumType::new(
+            id("enm_employee_role"),
+            name("employee_role"),
+            vec!["staff".to_string(), "manager".to_string()],
+            None,
+        );
+
+        let email_domain = DomainType::new(
+            id("dom_email_address"),
+            name("email_address"),
+            dt("citext"),
+            None,
+            false,
+            None,
+            vec![DomainCheckConstraint::new(None, "VALUE ~ '@'", false)],
+            None,
+        );
+
+        let address_composite = CompositeType::new(
+            id("cmp_address"),
+            name("address"),
+            vec![CompositeAttribute::new(
+                name("city"),
+                dt("text"),
+                None,
+                None,
+            )],
+            None,
+        );
+
+        let order_total_fn = Function::new(
+            id("fn_order_total"),
+            name("order_total"),
+            vec![Argument::new(
+                Some(name("p_order_id")),
+                dt("integer"),
+                ArgumentMode::In,
+                None,
+            )],
+            dt("numeric"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Stable,
+            RoutineSecurity::Invoker,
+            vec![],
+            false,
+            ParallelSafety::Unsafe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        );
+
+        let archive_orders_proc = Procedure::new(
+            id("prc_archive_orders"),
+            name("archive_orders"),
+            vec![],
+            Language::new("plpgsql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new("BEGIN END;").unwrap(),
+            None,
+        );
+
+        // Cascade review (project-save-load task 7 amendment):
+        // materialized_view_from_read was never fed a materialized view
+        // to deserialize in any test.
+        let orders_summary_mv = MaterializedView::new(
+            id("mv_orders_summary"),
+            name("orders_summary"),
+            vec![ViewColumn::new(name("customer_id"), dt("integer"), None)],
+            Definition::new("SELECT customer_id FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            vec![],
+            Some("Rolled-up per-customer order totals".to_string()),
+        );
+
+        // Same amendment: the table partitioning/partition-membership
+        // happy path (Some(Partitioning)/Some(PartitionMembership)
+        // actually round-tripping to equal values) was never asserted --
+        // the only existing partition-adjacent test exercised the
+        // (now-widened) error path only.
+        let orders_partitioned = Table::new(
+            id("tbl_orders_partitioned"),
+            name("orders_partitioned"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            Some(Partitioning::new(
+                PartitionStrategy::Range,
+                vec!["order_date".to_string()],
+            )),
+            None,
+        );
+        let orders_partitioned_2024 = Table::new(
+            id("tbl_orders_partitioned_2024"),
+            name("orders_partitioned_2024"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            Some(PartitionMembership::new(
+                Reference::new("sales.orders_partitioned", false).unwrap(),
+                "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+                false,
+            )),
+        );
+
+        let sales_schema = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("Sales schema".to_string()),
+            vec![invoice_seq],
+            vec![role_enum],
+            vec![email_domain],
+            vec![address_composite],
+            vec![orders_table, orders_partitioned, orders_partitioned_2024],
+            vec![orders_view],
+            vec![orders_summary_mv],
+            vec![order_total_fn],
+            vec![archive_orders_proc],
+        );
+        let hr_schema = empty_schema("sch_hr", "hr");
+
+        let schemas = vec![hr_schema, sales_schema];
+        let extensions = vec![Extension::new(
+            id("ext_citext"),
+            name("citext"),
+            ExtensionVersion::new("1.6").unwrap(),
+            true,
+            Reference::new("public", true).unwrap(),
+            Some("data type for case-insensitive character strings".to_string()),
+        )];
+        let mut layout = LayoutSnapshot::new();
+        layout.set_layout_mode(LayoutMode::Automatic);
+        layout.set_position(NodePosition::new(
+            id("tbl_orders"),
+            Position::new(240.0, 96.0),
+            true,
+        ));
+
+        let (manifest, schema_files, layout_value) =
+            real_project_files(&schemas, &extensions, &layout);
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        // model-files.md's own `schemas`/`extensions` ordering rule is
+        // deterministic (name order), so the writer's `schemas` order
+        // above (`hr`, `sales`) already matches what the reader hands
+        // back -- direct `Vec` equality is meaningful, not merely a set
+        // comparison.
+        assert_eq!(loaded.schemas(), schemas.as_slice());
+        assert_eq!(loaded.extensions(), extensions.as_slice());
+        assert_eq!(loaded.layout(), &layout);
+    }
+}

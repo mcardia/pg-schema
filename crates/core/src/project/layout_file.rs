@@ -24,9 +24,9 @@
 //! way — the document only fixes the *reader's* tolerant handling of a
 //! stale `schemaId` it finds on load (Layout file: Invariants).
 
-use crate::layout::{LayoutMode, LayoutSnapshot, NodePosition};
-use crate::model::{EntityId, SchemaModel};
-use serde::Serialize;
+use crate::layout::{LayoutMode, LayoutSnapshot, NodePosition, Position};
+use crate::model::{EntityId, IdentityError, SchemaModel};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::canonical_json;
@@ -135,6 +135,118 @@ pub(super) fn layout_json(schemas_in_order: &[&SchemaModel], layout: &LayoutSnap
         format_version: super::FORMAT_VERSION,
         layout_mode: layout_mode_str(layout.layout_mode()),
         schemas: groups,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Reader pass 2 (`specs/project-save-load/tasks.md` task 7): the inverse
+// of everything above. `formatVersion` stays unread here for the same
+// reason as `manifest.rs`'s own read side: pass 1 already refused
+// anything newer than this build supports, and there is only one shape
+// to read today.
+//
+// `layoutMode`'s string is parsed against the closed set
+// [`layout_mode_str`] already writes (`layout_mode_from_str`, the
+// inverse match) rather than left as a bare `String` on
+// [`crate::layout::LayoutSnapshot`] -- `docs/reference/layout-file.schema.json`
+// already constrains it to the `"preserve"`/`"automatic"` enum, so this
+// should never fail on schema-valid input, but is still a defensive
+// `Result` rather than an `expect` for the same reason every other
+// conversion in this module is (`manifest.rs`'s own module docs on its
+// read side state the rationale in full; not repeated per file).
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodePositionRead {
+    node_id: String,
+    x: f64,
+    y: f64,
+    user_owned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaLayoutGroupRead {
+    schema_id: String,
+    nodes: Vec<NodePositionRead>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LayoutFileRead {
+    layout_mode: String,
+    schemas: Vec<SchemaLayoutGroupRead>,
+}
+
+/// One `layout.json` `schemas[]` group, deserialized -- `schemaId` kept as
+/// [`EntityId`] (not yet checked against the project's actual schema set;
+/// `crate::project::semantic` owns both the stale-`schemaId`-is-tolerant
+/// handling and the `schemaId`/`nodeId` uniqueness invariants, Layout
+/// file: Invariants) and `nodes` already fully resolved into real
+/// [`NodePosition`] values, since [`NodePosition`] carries no further
+/// resolution this module cannot already perform on its own.
+#[derive(Debug, Clone)]
+pub(super) struct ParsedSchemaLayoutGroup {
+    pub(super) schema_id: EntityId,
+    pub(super) nodes: Vec<NodePosition>,
+}
+
+/// `layout.json`, deserialized -- the inverse of [`layout_json`]'s own
+/// input shape, except still grouped per schema (module docs above:
+/// [`crate::project::semantic`] is the one place both this file and the
+/// manifest's own schema set are in hand together, so flattening the
+/// groups into one [`LayoutSnapshot`] happens there, not here).
+#[derive(Debug, Clone)]
+pub(super) struct ParsedLayoutFile {
+    pub(super) layout_mode: LayoutMode,
+    pub(super) schemas: Vec<ParsedSchemaLayoutGroup>,
+}
+
+fn layout_mode_from_str(value: &str) -> Result<LayoutMode, String> {
+    match value {
+        "preserve" => Ok(LayoutMode::Preserve),
+        "automatic" => Ok(LayoutMode::Automatic),
+        other => Err(format!("unrecognized layoutMode value {other:?}")),
+    }
+}
+
+fn node_position_from_read(read: NodePositionRead) -> Result<NodePosition, IdentityError> {
+    Ok(NodePosition::new(
+        EntityId::new(read.node_id)?,
+        Position::new(read.x, read.y),
+        read.user_owned,
+    ))
+}
+
+/// Parses `value` (already validated against `layout-file.schema.json` by
+/// pass 1) into a [`ParsedLayoutFile`] -- `Err(reason)` only in the
+/// defensive cases module docs above spell out; `reason` is a
+/// human-readable, log-only detail, turned into a structured
+/// [`super::semantic::ProjectSemanticError::Malformed`] by the caller
+/// (`manifest.rs`'s own read-side module docs give the full rationale for
+/// this shape, shared verbatim here).
+pub(super) fn layout_file_from_value(value: serde_json::Value) -> Result<ParsedLayoutFile, String> {
+    let read: LayoutFileRead = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let layout_mode = layout_mode_from_str(&read.layout_mode)?;
+
+    let schemas = read
+        .schemas
+        .into_iter()
+        .map(|group| {
+            Ok(ParsedSchemaLayoutGroup {
+                schema_id: EntityId::new(group.schema_id).map_err(|error| error.to_string())?,
+                nodes: group
+                    .nodes
+                    .into_iter()
+                    .map(|node| node_position_from_read(node).map_err(|error| error.to_string()))
+                    .collect::<Result<Vec<_>, String>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    Ok(ParsedLayoutFile {
+        layout_mode,
+        schemas,
     })
 }
 
@@ -278,5 +390,49 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["schemaId", "nodes"]);
+    }
+
+    // ---------------------------------------------------------------
+    // Reader pass 2: `layout_file_from_value` (task 7).
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn layout_file_from_value_round_trips_real_writer_output() {
+        let schema = schema_with_table("sch_sales", "sales", "tbl_orders");
+        let mut layout = LayoutSnapshot::new();
+        layout.set_layout_mode(LayoutMode::Automatic);
+        layout.set_position(NodePosition::new(
+            id("tbl_orders"),
+            Position::new(240.0, 96.0),
+            true,
+        ));
+        let json = layout_json(&[&schema], &layout);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let parsed = layout_file_from_value(value).unwrap();
+
+        assert_eq!(parsed.layout_mode, LayoutMode::Automatic);
+        assert_eq!(parsed.schemas.len(), 1);
+        assert_eq!(parsed.schemas[0].schema_id.as_str(), "sch_sales");
+        assert_eq!(parsed.schemas[0].nodes.len(), 1);
+        assert_eq!(
+            parsed.schemas[0].nodes[0].entity_id().as_str(),
+            "tbl_orders"
+        );
+        assert_eq!(
+            parsed.schemas[0].nodes[0].position(),
+            Position::new(240.0, 96.0)
+        );
+        assert!(parsed.schemas[0].nodes[0].user_owned());
+    }
+
+    #[test]
+    fn layout_file_from_value_reports_a_bad_enum_defensively() {
+        let value = serde_json::json!({
+            "layoutMode": "sideways",
+            "schemas": [],
+        });
+
+        assert!(layout_file_from_value(value).is_err());
     }
 }

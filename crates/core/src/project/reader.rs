@@ -123,8 +123,11 @@ impl FileKind {
     /// i18n key instead, exactly as `project::manifest::UnsafeSchemaNameError`'s
     /// own module docs already establish for this crate's other typed
     /// errors: "a caller ... maps this to an i18n key rather than
-    /// displaying this message directly").
-    fn label(self) -> &'static str {
+    /// displaying this message directly"). `pub(super)` rather than
+    /// private: `crate::project::semantic`'s own
+    /// `ProjectSemanticError::Malformed` (pass 2, task 7) reuses this same
+    /// label for the identical reason, rather than duplicating the match.
+    pub(super) fn label(self) -> &'static str {
         match self {
             FileKind::Manifest => "manifest",
             FileKind::ModelFile => "model file",

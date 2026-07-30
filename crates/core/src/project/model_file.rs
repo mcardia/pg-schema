@@ -17,18 +17,21 @@
 //! tagged/`flatten` machinery.
 
 use crate::model::{
-    Argument, ArgumentMode, CheckOption, Column, CompositeAttribute, CompositeType, Constraint,
-    ConstraintKind, DomainCheckConstraint, DomainType, EnumType, ExclusionElement, Function,
-    IdentityGeneration, IdentitySequence, Index, IndexColumn, MatchType, MaterializedView,
-    NullsOrder, ParallelSafety, PartitionStrategy, PolicyCommand, Procedure, ReferentialAction,
-    RlsPolicy, RoutineSecurity, SchemaModel, Sequence, SortOrder, Table, Trigger, TriggerEvent,
-    TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+    AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, CheckOption, Column,
+    ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType, Constraint,
+    ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction,
+    DomainCheckConstraint, DomainType, EntityId, EnumType, ExclusionElement, Function,
+    IdentityGeneration, IdentitySequence, Index, IndexColumn, Language, MatchType,
+    MaterializedView, NullsOrder, ObjectName, OperatorClass, ParallelSafety, PartitionMembership,
+    PartitionStrategy, Partitioning, PolicyCommand, Procedure, ReferentialAction, RlsPolicy,
+    RoutineSecurity, RowSecurity, SchemaModel, Sequence, SortOrder, SourceCode, Table, Trigger,
+    TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 
 use super::canonical_json;
-use super::reference_dto::{ReferenceDto, reference_dto};
+use super::reference_dto::{ReferenceDto, ReferenceRead, reference_dto, reference_from_read};
 
 // ---------------------------------------------------------------------
 // Top-level per-schema model file
@@ -975,6 +978,1199 @@ fn procedure_dto(procedure: &Procedure) -> ProcedureDto {
     }
 }
 
+// =====================================================================
+// Reader pass 2 (`specs/project-save-load/tasks.md` task 7): the inverse
+// of everything above.
+//
+// One `#[derive(Deserialize)]` `*Read` struct per `*Dto` above (`super`'s
+// own module docs: "the writer's own established per-entity-DTO
+// convention"), each an owned counterpart -- `&'static str`-typed enum
+// fields on the `*Dto` side become plain owned `String`s here, parsed
+// against the identical closed set the matching `*_str` function above
+// writes (a `*_from_str` inverse per enum, kept next to its own `*_str`
+// sibling below each entity's DTOs) -- and a pure `*_from_read` function
+// per entity turning it into the real `crate::model` domain type via the
+// same constructors this file's own test fixtures already call
+// (`model_file.rs`'s test module, and every `crate::model` entity's own
+// `#[cfg(test)]` module).
+//
+// `Constraint` is the one shape whose `*Dto` side needed a hand-written
+// `Serialize` impl instead of an ordinary derive (module docs above:
+// "delegates to whichever per-`kind` struct `constraint_dto` built"). Its
+// read side is the mirror image using serde's own machinery instead of a
+// hand-written one: [`ConstraintKindRead`] is an internally tagged enum
+// (`#[serde(tag = "kind")]`) flattened onto [`ConstraintRead`]'s `id`/
+// `name` -- ordinary serde, safe here specifically because every caller
+// deserializes from an already-parsed [`serde_json::Value`]
+// (`serde_json::from_value`), not a forward-only byte stream, which is
+// the one setting `#[serde(flatten)]` combined with internal tagging does
+// not support.
+//
+// Every fallible step here is a defensive `Result`, not an `expect` --
+// `manifest.rs`'s own read-side module docs give the full rationale
+// (`docs/reference/model-file.schema.json` already constrains every one
+// of these fields, so none of this should ever actually fail against a
+// file that already passed pass-1 schema validation, but trusting that
+// alignment unconditionally is exactly the "version-skewed schema at
+// runtime" caveat `docs/standards/logging-errors.md`'s narrow
+// true-invariant permission names). `formatVersion` is deliberately not
+// read here for the same reason as `manifest.rs`/`layout_file.rs`'s own
+// read sides.
+//
+// Cross-file/cross-array semantic invariants (Manifest and Layout file:
+// Invariants) are not this module's job either way -- see `super`'s own
+// module docs; this file only turns one already-schema-valid model file
+// into an already-valid `SchemaModel`, exactly as `schema_model_to_json`
+// only turns one `SchemaModel` into JSON.
+
+// ---------------------------------------------------------------------
+// Sequence
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SequenceRead {
+    id: String,
+    name: String,
+    data_type: String,
+    unlogged: bool,
+    start_value: i64,
+    increment_by: i64,
+    min_value: i64,
+    max_value: i64,
+    cache_size: i64,
+    cycle: bool,
+    owned_by: Option<ReferenceRead>,
+    comment: Option<String>,
+}
+
+fn sequence_from_read(read: SequenceRead) -> Result<Sequence, String> {
+    let owned_by = read
+        .owned_by
+        .map(|r| reference_from_read(r).map_err(|error| error.to_string()))
+        .transpose()?;
+    Ok(Sequence::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        read.unlogged,
+        read.start_value,
+        read.increment_by,
+        read.min_value,
+        read.max_value,
+        read.cache_size,
+        read.cycle,
+        owned_by,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Data types: enum, domain, composite
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnumTypeRead {
+    id: String,
+    name: String,
+    values: Vec<String>,
+    comment: Option<String>,
+}
+
+fn enum_type_from_read(read: EnumTypeRead) -> Result<EnumType, String> {
+    Ok(EnumType::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.values,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainCheckConstraintRead {
+    name: Option<String>,
+    expression: String,
+    not_valid: bool,
+}
+
+fn domain_check_constraint_from_read(
+    read: DomainCheckConstraintRead,
+) -> Result<DomainCheckConstraint, String> {
+    let name = read
+        .name
+        .map(ObjectName::new)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok(DomainCheckConstraint::new(
+        name,
+        read.expression,
+        read.not_valid,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainTypeRead {
+    id: String,
+    name: String,
+    base_type: String,
+    collation: Option<String>,
+    not_null: bool,
+    default_expression: Option<String>,
+    check_constraints: Vec<DomainCheckConstraintRead>,
+    comment: Option<String>,
+}
+
+fn domain_type_from_read(read: DomainTypeRead) -> Result<DomainType, String> {
+    let check_constraints = read
+        .check_constraints
+        .into_iter()
+        .map(domain_check_constraint_from_read)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(DomainType::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        DataType::new(read.base_type).map_err(|error| error.to_string())?,
+        read.collation,
+        read.not_null,
+        read.default_expression,
+        check_constraints,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompositeAttributeRead {
+    name: String,
+    data_type: String,
+    collation: Option<String>,
+    comment: Option<String>,
+}
+
+fn composite_attribute_from_read(
+    read: CompositeAttributeRead,
+) -> Result<CompositeAttribute, String> {
+    Ok(CompositeAttribute::new(
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        read.collation,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompositeTypeRead {
+    id: String,
+    name: String,
+    attributes: Vec<CompositeAttributeRead>,
+    comment: Option<String>,
+}
+
+fn composite_type_from_read(read: CompositeTypeRead) -> Result<CompositeType, String> {
+    let attributes = read
+        .attributes
+        .into_iter()
+        .map(composite_attribute_from_read)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(CompositeType::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        attributes,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Table, Column
+// ---------------------------------------------------------------------
+
+fn partition_strategy_from_str(value: &str) -> Result<PartitionStrategy, String> {
+    match value {
+        "range" => Ok(PartitionStrategy::Range),
+        "list" => Ok(PartitionStrategy::List),
+        "hash" => Ok(PartitionStrategy::Hash),
+        other => Err(format!("unrecognized partitionStrategy value {other:?}")),
+    }
+}
+
+fn deferrability_from_read(deferrable: bool, initially_deferred: bool) -> Deferrability {
+    if deferrable {
+        Deferrability::Deferrable { initially_deferred }
+    } else {
+        Deferrability::NotDeferrable
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableRead {
+    id: String,
+    name: String,
+    comment: Option<String>,
+    unlogged: bool,
+    columns: Vec<ColumnRead>,
+    constraints: Vec<ConstraintRead>,
+    indexes: Vec<IndexRead>,
+    triggers: Vec<TriggerRead>,
+    row_security_enabled: bool,
+    row_security_forced: bool,
+    rls_policies: Vec<RlsPolicyRead>,
+    partition_strategy: Option<String>,
+    partition_key: Option<Vec<String>>,
+    partition_of: Option<ReferenceRead>,
+    partition_bound: Option<String>,
+    is_default_partition: bool,
+}
+
+/// Rebuilds [`Table`]'s two partitioning facets from the five flat JSON
+/// fields they stand in for (model-files.md's Table section:
+/// `partitionKey`/`partitionBound` are each "null unless
+/// partitionStrategy"/"partitionOf is set", and `isDefaultPartition` is
+/// "true only for" a partition, i.e. only meaningful when `partitionOf`
+/// is set). The JSON Schema has no `if`/`then` binding these pairs
+/// together (unlike `identityGeneration`/`identitySequence`, module docs
+/// on [`column_generation_rule_from_read`]), so a schema-valid file can
+/// still set one side of a pair without the other; rather than silently
+/// absorb that into a wrong default (an empty key, an empty bound, or a
+/// dropped `isDefaultPartition`), each inconsistent shape is refused
+/// here, the same defensive posture `column_generation_rule_from_read`
+/// already applies to its own flattened, mutually exclusive fields.
+fn table_from_read(read: TableRead) -> Result<Table, String> {
+    let partitioning = match (read.partition_strategy, read.partition_key) {
+        (Some(strategy), Some(key)) => Some(Partitioning::new(
+            partition_strategy_from_str(&strategy)?,
+            key,
+        )),
+        (Some(_), None) => {
+            return Err("partitionKey is required when partitionStrategy is set".to_string());
+        }
+        (None, Some(key)) if !key.is_empty() => {
+            return Err("partitionStrategy is required when partitionKey has entries".to_string());
+        }
+        (None, _) => None,
+    };
+    let partition_membership = match read.partition_of {
+        Some(parent) => {
+            let bound = read
+                .partition_bound
+                .ok_or_else(|| "partitionBound is required when partitionOf is set".to_string())?;
+            Some(PartitionMembership::new(
+                reference_from_read(parent).map_err(|error| error.to_string())?,
+                bound,
+                read.is_default_partition,
+            ))
+        }
+        None if read.is_default_partition => {
+            return Err("partitionOf is required when isDefaultPartition is true".to_string());
+        }
+        None => None,
+    };
+
+    Ok(Table::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.comment,
+        read.unlogged,
+        read.columns
+            .into_iter()
+            .map(column_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.constraints
+            .into_iter()
+            .map(constraint_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.indexes
+            .into_iter()
+            .map(index_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.triggers
+            .into_iter()
+            .map(trigger_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        RowSecurity::new(read.row_security_enabled, read.row_security_forced),
+        read.rls_policies
+            .into_iter()
+            .map(rls_policy_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        partitioning,
+        partition_membership,
+    ))
+}
+
+fn identity_generation_from_str(value: &str) -> Result<IdentityGeneration, String> {
+    match value {
+        "always" => Ok(IdentityGeneration::Always),
+        "byDefault" => Ok(IdentityGeneration::ByDefault),
+        other => Err(format!("unrecognized identityGeneration value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentitySequenceRead {
+    data_type: String,
+    unlogged: bool,
+    start_value: i64,
+    increment_by: i64,
+    min_value: i64,
+    max_value: i64,
+    cache_size: i64,
+    cycle: bool,
+}
+
+fn identity_sequence_from_read(read: IdentitySequenceRead) -> Result<IdentitySequence, String> {
+    Ok(IdentitySequence::new(
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        read.unlogged,
+        read.start_value,
+        read.increment_by,
+        read.min_value,
+        read.max_value,
+        read.cache_size,
+        read.cycle,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ColumnRead {
+    id: String,
+    name: String,
+    data_type: String,
+    collation: Option<String>,
+    not_null: bool,
+    default_expression: Option<String>,
+    identity_generation: Option<String>,
+    identity_sequence: Option<IdentitySequenceRead>,
+    generated_expression: Option<String>,
+    comment: Option<String>,
+}
+
+/// Rebuilds [`ColumnGenerationRule`] from the four flat, mutually
+/// exclusive JSON fields it stands in for (`column.rs`'s own module
+/// docs) -- the one place this reader re-derives an "illegal states
+/// unrepresentable" grouping from its flattened wire form, mirroring
+/// [`table_from_read`]'s identical job for `Table`'s two partitioning
+/// facets.
+fn column_generation_rule_from_read(
+    default_expression: Option<String>,
+    identity_generation: Option<String>,
+    identity_sequence: Option<IdentitySequenceRead>,
+    generated_expression: Option<String>,
+) -> Result<ColumnGenerationRule, String> {
+    match (
+        default_expression,
+        identity_generation,
+        generated_expression,
+    ) {
+        (None, None, None) => Ok(ColumnGenerationRule::None),
+        (Some(expression), None, None) => Ok(ColumnGenerationRule::DefaultExpression(expression)),
+        (None, Some(mode), None) => {
+            let mode = identity_generation_from_str(&mode)?;
+            let sequence = identity_sequence.ok_or_else(|| {
+                "identitySequence is required when identityGeneration is set".to_string()
+            })?;
+            Ok(ColumnGenerationRule::Identity(
+                mode,
+                identity_sequence_from_read(sequence)?,
+            ))
+        }
+        (None, None, Some(expression)) => Ok(ColumnGenerationRule::GeneratedExpression(expression)),
+        _ => Err(
+            "defaultExpression, identityGeneration, and generatedExpression are mutually exclusive"
+                .to_string(),
+        ),
+    }
+}
+
+fn column_from_read(read: ColumnRead) -> Result<Column, String> {
+    let generation_rule = column_generation_rule_from_read(
+        read.default_expression,
+        read.identity_generation,
+        read.identity_sequence,
+        read.generated_expression,
+    )?;
+    Ok(Column::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        read.collation,
+        read.not_null,
+        generation_rule,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Column-or-expression targets shared by Index and Constraint::Exclusion
+// ---------------------------------------------------------------------
+
+fn sort_order_from_str(value: &str) -> Result<SortOrder, String> {
+    match value {
+        "asc" => Ok(SortOrder::Asc),
+        "desc" => Ok(SortOrder::Desc),
+        other => Err(format!("unrecognized sortOrder value {other:?}")),
+    }
+}
+
+fn nulls_order_from_str(value: &str) -> Result<NullsOrder, String> {
+    match value {
+        "first" => Ok(NullsOrder::First),
+        "last" => Ok(NullsOrder::Last),
+        other => Err(format!("unrecognized nullsOrder value {other:?}")),
+    }
+}
+
+fn column_or_expression_from_read(
+    column: Option<String>,
+    expression: Option<String>,
+) -> Result<ColumnOrExpression, String> {
+    match (column, expression) {
+        (Some(column), None) => Ok(ColumnOrExpression::Column(column)),
+        (None, Some(expression)) => Ok(ColumnOrExpression::Expression(expression)),
+        _ => Err("exactly one of column/expression must be set".to_string()),
+    }
+}
+
+fn operator_class_from_read(
+    operator_class: Option<String>,
+    operator_class_parameters: Option<BTreeMap<String, String>>,
+) -> Option<OperatorClass> {
+    operator_class
+        .map(|name| OperatorClass::new(name, operator_class_parameters.unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexColumnRead {
+    column: Option<String>,
+    expression: Option<String>,
+    operator_class: Option<String>,
+    operator_class_parameters: Option<BTreeMap<String, String>>,
+    sort_order: Option<String>,
+    nulls_order: Option<String>,
+    collation: Option<String>,
+}
+
+fn index_column_from_read(read: IndexColumnRead) -> Result<IndexColumn, String> {
+    Ok(IndexColumn::new(
+        column_or_expression_from_read(read.column, read.expression)?,
+        operator_class_from_read(read.operator_class, read.operator_class_parameters),
+        read.sort_order
+            .as_deref()
+            .map(sort_order_from_str)
+            .transpose()?,
+        read.nulls_order
+            .as_deref()
+            .map(nulls_order_from_str)
+            .transpose()?,
+        read.collation,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExclusionElementRead {
+    column: Option<String>,
+    expression: Option<String>,
+    operator_class: Option<String>,
+    operator_class_parameters: Option<BTreeMap<String, String>>,
+    sort_order: Option<String>,
+    nulls_order: Option<String>,
+    collation: Option<String>,
+    operator: String,
+}
+
+fn exclusion_element_from_read(read: ExclusionElementRead) -> Result<ExclusionElement, String> {
+    Ok(ExclusionElement::new(
+        column_or_expression_from_read(read.column, read.expression)?,
+        operator_class_from_read(read.operator_class, read.operator_class_parameters),
+        read.sort_order
+            .as_deref()
+            .map(sort_order_from_str)
+            .transpose()?,
+        read.nulls_order
+            .as_deref()
+            .map(nulls_order_from_str)
+            .transpose()?,
+        read.collation,
+        read.operator,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Index
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexRead {
+    id: String,
+    name: String,
+    unique: bool,
+    method: String,
+    columns: Vec<IndexColumnRead>,
+    include: Vec<String>,
+    nulls_not_distinct: bool,
+    predicate: Option<String>,
+}
+
+fn index_from_read(read: IndexRead) -> Result<Index, String> {
+    Ok(Index::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.unique,
+        AccessMethod::new(read.method).map_err(|error| error.to_string())?,
+        read.columns
+            .into_iter()
+            .map(index_column_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.include,
+        read.nulls_not_distinct,
+        read.predicate,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Constraint -- one shape per `kind` (module docs above)
+// ---------------------------------------------------------------------
+
+fn referential_action_from_str(value: &str) -> Result<ReferentialAction, String> {
+    match value {
+        "noAction" => Ok(ReferentialAction::NoAction),
+        "restrict" => Ok(ReferentialAction::Restrict),
+        "cascade" => Ok(ReferentialAction::Cascade),
+        "setNull" => Ok(ReferentialAction::SetNull),
+        "setDefault" => Ok(ReferentialAction::SetDefault),
+        other => Err(format!("unrecognized referential action value {other:?}")),
+    }
+}
+
+/// `onDeleteSetColumns` (`columns`) is only meaningful alongside
+/// `onDelete: "setNull"`/`"setDefault"` (model-files.md's Constraint
+/// section: "`null` when `onDelete` is not `"setNull"`/`"setDefault"`").
+/// The JSON Schema has no `if`/`then` forbidding a non-empty
+/// `onDeleteSetColumns` on the other three `onDelete` values, so a
+/// schema-valid file can still carry one; rather than silently drop it
+/// (the `columns` argument was never read for those three arms), it is
+/// refused here, the same defensive posture [`table_from_read`] applies
+/// to its own flattened partitioning fields.
+fn delete_action_from_read(
+    on_delete: &str,
+    columns: Option<Vec<String>>,
+) -> Result<DeleteAction, String> {
+    let has_set_columns = columns.as_ref().is_some_and(|columns| !columns.is_empty());
+    match on_delete {
+        "noAction" | "restrict" | "cascade" if has_set_columns => Err(
+            "onDeleteSetColumns is only allowed when onDelete is setNull or setDefault".to_string(),
+        ),
+        "noAction" => Ok(DeleteAction::NoAction),
+        "restrict" => Ok(DeleteAction::Restrict),
+        "cascade" => Ok(DeleteAction::Cascade),
+        "setNull" => Ok(DeleteAction::SetNull { columns }),
+        "setDefault" => Ok(DeleteAction::SetDefault { columns }),
+        other => Err(format!("unrecognized onDelete value {other:?}")),
+    }
+}
+
+fn match_type_from_str(value: &str) -> Result<MatchType, String> {
+    match value {
+        "simple" => Ok(MatchType::Simple),
+        "full" => Ok(MatchType::Full),
+        "partial" => Ok(MatchType::Partial),
+        other => Err(format!("unrecognized matchType value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ConstraintKindRead {
+    #[serde(rename_all = "camelCase")]
+    PrimaryKey {
+        columns: Vec<String>,
+        include: Vec<String>,
+        deferrable: bool,
+        initially_deferred: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Unique {
+        columns: Vec<String>,
+        include: Vec<String>,
+        nulls_not_distinct: bool,
+        deferrable: bool,
+        initially_deferred: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ForeignKey {
+        columns: Vec<String>,
+        referenced_table: ReferenceRead,
+        referenced_columns: Vec<String>,
+        on_delete: String,
+        on_delete_set_columns: Option<Vec<String>>,
+        on_update: String,
+        match_type: String,
+        deferrable: bool,
+        initially_deferred: bool,
+        not_valid: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Check {
+        expression: String,
+        not_valid: bool,
+        no_inherit: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Exclusion {
+        using: String,
+        elements: Vec<ExclusionElementRead>,
+        predicate: Option<String>,
+        include: Vec<String>,
+        deferrable: bool,
+        initially_deferred: bool,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConstraintRead {
+    id: String,
+    name: String,
+    #[serde(flatten)]
+    kind: ConstraintKindRead,
+}
+
+fn constraint_from_read(read: ConstraintRead) -> Result<Constraint, String> {
+    let id = EntityId::new(read.id).map_err(|error| error.to_string())?;
+    let name = ObjectName::new(read.name).map_err(|error| error.to_string())?;
+    let kind = match read.kind {
+        ConstraintKindRead::PrimaryKey {
+            columns,
+            include,
+            deferrable,
+            initially_deferred,
+        } => ConstraintKind::PrimaryKey {
+            columns,
+            include,
+            deferrability: deferrability_from_read(deferrable, initially_deferred),
+        },
+        ConstraintKindRead::Unique {
+            columns,
+            include,
+            nulls_not_distinct,
+            deferrable,
+            initially_deferred,
+        } => ConstraintKind::Unique {
+            columns,
+            include,
+            nulls_not_distinct,
+            deferrability: deferrability_from_read(deferrable, initially_deferred),
+        },
+        ConstraintKindRead::ForeignKey {
+            columns,
+            referenced_table,
+            referenced_columns,
+            on_delete,
+            on_delete_set_columns,
+            on_update,
+            match_type,
+            deferrable,
+            initially_deferred,
+            not_valid,
+        } => ConstraintKind::ForeignKey {
+            columns,
+            referenced_table: reference_from_read(referenced_table)
+                .map_err(|error| error.to_string())?,
+            referenced_columns,
+            on_delete: delete_action_from_read(&on_delete, on_delete_set_columns)?,
+            on_update: referential_action_from_str(&on_update)?,
+            match_type: match_type_from_str(&match_type)?,
+            deferrability: deferrability_from_read(deferrable, initially_deferred),
+            not_valid,
+        },
+        ConstraintKindRead::Check {
+            expression,
+            not_valid,
+            no_inherit,
+        } => ConstraintKind::Check(
+            CheckConstraintDetails::new(expression, not_valid, no_inherit)
+                .map_err(|error| error.to_string())?,
+        ),
+        ConstraintKindRead::Exclusion {
+            using,
+            elements,
+            predicate,
+            include,
+            deferrable,
+            initially_deferred,
+        } => ConstraintKind::Exclusion {
+            using: AccessMethod::new(using).map_err(|error| error.to_string())?,
+            elements: elements
+                .into_iter()
+                .map(exclusion_element_from_read)
+                .collect::<Result<Vec<_>, String>>()?,
+            predicate,
+            include,
+            deferrability: deferrability_from_read(deferrable, initially_deferred),
+        },
+    };
+    Ok(Constraint::new(id, name, kind))
+}
+
+// ---------------------------------------------------------------------
+// Trigger
+// ---------------------------------------------------------------------
+
+fn trigger_timing_from_str(value: &str) -> Result<TriggerTiming, String> {
+    match value {
+        "before" => Ok(TriggerTiming::Before),
+        "after" => Ok(TriggerTiming::After),
+        "insteadOf" => Ok(TriggerTiming::InsteadOf),
+        other => Err(format!("unrecognized timing value {other:?}")),
+    }
+}
+
+fn trigger_event_from_str(value: &str) -> Result<TriggerEvent, String> {
+    match value {
+        "insert" => Ok(TriggerEvent::Insert),
+        "update" => Ok(TriggerEvent::Update),
+        "delete" => Ok(TriggerEvent::Delete),
+        "truncate" => Ok(TriggerEvent::Truncate),
+        other => Err(format!("unrecognized trigger event value {other:?}")),
+    }
+}
+
+fn trigger_level_from_str(value: &str) -> Result<TriggerLevel, String> {
+    match value {
+        "row" => Ok(TriggerLevel::Row),
+        "statement" => Ok(TriggerLevel::Statement),
+        other => Err(format!("unrecognized level value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriggerRead {
+    id: String,
+    name: String,
+    timing: String,
+    events: Vec<String>,
+    level: String,
+    function: ReferenceRead,
+    arguments: Vec<String>,
+    columns: Option<Vec<String>>,
+    when_expression: Option<String>,
+    old_transition_table_name: Option<String>,
+    new_transition_table_name: Option<String>,
+    enabled: bool,
+    is_constraint_trigger: bool,
+    deferrable: bool,
+    initially_deferred: bool,
+    constraint_table: Option<ReferenceRead>,
+    comment: Option<String>,
+}
+
+fn trigger_from_read(read: TriggerRead) -> Result<Trigger, String> {
+    let events = read
+        .events
+        .iter()
+        .map(|event| trigger_event_from_str(event))
+        .collect::<Result<Vec<_>, String>>()?;
+    let constraint_table = read
+        .constraint_table
+        .map(reference_from_read)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let constraint_trigger = if read.is_constraint_trigger {
+        Some(ConstraintTriggerDetails::new(
+            deferrability_from_read(read.deferrable, read.initially_deferred),
+            constraint_table,
+        ))
+    } else {
+        None
+    };
+
+    Ok(Trigger::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        trigger_timing_from_str(&read.timing)?,
+        events,
+        trigger_level_from_str(&read.level)?,
+        reference_from_read(read.function).map_err(|error| error.to_string())?,
+        read.arguments,
+        read.columns,
+        read.when_expression,
+        read.old_transition_table_name
+            .map(ObjectName::new)
+            .transpose()
+            .map_err(|error| error.to_string())?,
+        read.new_transition_table_name
+            .map(ObjectName::new)
+            .transpose()
+            .map_err(|error| error.to_string())?,
+        read.enabled,
+        constraint_trigger,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Row-level security policy
+// ---------------------------------------------------------------------
+
+fn policy_command_from_str(value: &str) -> Result<PolicyCommand, String> {
+    match value {
+        "all" => Ok(PolicyCommand::All),
+        "select" => Ok(PolicyCommand::Select),
+        "insert" => Ok(PolicyCommand::Insert),
+        "update" => Ok(PolicyCommand::Update),
+        "delete" => Ok(PolicyCommand::Delete),
+        other => Err(format!("unrecognized command value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RlsPolicyRead {
+    id: String,
+    name: String,
+    permissive: bool,
+    command: String,
+    roles: Vec<String>,
+    using_expression: Option<String>,
+    with_check_expression: Option<String>,
+    comment: Option<String>,
+}
+
+fn rls_policy_from_read(read: RlsPolicyRead) -> Result<RlsPolicy, String> {
+    Ok(RlsPolicy::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.permissive,
+        policy_command_from_str(&read.command)?,
+        read.roles,
+        read.using_expression,
+        read.with_check_expression,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// View, Materialized view
+// ---------------------------------------------------------------------
+
+fn check_option_from_str(value: &str) -> Result<CheckOption, String> {
+    match value {
+        "cascaded" => Ok(CheckOption::Cascaded),
+        "local" => Ok(CheckOption::Local),
+        other => Err(format!("unrecognized checkOption value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewColumnRead {
+    name: String,
+    data_type: String,
+    comment: Option<String>,
+}
+
+fn view_column_from_read(read: ViewColumnRead) -> Result<ViewColumn, String> {
+    Ok(ViewColumn::new(
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewRead {
+    id: String,
+    name: String,
+    columns: Vec<ViewColumnRead>,
+    definition: String,
+    dependencies: Vec<ReferenceRead>,
+    check_option: Option<String>,
+    security_barrier: bool,
+    security_invoker: bool,
+    comment: Option<String>,
+}
+
+fn view_from_read(read: ViewRead) -> Result<View, String> {
+    Ok(View::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.columns
+            .into_iter()
+            .map(view_column_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        Definition::new(read.definition).map_err(|error| error.to_string())?,
+        read.dependencies
+            .into_iter()
+            .map(reference_from_read)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?,
+        read.check_option
+            .as_deref()
+            .map(check_option_from_str)
+            .transpose()?,
+        read.security_barrier,
+        read.security_invoker,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterializedViewRead {
+    id: String,
+    name: String,
+    columns: Vec<ViewColumnRead>,
+    definition: String,
+    dependencies: Vec<ReferenceRead>,
+    populated: bool,
+    indexes: Vec<IndexRead>,
+    comment: Option<String>,
+}
+
+fn materialized_view_from_read(read: MaterializedViewRead) -> Result<MaterializedView, String> {
+    Ok(MaterializedView::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.columns
+            .into_iter()
+            .map(view_column_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        Definition::new(read.definition).map_err(|error| error.to_string())?,
+        read.dependencies
+            .into_iter()
+            .map(reference_from_read)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?,
+        read.populated,
+        read.indexes
+            .into_iter()
+            .map(index_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Function, Procedure
+// ---------------------------------------------------------------------
+
+fn argument_mode_from_str(value: &str) -> Result<ArgumentMode, String> {
+    match value {
+        "in" => Ok(ArgumentMode::In),
+        "out" => Ok(ArgumentMode::Out),
+        "inout" => Ok(ArgumentMode::InOut),
+        "variadic" => Ok(ArgumentMode::Variadic),
+        "table" => Ok(ArgumentMode::Table),
+        other => Err(format!("unrecognized mode value {other:?}")),
+    }
+}
+
+fn volatility_from_str(value: &str) -> Result<Volatility, String> {
+    match value {
+        "immutable" => Ok(Volatility::Immutable),
+        "stable" => Ok(Volatility::Stable),
+        "volatile" => Ok(Volatility::Volatile),
+        other => Err(format!("unrecognized volatility value {other:?}")),
+    }
+}
+
+fn routine_security_from_str(value: &str) -> Result<RoutineSecurity, String> {
+    match value {
+        "invoker" => Ok(RoutineSecurity::Invoker),
+        "definer" => Ok(RoutineSecurity::Definer),
+        other => Err(format!("unrecognized security value {other:?}")),
+    }
+}
+
+fn parallel_safety_from_str(value: &str) -> Result<ParallelSafety, String> {
+    match value {
+        "safe" => Ok(ParallelSafety::Safe),
+        "restricted" => Ok(ParallelSafety::Restricted),
+        "unsafe" => Ok(ParallelSafety::Unsafe),
+        other => Err(format!("unrecognized parallelSafety value {other:?}")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArgumentRead {
+    name: Option<String>,
+    data_type: String,
+    mode: String,
+    default_expression: Option<String>,
+}
+
+fn argument_from_read(read: ArgumentRead) -> Result<Argument, String> {
+    let name = read
+        .name
+        .map(ObjectName::new)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok(Argument::new(
+        name,
+        DataType::new(read.data_type).map_err(|error| error.to_string())?,
+        argument_mode_from_str(&read.mode)?,
+        read.default_expression,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionRead {
+    id: String,
+    name: String,
+    arguments: Vec<ArgumentRead>,
+    return_type: String,
+    returns_set: bool,
+    language: String,
+    volatility: String,
+    security: String,
+    config_parameters: Vec<String>,
+    strict: bool,
+    parallel_safety: String,
+    leakproof: bool,
+    estimated_cost: f64,
+    estimated_rows: f64,
+    source_code: String,
+    comment: Option<String>,
+}
+
+fn function_from_read(read: FunctionRead) -> Result<Function, String> {
+    Ok(Function::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.arguments
+            .into_iter()
+            .map(argument_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        DataType::new(read.return_type).map_err(|error| error.to_string())?,
+        read.returns_set,
+        Language::new(read.language).map_err(|error| error.to_string())?,
+        volatility_from_str(&read.volatility)?,
+        routine_security_from_str(&read.security)?,
+        read.config_parameters,
+        read.strict,
+        parallel_safety_from_str(&read.parallel_safety)?,
+        read.leakproof,
+        read.estimated_cost,
+        read.estimated_rows,
+        SourceCode::new(read.source_code).map_err(|error| error.to_string())?,
+        read.comment,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcedureRead {
+    id: String,
+    name: String,
+    arguments: Vec<ArgumentRead>,
+    language: String,
+    security: String,
+    config_parameters: Vec<String>,
+    source_code: String,
+    comment: Option<String>,
+}
+
+fn procedure_from_read(read: ProcedureRead) -> Result<Procedure, String> {
+    Ok(Procedure::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.arguments
+            .into_iter()
+            .map(argument_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        Language::new(read.language).map_err(|error| error.to_string())?,
+        routine_security_from_str(&read.security)?,
+        read.config_parameters,
+        SourceCode::new(read.source_code).map_err(|error| error.to_string())?,
+        read.comment,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// Top-level per-schema model file
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaModelFileRead {
+    id: String,
+    name: String,
+    comment: Option<String>,
+    sequences: Vec<SequenceRead>,
+    enum_types: Vec<EnumTypeRead>,
+    domain_types: Vec<DomainTypeRead>,
+    composite_types: Vec<CompositeTypeRead>,
+    tables: Vec<TableRead>,
+    views: Vec<ViewRead>,
+    materialized_views: Vec<MaterializedViewRead>,
+    functions: Vec<FunctionRead>,
+    procedures: Vec<ProcedureRead>,
+}
+
+/// Parses `value` (already validated against `model-file.schema.json` by
+/// pass 1) into a real [`SchemaModel`] -- the per-schema counterpart of
+/// `manifest::manifest_from_value`/`layout_file::layout_file_from_value`,
+/// and the inverse of [`schema_model_to_json`]. `Err(reason)` only in the
+/// defensive cases this section's own module docs spell out.
+pub(super) fn schema_model_from_value(value: serde_json::Value) -> Result<SchemaModel, String> {
+    let read: SchemaModelFileRead =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+
+    Ok(SchemaModel::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        read.comment,
+        read.sequences
+            .into_iter()
+            .map(sequence_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.enum_types
+            .into_iter()
+            .map(enum_type_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.domain_types
+            .into_iter()
+            .map(domain_type_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.composite_types
+            .into_iter()
+            .map(composite_type_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.tables
+            .into_iter()
+            .map(table_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.views
+            .into_iter()
+            .map(view_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.materialized_views
+            .into_iter()
+            .map(materialized_view_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.functions
+            .into_iter()
+            .map(function_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+        read.procedures
+            .into_iter()
+            .map(procedure_from_read)
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,6 +2219,26 @@ mod tests {
             vec![],
             vec![],
             vec![empty_table("employees")],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// A single-table schema wrapping `table` -- the harness the
+    /// partitioning/`onDeleteSetColumns` defensive tests below share to
+    /// avoid repeating [`SchemaModel::new`]'s full argument list.
+    fn schema_with_table(table: Table) -> SchemaModel {
+        SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
             vec![],
             vec![],
             vec![],
@@ -1780,5 +2996,272 @@ mod tests {
             ]
         );
         assert_eq!(value["kind"], "exclusion");
+    }
+
+    // ---------------------------------------------------------------
+    // Reader pass 2: `schema_model_from_value` (task 7).
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn schema_model_from_value_round_trips_a_schema_with_a_table_and_a_primary_key() {
+        let pkey = Constraint::new(
+            id("con_pkey"),
+            name("orders_pkey"),
+            ConstraintKind::PrimaryKey {
+                columns: vec!["id".to_string()],
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            Some("Sales orders".to_string()),
+            false,
+            vec![Column::new(
+                id("col_id"),
+                name("id"),
+                data_type("integer"),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            )],
+            vec![pkey],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let original = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("Sales schema".to_string()),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+
+        let json = schema_model_to_json(&original);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let round_tripped = schema_model_from_value(value).unwrap();
+
+        assert_eq!(round_tripped, original);
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_a_missing_required_field_defensively() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&a_schema())).unwrap();
+        value.as_object_mut().unwrap().remove("name");
+
+        assert!(schema_model_from_value(value).is_err());
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_an_unrecognized_enum_value_defensively() {
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            Some(Partitioning::new(
+                PartitionStrategy::Range,
+                vec!["created_at".to_string()],
+            )),
+            None,
+        );
+        let schema = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema)).unwrap();
+        value["tables"][0]["partitionStrategy"] = serde_json::json!("sideways");
+
+        assert!(schema_model_from_value(value).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Reader pass 2, cascade-amendment: field-pairs the JSON Schema does
+    // not bind together via `if`/`then` (unlike `identityGeneration`/
+    // `identitySequence`), so a hand-edited or version-skewed file can be
+    // schema-valid yet internally inconsistent. `table_from_read`'s own
+    // module doc comment above names the rationale; each test below
+    // starts from a real, consistent value the writer would produce and
+    // knocks one field out of consistency with its counterpart.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn schema_model_from_value_reports_a_partition_strategy_without_a_partition_key_defensively() {
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            Some(Partitioning::new(
+                PartitionStrategy::Range,
+                vec!["created_at".to_string()],
+            )),
+            None,
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema_with_table(table))).unwrap();
+        value["tables"][0]["partitionKey"] = serde_json::Value::Null;
+
+        let error = schema_model_from_value(value).unwrap_err();
+        assert!(
+            error.contains("partitionKey"),
+            "expected a partitionKey-naming error, got: {error}"
+        );
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_a_partition_key_without_a_partition_strategy_defensively() {
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            Some(Partitioning::new(
+                PartitionStrategy::Range,
+                vec!["created_at".to_string()],
+            )),
+            None,
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema_with_table(table))).unwrap();
+        value["tables"][0]["partitionStrategy"] = serde_json::Value::Null;
+
+        let error = schema_model_from_value(value).unwrap_err();
+        assert!(
+            error.contains("partitionStrategy"),
+            "expected a partitionStrategy-naming error, got: {error}"
+        );
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_a_partition_of_without_a_partition_bound_defensively() {
+        let table = Table::new(
+            id("tbl_orders_2024"),
+            name("orders_2024"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            Some(PartitionMembership::new(
+                Reference::new("sales.orders", false).unwrap(),
+                "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+                false,
+            )),
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema_with_table(table))).unwrap();
+        value["tables"][0]["partitionBound"] = serde_json::Value::Null;
+
+        let error = schema_model_from_value(value).unwrap_err();
+        assert!(
+            error.contains("partitionBound"),
+            "expected a partitionBound-naming error, got: {error}"
+        );
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_a_default_partition_flag_without_a_partition_of_defensively()
+    {
+        let table = empty_table("orders");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema_with_table(table))).unwrap();
+        value["tables"][0]["isDefaultPartition"] = serde_json::json!(true);
+
+        let error = schema_model_from_value(value).unwrap_err();
+        assert!(
+            error.contains("partitionOf"),
+            "expected a partitionOf-naming error, got: {error}"
+        );
+    }
+
+    #[test]
+    fn schema_model_from_value_reports_on_delete_set_columns_with_a_non_set_action_defensively() {
+        let fk = Constraint::new(
+            id("con_fk"),
+            name("orders_customer_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["customer_id".to_string()],
+                referenced_table: Reference::new("sales.customers", false).unwrap(),
+                referenced_columns: vec!["customer_id".to_string()],
+                on_delete: DeleteAction::Cascade,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![fk],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&schema_model_to_json(&schema_with_table(table))).unwrap();
+        value["tables"][0]["constraints"][0]["onDeleteSetColumns"] =
+            serde_json::json!(["customer_id"]);
+
+        let error = schema_model_from_value(value).unwrap_err();
+        assert!(
+            error.contains("onDeleteSetColumns"),
+            "expected an onDeleteSetColumns-naming error, got: {error}"
+        );
     }
 }

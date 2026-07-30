@@ -13,7 +13,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 4. Core `project/`: canonical writer — file-set output with stable key order, fixed indentation, deterministic entity ordering, `formatVersion` stamping
 - [x] 5. Core: writer minimal-diff guarantees — per-schema file granularity, layout isolation, byte-identical resave, no connection details in output
 - [x] 6. Core: reader pass 1 — JSON Schema validation per file (schemas embedded at build time) with file + JSON path errors
-- [ ] 7. Core: reader pass 2 — semantic validation over the assembled project (cross-references, identity uniqueness); save→load round-trip equality
+- [x] 7. Core: reader pass 2 — semantic validation over the assembled project (cross-references, identity uniqueness); save→load round-trip equality
 - [ ] 8. Core: unknown-field tolerance and round-trip; newer-version refusal; migration functions for older supported versions
 - [ ] 9. Core: dirty-state derivation from ADR-011 version pointers (cleared on save and on undo-to-saved)
 - [ ] 10. Adapter-fs: atomic multi-file protocol — temp+fsync+rename, manifest-last commit point, failure cleanup; interruption-injection tests

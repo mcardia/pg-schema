@@ -8,9 +8,13 @@
 //! `specs/project-save-load/tasks.md` task 4's. The reader direction's
 //! first pass — per-file JSON Schema validation, [`reader::FileKind`]/
 //! [`reader::validate_project_file`] — is task 6's (module docs on
-//! [`reader`] itself). Semantic validation over the assembled project,
-//! unknown-field round-trip, and version migration (tasks 7-8) are not
-//! built here yet.
+//! [`reader`] itself). The reader's second pass — deserializing each
+//! schema-valid file into real domain values, the cross-file/cross-array
+//! semantic invariants Manifest: Invariants and Layout file: Invariants
+//! name, and assembling the fully loaded project ([`semantic::LoadedProject`]/
+//! [`semantic::load_project`]) — is task 7's (module docs on [`semantic`]
+//! itself). Unknown-field round-trip and version migration (task 8) are
+//! not built here yet.
 //!
 //! ## Why this crate now depends on `serde`/`serde_json`
 //!
@@ -144,23 +148,26 @@
 //!   `specs/project-save-load/tasks.md` task 5's own dedicated, separately
 //!   tested concern (this task's own brief: "task 5 will add focused tests
 //!   proving the minimal-diff properties specifically").
-//! - **No reading beyond pass-1 schema validation.** [`reader::validate_project_file`]
-//!   (task 6) only validates one raw file at a time against its own
-//!   published schema — it never assembles a project, resolves a
-//!   cross-file reference, checks identity uniqueness, captures/round-trips
-//!   an unknown field, or migrates an older `formatVersion`. Semantic
-//!   validation over the assembled project, unknown-field round-trip, and
-//!   version migration are tasks 7-8's ([`reader`]'s own module docs).
+//! - **No reading beyond pass-1 schema validation, in `reader`.**
+//!   [`reader::validate_project_file`] (task 6) only validates one raw
+//!   file at a time against its own published schema — it never
+//!   assembles a project, resolves a cross-file reference, or checks
+//!   identity uniqueness. That is [`semantic`]'s job (task 7), not
+//!   `reader`'s — see [`semantic`]'s own module docs for the full
+//!   division of labor. Unknown-field round-trip and version migration
+//!   are still task 8's, not built anywhere in this module yet.
 
 mod layout_file;
 mod manifest;
 mod model_file;
 mod reader;
 mod reference_dto;
+mod semantic;
 mod writer;
 
 pub use manifest::UnsafeSchemaNameError;
 pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
+pub use semantic::{LoadedProject, ProjectSemanticError, load_project};
 pub use writer::{ProjectFileSet, ProjectWriteInput, SchemaFile, write_project};
 
 /// The only `formatVersion` value this module currently writes — stamped

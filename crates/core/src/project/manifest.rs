@@ -46,12 +46,12 @@
 //! caller sees for the narrow, real (if it requires DDL privilege on the
 //! source database) case where a name fails this check.
 
-use crate::model::{Extension, SchemaModel};
-use serde::Serialize;
+use crate::model::{EntityId, Extension, ExtensionVersion, ObjectName, SchemaModel};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::canonical_json;
-use super::reference_dto::{ReferenceDto, reference_dto};
+use super::reference_dto::{ReferenceDto, ReferenceRead, reference_dto, reference_from_read};
 
 /// A schema name that cannot be represented as a safe project-relative
 /// file path (module docs above spell out exactly which names this
@@ -169,6 +169,140 @@ pub(super) fn manifest_json(
             .map(extension_entry_dto)
             .collect(),
     }))
+}
+
+// ---------------------------------------------------------------------
+// Reader pass 2 (`specs/project-save-load/tasks.md` task 7): the inverse
+// of everything above -- a `#[derive(Deserialize)]` DTO per shape
+// (`super`'s own module docs: "the writer's own established
+// per-entity-DTO convention"), each an owned counterpart of its `*Dto`
+// sibling, plus a pure `*_from_read` conversion function back to
+// `crate::model` domain types. `formatVersion` is deliberately not a
+// field on [`ManifestRead`]: pass 1 (`super::reader::validate_project_file`)
+// already refuses a `formatVersion` this build does not understand before
+// this module ever runs, and task 8 (not this one) owns migrating an
+// older supported version -- there is currently only one shape for this
+// module to read.
+//
+// Every fallible step here (a blank `EntityId`/`ObjectName`/
+// `ExtensionVersion`, a blank `Reference` qualified name) is a defensive
+// `Result`, not an `expect`: `docs/reference/manifest.schema.json`
+// already constrains every one of these fields to its `nonBlankString`
+// pattern, so none of them should ever actually fail against a file that
+// already passed pass-1 schema validation -- but trusting that alignment
+// unconditionally is exactly the "version-skewed schema at runtime"
+// caveat `docs/standards/logging-errors.md`'s narrow true-invariant
+// permission names, not a genuine invariant this module can lean on with
+// an `expect`. Cross-file invariants (`schemas[].id`/`.name` matching the
+// referenced file's own top-level `id`/`name`, `schemas[].path`/
+// `layoutFile` uniqueness, `extensions[].id` uniqueness -- Manifest:
+// Invariants) are deliberately *not* checked here: this module only turns
+// already-schema-valid JSON into already-schema-valid domain values one
+// file at a time, exactly like `manifest_json` only turns domain values
+// into JSON one file at a time. The semantic pass that needs the *whole*
+// assembled project in hand to check them is `crate::project::semantic`'s
+// job (`super`'s own module docs).
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaFileEntryRead {
+    id: String,
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionEntryRead {
+    id: String,
+    name: String,
+    version: String,
+    relocatable: bool,
+    install_schema: ReferenceRead,
+    comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestRead {
+    schemas: Vec<SchemaFileEntryRead>,
+    layout_file: String,
+    extensions: Vec<ExtensionEntryRead>,
+}
+
+/// One `manifest.json` `schemas[]` entry, deserialized -- `id`/`name` kept
+/// as the same validated [`EntityId`]/[`ObjectName`] types a schema file's
+/// own top-level `id`/`name` deserialize into
+/// ([`super::model_file::schema_model_from_value`]), so
+/// `crate::project::semantic`'s cross-file identity check can compare them
+/// directly with `==` rather than re-parsing strings at comparison time.
+#[derive(Debug, Clone)]
+pub(super) struct ManifestSchemaEntry {
+    pub(super) id: EntityId,
+    pub(super) name: ObjectName,
+    pub(super) path: String,
+}
+
+/// `manifest.json`, deserialized and turned into domain values -- the
+/// inverse of [`manifest_json`]'s own input shape, except `extensions` are
+/// already the real [`Extension`] domain type (there is no intermediate
+/// shape task 7 needs beyond it, unlike `schemas[]`, whose entries this
+/// module keeps as [`ManifestSchemaEntry`] rather than eagerly resolving
+/// each one's own model file here -- that resolution is
+/// `crate::project::semantic`'s job, since it needs a caller-supplied file
+/// set this module has no access to).
+#[derive(Debug, Clone)]
+pub(super) struct ParsedManifest {
+    pub(super) schemas: Vec<ManifestSchemaEntry>,
+    pub(super) layout_file: String,
+    pub(super) extensions: Vec<Extension>,
+}
+
+fn extension_from_read(read: ExtensionEntryRead) -> Result<Extension, String> {
+    Ok(Extension::new(
+        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        ObjectName::new(read.name).map_err(|error| error.to_string())?,
+        ExtensionVersion::new(read.version).map_err(|error| error.to_string())?,
+        read.relocatable,
+        reference_from_read(read.install_schema).map_err(|error| error.to_string())?,
+        read.comment,
+    ))
+}
+
+/// Parses `value` (already validated against `manifest.schema.json` by
+/// pass 1) into a [`ParsedManifest`] -- `Err(reason)` only in the
+/// defensive cases module docs above spell out; `reason` is a
+/// human-readable, log-only detail (`crate::layout::LayoutStoreError`'s
+/// own established shape for adapter-facing detail this crate does not
+/// need a dedicated typed enum for), turned into a structured
+/// [`super::semantic::ProjectSemanticError::Malformed`] by the caller,
+/// which alone knows this file's own identity.
+pub(super) fn manifest_from_value(value: serde_json::Value) -> Result<ParsedManifest, String> {
+    let read: ManifestRead = serde_json::from_value(value).map_err(|error| error.to_string())?;
+
+    let schemas = read
+        .schemas
+        .into_iter()
+        .map(|entry| {
+            Ok(ManifestSchemaEntry {
+                id: EntityId::new(entry.id).map_err(|error| error.to_string())?,
+                name: ObjectName::new(entry.name).map_err(|error| error.to_string())?,
+                path: entry.path,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let extensions = read
+        .extensions
+        .into_iter()
+        .map(extension_from_read)
+        .collect::<Result<Vec<_>, String>>()?;
+
+    Ok(ParsedManifest {
+        schemas,
+        layout_file: read.layout_file,
+        extensions,
+    })
 }
 
 #[cfg(test)]
@@ -406,5 +540,38 @@ mod tests {
                 name: "../evil".to_string()
             }
         );
+    }
+
+    // ---------------------------------------------------------------
+    // Reader pass 2: `manifest_from_value` (task 7).
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn manifest_from_value_round_trips_real_writer_output() {
+        let schema = empty_schema("sch_sales", "sales");
+        let extensions = vec![an_extension("citext", "public", true)];
+        let json = manifest_json(&[&schema], &extensions).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let parsed = manifest_from_value(value).unwrap();
+
+        assert_eq!(parsed.schemas.len(), 1);
+        assert_eq!(parsed.schemas[0].id.as_str(), "sch_sales");
+        assert_eq!(parsed.schemas[0].name.as_str(), "sales");
+        assert_eq!(parsed.schemas[0].path, "schemas/sales.json");
+        assert_eq!(parsed.layout_file, "layout.json");
+        assert_eq!(parsed.extensions.len(), 1);
+        assert_eq!(parsed.extensions[0].name().as_str(), "citext");
+    }
+
+    #[test]
+    fn manifest_from_value_reports_a_malformed_shape_defensively() {
+        let value = serde_json::json!({
+            "schemas": [],
+            "layoutFile": "layout.json",
+            "extensions": "not an array",
+        });
+
+        assert!(manifest_from_value(value).is_err());
     }
 }
