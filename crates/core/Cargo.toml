@@ -8,6 +8,24 @@ publish.workspace = true
 description = "Schema model, diff/DDL engine, layout and orthogonal-routing engine, snapshot undo/redo; defines the ports"
 
 [dependencies]
+# `crate::project::reader`'s pass-1 JSON Schema validator
+# (`specs/project-save-load/tasks.md` task 6) -- crates.io's most
+# established Rust JSON Schema implementation (Apache-2.0/MIT is what
+# crates.io lists; the crate's own published `license` is `MIT`), no open
+# RUSTSEC advisory as of this task, and pinned at its current latest
+# stable (0.49.2). `default-features = false` drops every one of its
+# default features (`resolve-http`, `resolve-file`, `tls-aws-lc-rs`),
+# which otherwise pull in `reqwest` and a TLS stack purely for fetching a
+# remote/local `$ref` this crate never needs: every schema
+# `docs/reference/{manifest,model-file,layout-file}.schema.json` declares
+# is fully self-contained (its own `$defs`, no `$ref` to another file or
+# URL) -- confirmed by `crates/core/tests/project_writer_schema_validation.rs`'s
+# own module docs, written before this crate existed as a workspace
+# dependency, flagging exactly this default-feature cost. With all
+# default features off, `Cargo.lock` gains no `reqwest`/`rustls`/`tokio`
+# transitively through this dependency (`rustls`/`tokio` already exist in
+# the lock file from other crates' own unrelated dependencies).
+jsonschema = { version = "0.49.2", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

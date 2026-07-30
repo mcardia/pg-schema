@@ -3,12 +3,14 @@
 //! (`crate::model::SchemaModel`, `crate::model::Extension`) and diagram
 //! layout (`crate::layout::LayoutSnapshot`) to and from the canonical JSON
 //! file set `docs/reference/model-files.md` fixes (a manifest, one model
-//! file per database schema, and a layout file). This task
-//! (`specs/project-save-load/tasks.md` task 4) builds the writer
-//! direction only — [`writer::write_project`] and everything it calls.
-//! The reader direction (JSON Schema validation, semantic validation,
-//! unknown-field round-trip, version migration — tasks 6-8) is not built
-//! here.
+//! file per database schema, and a layout file). The writer direction —
+//! [`writer::write_project`] and everything it calls — is
+//! `specs/project-save-load/tasks.md` task 4's. The reader direction's
+//! first pass — per-file JSON Schema validation, [`reader::FileKind`]/
+//! [`reader::validate_project_file`] — is task 6's (module docs on
+//! [`reader`] itself). Semantic validation over the assembled project,
+//! unknown-field round-trip, and version migration (tasks 7-8) are not
+//! built here yet.
 //!
 //! ## Why this crate now depends on `serde`/`serde_json`
 //!
@@ -142,17 +144,23 @@
 //!   `specs/project-save-load/tasks.md` task 5's own dedicated, separately
 //!   tested concern (this task's own brief: "task 5 will add focused tests
 //!   proving the minimal-diff properties specifically").
-//! - **No reading.** JSON Schema validation, semantic validation,
-//!   unknown-field capture/round-trip, and version migration are tasks
-//!   6-8's.
+//! - **No reading beyond pass-1 schema validation.** [`reader::validate_project_file`]
+//!   (task 6) only validates one raw file at a time against its own
+//!   published schema — it never assembles a project, resolves a
+//!   cross-file reference, checks identity uniqueness, captures/round-trips
+//!   an unknown field, or migrates an older `formatVersion`. Semantic
+//!   validation over the assembled project, unknown-field round-trip, and
+//!   version migration are tasks 7-8's ([`reader`]'s own module docs).
 
 mod layout_file;
 mod manifest;
 mod model_file;
+mod reader;
 mod reference_dto;
 mod writer;
 
 pub use manifest::UnsafeSchemaNameError;
+pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
 pub use writer::{ProjectFileSet, ProjectWriteInput, SchemaFile, write_project};
 
 /// The only `formatVersion` value this module currently writes — stamped
