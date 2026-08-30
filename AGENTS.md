@@ -19,7 +19,26 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 5. **No push, no tags** unless explicitly ordered. Commits happen automatically for each successfully completed work stage — a finished spec set, an authored standard or document, a generated diagram corpus, a completed implementation task (one red-green-refactor cycle) — one commit per stage, never batched. Anything that is not a completed stage still requires explicit operator approval to commit.
 6. During interviews, ask only genuinely ambiguous questions; present drafts for approval instead of interrogating stage by stage.
 
+### Session-scoped exception to rule 1, currently in effect
+
+The prior grant of this exception (given during the Claude Code session that carried `reverse-engineering` and `diagram-layout` to completion) was reconciled at the start of the following Cursor session: presented to the operator explicitly, and **renewed** for that new session with a fresh, explicit, live instruction — not inferred from a bare "continue" — after the operator was asked directly whether to revoke or renew it. Verbatim: asked "1. Nota de governança... Remover... ou Renovar...?"; operator answered **"1=renovar, 2=terminar e continuar. continue o desenvolvimento e não me pertube mais."** This authorizes the same shape of autonomous per-task execution as the original grant — implement, cascade-review, gate-verify, commit — without a fresh approval on every individual task, for the current Cursor session. It does not relax the commit boundary in rule 5 (still one commit per completed stage, never batched, RESUME.md still excluded) and does not touch rules 2-4 or 6 — genuine spec-corpus planning gaps still get a fresh operator ruling, never an autonomous decision, even under this grant (established precedent, exercised repeatedly in the prior session). **This exception is session-scoped, not a permanent constitutional change**: on the operator's next return, it should again be explicitly reconciled (confirmed, narrowed, or revoked) and this note removed or updated to reflect that outcome — do not treat its mere presence here as authorization for a *future*, unrelated session's autonomous operation without its own explicit grant.
+
 ## Repository structure and how to use each part
+
+### IDE tooling roots
+
+Develop with **either** Claude Code **or** Cursor — each IDE owns a separate dot-directory. **Never mix them**: do not read from, write to, spawn from, or symlink across `.claude/` and `.cursor/`. Use only the tree that matches the active IDE. When agent briefs change, update both trees in the same work stage so they stay aligned (identical content, separate paths).
+
+| Root | IDE | Contents |
+|---|---|---|
+| `.claude/` | Claude Code | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`) |
+| `.cursor/` | Cursor | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`), `mcp.json` (read-only `postgres-acme`) |
+
+**Agents** — spawn implementation and cascade review from the active IDE's `agents/` tree only (`sdd-executor` → `cascade-reviewer` → `cascade-validator`; session synthesizes stage 3). In Cursor, use the Task tool. **Not** replaceable by Bugbot or Security Review: those are single-shot; this project requires the 3-stage cascade (Sonnet reviews → Opus validates → session synthesizes) per `docs/standards/AI-MODELS.md`. For CI check failures in Cursor, use the native `ci-investigator` subagent (no project file).
+
+**Skills** — amendment-phase generators (`/spec`, `/adr`, `/c4`) live under the active IDE's `skills/` tree. Upstream: [mcardia-claude-kit](https://github.com/mcardia/mcardia-claude-kit). Bootstrap generators (`prd`, `constitution`, `doclint`, `traceability`, `readiness-audit`) are omitted: their outputs already live in the repo (`docs/prd.md`, `AGENTS.md`, `scripts/check-docs.sh`, `docs/traceability.md`, `docs/standards/VERIFICATION.md`). Re-sync from upstream on drift.
+
+**MCP** — `.cursor/mcp.json` is Cursor-only; loaded automatically in Cursor sessions. Requires the local `db` container with the `acme` fixture.
 
 | Path | What it is | How to use it |
 |---|---|---|
@@ -31,7 +50,8 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
 | `specs/<slug>/` | One directory per feature: `spec.md` + `plan.md` + `tasks.md` | Per-feature design. Strict authoring order: spec → plan → tasks, each approved before the next |
 | `specs/.template/` | House templates for spec/plan/tasks | Start every new feature spec from these; they encode the format rules (cross-feature markers, exception blocks, one-cycle tasks) |
-| `.claude/agents/` | Project agent briefs: `sdd-executor`, `cascade-reviewer`, `cascade-validator`, `docs-auditor` | Spawn these for implementation tasks, cascade reviews, and corpus audits instead of improvising briefs |
+| `.claude/` | Claude Code project config | **IDE tooling roots** — use only in Claude Code sessions |
+| `.cursor/` | Cursor project config | **IDE tooling roots** — use only in Cursor sessions |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `app-config.md`, `model-files.md`, `translations.md`). Plans register changes against them, never redefine shapes elsewhere |
 | `docs/development-environment.md` | Toolchain, packages, dev tools, and container images required to develop and test | Satisfy every checklist row before executing any `tasks.md` |
 | `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions), `TESTING.md` (TDD stack and rules), `logging-errors.md` (tracing conventions, error-type policy), `AI-MODELS.md` (which Claude model executes which work), `CI.md` (mandatory verification gates + pre-push mirror), `VERIFICATION.md` (corpus-audit and re-verification cycle) | Honored by all code / all sessions |
@@ -52,8 +72,8 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 
 ## Documents lifecycle
 
-1. Feature specs are authored via the `/sdd-generators:spec` interview (user-invoked only): Phase 0 context map → WHAT → acceptance criteria → functional requirements → backing decisions → `spec.md` → approach → touchpoints/contracts/data → test strategy → `plan.md` → ordered tasks → `tasks.md`. Every stage is presented as a draft and approved by the operator before writing.
-2. PRD and ADRs are authored via `/sdd-generators:prd` and `/sdd-generators:adr`.
+1. Feature specs are authored via the `/spec` skill from the active IDE's `skills/` tree (user-invoked only): Phase 0 context map → WHAT → acceptance criteria → functional requirements → backing decisions → `spec.md` → approach → touchpoints/contracts/data → test strategy → `plan.md` → ordered tasks → `tasks.md`. Every stage is presented as a draft and approved by the operator before writing.
+2. ADRs are authored via the `/adr` skill from the active IDE's `skills/` tree. The PRD (`docs/prd.md`) is already authored; amend it directly when product intent changes.
 3. Document bodies are atemporal: no dates, no change history, no "FIXED/PATCHED" traces.
 4. **Amendment protocol (post-READY):** any change to a spec, ADR, PRD, reference doc, or standard after the corpus is READY runs, in the same work stage: (a) the docs lint (`scripts/check-docs.sh --full`); (b) regeneration of the affected feature's C4/Mermaid diagrams when the change touches behavior or structure; (c) the traceability matrix (`docs/traceability.md`) if FR/criterion/task mapping moved; (d) the AGENTS.md keep-current rule. A spec change without its diagram/traceability sync is an incomplete stage and must not be committed.
 
