@@ -16,6 +16,11 @@
 //! itself). Unknown-field round-trip ([`unknown_fields::UnknownFields`],
 //! threaded through every DTO/read pair below) and version migration
 //! ([`migration`], its own module docs) are task 8's, now built.
+//! Dirty-state derivation ([`dirty::DirtyState`], its own module docs) is
+//! task 9's: a pure comparison between a current
+//! [`crate::workspace_state::WorkspaceState`] and the last one recorded
+//! as saved — no file I/O, no wiring into the app's actual save/load
+//! flow (that is task 12's).
 //!
 //! ## Why this crate now depends on `serde`/`serde_json`
 //!
@@ -160,6 +165,7 @@
 //!   `semantic::load_project` runs migration first, per file, then
 //!   threads one `UnknownFields` accumulator through every DTO read.
 
+mod dirty;
 mod layout_file;
 mod manifest;
 mod migration;
@@ -170,6 +176,7 @@ mod semantic;
 mod unknown_fields;
 mod writer;
 
+pub use dirty::DirtyState;
 pub use manifest::UnsafeSchemaNameError;
 pub use migration::{MigratedFile, MigrationReport};
 pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
