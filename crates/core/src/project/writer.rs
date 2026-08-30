@@ -7,25 +7,39 @@
 //! manifest's own `schemas` array and the layout file's own `schemas`
 //! groups (`layout_file`'s own module docs cite this directly).
 
+use std::sync::LazyLock;
+
 use crate::layout::LayoutSnapshot;
 use crate::model::{Extension, ObjectName, SchemaModel};
 
 use super::manifest::UnsafeSchemaNameError;
+use super::unknown_fields::UnknownFields;
 use super::{layout_file, manifest, model_file};
+
+/// The empty [`UnknownFields`] every [`ProjectWriteInput`] carries until a
+/// caller opts in via [`ProjectWriteInput::with_unknown_fields`] — a
+/// `'static` singleton (rather than a fresh [`UnknownFields::new`] per
+/// call) so [`ProjectWriteInput`] can keep borrowing rather than owning
+/// this field and stay `Copy` (module docs below).
+static EMPTY_UNKNOWN_FIELDS: LazyLock<UnknownFields> = LazyLock::new(UnknownFields::new);
 
 /// The writer's input: the already-assembled domain model to save
 /// (`schemas`/`extensions`, mirroring
 /// `reverse_engineering::ImportOutcome`'s own two accessors of the same
 /// shape — `super`'s own module docs explain why this bundles plain
 /// slices instead of borrowing that type directly) plus the current
-/// diagram layout (`layout`). Every field is a borrow: this type itself
-/// owns nothing and is built fresh at each call site — `Copy` follows for
-/// free from that (every field is itself a reference).
+/// diagram layout (`layout`) and the unknown fields a prior load
+/// captured (`unknown_fields`, defaulting to empty — module docs on
+/// [`ProjectWriteInput::with_unknown_fields`]). Every field is a borrow:
+/// this type itself owns nothing and is built fresh at each call site —
+/// `Copy` follows for free from that (every field is itself a
+/// reference).
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectWriteInput<'a> {
     schemas: &'a [SchemaModel],
     extensions: &'a [Extension],
     layout: &'a LayoutSnapshot,
+    unknown_fields: &'a UnknownFields,
 }
 
 impl<'a> ProjectWriteInput<'a> {
@@ -38,7 +52,22 @@ impl<'a> ProjectWriteInput<'a> {
             schemas,
             extensions,
             layout,
+            unknown_fields: &EMPTY_UNKNOWN_FIELDS,
         }
+    }
+
+    /// Threads `unknown_fields` — normally [`super::LoadedProject::unknown_fields`]
+    /// from the load this save follows — through to this write, so every
+    /// field it captured round-trips onto the object it still belongs to
+    /// (`super::unknown_fields`'s own module docs: "threaded alongside
+    /// `LoadedProject` from load through to the next `write_project`
+    /// call via `ProjectWriteInput::with_unknown_fields`"). A caller that
+    /// never calls this (a fresh project with nothing loaded yet) keeps
+    /// the empty default [`Self::new`] already sets, behaving exactly as
+    /// today.
+    pub fn with_unknown_fields(mut self, unknown_fields: &'a UnknownFields) -> Self {
+        self.unknown_fields = unknown_fields;
+        self
     }
 }
 
@@ -125,15 +154,16 @@ pub fn write_project(
     // own module docs pick the identical key for its `extensions` array).
     schemas_in_order.sort_by_key(|schema| schema.name().as_str());
 
-    let manifest = manifest::manifest_json(&schemas_in_order, input.extensions)?;
-    let layout = layout_file::layout_json(&schemas_in_order, input.layout);
+    let manifest =
+        manifest::manifest_json(&schemas_in_order, input.extensions, input.unknown_fields)?;
+    let layout = layout_file::layout_json(&schemas_in_order, input.layout, input.unknown_fields);
     let schemas = schemas_in_order
         .iter()
         .map(|schema| {
             Ok(SchemaFile {
                 name: schema.name().clone(),
                 path: manifest::schema_file_path(schema.name().as_str())?,
-                contents: model_file::schema_model_to_json(schema),
+                contents: model_file::schema_model_to_json(schema, input.unknown_fields),
             })
         })
         .collect::<Result<Vec<_>, UnsafeSchemaNameError>>()?;

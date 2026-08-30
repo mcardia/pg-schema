@@ -13,8 +13,9 @@
 //! semantic invariants Manifest: Invariants and Layout file: Invariants
 //! name, and assembling the fully loaded project ([`semantic::LoadedProject`]/
 //! [`semantic::load_project`]) — is task 7's (module docs on [`semantic`]
-//! itself). Unknown-field round-trip and version migration (task 8) are
-//! not built here yet.
+//! itself). Unknown-field round-trip ([`unknown_fields::UnknownFields`],
+//! threaded through every DTO/read pair below) and version migration
+//! ([`migration`], its own module docs) are task 8's, now built.
 //!
 //! ## Why this crate now depends on `serde`/`serde_json`
 //!
@@ -154,20 +155,26 @@
 //!   assembles a project, resolves a cross-file reference, or checks
 //!   identity uniqueness. That is [`semantic`]'s job (task 7), not
 //!   `reader`'s — see [`semantic`]'s own module docs for the full
-//!   division of labor. Unknown-field round-trip and version migration
-//!   are still task 8's, not built anywhere in this module yet.
+//!   division of labor. Unknown-field round-trip ([`unknown_fields`]) and
+//!   version migration ([`migration`]) are task 8's, both now built:
+//!   `semantic::load_project` runs migration first, per file, then
+//!   threads one `UnknownFields` accumulator through every DTO read.
 
 mod layout_file;
 mod manifest;
+mod migration;
 mod model_file;
 mod reader;
 mod reference_dto;
 mod semantic;
+mod unknown_fields;
 mod writer;
 
 pub use manifest::UnsafeSchemaNameError;
+pub use migration::{MigratedFile, MigrationReport};
 pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
 pub use semantic::{LoadedProject, ProjectSemanticError, load_project};
+pub use unknown_fields::UnknownFields;
 pub use writer::{ProjectFileSet, ProjectWriteInput, SchemaFile, write_project};
 
 /// The only `formatVersion` value this module currently writes — stamped

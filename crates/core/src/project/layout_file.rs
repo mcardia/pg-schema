@@ -27,9 +27,11 @@
 use crate::layout::{LayoutMode, LayoutSnapshot, NodePosition, Position};
 use crate::model::{EntityId, IdentityError, SchemaModel};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 use super::canonical_json;
+use super::unknown_fields::{EntityKind, UnknownFields};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,14 +40,22 @@ struct NodePositionDto {
     x: f64,
     y: f64,
     user_owned: bool,
+    /// Unrecognized fields this node position's own `nodeId` had captured
+    /// on a prior load (`super::unknown_fields`'s own module docs).
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
-fn node_position_dto(position: &NodePosition) -> NodePositionDto {
+fn node_position_dto(position: &NodePosition, unknown: &UnknownFields) -> NodePositionDto {
     NodePositionDto {
         node_id: position.entity_id().as_str().to_string(),
         x: position.position().x,
         y: position.position().y,
         user_owned: position.user_owned(),
+        extra: unknown.entity_fields(
+            EntityKind::LayoutNodePosition,
+            position.entity_id().as_str(),
+        ),
     }
 }
 
@@ -54,6 +64,8 @@ fn node_position_dto(position: &NodePosition) -> NodePositionDto {
 struct SchemaLayoutGroupDto {
     schema_id: String,
     nodes: Vec<NodePositionDto>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +74,11 @@ struct LayoutFileDto {
     format_version: u32,
     layout_mode: &'static str,
     schemas: Vec<SchemaLayoutGroupDto>,
+    /// This layout file's own top-level unrecognized fields — a singleton
+    /// capture, since `layout.json` carries no `id` of its own
+    /// (`super::unknown_fields`'s own module docs).
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 fn layout_mode_str(mode: LayoutMode) -> &'static str {
@@ -106,8 +123,18 @@ fn node_id_to_schema_id(schemas: &[&SchemaModel]) -> HashMap<EntityId, EntityId>
 /// model-files.md's own Shape table for this array). Within a group,
 /// nodes are ordered exactly as [`LayoutSnapshot::positions`] already
 /// yields them — by the node's own [`EntityId`], the snapshot's own
-/// storage order.
-pub(super) fn layout_json(schemas_in_order: &[&SchemaModel], layout: &LayoutSnapshot) -> String {
+/// storage order. `unknown` merges back every unrecognized field a prior
+/// load captured on this layout file's own top-level object, a
+/// `schemas[]` group, or a node position (`super::unknown_fields`'s own
+/// module docs) — a group or position no longer reachable from
+/// `schemas_in_order`/`layout` (its schema or node dropped since it was
+/// loaded) simply never has its captured fields looked up here
+/// (Versioning policy: "the object it is attached to still exists").
+pub(super) fn layout_json(
+    schemas_in_order: &[&SchemaModel],
+    layout: &LayoutSnapshot,
+    unknown: &UnknownFields,
+) -> String {
     let node_owner = node_id_to_schema_id(schemas_in_order);
 
     let mut groups: Vec<SchemaLayoutGroupDto> = schemas_in_order
@@ -115,6 +142,7 @@ pub(super) fn layout_json(schemas_in_order: &[&SchemaModel], layout: &LayoutSnap
         .map(|schema| SchemaLayoutGroupDto {
             schema_id: schema.id().as_str().to_string(),
             nodes: Vec::new(),
+            extra: unknown.entity_fields(EntityKind::LayoutSchemaGroup, schema.id().as_str()),
         })
         .collect();
     let group_index: HashMap<&EntityId, usize> = schemas_in_order
@@ -127,7 +155,9 @@ pub(super) fn layout_json(schemas_in_order: &[&SchemaModel], layout: &LayoutSnap
         if let Some(schema_id) = node_owner.get(position.entity_id())
             && let Some(&index) = group_index.get(schema_id)
         {
-            groups[index].nodes.push(node_position_dto(position));
+            groups[index]
+                .nodes
+                .push(node_position_dto(position, unknown));
         }
     }
 
@@ -135,6 +165,7 @@ pub(super) fn layout_json(schemas_in_order: &[&SchemaModel], layout: &LayoutSnap
         format_version: super::FORMAT_VERSION,
         layout_mode: layout_mode_str(layout.layout_mode()),
         schemas: groups,
+        extra: unknown.layout_file_fields(),
     })
 }
 
@@ -162,6 +193,8 @@ struct NodePositionRead {
     x: f64,
     y: f64,
     user_owned: bool,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +202,8 @@ struct NodePositionRead {
 struct SchemaLayoutGroupRead {
     schema_id: String,
     nodes: Vec<NodePositionRead>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +211,8 @@ struct SchemaLayoutGroupRead {
 struct LayoutFileRead {
     layout_mode: String,
     schemas: Vec<SchemaLayoutGroupRead>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 /// One `layout.json` `schemas[]` group, deserialized -- `schemaId` kept as
@@ -210,9 +247,14 @@ fn layout_mode_from_str(value: &str) -> Result<LayoutMode, String> {
     }
 }
 
-fn node_position_from_read(read: NodePositionRead) -> Result<NodePosition, IdentityError> {
+fn node_position_from_read(
+    read: NodePositionRead,
+    unknown: &mut UnknownFields,
+) -> Result<NodePosition, IdentityError> {
+    let node_id = EntityId::new(read.node_id)?;
+    unknown.capture_entity(EntityKind::LayoutNodePosition, node_id.as_str(), read.extra);
     Ok(NodePosition::new(
-        EntityId::new(read.node_id)?,
+        node_id,
         Position::new(read.x, read.y),
         read.user_owned,
     ))
@@ -224,21 +266,45 @@ fn node_position_from_read(read: NodePositionRead) -> Result<NodePosition, Ident
 /// human-readable, log-only detail, turned into a structured
 /// [`super::semantic::ProjectSemanticError::Malformed`] by the caller
 /// (`manifest.rs`'s own read-side module docs give the full rationale for
-/// this shape, shared verbatim here).
-pub(super) fn layout_file_from_value(value: serde_json::Value) -> Result<ParsedLayoutFile, String> {
+/// this shape, shared verbatim here). `unknown` accumulates every
+/// unrecognized field this layout file's own top-level object, its
+/// `schemas[]` groups, and their node positions carried
+/// (`super::unknown_fields`'s own module docs) -- the layout file's own
+/// counterpart of [`layout_json`]'s `unknown` parameter.
+pub(super) fn layout_file_from_value(
+    value: serde_json::Value,
+    unknown: &mut UnknownFields,
+) -> Result<ParsedLayoutFile, String> {
     let read: LayoutFileRead = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    // `formatVersion` is not a named field on `LayoutFileRead` (module
+    // docs above: "formatVersion stays unread here"), so it lands in
+    // `extra` alongside any genuinely unrecognized field -- strip it
+    // before capturing, or a later `layout_json` would re-emit it a
+    // second time: once as its own always-stamped `formatVersion` field,
+    // once again from the merged-back `extra` map.
+    let mut extra = read.extra;
+    extra.remove("formatVersion");
+    unknown.capture_layout_file(extra);
     let layout_mode = layout_mode_from_str(&read.layout_mode)?;
 
     let schemas = read
         .schemas
         .into_iter()
         .map(|group| {
+            let schema_id = EntityId::new(group.schema_id).map_err(|error| error.to_string())?;
+            unknown.capture_entity(
+                EntityKind::LayoutSchemaGroup,
+                schema_id.as_str(),
+                group.extra,
+            );
             Ok(ParsedSchemaLayoutGroup {
-                schema_id: EntityId::new(group.schema_id).map_err(|error| error.to_string())?,
+                schema_id,
                 nodes: group
                     .nodes
                     .into_iter()
-                    .map(|node| node_position_from_read(node).map_err(|error| error.to_string()))
+                    .map(|node| {
+                        node_position_from_read(node, unknown).map_err(|error| error.to_string())
+                    })
                     .collect::<Result<Vec<_>, String>>()?,
             })
         })
@@ -297,7 +363,7 @@ mod tests {
 
     #[test]
     fn top_level_key_order_matches_the_layout_file_shape_table() {
-        let json = layout_json(&[], &LayoutSnapshot::new());
+        let json = layout_json(&[], &LayoutSnapshot::new(), &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let keys: Vec<&str> = value
             .as_object()
@@ -310,7 +376,7 @@ mod tests {
 
     #[test]
     fn stamps_format_version_1_and_defaults_layout_mode_to_preserve() {
-        let json = layout_json(&[], &LayoutSnapshot::new());
+        let json = layout_json(&[], &LayoutSnapshot::new(), &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["formatVersion"], 1);
         assert_eq!(value["layoutMode"], "preserve");
@@ -319,7 +385,7 @@ mod tests {
     #[test]
     fn every_schema_gets_its_own_group_even_with_no_positioned_nodes() {
         let schema = schema_with_table("sch_hr", "hr", "tbl_employees");
-        let json = layout_json(&[&schema], &LayoutSnapshot::new());
+        let json = layout_json(&[&schema], &LayoutSnapshot::new(), &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["schemas"].as_array().unwrap().len(), 1);
         assert_eq!(value["schemas"][0]["schemaId"], "sch_hr");
@@ -335,7 +401,7 @@ mod tests {
             Position::new(240.0, 96.0),
             true,
         ));
-        let json = layout_json(&[&schema], &layout);
+        let json = layout_json(&[&schema], &layout, &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let node = &value["schemas"][0]["nodes"][0];
         assert_eq!(node["nodeId"], "tbl_orders");
@@ -353,7 +419,7 @@ mod tests {
             Position::new(1.0, 2.0),
             false,
         ));
-        let json = layout_json(&[&schema], &layout);
+        let json = layout_json(&[&schema], &layout, &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let keys: Vec<&str> = value["schemas"][0]["nodes"][0]
             .as_object()
@@ -373,7 +439,7 @@ mod tests {
             Position::new(0.0, 0.0),
             false,
         ));
-        let json = layout_json(&[&schema], &layout);
+        let json = layout_json(&[&schema], &layout, &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["schemas"][0]["nodes"].as_array().unwrap().len(), 0);
     }
@@ -381,7 +447,7 @@ mod tests {
     #[test]
     fn a_schema_layout_group_key_order_matches_the_schema_layout_group_table() {
         let schema = schema_with_table("sch_hr", "hr", "tbl_employees");
-        let json = layout_json(&[&schema], &LayoutSnapshot::new());
+        let json = layout_json(&[&schema], &LayoutSnapshot::new(), &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let keys: Vec<&str> = value["schemas"][0]
             .as_object()
@@ -406,10 +472,10 @@ mod tests {
             Position::new(240.0, 96.0),
             true,
         ));
-        let json = layout_json(&[&schema], &layout);
+        let json = layout_json(&[&schema], &layout, &UnknownFields::new());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-        let parsed = layout_file_from_value(value).unwrap();
+        let parsed = layout_file_from_value(value, &mut UnknownFields::new()).unwrap();
 
         assert_eq!(parsed.layout_mode, LayoutMode::Automatic);
         assert_eq!(parsed.schemas.len(), 1);
@@ -433,6 +499,187 @@ mod tests {
             "schemas": [],
         });
 
-        assert!(layout_file_from_value(value).is_err());
+        assert!(layout_file_from_value(value, &mut UnknownFields::new()).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Unknown-field capture and merge-back (task 8): layout.json's own
+    // top-level object, a schemas[] group, and a node position nested
+    // inside one -- the "node-position inside a schema-layout-group"
+    // depth this task's own brief names explicitly.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn layout_file_from_value_captures_an_unrecognized_top_level_field() {
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "layoutMode": "preserve",
+            "schemas": [],
+            "aFieldFromTheFuture": true,
+        });
+        let mut unknown = UnknownFields::new();
+
+        layout_file_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.layout_file_fields()["aFieldFromTheFuture"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn layout_file_from_value_never_captures_the_files_own_format_version_as_unrecognized() {
+        // formatVersion is not a named field on LayoutFileRead (module
+        // docs above: "formatVersion stays unread here") -- without
+        // stripping it, it would land in `extra` and a later
+        // layout_json would emit it twice.
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "layoutMode": "preserve",
+            "schemas": [],
+        });
+        let mut unknown = UnknownFields::new();
+
+        layout_file_from_value(value, &mut unknown).unwrap();
+
+        assert!(unknown.is_empty());
+        let json = layout_json(&[], &LayoutSnapshot::new(), &unknown);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| *k == "formatVersion")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn layout_file_from_value_captures_an_unrecognized_field_on_a_schema_group() {
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "layoutMode": "preserve",
+            "schemas": [
+                { "schemaId": "sch_hr", "nodes": [], "fromAnExternalEditor": "kept" }
+            ],
+        });
+        let mut unknown = UnknownFields::new();
+
+        layout_file_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.entity_fields(EntityKind::LayoutSchemaGroup, "sch_hr")["fromAnExternalEditor"],
+            serde_json::json!("kept")
+        );
+    }
+
+    #[test]
+    fn layout_file_from_value_captures_an_unrecognized_field_nested_inside_a_node_position() {
+        // The exact nested-depth case this task's own brief names: "a
+        // single node-position inside a single schema-layout-group inside
+        // the layout file".
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "layoutMode": "preserve",
+            "schemas": [
+                {
+                    "schemaId": "sch_sales",
+                    "nodes": [
+                        {
+                            "nodeId": "tbl_orders",
+                            "x": 240.0,
+                            "y": 96.0,
+                            "userOwned": true,
+                            "fromAnExternalEditor": "kept",
+                        }
+                    ]
+                }
+            ],
+        });
+        let mut unknown = UnknownFields::new();
+
+        layout_file_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.entity_fields(EntityKind::LayoutNodePosition, "tbl_orders")["fromAnExternalEditor"],
+            serde_json::json!("kept")
+        );
+    }
+
+    #[test]
+    fn layout_json_merges_captured_fields_back_at_every_depth_after_documented_fields() {
+        let schema = schema_with_table("sch_sales", "sales", "tbl_orders");
+        let mut layout = LayoutSnapshot::new();
+        layout.set_position(NodePosition::new(
+            id("tbl_orders"),
+            Position::new(240.0, 96.0),
+            true,
+        ));
+
+        let mut unknown = UnknownFields::new();
+        let mut top_level = Map::new();
+        top_level.insert("aFieldFromTheFuture".to_string(), serde_json::json!(true));
+        unknown.capture_layout_file(top_level);
+        let mut group_extra = Map::new();
+        group_extra.insert("groupField".to_string(), serde_json::json!(1));
+        unknown.capture_entity(EntityKind::LayoutSchemaGroup, "sch_sales", group_extra);
+        let mut node_extra = Map::new();
+        node_extra.insert("nodeField".to_string(), serde_json::json!(2));
+        unknown.capture_entity(EntityKind::LayoutNodePosition, "tbl_orders", node_extra);
+
+        let json = layout_json(&[&schema], &layout, &unknown);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let top_keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            top_keys,
+            [
+                "formatVersion",
+                "layoutMode",
+                "schemas",
+                "aFieldFromTheFuture"
+            ]
+        );
+
+        let group_keys: Vec<&str> = value["schemas"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(group_keys, ["schemaId", "nodes", "groupField"]);
+
+        let node_keys: Vec<&str> = value["schemas"][0]["nodes"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(node_keys, ["nodeId", "x", "y", "userOwned", "nodeField"]);
+    }
+
+    #[test]
+    fn layout_json_never_reattaches_a_captured_field_for_a_node_no_longer_in_the_input() {
+        // The exact "deleted object" case Versioning policy names: a node
+        // position captured on a prior load, but the node it belonged to
+        // is gone from this save's own layout snapshot.
+        let schema = schema_with_table("sch_sales", "sales", "tbl_orders");
+        let mut unknown = UnknownFields::new();
+        let mut extra = Map::new();
+        extra.insert(
+            "fromAnExternalEditor".to_string(),
+            serde_json::json!("kept"),
+        );
+        unknown.capture_entity(EntityKind::LayoutNodePosition, "tbl_long_gone", extra);
+
+        let json = layout_json(&[&schema], &LayoutSnapshot::new(), &unknown);
+        assert!(!json.contains("fromAnExternalEditor"));
     }
 }

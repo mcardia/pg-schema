@@ -38,7 +38,14 @@ pub(super) fn reference_dto(reference: &Reference) -> ReferenceDto {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Also derives [`Serialize`] (unlike every other `*Read` type in this
+/// module's sibling files, which stay deserialize-only) — `model_file`'s
+/// hand-written `ConstraintRead` reader needs to re-serialize a parsed
+/// `ConstraintKindRead::ForeignKey` variant to discover exactly which
+/// JSON keys it consumed (module docs on `model_file::ConstraintRead`'s
+/// own `Deserialize` impl), and `referencedTable` is one of that
+/// variant's own fields.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReferenceRead {
     qualified_name: String,

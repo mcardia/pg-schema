@@ -48,10 +48,12 @@
 
 use crate::model::{EntityId, Extension, ExtensionVersion, ObjectName, SchemaModel};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use super::canonical_json;
 use super::reference_dto::{ReferenceDto, ReferenceRead, reference_dto, reference_from_read};
+use super::unknown_fields::{EntityKind, UnknownFields};
 
 /// A schema name that cannot be represented as a safe project-relative
 /// file path (module docs above spell out exactly which names this
@@ -75,6 +77,14 @@ struct SchemaFileEntryDto {
     id: String,
     name: String,
     path: String,
+    /// Unrecognized fields this entry's own `id` had captured on a prior
+    /// load (`super::unknown_fields`'s own module docs: "canonical
+    /// placement falls out of `#[serde(flatten)]`'s own streaming
+    /// behavior"). Always last among this struct's own fields, matching
+    /// Versioning policy's "after every field this document defines …
+    /// ordered by key name".
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +96,8 @@ struct ExtensionEntryDto {
     relocatable: bool,
     install_schema: ReferenceDto,
     comment: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +107,11 @@ struct ManifestDto {
     schemas: Vec<SchemaFileEntryDto>,
     layout_file: String,
     extensions: Vec<ExtensionEntryDto>,
+    /// This manifest's own top-level unrecognized fields — a singleton
+    /// capture, since `manifest.json` carries no `id` of its own
+    /// (`super::unknown_fields`'s own module docs).
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 /// The per-schema model file's own path convention, relative to the
@@ -121,15 +138,17 @@ pub(super) const LAYOUT_FILE_PATH: &str = "layout.json";
 
 fn schema_file_entry_dto(
     schema: &SchemaModel,
+    unknown: &UnknownFields,
 ) -> Result<SchemaFileEntryDto, UnsafeSchemaNameError> {
     Ok(SchemaFileEntryDto {
         id: schema.id().as_str().to_string(),
         name: schema.name().as_str().to_string(),
         path: schema_file_path(schema.name().as_str())?,
+        extra: unknown.entity_fields(EntityKind::ManifestSchemaEntry, schema.id().as_str()),
     })
 }
 
-fn extension_entry_dto(extension: &Extension) -> ExtensionEntryDto {
+fn extension_entry_dto(extension: &Extension, unknown: &UnknownFields) -> ExtensionEntryDto {
     ExtensionEntryDto {
         id: extension.id().as_str().to_string(),
         name: extension.name().as_str().to_string(),
@@ -137,6 +156,7 @@ fn extension_entry_dto(extension: &Extension) -> ExtensionEntryDto {
         relocatable: extension.relocatable(),
         install_schema: reference_dto(extension.install_schema()),
         comment: extension.comment().map(str::to_string),
+        extra: unknown.entity_fields(EntityKind::ManifestExtensionEntry, extension.id().as_str()),
     }
 }
 
@@ -144,20 +164,28 @@ fn extension_entry_dto(extension: &Extension) -> ExtensionEntryDto {
 /// (already sorted by the caller, `writer`'s own module docs: "the exact
 /// ordering key is the writer's own choice"; `writer::write_project` picks
 /// schema name), `extensions` sorted here by this module's own tie-break,
-/// each extension's own `name` (`super`'s own module docs). `Err` the first
-/// time a schema's own name cannot be turned into a safe `path`
-/// ([`schema_file_path`]/module docs above) — the manifest is never
-/// partially rendered.
+/// each extension's own `name` (`super`'s own module docs). `unknown` merges
+/// back every unrecognized field a prior load captured on this manifest's
+/// own top-level object, a `schemas[]` entry, or an `extensions[]` entry
+/// (`super::unknown_fields`'s own module docs) — an object no longer
+/// present in `schemas_in_order`/`extensions` (deleted since it was loaded)
+/// simply never has its captured fields looked up here, so they are not
+/// re-emitted (Versioning policy: "the object it is attached to still
+/// exists ... an object the user deletes takes every field attached to it
+/// along with it"). `Err` the first time a schema's own name cannot be
+/// turned into a safe `path` ([`schema_file_path`]/module docs above) — the
+/// manifest is never partially rendered.
 pub(super) fn manifest_json(
     schemas_in_order: &[&SchemaModel],
     extensions: &[Extension],
+    unknown: &UnknownFields,
 ) -> Result<String, UnsafeSchemaNameError> {
     let mut sorted_extensions: Vec<&Extension> = extensions.iter().collect();
     sorted_extensions.sort_by_key(|extension| extension.name().as_str());
 
     let schemas = schemas_in_order
         .iter()
-        .map(|schema| schema_file_entry_dto(schema))
+        .map(|schema| schema_file_entry_dto(schema, unknown))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(canonical_json(&ManifestDto {
@@ -166,8 +194,9 @@ pub(super) fn manifest_json(
         layout_file: LAYOUT_FILE_PATH.to_string(),
         extensions: sorted_extensions
             .into_iter()
-            .map(extension_entry_dto)
+            .map(|extension| extension_entry_dto(extension, unknown))
             .collect(),
+        extra: unknown.manifest_fields(),
     }))
 }
 
@@ -180,9 +209,10 @@ pub(super) fn manifest_json(
 // `crate::model` domain types. `formatVersion` is deliberately not a
 // field on [`ManifestRead`]: pass 1 (`super::reader::validate_project_file`)
 // already refuses a `formatVersion` this build does not understand before
-// this module ever runs, and task 8 (not this one) owns migrating an
-// older supported version -- there is currently only one shape for this
-// module to read.
+// this module ever runs, and `super::migration` (not this module) owns
+// migrating an older supported version, before this module's own
+// `manifest_from_value` ever sees the value -- there is currently only
+// one shape for this module to read.
 //
 // Every fallible step here (a blank `EntityId`/`ObjectName`/
 // `ExtensionVersion`, a blank `Reference` qualified name) is a defensive
@@ -209,6 +239,11 @@ struct SchemaFileEntryRead {
     id: String,
     name: String,
     path: String,
+    /// Every field this struct's own named fields above did not claim
+    /// (`super::unknown_fields`'s own module docs) — captured verbatim,
+    /// never validated or interpreted.
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +255,8 @@ struct ExtensionEntryRead {
     relocatable: bool,
     install_schema: ReferenceRead,
     comment: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +265,8 @@ struct ManifestRead {
     schemas: Vec<SchemaFileEntryRead>,
     layout_file: String,
     extensions: Vec<ExtensionEntryRead>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 /// One `manifest.json` `schemas[]` entry, deserialized -- `id`/`name` kept
@@ -258,9 +297,14 @@ pub(super) struct ParsedManifest {
     pub(super) extensions: Vec<Extension>,
 }
 
-fn extension_from_read(read: ExtensionEntryRead) -> Result<Extension, String> {
+fn extension_from_read(
+    read: ExtensionEntryRead,
+    unknown: &mut UnknownFields,
+) -> Result<Extension, String> {
+    let id = EntityId::new(read.id).map_err(|error| error.to_string())?;
+    unknown.capture_entity(EntityKind::ManifestExtensionEntry, id.as_str(), read.extra);
     Ok(Extension::new(
-        EntityId::new(read.id).map_err(|error| error.to_string())?,
+        id,
         ObjectName::new(read.name).map_err(|error| error.to_string())?,
         ExtensionVersion::new(read.version).map_err(|error| error.to_string())?,
         read.relocatable,
@@ -276,16 +320,33 @@ fn extension_from_read(read: ExtensionEntryRead) -> Result<Extension, String> {
 /// own established shape for adapter-facing detail this crate does not
 /// need a dedicated typed enum for), turned into a structured
 /// [`super::semantic::ProjectSemanticError::Malformed`] by the caller,
-/// which alone knows this file's own identity.
-pub(super) fn manifest_from_value(value: serde_json::Value) -> Result<ParsedManifest, String> {
+/// which alone knows this file's own identity. `unknown` accumulates every
+/// unrecognized field this manifest's own top-level object, its
+/// `schemas[]` entries, and its `extensions[]` entries carried
+/// (`super::unknown_fields`'s own module docs) -- the manifest's own
+/// counterpart of [`manifest_json`]'s `unknown` parameter.
+pub(super) fn manifest_from_value(
+    value: serde_json::Value,
+    unknown: &mut UnknownFields,
+) -> Result<ParsedManifest, String> {
     let read: ManifestRead = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    // `formatVersion` is not a named field on `ManifestRead` (module docs
+    // above), so it lands in `extra` alongside any genuinely unrecognized
+    // field -- strip it before capturing, or a later `manifest_json`
+    // would re-emit it a second time: once as its own always-stamped
+    // `formatVersion` field, once again from the merged-back `extra` map.
+    let mut extra = read.extra;
+    extra.remove("formatVersion");
+    unknown.capture_manifest(extra);
 
     let schemas = read
         .schemas
         .into_iter()
         .map(|entry| {
+            let id = EntityId::new(entry.id).map_err(|error| error.to_string())?;
+            unknown.capture_entity(EntityKind::ManifestSchemaEntry, id.as_str(), entry.extra);
             Ok(ManifestSchemaEntry {
-                id: EntityId::new(entry.id).map_err(|error| error.to_string())?,
+                id,
                 name: ObjectName::new(entry.name).map_err(|error| error.to_string())?,
                 path: entry.path,
             })
@@ -295,7 +356,7 @@ pub(super) fn manifest_from_value(value: serde_json::Value) -> Result<ParsedMani
     let extensions = read
         .extensions
         .into_iter()
-        .map(extension_from_read)
+        .map(|entry| extension_from_read(entry, unknown))
         .collect::<Result<Vec<_>, String>>()?;
 
     Ok(ParsedManifest {
@@ -349,7 +410,7 @@ mod tests {
     #[test]
     fn top_level_key_order_matches_the_manifest_shape_table() {
         let schema = empty_schema("sch_hr", "hr");
-        let json = manifest_json(&[&schema], &[]).unwrap();
+        let json = manifest_json(&[&schema], &[], &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let keys: Vec<&str> = value
             .as_object()
@@ -365,7 +426,7 @@ mod tests {
 
     #[test]
     fn stamps_format_version_1() {
-        let json = manifest_json(&[], &[]).unwrap();
+        let json = manifest_json(&[], &[], &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["formatVersion"], 1);
     }
@@ -373,7 +434,7 @@ mod tests {
     #[test]
     fn a_schema_file_entry_uses_the_documented_path_convention() {
         let schema = empty_schema("sch_sales", "sales");
-        let json = manifest_json(&[&schema], &[]).unwrap();
+        let json = manifest_json(&[&schema], &[], &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["schemas"][0]["path"], "schemas/sales.json");
         assert_eq!(value["schemas"][0]["id"], "sch_sales");
@@ -388,7 +449,7 @@ mod tests {
             an_extension("btree_gist", "public", true),
             an_extension("citext", "public", true),
         ];
-        let json = manifest_json(&[], &extensions).unwrap();
+        let json = manifest_json(&[], &extensions, &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let names: Vec<&str> = value["extensions"]
             .as_array()
@@ -402,7 +463,7 @@ mod tests {
     #[test]
     fn an_extension_entry_carries_the_documented_key_order() {
         let extensions = vec![an_extension("citext", "public", true)];
-        let json = manifest_json(&[], &extensions).unwrap();
+        let json = manifest_json(&[], &extensions, &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let keys: Vec<&str> = value["extensions"][0]
             .as_object()
@@ -434,7 +495,7 @@ mod tests {
         // connection" (spec.md's acceptance-criterion invariant).
         let schema = empty_schema("sch_sales", "sales");
         let extensions = vec![an_extension("citext", "public", true)];
-        let json = manifest_json(&[&schema], &extensions).unwrap();
+        let json = manifest_json(&[&schema], &extensions, &UnknownFields::new()).unwrap();
         for forbidden in ["host", "port", "password", "tlsMode", "connection"] {
             assert!(
                 !json.to_lowercase().contains(&forbidden.to_lowercase()),
@@ -473,7 +534,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let json = manifest_json(&[&schema], &[]).unwrap();
+        let json = manifest_json(&[&schema], &[], &UnknownFields::new()).unwrap();
         assert!(json.contains("\"sales\""));
     }
 
@@ -533,7 +594,7 @@ mod tests {
         // refusal: no manifest JSON is ever produced for a schema whose
         // name cannot be turned into a safe `path`.
         let schema = empty_schema("sch_evil", "../evil");
-        let error = manifest_json(&[&schema], &[]).unwrap_err();
+        let error = manifest_json(&[&schema], &[], &UnknownFields::new()).unwrap_err();
         assert_eq!(
             error,
             UnsafeSchemaNameError {
@@ -550,10 +611,10 @@ mod tests {
     fn manifest_from_value_round_trips_real_writer_output() {
         let schema = empty_schema("sch_sales", "sales");
         let extensions = vec![an_extension("citext", "public", true)];
-        let json = manifest_json(&[&schema], &extensions).unwrap();
+        let json = manifest_json(&[&schema], &extensions, &UnknownFields::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-        let parsed = manifest_from_value(value).unwrap();
+        let parsed = manifest_from_value(value, &mut UnknownFields::new()).unwrap();
 
         assert_eq!(parsed.schemas.len(), 1);
         assert_eq!(parsed.schemas[0].id.as_str(), "sch_sales");
@@ -572,6 +633,209 @@ mod tests {
             "extensions": "not an array",
         });
 
-        assert!(manifest_from_value(value).is_err());
+        assert!(manifest_from_value(value, &mut UnknownFields::new()).is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Unknown-field capture and merge-back (task 8): manifest.json's own
+    // top-level object and its schemas[]/extensions[] entries.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn manifest_from_value_captures_an_unrecognized_top_level_field() {
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "schemas": [],
+            "layoutFile": "layout.json",
+            "extensions": [],
+            "aFieldFromTheFuture": true,
+        });
+        let mut unknown = UnknownFields::new();
+
+        manifest_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.manifest_fields()["aFieldFromTheFuture"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn manifest_from_value_never_captures_the_files_own_format_version_as_unrecognized() {
+        // formatVersion is not a named field on ManifestRead (module docs
+        // above) -- without stripping it, it would land in `extra` and a
+        // later manifest_json would emit it twice: once as its own
+        // always-stamped field, once again from the merged-back `extra`
+        // map.
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "schemas": [],
+            "layoutFile": "layout.json",
+            "extensions": [],
+        });
+        let mut unknown = UnknownFields::new();
+
+        manifest_from_value(value, &mut unknown).unwrap();
+
+        assert!(unknown.is_empty());
+        let json = manifest_json(&[], &[], &unknown).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| *k == "formatVersion")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn manifest_from_value_captures_an_unrecognized_field_on_a_schemas_entry() {
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "schemas": [
+                { "id": "sch_hr", "name": "hr", "path": "schemas/hr.json", "fromAnExternalEditor": "kept" }
+            ],
+            "layoutFile": "layout.json",
+            "extensions": [],
+        });
+        let mut unknown = UnknownFields::new();
+
+        manifest_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.entity_fields(EntityKind::ManifestSchemaEntry, "sch_hr")["fromAnExternalEditor"],
+            serde_json::json!("kept")
+        );
+    }
+
+    #[test]
+    fn manifest_from_value_captures_an_unrecognized_field_on_an_extensions_entry() {
+        let value = serde_json::json!({
+            "formatVersion": 1,
+            "schemas": [],
+            "layoutFile": "layout.json",
+            "extensions": [
+                {
+                    "id": "ext_citext",
+                    "name": "citext",
+                    "version": "1.6",
+                    "relocatable": true,
+                    "installSchema": { "qualifiedName": "public", "external": true },
+                    "comment": null,
+                    "fromAnExternalEditor": "kept",
+                }
+            ],
+        });
+        let mut unknown = UnknownFields::new();
+
+        manifest_from_value(value, &mut unknown).unwrap();
+
+        assert_eq!(
+            unknown.entity_fields(EntityKind::ManifestExtensionEntry, "ext_citext")["fromAnExternalEditor"],
+            serde_json::json!("kept")
+        );
+    }
+
+    #[test]
+    fn manifest_json_merges_a_captured_top_level_field_after_every_documented_field() {
+        let mut unknown = UnknownFields::new();
+        let mut extra = Map::new();
+        extra.insert("aFieldFromTheFuture".to_string(), serde_json::json!(true));
+        unknown.capture_manifest(extra);
+
+        let json = manifest_json(&[], &[], &unknown).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(
+            keys,
+            [
+                "formatVersion",
+                "schemas",
+                "layoutFile",
+                "extensions",
+                "aFieldFromTheFuture"
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_json_merges_captured_fields_after_documented_fields_sorted_by_key_among_themselves()
+    {
+        let mut unknown = UnknownFields::new();
+        let mut extra = Map::new();
+        extra.insert("zField".to_string(), serde_json::json!(1));
+        extra.insert("aField".to_string(), serde_json::json!(2));
+        unknown.capture_manifest(extra);
+
+        let json = manifest_json(&[], &[], &unknown).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(
+            keys,
+            [
+                "formatVersion",
+                "schemas",
+                "layoutFile",
+                "extensions",
+                "aField",
+                "zField"
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_json_merges_a_captured_field_back_onto_its_own_schemas_entry() {
+        let schema = empty_schema("sch_hr", "hr");
+        let mut unknown = UnknownFields::new();
+        let mut extra = Map::new();
+        extra.insert(
+            "fromAnExternalEditor".to_string(),
+            serde_json::json!("kept"),
+        );
+        unknown.capture_entity(EntityKind::ManifestSchemaEntry, "sch_hr", extra);
+
+        let json = manifest_json(&[&schema], &[], &unknown).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(value["schemas"][0]["fromAnExternalEditor"], "kept");
+        let keys: Vec<&str> = value["schemas"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["id", "name", "path", "fromAnExternalEditor"]);
+    }
+
+    #[test]
+    fn manifest_json_never_reattaches_a_captured_field_for_a_schema_no_longer_in_the_input() {
+        // The exact "deleted object" case Versioning policy names: a
+        // schemas[] entry captured on a prior load, but the schema it
+        // belonged to is gone from this save's own input.
+        let mut unknown = UnknownFields::new();
+        let mut extra = Map::new();
+        extra.insert(
+            "fromAnExternalEditor".to_string(),
+            serde_json::json!("kept"),
+        );
+        unknown.capture_entity(EntityKind::ManifestSchemaEntry, "sch_deleted", extra);
+
+        let json = manifest_json(&[], &[], &unknown).unwrap();
+        assert!(!json.contains("fromAnExternalEditor"));
     }
 }

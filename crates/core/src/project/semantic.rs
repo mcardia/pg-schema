@@ -78,19 +78,30 @@ use thiserror::Error;
 use crate::layout::LayoutSnapshot;
 use crate::model::{Extension, SchemaModel};
 
+use super::migration::{self, MigrationReport};
 use super::reader::FileKind;
+use super::unknown_fields::UnknownFields;
 use super::{layout_file, manifest, model_file};
 
 /// The fully loaded, in-memory project (module docs above): every
 /// schema's [`SchemaModel`], every database-scoped [`Extension`], and the
 /// assembled [`LayoutSnapshot`] -- the exact three-part shape
 /// [`super::ProjectWriteInput`] takes as its *input*, now owned rather
-/// than borrowed (module docs above).
+/// than borrowed (module docs above) -- plus two load-time-only facts no
+/// [`super::ProjectWriteInput`] carries: every unrecognized field this
+/// load captured anywhere across the whole project ([`Self::unknown_fields`],
+/// `super::unknown_fields`'s own module docs: "threaded alongside
+/// `LoadedProject` from load through to the next `write_project` call"),
+/// and which files, if any, this load migrated forward from an older
+/// supported `formatVersion` ([`Self::migration_report`], `super::migration`'s
+/// own module docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProject {
     schemas: Vec<SchemaModel>,
     extensions: Vec<Extension>,
     layout: LayoutSnapshot,
+    unknown_fields: UnknownFields,
+    migration_report: MigrationReport,
 }
 
 impl LoadedProject {
@@ -111,6 +122,23 @@ impl LoadedProject {
     /// project, plus the one project-wide layout-mode flag.
     pub fn layout(&self) -> &LayoutSnapshot {
         &self.layout
+    }
+
+    /// Every unrecognized field this load captured, anywhere across the
+    /// manifest, every schema file, and the layout file -- pass this to
+    /// [`super::ProjectWriteInput::with_unknown_fields`] on the next save
+    /// so every one of them round-trips onto the object it still belongs
+    /// to (`super::unknown_fields`'s own module docs).
+    pub fn unknown_fields(&self) -> &UnknownFields {
+        &self.unknown_fields
+    }
+
+    /// Which files, if any, this load migrated forward from an older
+    /// supported `formatVersion` -- empty on every load against a file
+    /// set already at the current version (`super::migration`'s own
+    /// module docs: the common case for every real file today).
+    pub fn migration_report(&self) -> &MigrationReport {
+        &self.migration_report
     }
 }
 
@@ -221,7 +249,14 @@ pub fn load_project(
     schema_files: &HashMap<String, serde_json::Value>,
     layout: serde_json::Value,
 ) -> Result<LoadedProject, ProjectSemanticError> {
-    let parsed_manifest = manifest::manifest_from_value(manifest)
+    let mut unknown = UnknownFields::new();
+    let mut migrated_files = Vec::new();
+
+    let mut manifest = manifest;
+    if let Some(migrated) = migration::migrate("manifest.json", FileKind::Manifest, &mut manifest) {
+        migrated_files.push(migrated);
+    }
+    let parsed_manifest = manifest::manifest_from_value(manifest, &mut unknown)
         .map_err(|reason| malformed("manifest.json", FileKind::Manifest, reason))?;
 
     // Manifest: Invariants -- "schemas[].path and layoutFile are unique
@@ -267,13 +302,18 @@ pub fn load_project(
     // `id`" (and `name`).
     let mut schemas = Vec::with_capacity(parsed_manifest.schemas.len());
     for entry in &parsed_manifest.schemas {
-        let file_value = schema_files
+        let mut file_value = schema_files
             .get(entry.path.as_str())
             .ok_or_else(|| ProjectSemanticError::MissingSchemaFile {
                 path: entry.path.clone(),
             })?
             .clone();
-        let schema = model_file::schema_model_from_value(file_value)
+        if let Some(migrated) =
+            migration::migrate(&entry.path, FileKind::ModelFile, &mut file_value)
+        {
+            migrated_files.push(migrated);
+        }
+        let schema = model_file::schema_model_from_value(file_value, &mut unknown)
             .map_err(|reason| malformed(&entry.path, FileKind::ModelFile, reason))?;
 
         if schema.id() != &entry.id {
@@ -294,7 +334,11 @@ pub fn load_project(
         schemas.push(schema);
     }
 
-    let parsed_layout = layout_file::layout_file_from_value(layout)
+    let mut layout = layout;
+    if let Some(migrated) = migration::migrate("layout.json", FileKind::LayoutFile, &mut layout) {
+        migrated_files.push(migrated);
+    }
+    let parsed_layout = layout_file::layout_file_from_value(layout, &mut unknown)
         .map_err(|reason| malformed("layout.json", FileKind::LayoutFile, reason))?;
 
     // Layout file: Invariants -- "schemaId is unique across the schemas
@@ -350,6 +394,8 @@ pub fn load_project(
         schemas,
         extensions: parsed_manifest.extensions,
         layout,
+        unknown_fields: unknown,
+        migration_report: migration::build_report(migrated_files),
     })
 }
 
@@ -1120,5 +1166,315 @@ mod tests {
         assert_eq!(loaded.schemas(), schemas.as_slice());
         assert_eq!(loaded.extensions(), extensions.as_slice());
         assert_eq!(loaded.layout(), &layout);
+    }
+
+    // ---------------------------------------------------------------
+    // Unknown-field round-trip and migration reporting (task 8): the
+    // whole-pipeline half of this task's own acceptance proof --
+    // `manifest`/`layout_file`/`model_file`'s own per-module tests
+    // already prove capture and merge-back in isolation; these prove
+    // `load_project` actually accumulates one `UnknownFields` across
+    // every file, and that a save immediately following an unchanged
+    // load reproduces the exact same bytes.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn a_fresh_load_with_nothing_unrecognized_reports_an_empty_unknown_fields_and_migration_report()
+    {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        assert!(loaded.unknown_fields().is_empty());
+        assert!(loaded.migration_report().is_empty());
+    }
+
+    #[test]
+    fn load_project_accumulates_unknown_fields_captured_anywhere_across_the_whole_project() {
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        manifest["fromTheManifest"] = serde_json::json!("kept");
+        let mut schema_files = schema_files;
+        let mut hr_file = schema_files.get("schemas/hr.json").unwrap().clone();
+        hr_file["fromTheModelFile"] = serde_json::json!("kept");
+        schema_files.insert("schemas/hr.json".to_string(), hr_file);
+        let mut layout_value = layout_value;
+        layout_value["fromTheLayoutFile"] = serde_json::json!("kept");
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        assert!(!loaded.unknown_fields().is_empty());
+        let json = write_project(
+            &ProjectWriteInput::new(loaded.schemas(), loaded.extensions(), loaded.layout())
+                .with_unknown_fields(loaded.unknown_fields()),
+        )
+        .unwrap();
+        assert!(json.manifest().contains("fromTheManifest"));
+        assert!(json.schemas()[0].contents().contains("fromTheModelFile"));
+        assert!(json.layout().contains("fromTheLayoutFile"));
+    }
+
+    #[test]
+    fn writing_immediately_after_an_unchanged_load_reproduces_byte_identical_files() {
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let schema = SchemaModel::new(
+            id("sch_hr"),
+            name("hr"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let schemas = vec![schema];
+        let extensions = vec![Extension::new(
+            id("ext_citext"),
+            name("citext"),
+            ExtensionVersion::new("1.6").unwrap(),
+            true,
+            Reference::new("public", true).unwrap(),
+            None,
+        )];
+        let mut layout = LayoutSnapshot::new();
+        layout.set_layout_mode(crate::layout::LayoutMode::Automatic);
+        layout.set_position(NodePosition::new(
+            id("tbl_orders"),
+            Position::new(1.0, 2.0),
+            true,
+        ));
+
+        let original = ProjectWriteInput::new(&schemas, &extensions, &layout);
+        let original_file_set = write_project(&original).unwrap();
+
+        let (manifest, schema_files, layout_value) =
+            real_project_files(&schemas, &extensions, &layout);
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        let resaved = write_project(
+            &ProjectWriteInput::new(loaded.schemas(), loaded.extensions(), loaded.layout())
+                .with_unknown_fields(loaded.unknown_fields()),
+        )
+        .unwrap();
+
+        assert_eq!(resaved.manifest(), original_file_set.manifest());
+        assert_eq!(resaved.layout(), original_file_set.layout());
+        assert_eq!(
+            resaved.schemas()[0].contents(),
+            original_file_set.schemas()[0].contents()
+        );
+    }
+
+    #[test]
+    fn a_table_with_one_constraint_of_every_kind_resaves_byte_identical_through_a_full_write_validate_load_write_cycle()
+     {
+        // Regression coverage for the `ConstraintRead` double-flatten
+        // defect (`model_file::ConstraintRead`'s own module docs have
+        // the full defect writeup; `unknown_fields`'s module docs name
+        // this task's own capture/merge-back contract) -- the exact
+        // pipeline the bug broke, run over a constraint of every one of
+        // the five kinds at once: write once, validate every file
+        // exactly as a real load would, load, then write again. Before
+        // the fix, this second write would have carried each of these
+        // constraints' own fields twice.
+        use crate::model::{
+            AccessMethod, CheckConstraintDetails, ColumnOrExpression, Constraint, ConstraintKind,
+            Deferrability, DeleteAction, ExclusionElement, MatchType, ReferentialAction,
+        };
+
+        let primary_key = Constraint::new(
+            id("con_orders_pkey"),
+            name("orders_pkey"),
+            ConstraintKind::PrimaryKey {
+                columns: vec!["order_id".to_string()],
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let unique = Constraint::new(
+            id("con_orders_unique"),
+            name("orders_unique"),
+            ConstraintKind::Unique {
+                columns: vec!["order_id".to_string()],
+                include: vec![],
+                nulls_not_distinct: true,
+                deferrability: Deferrability::Deferrable {
+                    initially_deferred: true,
+                },
+            },
+        );
+        let foreign_key = Constraint::new(
+            id("con_orders_customer_fk"),
+            name("orders_customer_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["customer_id".to_string()],
+                referenced_table: Reference::new("sales.customers", false).unwrap(),
+                referenced_columns: vec!["customer_id".to_string()],
+                on_delete: DeleteAction::SetNull {
+                    columns: Some(vec!["customer_id".to_string()]),
+                },
+                on_update: ReferentialAction::Cascade,
+                match_type: MatchType::Full,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let check = Constraint::new(
+            id("con_orders_total_check"),
+            name("orders_total_check"),
+            ConstraintKind::Check(CheckConstraintDetails::new("total >= 0", false, false).unwrap()),
+        );
+        let exclusion = Constraint::new(
+            id("con_orders_no_overlap"),
+            name("orders_no_overlap"),
+            ConstraintKind::Exclusion {
+                using: AccessMethod::new("gist").unwrap(),
+                elements: vec![ExclusionElement::new(
+                    ColumnOrExpression::Column("customer_id".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "=",
+                )],
+                predicate: None,
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![primary_key, unique, foreign_key, check, exclusion],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let schema = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let schemas = vec![schema];
+        let layout = LayoutSnapshot::new();
+
+        let original = ProjectWriteInput::new(&schemas, &[], &layout);
+        let original_file_set = write_project(&original).unwrap();
+
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        // No field here was ever unrecognized -- the direct proof this
+        // whole-pipeline test complements the `model_file`-level one
+        // with: nothing accumulated across the full write -> validate ->
+        // load cycle either.
+        assert!(
+            loaded.unknown_fields().is_empty(),
+            "a full write/validate/load cycle over five untouched constraint kinds must capture nothing"
+        );
+
+        let resaved = write_project(
+            &ProjectWriteInput::new(loaded.schemas(), loaded.extensions(), loaded.layout())
+                .with_unknown_fields(loaded.unknown_fields()),
+        )
+        .unwrap();
+
+        assert_eq!(resaved.manifest(), original_file_set.manifest());
+        assert_eq!(resaved.layout(), original_file_set.layout());
+        assert_eq!(
+            resaved.schemas()[0].contents(),
+            original_file_set.schemas()[0].contents(),
+            "a table with one constraint of every kind must resave byte-identical on the second save"
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_field_survives_a_full_write_load_write_cycle_byte_identically_on_the_second_save()
+     {
+        // The end-to-end proof task 8's own brief asks for: an externally
+        // hand-edited field survives being loaded and immediately saved
+        // again -- and a *third* save of that same already-migrated,
+        // already-round-tripped state changes nothing further.
+        let schemas = vec![empty_schema("sch_hr", "hr")];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let mut manifest = manifest;
+        manifest["fromAnExternalEditor"] = serde_json::json!("kept");
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+        let first_resave = write_project(
+            &ProjectWriteInput::new(loaded.schemas(), loaded.extensions(), loaded.layout())
+                .with_unknown_fields(loaded.unknown_fields()),
+        )
+        .unwrap();
+        assert!(first_resave.manifest().contains("fromAnExternalEditor"));
+
+        let reloaded_manifest =
+            validate_project_file("manifest.json", FileKind::Manifest, first_resave.manifest())
+                .unwrap();
+        let reloaded_schema_files: HashMap<String, serde_json::Value> = first_resave
+            .schemas()
+            .iter()
+            .map(|schema_file| {
+                let value = validate_project_file(
+                    schema_file.path(),
+                    FileKind::ModelFile,
+                    schema_file.contents(),
+                )
+                .unwrap();
+                (schema_file.path().to_string(), value)
+            })
+            .collect();
+        let reloaded_layout =
+            validate_project_file("layout.json", FileKind::LayoutFile, first_resave.layout())
+                .unwrap();
+
+        let reloaded =
+            load_project(reloaded_manifest, &reloaded_schema_files, reloaded_layout).unwrap();
+        let second_resave = write_project(
+            &ProjectWriteInput::new(reloaded.schemas(), reloaded.extensions(), reloaded.layout())
+                .with_unknown_fields(reloaded.unknown_fields()),
+        )
+        .unwrap();
+
+        assert_eq!(second_resave.manifest(), first_resave.manifest());
     }
 }
