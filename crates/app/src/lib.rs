@@ -44,4 +44,5 @@ pub mod layout_jobs;
 pub mod locale_change_filter;
 pub mod project_service;
 pub mod qobject_variant;
+pub mod recent_projects;
 pub mod telemetry;

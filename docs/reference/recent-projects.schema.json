@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pg-schema recent projects file (recent-projects.json)",
+  "description": "Validates ~/.config/pg-schema/recent-projects.json at formatVersion 1. Documented in docs/reference/app-config.md. Paths only: no property here may ever carry a project title, a connection name, a host, or any credential material (ADR-004) — each array entry is a project-directory path string and nothing else.",
+  "type": "object",
+  "required": ["formatVersion", "paths"],
+  "additionalProperties": false,
+  "properties": {
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Schema version of this file. A breaking shape change ships a new const value here alongside an updated schema and a migration note in app-config.md; this file's schema validates version 1 only."
+    },
+    "paths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "description": "A project directory path, persisted exactly as given — never canonicalized or resolved by this file's reader or writer."
+      },
+      "description": "Recently opened or saved-as project directory paths, most-recent first (insertion at the front). May be empty. Must not contain duplicate entries — uniqueItems plus an adapter-level exact-string uniqueness check."
+    }
+  }
+}

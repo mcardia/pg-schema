@@ -274,6 +274,102 @@ strict-validation rule in Shared conventions above.
 
 ---
 
+## Recent projects — `recent-projects.json`
+
+- **Owning feature:** project-save-load. The value this file persists is
+  a list of project-directory paths — nothing else. spec.md's "Recent
+  projects" functional requirement: "The app maintains a recent-projects
+  list (paths only) in the app-level config area." No project title, no
+  connection name, no host, and no credential ever appears here
+  (ADR-004 metadata-only; the same boundary that keeps host details and
+  secrets out of a project directory).
+- **Location:** `~/.config/pg-schema/recent-projects.json`.
+- **Purpose:** durable, app-level, cross-project memory of recently
+  opened or saved-as project directories, so the pre-import empty state
+  and the workspace shell's Project menu can reopen any of them
+  directly (acceptance criterion 10). Presence of a path in this list
+  is not a claim that the directory still exists — missing or moved
+  directories stay listed until the user removes them
+  (`specs/project-save-load/spec.md`: "Missing/moved directories are
+  flagged in the list with a remove option").
+- **Written/read by:** the `adapter-config` crate's
+  `JsonRecentProjectsStore`. It stores and returns each path exactly as
+  given — never canonicalized, never resolved, never stated against the
+  filesystem. Flagging a listed path as present or missing (`is_dir`)
+  and offering remove are the app helper's job
+  (`crates/app/src/recent_projects.rs`), not this file's reader.
+
+### Shape
+
+Top-level object:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `formatVersion` | integer | yes | `1` is the only value this document currently defines. |
+| `paths` | array of strings | yes | Recently opened or saved-as project directory paths, most-recent first. Each entry is a non-blank path string and nothing else — no object wrapper, no title, no connection metadata. May be empty. |
+
+### Uniqueness invariants
+
+Not fully expressible as a JSON Schema constraint across array items in
+the same way `connections.json`'s id/name uniqueness is not — the
+published schema does mark `uniqueItems: true` on `paths`, and the
+adapter treats a file that violates it as corrupt under the recovery
+rule in Shared conventions above:
+
+- Each path is unique across the array, compared as an exact,
+  case-sensitive string match of the persisted value. Re-opening an
+  already-listed path does not append a second copy; the app helper
+  moves that path to the most-recent (first) position and rewrites the
+  file.
+- A blank or whitespace-only path is rejected by the published schema
+  (`pattern: "\\S"`) and is therefore corrupt.
+
+This document does not cap the list. Neither the owning spec nor this
+shape names a maximum length; the adapter does not invent one.
+
+### Corrupt/missing-file handling
+
+This concern follows Shared conventions item 5 in full, matching
+`connections.json` rather than language-override's silent narrowing.
+spec.md's "Recent projects" exception: "a corrupt recent-list file
+resets to empty with a warning, never a crash." A missing file (never
+yet created) simply resolves to an empty list with no recovery at all
+— the ordinary first-run case, not a corruption. A file that fails to
+parse, fails strict validation (including a blank path, a duplicate
+path, or an unknown property), or declares an unrecognized
+`formatVersion` is backed up next to the original, the app proceeds
+with an empty list, the recovery is logged (`WARN`, per
+docs/standards/logging-errors.md's "corrupt-file recoveries"
+convention), and `JsonRecentProjectsStore::take_recovery_warning`
+exposes the same reason for the UI to surface — never a crash.
+
+### Example
+
+```json
+{
+  "formatVersion": 1,
+  "paths": [
+    "/home/alice/projects/acme",
+    "/home/alice/projects/inventory"
+  ]
+}
+```
+
+```json
+{
+  "formatVersion": 1,
+  "paths": []
+}
+```
+
+### JSON Schema
+
+Published at `docs/reference/recent-projects.schema.json`; validates
+every `recent-projects.json` file at `formatVersion: 1` per the
+strict-validation rule in Shared conventions above.
+
+---
+
 ## Reserved sections (registered by later features)
 
 This document is the single registry for every app-level config file — a
@@ -282,24 +378,19 @@ here (following the template of Connection definitions above: owning
 feature, location, purpose, shape table, invariants, example, schema
 reference) instead of defining its shape in its own spec or plan.
 
-The following concerns are already committed by name in their owning
-specs and plans; their file shape is reserved, not decided here:
+The following concern is already committed by name in its owning spec
+and plan; its file shape is reserved, not decided here:
 
 - **Theme override** — owned by `specs/theming/`. Persists the user's
   manual dark/light/system override across restarts
   (`specs/theming/spec.md`: "Override persistence across restarts in the
   app-level config area"; `specs/theming/plan.md`: registers its section
   in this document).
-- **Recent projects** — owned by `specs/project-save-load/`. Persists a
-  paths-only list of recently opened project directories
-  (`specs/project-save-load/spec.md`: "The app maintains a recent-projects
-  list (paths only) in the app-level config area"; `specs/project-save-load/plan.md`:
-  registers its section in this document).
 
-None of these two concerns' file names, key layout, or `formatVersion`
-starting shape are decided by this document — each owning feature decides
-and appends its section when its task lands, following the extension-point
-convention below.
+That concern's file name, key layout, and `formatVersion` starting
+shape are not decided by this document — the owning feature decides
+and appends its section when its task lands, following the
+extension-point convention below.
 
 ---
 

@@ -8,10 +8,11 @@
 //! the core reader); filesystem I/O stays in `adapter_fs` (`save_project`
 //! / `load_project`); this module only orchestrates the two on a
 //! background thread and owns the working-state / dirty-state session
-//! those calls update (ADR-003). Recent-projects persistence is task
-//! 13; native dialogs, the dirty *indicator*, the close prompt, and the
-//! recent-projects *menu* are task 14 — none of those surfaces are
-//! built here.
+//! those calls update (ADR-003). Recent-projects persistence lives in
+//! [`crate::recent_projects`] (task 13) as a separate helper callers
+//! invoke after a successful save-as or load — this service does not
+//! record paths itself. Native dialogs, the dirty *indicator*, the
+//! close prompt, and the recent-projects *menu* are task 14.
 //!
 //! ## Which background runtime this wraps, and why
 //!

@@ -5,8 +5,10 @@
 
 mod connections;
 mod language_override;
+mod recent_projects;
 
 pub use connections::{JsonDefinitionStore, XdgResolutionError};
 pub use language_override::{
     JsonLanguageOverrideStore, LanguageOverrideStoreError, LanguageOverrideValue,
 };
+pub use recent_projects::{JsonRecentProjectsStore, RecentProjectsStoreError};
