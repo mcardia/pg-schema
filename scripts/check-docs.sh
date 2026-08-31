@@ -94,7 +94,7 @@ done < <({ grep -nEo 'adapter-(db|postgres|storage)\b' "${DOC_FILES[@]}" "${TEMP
 while IFS= read -r hit; do
   fail "$hit: X11 mention outside exclusion phrasing (Wayland-only, ADR-013)"
 done < <(grep -n 'X11' "${DOC_FILES[@]}" /dev/null \
-          | grep -vE '^(docs/adr/adr-013-platform-baseline-wayland-qt65\.md|RESUME\.md):' \
+          | grep -vE '^docs/adr/adr-013-platform-baseline-wayland-qt65\.md:' \
           | grep -viE 'no X11|X11-specific|X11 code|X11 development|X11 detection|X11 fallbacks|X11 session|Wayland-only|Wayland only')
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 
 ### Session-scoped exception to rule 1, currently in effect
 
-The prior grant of this exception (given during the Claude Code session that carried `reverse-engineering` and `diagram-layout` to completion) was reconciled at the start of the following Cursor session: presented to the operator explicitly, and **renewed** for that new session with a fresh, explicit, live instruction — not inferred from a bare "continue" — after the operator was asked directly whether to revoke or renew it. Verbatim: asked "1. Nota de governança... Remover... ou Renovar...?"; operator answered **"1=renovar, 2=terminar e continuar. continue o desenvolvimento e não me pertube mais."** This authorizes the same shape of autonomous per-task execution as the original grant — implement, cascade-review, gate-verify, commit — without a fresh approval on every individual task, for the current Cursor session. It does not relax the commit boundary in rule 5 (still one commit per completed stage, never batched, RESUME.md still excluded) and does not touch rules 2-4 or 6 — genuine spec-corpus planning gaps still get a fresh operator ruling, never an autonomous decision, even under this grant (established precedent, exercised repeatedly in the prior session). **This exception is session-scoped, not a permanent constitutional change**: on the operator's next return, it should again be explicitly reconciled (confirmed, narrowed, or revoked) and this note removed or updated to reflect that outcome — do not treat its mere presence here as authorization for a *future*, unrelated session's autonomous operation without its own explicit grant.
+The prior grant of this exception (given during the Claude Code session that carried `reverse-engineering` and `diagram-layout` to completion) was reconciled at the start of the following Cursor session: presented to the operator explicitly, and **renewed** for that new session with a fresh, explicit, live instruction — not inferred from a bare "continue" — after the operator was asked directly whether to revoke or renew it. Verbatim: asked "1. Nota de governança... Remover... ou Renovar...?"; operator answered **"1=renovar, 2=terminar e continuar. continue o desenvolvimento e não me pertube mais."** This authorizes the same shape of autonomous per-task execution as the original grant — implement, cascade-review, gate-verify, commit — without a fresh approval on every individual task, for the current Cursor session. It does not relax the commit boundary in rule 5 (still one commit per completed stage, never batched) and does not touch rules 2-4 or 6 — genuine spec-corpus planning gaps still get a fresh operator ruling, never an autonomous decision, even under this grant (established precedent, exercised repeatedly in the prior session). **This exception is session-scoped, not a permanent constitutional change**: on the operator's next return, it should again be explicitly reconciled (confirmed, narrowed, or revoked) and this note removed or updated to reflect that outcome — do not treat its mere presence here as authorization for a *future*, unrelated session's autonomous operation without its own explicit grant.
 
 ## Repository structure and how to use each part
 
@@ -43,8 +43,6 @@ Develop with **either** Claude Code **or** Cursor — each IDE owns a separate d
 | Path | What it is | How to use it |
 |---|---|---|
 | `AGENTS.md` | This constitution | Read first, every session |
-| `RESUME.md` | Canonical session handoff | Read at session start; where we stopped + next step |
-| `tmp/handoff.md` | Detailed handoff (gitignored) | Meticulous state: exact resume point, pending lists, open decisions, lessons |
 | `docs/prd.md` | Product Requirements Document | Owns product intent: goals and FR-001…FR-010. Cite it; never restate it |
 | `docs/traceability.md` | Traceability matrix | FR/criterion/target → owning spec/task; update in the same stage whenever a mapping moves (amendment protocol) |
 | `docs/adr/adr-*.md` | Architecture Decision Records (MADR-style) | Own every architectural decision. Specs cite them; an unbacked decision is a stop condition — author a new ADR first |
@@ -98,7 +96,15 @@ Develop with **either** Claude Code **or** Cursor — each IDE owns a separate d
 
 ## Session workflow
 
-- Start: read `AGENTS.md` → `RESUME.md` → `tmp/handoff.md`; verify load-bearing claims read-only before acting.
-- `AGENTS.md` must always be kept up to date: whenever a change makes it stale (moved files, new standards, new rules), update it in the same work unit. Keeping it current is standing-approved by the operator.
-- End: the `/break` skill writes the handoff (`tmp/handoff.md` + `RESUME.md` update) — with approval, like any edit.
-- PostgreSQL for tests/inspection runs in the local Docker container `db`; there is no host psql. Always `docker exec -u postgres db psql -d <dbname>`.
+Every session starts by running exactly these four checks, in order, before touching anything:
+
+1. Read this file (`AGENTS.md`), in full.
+2. `git log --oneline -20` — the most recent completed work stages (one commit per completed task, rule 5).
+3. Walk this file's own "Feature execution order" (Implementation phase, above) one feature at a time, running `grep -n "^- \[" specs/<slug>/tasks.md` on each. The first feature that has any unchecked line is the **current feature**; the first unchecked line inside it is the **next task**. (Every other feature before it in the order is fully checked; every feature after it is untouched.)
+4. `git status --short` and `git diff AGENTS.md` — any uncommitted change, especially to this file, is an open decision that needs the operator's ruling before anything else proceeds.
+
+That is the complete resume procedure. It takes seconds, it is exact (it reads the same commits and checkboxes that recorded the real work, nothing else), and it needs nothing beyond a plain checkout of this repository — no session notes, no prose summary, no file written by a previous session for a future one to read. A task's own ticked checkbox plus its commit (step 2 and 3 above) is already the entire durable record of that task; there is nothing further to produce when a task finishes, and nothing further to consult when a session begins.
+
+`AGENTS.md` must always be kept up to date: whenever a change makes it stale (moved files, new standards, new rules), update it in the same work unit. Keeping it current is standing-approved by the operator.
+
+PostgreSQL for tests/inspection runs in the local Docker container `db`; there is no host psql. Always `docker exec -u postgres db psql -d <dbname>`.
