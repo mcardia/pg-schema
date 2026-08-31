@@ -46,15 +46,21 @@ next time the app starts, with no rebuild or reinstall required.
 - Missing or corrupted layout data recovers automatically to a fresh automatic layout, with a warning, never a crash
 - Two narrow, known limitations: a self-referencing relationship and a relationship that crosses schemas do not currently draw a connector line, though the related tables still appear; saving and reopening a project does not yet restore an arrangement, since project files aren't implemented yet (below)
 
+**Undo history is implemented.** Every diagram change made during an editing session can be undone and redone:
+
+- Ctrl+Z / Ctrl+Shift+Z, and the Edit menu's Undo/Redo entries, step backward and forward through up to 100 recent changes, each one restoring the model and diagram together, consistently
+- Making a new change after undoing discards the redo branch, matching standard editor behavior
+- Undo and redo are disabled — in the menu and for the shortcuts — whenever there is nothing to undo or redo, or while a sync to the database is in progress
+- History is session-local: it starts empty each time a project opens and is cleared on every successful sync back to the database
+
 **Planned next**, in implementation order:
 
-1. Undoing and redoing changes made during an editing session
-2. Saving and loading projects
-3. Visual editing of every PostgreSQL entity type, including row-level security policies
-4. DDL generation from the model
-5. Live synchronization to a connected database, with drift detection
-6. Read-only, paged data browsing
-7. Theming that follows the desktop's dark/light preference, with manual override
+1. Saving and loading projects
+2. Visual editing of every PostgreSQL entity type, including row-level security policies
+3. DDL generation from the model
+4. Live synchronization to a connected database, with drift detection
+5. Read-only, paged data browsing
+6. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 
