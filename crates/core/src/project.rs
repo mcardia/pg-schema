@@ -177,7 +177,7 @@ mod unknown_fields;
 mod writer;
 
 pub use dirty::DirtyState;
-pub use manifest::UnsafeSchemaNameError;
+pub use manifest::{LAYOUT_FILE_PATH, UnsafeSchemaNameError};
 pub use migration::{MigratedFile, MigrationReport};
 pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
 pub use semantic::{LoadedProject, ProjectSemanticError, load_project};
@@ -188,6 +188,13 @@ pub use writer::{ProjectFileSet, ProjectWriteInput, SchemaFile, write_project};
 /// onto every file kind (module docs above), never read from `SchemaModel`,
 /// `Extension`, or `LayoutSnapshot`.
 const FORMAT_VERSION: u32 = 1;
+
+/// `manifest.json`'s fixed file name, directly under the project
+/// directory's own root (model-files.md's Manifest "Location"). `pub`
+/// for the identical reason [`LAYOUT_FILE_PATH`] is: the one source of
+/// truth `crates/adapter-fs` (task 10) targets, rather than a second,
+/// independently hardcoded `"manifest.json"` literal in that crate.
+pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 
 /// Pretty-prints `value` as canonical JSON (two-space indentation, the
 /// default `serde_json::ser::PrettyFormatter` — module docs above) with a

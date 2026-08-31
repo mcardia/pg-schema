@@ -18,6 +18,13 @@ dependencies = [
 [[package]]
 name = "adapter-fs"
 version = "0.1.0"
+dependencies = [
+ "pg-schema-core",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "adapter-pg"

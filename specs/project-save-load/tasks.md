@@ -16,7 +16,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 7. Core: reader pass 2 — semantic validation over the assembled project (cross-references, identity uniqueness); save→load round-trip equality
 - [x] 8. Core: unknown-field tolerance and round-trip; newer-version refusal; migration functions for older supported versions
 - [x] 9. Core: dirty-state derivation from ADR-011 version pointers (cleared on save and on undo-to-saved)
-- [ ] 10. Adapter-fs: atomic multi-file protocol — temp+fsync+rename, manifest-last commit point, failure cleanup; interruption-injection tests
+- [x] 10. Adapter-fs: atomic multi-file protocol — temp+fsync+rename, manifest-last commit point, failure cleanup; interruption-injection tests
 - [ ] 11. Adapter-fs: error paths — not-writable, disk-full, partial-directory reads
 - [ ] 12. App: save/save-as/load service on the background runtime; save-as onto non-empty directory confirmation; 200-table performance test (save < 1 s, load < 2 s, UI responsive)
 - [ ] 13. App: recent-projects list via the app-level config mechanism — round-trip, missing-path flagging, corrupt-list reset

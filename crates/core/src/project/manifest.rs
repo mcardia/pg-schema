@@ -133,8 +133,12 @@ pub(super) fn schema_file_path(schema_name: &str) -> Result<String, UnsafeSchema
 /// directory's own root (Manifest: "File layout convention" —
 /// `layout.json`, alongside `manifest.json`). A fixed literal, never
 /// built from untrusted input, so unlike [`schema_file_path`] it is
-/// always safe by construction.
-pub(super) const LAYOUT_FILE_PATH: &str = "layout.json";
+/// always safe by construction. `pub` (re-exported at `crate::project`)
+/// rather than `pub(super)`, so `crates/adapter-fs` (task 10) targets
+/// this one constant when turning a [`super::ProjectFileSet`] into a
+/// file on disk, instead of duplicating the literal `"layout.json"` a
+/// second time in a different crate.
+pub const LAYOUT_FILE_PATH: &str = "layout.json";
 
 fn schema_file_entry_dto(
     schema: &SchemaModel,

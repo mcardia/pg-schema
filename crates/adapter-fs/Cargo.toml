@@ -8,3 +8,10 @@ publish.workspace = true
 description = "Canonical, schema-validated read/write of the JSON project directory with atomic saves"
 
 [dependencies]
+pg-schema-core = { path = "../core" }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tracing-subscriber = { workspace = true }
