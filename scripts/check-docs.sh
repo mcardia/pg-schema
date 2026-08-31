@@ -150,7 +150,13 @@ if [ "$FULL" -eq 1 ]; then
   PUML_FILES=()
   for f in docs/c4/*.puml docs/c4/platform/*.puml; do [ -e "$f" ] && PUML_FILES+=("$f"); done
   if command -v plantuml >/dev/null 2>&1 && [ "${#PUML_FILES[@]}" -gt 0 ]; then
-    plantuml -checkonly "${PUML_FILES[@]}" >/dev/null 2>&1 \
+    # -Djava.awt.headless=true: plantuml's own CLI touches AWT during option
+    # parsing even for -checkonly (no image rendering happens), which
+    # otherwise fails hard on a machine with no X server (development-
+    # environment.md's own promise that a headless/minimal-WM machine can run
+    # the suite). JAVA_TOOL_OPTIONS is read by the JVM itself, so it reaches
+    # plantuml through its distro wrapper script with no wrapper changes.
+    JAVA_TOOL_OPTIONS="-Djava.awt.headless=true" plantuml -checkonly "${PUML_FILES[@]}" >/dev/null 2>&1 \
       || fail "docs/c4:1: plantuml -checkonly reported syntax errors (run it directly for detail)"
   elif ! command -v plantuml >/dev/null 2>&1; then
     printf 'note: plantuml not installed - .puml deep syntax check skipped\n'
