@@ -9,6 +9,7 @@ description = "Canonical, schema-validated read/write of the JSON project direct
 
 [dependencies]
 pg-schema-core = { path = "../core" }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

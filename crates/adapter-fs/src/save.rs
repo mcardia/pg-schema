@@ -216,6 +216,35 @@ fn temp_file_name(dest: &Path) -> String {
 /// seam this module does not otherwise need — the same class of
 /// pragmatic gap `crates/adapter-config`'s own error enum already
 /// tolerates for its analogous branches.
+///
+/// ## The disk-full ("out of space") case: a documented gap, not a fake test
+///
+/// spec.md's own Save and save-as exception names "out of space"
+/// alongside "not writable" — [`Self::WriteTemp`] and [`Self::Fsync`]
+/// are exactly the variants a real `ENOSPC` would surface through
+/// (`write_all`/`sync_all` on the temp file), so the *error type* is
+/// already there; what is missing is a dedicated, deterministic test
+/// that forces a genuine `ENOSPC`. This module's own interruption-
+/// injection tests (above) are deliberately never mocks — "each test
+/// forces a real OS-level failure at one specific step" — and disk-full
+/// is no exception: a fault-injection seam that made `write_all` merely
+/// *report* `ENOSPC` without the filesystem actually being full would be
+/// exactly the kind of fake, misleading green test that convention
+/// forbids. The one real mechanism (mounting a small, size-capped
+/// `tmpfs` and writing until it fills) needs the `CAP_SYS_ADMIN`
+/// capability for the `mount` syscall; investigated directly against
+/// this workspace's own sandboxed test environment, that capability is
+/// absent even for an effective UID of 0 (`CapEff` reads all-zero in
+/// `/proc/self/status`, and `mount` itself fails with `EACCES`
+/// regardless of UID) — there is no portable, privilege-free substitute
+/// that still exercises a real kernel-level `ENOSPC` rather than a
+/// different failure class entirely (e.g. `setrlimit(RLIMIT_FSIZE)`
+/// forces `EFBIG`/`SIGXFSZ`, a file-size limit, not an out-of-space
+/// condition, and would need a new `libc`-family dependency this crate
+/// otherwise has no use for). This is the same class of pragmatic gap
+/// [`Self::WriteTemp`]'s own partial-write sub-case above already
+/// tolerates for the identical reason (no fault-injection seam this
+/// module otherwise needs) — documented here rather than faked.
 #[derive(Debug, Error)]
 pub enum SaveProjectError {
     #[error("cannot create directory {path}: {source}", path = path.display())]
@@ -244,11 +273,7 @@ mod tests {
     use super::*;
     use pg_schema_core::layout::LayoutSnapshot;
     use pg_schema_core::model::{EntityId, ObjectName, SchemaModel};
-    use pg_schema_core::project::{
-        FileKind, LoadedProject, ProjectWriteInput, load_project, validate_project_file,
-        write_project,
-    };
-    use std::collections::HashMap;
+    use pg_schema_core::project::{ProjectWriteInput, write_project};
     use tempfile::tempdir;
 
     fn id(value: &str) -> EntityId {
@@ -328,41 +353,6 @@ mod tests {
             .unwrap()
             .filter_map(|entry| entry.ok())
             .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp"))
-    }
-
-    /// Reads `dir` back through the real two-pass core reader —
-    /// [`validate_project_file`] per file, then [`load_project`] over
-    /// the assembled whole — and returns the resulting
-    /// [`LoadedProject`], panicking on any refusal. This is the
-    /// strongest form of "the directory remains loadable" this test
-    /// suite can assert: not a guess about file contents, but the same
-    /// reader a real load would run.
-    fn load_from_dir(dir: &Path) -> LoadedProject {
-        let manifest_contents = fs::read_to_string(dir.join(MANIFEST_FILE_NAME)).unwrap();
-        let manifest_value =
-            validate_project_file(MANIFEST_FILE_NAME, FileKind::Manifest, &manifest_contents)
-                .unwrap();
-
-        let schema_paths: Vec<String> = manifest_value["schemas"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["path"].as_str().unwrap().to_string())
-            .collect();
-
-        let mut schema_files = HashMap::new();
-        for path in schema_paths {
-            let contents = fs::read_to_string(dir.join(&path)).unwrap();
-            let value = validate_project_file(&path, FileKind::ModelFile, &contents).unwrap();
-            schema_files.insert(path, value);
-        }
-
-        let layout_contents = fs::read_to_string(dir.join(LAYOUT_FILE_PATH)).unwrap();
-        let layout_value =
-            validate_project_file(LAYOUT_FILE_PATH, FileKind::LayoutFile, &layout_contents)
-                .unwrap();
-
-        load_project(manifest_value, &schema_files, layout_value).unwrap()
     }
 
     // -- Happy path -------------------------------------------------------
@@ -543,14 +533,15 @@ mod tests {
 
         // The strongest form of the acceptance criterion: the directory
         // at this exact interrupted point still loads successfully
-        // through the real reader, even though `layout.json` is
-        // currently a directory rather than a file -- proven by
-        // replacing it with the *old* save's own layout content before
-        // asking the reader to load, exactly what a real crash-recovery
-        // reopen would see once the occupying directory is cleared away.
+        // through the real production reader (`super::super::load_project`,
+        // task 11), even though `layout.json` is currently a directory
+        // rather than a file -- proven by replacing it with the *old*
+        // save's own layout content before loading, exactly what a real
+        // crash-recovery reopen would see once the occupying directory
+        // is cleared away.
         fs::remove_dir_all(dir.path().join("layout.json")).unwrap();
         fs::write(dir.path().join("layout.json"), first.layout()).unwrap();
-        let loaded = load_from_dir(dir.path());
+        let loaded = crate::load_project(dir.path()).unwrap();
         assert_eq!(loaded.schemas().len(), 1);
     }
 
@@ -612,6 +603,149 @@ mod tests {
             other => panic!("expected a Rename error, got {other:?}"),
         }
     }
+
+    // -- Not-writable -----------------------------------------------------
+    // spec.md's Save and save-as exception: "Target directory not
+    // writable or out of space: specific error, no partial write left
+    // behind." Unlike the interruption-injection tests above (VFS-level
+    // failures that trip unconditionally, root or not), a not-writable
+    // target is inherently a permission check -- root bypasses Unix
+    // permission checks entirely, so this test must detect and skip
+    // gracefully when running as root, exactly the precedent
+    // `crates/adapter-config::connections`'s own
+    // `a_failed_backup_rename_still_reports_the_original_corruption_cause`
+    // establishes (`running_as_root` below mirrors that helper verbatim).
+
+    /// Detects an effective UID of 0 by reading `/proc/self/status` --
+    /// mirrors `crates/adapter-config::connections::running_as_root`
+    /// verbatim (module docs there: this project is Linux-only, so
+    /// `/proc` is always available). Root bypasses Unix permission
+    /// checks entirely, which would silently defeat the permission-based
+    /// failure the test below relies on.
+    fn running_as_root() -> bool {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .map(|line| line.split_whitespace().nth(1) == Some("0"))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_not_writable_project_directory_reports_create_dir_and_leaves_no_partial_write() {
+        if running_as_root() {
+            eprintln!(
+                "skipping a_not_writable_project_directory_reports_create_dir_and_leaves_no_partial_write: \
+                 running as root bypasses the permission check this test relies on"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        // A fresh, empty, read-only directory -- this is a *first* save,
+        // not a resave (the sibling test below,
+        // `a_resave_onto_a_previously_saved_now_read_only_directory_...`,
+        // covers the resave case, which trips a different variant). The
+        // first step `save_project` attempts here is creating the
+        // `schemas/` subdirectory, which needs write permission on `dir`
+        // itself -- verified empirically (this test's own assertion
+        // below) to be the step that actually trips, ahead of any
+        // `write_temp`/`rename` step ever being attempted.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = save_project(dir.path(), &file_set(&["hr"]));
+
+        // Restore write permission immediately, before any assertion
+        // that could panic, so the tempdir's own `Drop` cleanup never
+        // fails regardless of outcome -- the identical ordering
+        // `connections.rs`'s own precedent uses.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, SaveProjectError::CreateDir { .. }),
+            "expected CreateDir (the schemas/ subdirectory creation is the first step that needs write permission on the project directory itself), got {error:?}"
+        );
+        assert!(
+            !dir.path().join("manifest.json").exists(),
+            "no partial write must be left behind"
+        );
+        assert!(!dir.path().join("schemas").exists());
+    }
+
+    /// The more meaningful not-writable case: a *resave* onto a
+    /// directory a prior save already created, now made read-only.
+    /// Unlike the first-save test above, `schemas/` itself already
+    /// exists and keeps its own (writable) permission bits, so every
+    /// schema file's write-temp-fsync-rename genuinely succeeds --
+    /// `create_dir_all`/`rename` inside `schemas/` only need write
+    /// permission on `schemas/`, never on its parent `dir`. The failure
+    /// only lands on the layout file, whose temp file is created
+    /// directly in `dir` itself (`write_file_atomically`'s
+    /// `parent.join(temp_file_name(dest))`) -- verified empirically
+    /// (this test's own assertions) to trip `SaveProjectError::WriteTemp`
+    /// on `File::create`, not `CreateDir` (`create_dir_all` on an
+    /// already-existing `dir` returns `Ok` unconditionally, permission
+    /// bits notwithstanding). This is the case spec.md's "no partial
+    /// write left behind" exception actually stresses: the schema files
+    /// have already advanced to the new save by the time the failure
+    /// happens, exactly the partial-advance outcome this module's own
+    /// docs above ("What this means precisely") already sanction.
+    #[test]
+    fn a_resave_onto_a_previously_saved_now_read_only_directory_advances_schemas_then_fails_on_the_layout_file()
+     {
+        if running_as_root() {
+            eprintln!(
+                "skipping a_resave_onto_a_previously_saved_now_read_only_directory_advances_schemas_then_fails_on_the_layout_file: \
+                 running as root bypasses the permission check this test relies on"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &file_set(&["hr"])).unwrap();
+
+        let second = file_set_with_comment(&["hr"], Some("v2"));
+        assert_ne!(
+            file_set(&["hr"]).schemas()[0].contents(),
+            second.schemas()[0].contents(),
+            "the schema fixture must actually differ for this test to prove anything"
+        );
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = save_project(dir.path(), &second);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, SaveProjectError::WriteTemp { .. }),
+            "expected WriteTemp (the layout file's temp file lives directly in the read-only project dir), got {error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("schemas/hr.json")).unwrap(),
+            second.schemas()[0].contents(),
+            "the schema file, written and renamed inside the still-writable schemas/ subdirectory, must have already advanced to the new save"
+        );
+        assert!(
+            no_stray_temp_files(dir.path()) && no_stray_temp_files(&dir.path().join("schemas")),
+            "no stray temp file must survive the blocked layout write"
+        );
+    }
+
+    // -- Disk-full ----------------------------------------------------
+    // spec.md's Save and save-as exception also names "out of space" --
+    // module docs on `SaveProjectError` below explain why this crate's
+    // own test suite has no dedicated deterministic test for it, the
+    // same documented-gap posture already established for
+    // `SaveProjectError::WriteTemp`'s partial-write sub-case.
 
     // -- Tracing --------------------------------------------------------
     // Mirrors `crates/adapter-config::connections`'s own
