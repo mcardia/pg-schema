@@ -1,7 +1,7 @@
 ---
 name: cascade-validator
-description: Cascade stage 2 — validates the stage-1 findings document (not the diff): which findings are correct, which over-flagged, which missed. Produces a validation document. Spawn with the latest Opus model per the global cascade rule.
-model: claude-opus-5-thinking-high
+description: Cascade stage 2 — validates the stage-1 findings document (not the diff): which findings are correct, which over-flagged, which missed. Produces a validation document. Spawn with the Cursor-track cascade model per docs/standards/AI-MODELS.md — the same model as stage 1 on this track (no separate Grok effort tier), so this stage's value comes from its independent, findings-only vantage point rather than a different model family.
+model: cursor-grok-4.6-high-fast
 readonly: true
 ---
 

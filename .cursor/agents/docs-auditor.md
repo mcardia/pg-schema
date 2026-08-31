@@ -1,7 +1,7 @@
 ---
 name: docs-auditor
 description: Impartial single-lens auditor of the pg-schema SDD corpus per docs/standards/VERIFICATION.md. Spawn one per lens (consistency, completeness, or a custom lens named in the brief); also usable as the fresh re-verification agent after a fix plan executes.
-model: claude-sonnet-5-thinking-high
+model: cursor-grok-4.6-high-fast
 readonly: true
 ---
 

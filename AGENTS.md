@@ -27,14 +27,14 @@ Renewed at the start of this Cursor session by a fresh, explicit, live instructi
 
 ### IDE tooling roots
 
-Develop with **either** Claude Code **or** Cursor — each IDE owns a separate dot-directory. **Never mix them**: do not read from, write to, spawn from, or symlink across `.claude/` and `.cursor/`. Use only the tree that matches the active IDE. When agent briefs change, update both trees in the same work stage so they stay aligned (identical content, separate paths).
+Develop with **either** Claude Code **or** Cursor — each IDE owns a separate dot-directory. **Never mix them**: do not read from, write to, spawn from, or symlink across `.claude/` and `.cursor/`. Use only the tree that matches the active IDE. When agent briefs change, update both trees in the same work stage so they stay aligned in ground rules and behavior — model/effort pinning is the one deliberate, standing exception: each track pins its own model per its own row in `docs/standards/AI-MODELS.md` (Claude Code is Claude-only; Cursor's model choice is independent), so that one field is expected to diverge rather than match byte-for-byte.
 
 | Root | IDE | Contents |
 |---|---|---|
 | `.claude/` | Claude Code | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`) |
 | `.cursor/` | Cursor | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`), `mcp.json` (read-only `postgres-acme`) |
 
-**Agents** — spawn implementation and cascade review from the active IDE's `agents/` tree only (`sdd-executor` → `cascade-reviewer` → `cascade-validator`; session synthesizes stage 3). In Cursor, use the Task tool. **Not** replaceable by Bugbot or Security Review: those are single-shot; this project requires the 3-stage cascade (Sonnet reviews → Opus validates → session synthesizes) per `docs/standards/AI-MODELS.md`. For CI check failures in Cursor, use the native `ci-investigator` subagent (no project file).
+**Agents** — spawn implementation and cascade review from the active IDE's `agents/` tree only (`sdd-executor` → `cascade-reviewer` → `cascade-validator`; session synthesizes stage 3). In Cursor, use the Task tool. **Not** replaceable by Bugbot or Security Review: those are single-shot; this project requires the 3-stage cascade (stage 1 review → stage 2 validation → session synthesizes; which models run each stage is track-specific — see `docs/standards/AI-MODELS.md`). For CI check failures in Cursor, use the native `ci-investigator` subagent (no project file).
 
 **Skills** — amendment-phase generators (`/spec`, `/adr`, `/c4`) live under the active IDE's `skills/` tree. Upstream: [mcardia-claude-kit](https://github.com/mcardia/mcardia-claude-kit). Bootstrap generators (`prd`, `constitution`, `doclint`, `traceability`, `readiness-audit`) are omitted: their outputs already live in the repo (`docs/prd.md`, `AGENTS.md`, `scripts/check-docs.sh`, `docs/traceability.md`, `docs/standards/VERIFICATION.md`). Re-sync from upstream on drift.
 

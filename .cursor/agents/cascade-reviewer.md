@@ -1,7 +1,7 @@
 ---
 name: cascade-reviewer
-description: Cascade stage 1 — impartial review of a production-code diff before it merges to main (correctness, security, tests, performance, error handling, plan alignment). Produces a findings document. Spawn with the latest Sonnet model per the global cascade rule.
-model: claude-sonnet-5-thinking-high
+description: Cascade stage 1 — impartial review of a production-code diff before it merges to main (correctness, security, tests, performance, error handling, plan alignment). Produces a findings document. Spawn with the Cursor-track cascade model per docs/standards/AI-MODELS.md.
+model: cursor-grok-4.6-high-fast
 readonly: true
 ---
 
