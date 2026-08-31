@@ -17,17 +17,23 @@ cxx-qt = { workspace = true }
 cxx-qt-lib = { workspace = true }
 pg-schema-core = { path = "../core" }
 adapter-config = { path = "../adapter-config" }
+adapter-fs = { path = "../adapter-fs" }
 adapter-secrets = { path = "../adapter-secrets" }
 adapter-pg = { path = "../adapter-pg" }
 ui = { path = "../ui" }
-# `crate::layout_jobs::LayoutJobRunner`'s own `tokio::task::spawn_blocking`
-# call (`layout_jobs`'s own module doc, "Why `tokio::task::spawn_blocking`")
-# -- only the "rt" feature: this crate never builds its own
-# `tokio::runtime::Runtime` (it reuses `adapter_pg::BackgroundRuntime`'s,
-# built with "rt-multi-thread" by that crate), so it needs nothing beyond
-# the plain task-spawning API surface ("rt") that feature already implies
-# through Cargo's feature unification. No "net"/"time": no I/O happens
-# here.
+# Typed save/load errors on `crate::project_service` (docs/standards/
+# logging-errors.md: typed, machine-readable; `anyhow` stays at the
+# composition root only).
+thiserror = { workspace = true }
+# `crate::layout_jobs::LayoutJobRunner` and `crate::project_service::
+# ProjectService` both call `tokio::task::spawn_blocking` (`layout_jobs`'s
+# own module doc, "Why `tokio::task::spawn_blocking`") -- only the "rt"
+# feature: this crate never builds its own `tokio::runtime::Runtime` (it
+# reuses `adapter_pg::BackgroundRuntime`'s, built with "rt-multi-thread"
+# by that crate), so it needs nothing beyond the plain task-spawning API
+# surface ("rt") that feature already implies through Cargo's feature
+# unification. No "net"/"time": filesystem I/O goes through `adapter-fs`
+# on the blocking-thread pool, never through tokio's I/O driver.
 tokio = { version = "1.53.0", default-features = false, features = ["rt"] }
 
 [features]

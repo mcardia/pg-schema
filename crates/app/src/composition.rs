@@ -41,7 +41,10 @@
 //!    `crate::layout_jobs::LayoutJobRunner` (`specs/diagram-layout/tasks.md`
 //!    task 18 — see that module's own doc for why it owns a second,
 //!    separate background runtime rather than sharing the gateway's or the
-//!    introspector's own), and a fresh, empty, shared
+//!    introspector's own), `crate::project_service::ProjectService`
+//!    (`specs/project-save-load/tasks.md` task 12 — a third dedicated
+//!    `BackgroundRuntime` instance, for the same workload-isolation reason;
+//!    see that module's own doc), and a fresh, empty, shared
 //!    `Arc<Mutex<DefinitionsCollection>>`. The caller supplies the
 //!    already-constructed `DefinitionStore` (production:
 //!    `JsonDefinitionStore::xdg()`; tests: a tempdir-backed
@@ -74,6 +77,7 @@ use pg_schema_core::ports::{DbGateway, DefinitionStore, SecretStore};
 use pg_schema_core::reverse_engineering::Introspector;
 
 use crate::layout_jobs::LayoutJobRunner;
+use crate::project_service::ProjectService;
 
 /// Every port instance and the shared collection `main()` needs to
 /// `configure` the `ui` QObjects — everything except the QObjects
@@ -113,6 +117,15 @@ pub struct Composition {
     /// test. See `ui::diagram_canvas_state`'s own module doc, "Wiring
     /// `LayoutJobRunner` in", for the full crate-boundary rationale.
     pub layout_jobs: Arc<LayoutJobRunner>,
+    /// `specs/project-save-load/tasks.md` task 12's own composition-root
+    /// plumbing (`crate::project_service`'s own module doc has the full
+    /// design rationale) — built once here, following the exact same
+    /// pattern as `layout_jobs` above. Not a port trait object: this is
+    /// app-internal orchestration over already-concrete `core` writer
+    /// and `adapter-fs` I/O, not a boundary crossing
+    /// `pg_schema_core::ports` exists to abstract. No QML bridge is
+    /// wired from this field in this task (task 14).
+    pub project: Arc<ProjectService>,
 }
 
 /// Builds every adapter and the shared, still-empty collection.
@@ -135,6 +148,10 @@ pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<C
         LayoutJobRunner::new()
             .context("failed to start the layout-job runner's background runtime")?,
     );
+    let project = Arc::new(
+        ProjectService::new()
+            .context("failed to start the project save/load service's background runtime")?,
+    );
     let definitions = Arc::new(Mutex::new(DefinitionsCollection::new()));
 
     Ok(Composition {
@@ -144,6 +161,7 @@ pub fn assemble(definitions_store: Arc<dyn DefinitionStore>) -> anyhow::Result<C
         definitions,
         introspector,
         layout_jobs,
+        project,
     })
 }
 
@@ -192,6 +210,79 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
             42,
             "the composition root's own layout_jobs field must be a working runner"
+        );
+    }
+
+    /// `specs/project-save-load/tasks.md` task 12's own wiring proof: the
+    /// `project` service `assemble` builds is not merely present but
+    /// genuinely usable through the real composition root — a save-as
+    /// of a tiny in-memory model and a load back through the same
+    /// service instance, exactly the object a future `ui`-layer bridge
+    /// (task 14) would receive from `Arc::clone(&composition.project)`.
+    #[test]
+    fn assembled_project_service_saves_and_loads_a_small_project() {
+        use crate::project_service::WorkingProject;
+        use pg_schema_core::layout::LayoutSnapshot;
+        use pg_schema_core::model::{EntityId, ObjectName, SchemaModel};
+        use pg_schema_core::workspace_state::WorkspaceState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn DefinitionStore> = Arc::new(JsonDefinitionStore::new(tmp.path()));
+        let composition = super::assemble(store).unwrap();
+
+        let schema = SchemaModel::new(
+            EntityId::new("sch_hr").unwrap(),
+            ObjectName::new("hr").unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        composition.project.set_working(WorkingProject::new(
+            vec![schema],
+            vec![],
+            LayoutSnapshot::new(),
+        ));
+
+        let project_dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceState::new();
+        let (save_tx, save_rx) = std::sync::mpsc::channel();
+        let _save = composition.project.save_as(
+            project_dir.path().to_path_buf(),
+            false,
+            ws.clone(),
+            Box::new(move |result| {
+                let _ = save_tx.send(result);
+            }),
+        );
+        save_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("the composition root's own project field must save");
+
+        let loader = super::assemble(Arc::new(JsonDefinitionStore::new(tmp.path()))).unwrap();
+        let (load_tx, load_rx) = std::sync::mpsc::channel();
+        let _load = loader.project.load(
+            project_dir.path().to_path_buf(),
+            ws,
+            Box::new(move |result| {
+                let _ = load_tx.send(result);
+            }),
+        );
+        let loaded = load_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("the composition root's own project field must load");
+        assert_eq!(
+            loaded.schemas()[0].name().as_str(),
+            "hr",
+            "the composition root's own project field must deliver a real LoadedProject -- not a stub"
         );
     }
 

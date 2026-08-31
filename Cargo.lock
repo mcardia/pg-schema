@@ -139,6 +139,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "adapter-config",
+ "adapter-fs",
  "adapter-pg",
  "adapter-secrets",
  "anyhow",
@@ -150,6 +151,7 @@ dependencies = [
  "tempfile",
  "testcontainers",
  "testcontainers-modules",
+ "thiserror 2.0.19",
  "tokio",
  "tokio-postgres",
  "tracing",
