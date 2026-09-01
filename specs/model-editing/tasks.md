@@ -15,7 +15,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 6. Core: apply functions — tables and columns
 - [x] 7. Core: apply functions — constraints (PK, FK, unique, check, exclusion)
 - [x] 8. Core: apply functions — indexes (including partial/expression, operator classes)
-- [ ] 9. Core: apply functions — views and materialized views (SQL body field)
+- [x] 9. Core: apply functions — views and materialized views (SQL body field)
 - [ ] 10. Core: apply functions — functions, procedures, triggers
 - [ ] 11. Core: apply functions — sequences, enums, domains, composites
 - [ ] 12. Core: apply functions — extensions, partitions, RLS policies

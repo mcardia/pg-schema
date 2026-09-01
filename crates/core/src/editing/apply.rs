@@ -1,6 +1,6 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
-//! task 5), tables / columns (task 6), constraints (task 7), and indexes
-//! (task 8).
+//! task 5), tables / columns (task 6), constraints (task 7), indexes
+//! (task 8), and views / materialized views (task 9).
 //!
 //! Pure functions over the existing [`SchemaModel`] list. This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
@@ -27,7 +27,14 @@
 //! order as `parent_column_names` in the contradictory-definition
 //! checker. Index update replaces the index whose
 //! [`crate::model::EntityId`] matches the draft index on that parent.
-//! Reconstruction goes through [`SchemaModel::new`],
+//! View create appends [`EntityDraft::View`]'s view to the owning schema
+//! (looked up by draft schema name). View update replaces the view whose
+//! [`crate::model::EntityId`] matches the draft view, preserving sibling
+//! views. Materialized-view create and update follow the same schema
+//! lookup and EntityId replace, carrying the draft's `indexes` as the
+//! new value. The view / materialized-view `definition` is an unstructured
+//! SQL body: apply stores it as-is and does not parse it. Reconstruction
+//! goes through [`SchemaModel::new`],
 //! [`crate::model::Table::new`], and
 //! [`crate::model::MaterializedView::new`].
 //!
@@ -37,25 +44,30 @@
 //! [`crate::model::Reference`] `qualifiedName` values inside tables,
 //! foreign keys, and other entities are left as they are. Constraint
 //! apply does not rename tables; a foreign-key draft is copied as-is,
-//! including its `referenced_table` qualified name. Rewriting those
+//! including its `referenced_table` qualified name. View and
+//! materialized-view apply copy `dependencies` as-is; they do not parse
+//! the SQL body or rewrite those references. Rewriting those
 //! strings would be a separate engine this module does not own.
 //!
 //! ## Delete is not this function
 //!
-//! [`EditOperation::Delete`] of a schema, table, column, constraint, or
-//! index is owned by the cascade task (task 14: dangling FKs / views,
-//! schema delete as full-content impact). These entry points return a
-//! typed `*DeleteNotApplied` error rather than succeeding as a silent
-//! no-op or cascading.
+//! [`EditOperation::Delete`] of a schema, table, column, constraint,
+//! index, view, or materialized view is owned by the cascade task
+//! (task 14: dangling FKs / views, schema delete as full-content
+//! impact). These entry points return a typed `*DeleteNotApplied` error
+//! rather than succeeding as a silent no-op or cascading.
 //!
 //! ## Partitions are not this function
 //!
 //! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
-//! rejected as not a table, column, constraint, or index operation.
+//! rejected as not a table, column, constraint, index, view, or
+//! materialized-view operation.
 
 use thiserror::Error;
 
-use crate::model::{Column, Constraint, Index, MaterializedView, ObjectName, SchemaModel, Table};
+use crate::model::{
+    Column, Constraint, Index, MaterializedView, ObjectName, SchemaModel, Table, View,
+};
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
 
@@ -161,6 +173,48 @@ pub enum ApplyIndexError {
     /// The operation is not an index create or update.
     #[error("operation is not an index create or update")]
     NotIndex { kind: EntityKind },
+}
+
+/// Failures from [`apply_view`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyViewError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a view [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("view {id} is not in the model")]
+    ViewNotFound { id: String },
+    /// View delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("view delete is not applied by this function")]
+    ViewDeleteNotApplied { name: String },
+    /// The operation is not a view create or update.
+    #[error("operation is not a view create or update")]
+    NotView { kind: EntityKind },
+}
+
+/// Failures from [`apply_materialized_view`]. Display is for logs only —
+/// the UI maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyMaterializedViewError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a materialized-view
+    /// [`crate::model::EntityId`] that is not in the owning schema.
+    #[error("materialized view {id} is not in the model")]
+    MaterializedViewNotFound { id: String },
+    /// Materialized-view delete is owned by the cascade task; this
+    /// function does not apply it.
+    #[error("materialized view delete is not applied by this function")]
+    MaterializedViewDeleteNotApplied { name: String },
+    /// The operation is not a materialized-view create or update.
+    #[error("operation is not a materialized view create or update")]
+    NotMaterializedView { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -374,6 +428,104 @@ pub fn apply_index(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<()
     }
 }
 
+/// Apply a view create or update to `schemas`.
+///
+/// Create: [`EntityDraft::View`] is appended to the schema named by
+/// `draft.schema`. An absent schema is [`ApplyViewError::SchemaNotFound`],
+/// not an implicit schema create. Update: the view whose
+/// [`crate::model::EntityId`] matches the draft view is replaced;
+/// sibling views and every other entity array on the schema are copied
+/// unchanged. The draft `definition` is stored as-is (unstructured SQL
+/// body; not parsed). Lookup uses the draft [`crate::model::EntityId`],
+/// not the [`super::EntityRef`] name. Delete is
+/// [`ApplyViewError::ViewDeleteNotApplied`].
+pub fn apply_view(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<(), ApplyViewError> {
+    match op {
+        EditOperation::Create(EntityDraft::View { schema, view }) => {
+            let position = view_schema_position(schemas, schema)?;
+            let mut views = schemas[position].views().to_vec();
+            views.push(view.clone());
+            schemas[position] = with_views(&schemas[position], views);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::View { schema, view },
+        } if target.kind() == EntityKind::View => {
+            let position = view_schema_position(schemas, schema)?;
+            let mut views = schemas[position].views().to_vec();
+            let view_position = views
+                .iter()
+                .position(|existing| existing.id() == view.id())
+                .ok_or_else(|| ApplyViewError::ViewNotFound {
+                    id: view.id().as_str().to_string(),
+                })?;
+            views[view_position] = view.clone();
+            schemas[position] = with_views(&schemas[position], views);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::View => {
+            Err(ApplyViewError::ViewDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyViewError::NotView { kind: other.kind() }),
+    }
+}
+
+/// Apply a materialized-view create or update to `schemas`.
+///
+/// Create: [`EntityDraft::MaterializedView`] is appended to the schema
+/// named by `draft.schema`. Update: the materialized view whose
+/// [`crate::model::EntityId`] matches the draft is replaced; sibling
+/// materialized views and every other entity array are copied unchanged.
+/// The draft is the new value, including `indexes` and the unstructured
+/// `definition` SQL body (not parsed). Delete is
+/// [`ApplyMaterializedViewError::MaterializedViewDeleteNotApplied`].
+pub fn apply_materialized_view(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyMaterializedViewError> {
+    match op {
+        EditOperation::Create(EntityDraft::MaterializedView {
+            schema,
+            materialized_view,
+        }) => {
+            let position = matview_schema_position(schemas, schema)?;
+            let mut materialized_views = schemas[position].materialized_views().to_vec();
+            materialized_views.push(materialized_view.clone());
+            schemas[position] = with_materialized_views(&schemas[position], materialized_views);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::MaterializedView {
+                    schema,
+                    materialized_view,
+                },
+        } if target.kind() == EntityKind::MaterializedView => {
+            let position = matview_schema_position(schemas, schema)?;
+            let mut materialized_views = schemas[position].materialized_views().to_vec();
+            let view_position = materialized_views
+                .iter()
+                .position(|existing| existing.id() == materialized_view.id())
+                .ok_or_else(|| ApplyMaterializedViewError::MaterializedViewNotFound {
+                    id: materialized_view.id().as_str().to_string(),
+                })?;
+            materialized_views[view_position] = materialized_view.clone();
+            schemas[position] = with_materialized_views(&schemas[position], materialized_views);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::MaterializedView => Err(
+            ApplyMaterializedViewError::MaterializedViewDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            },
+        ),
+        other => Err(ApplyMaterializedViewError::NotMaterializedView { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -532,6 +684,30 @@ fn schema_position_by_name(
         })
 }
 
+fn view_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyViewError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyViewError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
+fn matview_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyMaterializedViewError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyMaterializedViewError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
 fn empty_schema(draft: &SchemaDraft) -> SchemaModel {
     SchemaModel::new(
         draft.id().clone(),
@@ -559,6 +735,7 @@ fn with_name_and_comment(
         name,
         comment,
         schema.tables().to_vec(),
+        schema.views().to_vec(),
         schema.materialized_views().to_vec(),
     )
 }
@@ -569,6 +746,18 @@ fn with_tables(schema: &SchemaModel, tables: Vec<Table>) -> SchemaModel {
         schema.name().clone(),
         schema.comment().map(str::to_string),
         tables,
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+    )
+}
+
+fn with_views(schema: &SchemaModel, views: Vec<View>) -> SchemaModel {
+    reconstruct_schema(
+        schema,
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.tables().to_vec(),
+        views,
         schema.materialized_views().to_vec(),
     )
 }
@@ -582,6 +771,7 @@ fn with_materialized_views(
         schema.name().clone(),
         schema.comment().map(str::to_string),
         schema.tables().to_vec(),
+        schema.views().to_vec(),
         materialized_views,
     )
 }
@@ -591,6 +781,7 @@ fn reconstruct_schema(
     name: ObjectName,
     comment: Option<String>,
     tables: Vec<Table>,
+    views: Vec<View>,
     materialized_views: Vec<MaterializedView>,
 ) -> SchemaModel {
     SchemaModel::new(
@@ -602,7 +793,7 @@ fn reconstruct_schema(
         schema.domain_types().to_vec(),
         schema.composite_types().to_vec(),
         tables,
-        schema.views().to_vec(),
+        views,
         materialized_views,
         schema.functions().to_vec(),
         schema.procedures().to_vec(),
@@ -679,7 +870,7 @@ mod tests {
         AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
         Constraint, ConstraintKind, DataType, Deferrability, Definition, DeleteAction, EntityId,
         EnumType, ExclusionElement, Index, IndexColumn, MatchType, MaterializedView, OperatorClass,
-        Reference, ReferentialAction, RowSecurity, Table, ViewColumn,
+        Reference, ReferentialAction, RowSecurity, Table, View, ViewColumn,
     };
 
     fn id(value: &str) -> EntityId {
@@ -2699,5 +2890,797 @@ mod tests {
             }
         );
         assert!(schemas[0].tables().is_empty());
+    }
+
+    fn simple_view(view_id: &str, view_name: &str, body: &str) -> View {
+        View::new(
+            id(view_id),
+            name(view_name),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new(body).unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            Some("kept".into()),
+        )
+    }
+
+    fn schema_with_view(schema_id: &str, schema_name: &str, view: View) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            vec![view],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn view_create(schema: &str, view: View) -> EditOperation {
+        EditOperation::Create(EntityDraft::View {
+            schema: name(schema),
+            view,
+        })
+    }
+
+    fn view_update(target_name: &str, schema: &str, view: View) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::View).unwrap(),
+            draft: EntityDraft::View {
+                schema: name(schema),
+                view,
+            },
+        }
+    }
+
+    fn matview_create(schema: &str, materialized_view: MaterializedView) -> EditOperation {
+        EditOperation::Create(EntityDraft::MaterializedView {
+            schema: name(schema),
+            materialized_view,
+        })
+    }
+
+    fn matview_update(
+        target_name: &str,
+        schema: &str,
+        materialized_view: MaterializedView,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(
+                name(schema),
+                name(target_name),
+                EntityKind::MaterializedView,
+            )
+            .unwrap(),
+            draft: EntityDraft::MaterializedView {
+                schema: name(schema),
+                materialized_view,
+            },
+        }
+    }
+
+    #[test]
+    fn create_appends_a_view_to_the_owning_schema() {
+        let sibling = simple_view(
+            "view_order_totals",
+            "order_totals",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        let mut schemas = vec![schema_with_view("sch_sales", "sales", sibling.clone())];
+        let created = simple_view(
+            "view_open_orders",
+            "open_orders",
+            "SELECT count(*) AS total FROM sales.orders WHERE open",
+        );
+        apply_view(&mut schemas, &view_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].views(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_view_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_view(
+            "view_order_totals",
+            "order_totals",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        apply_view(&mut schemas, &view_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].views(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_view_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_view(
+            &mut schemas,
+            &view_create(
+                "sales",
+                simple_view(
+                    "view_order_totals",
+                    "order_totals",
+                    "SELECT count(*) AS total FROM sales.orders",
+                ),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyViewError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_view_by_entity_id_and_preserves_siblings() {
+        let totals = simple_view(
+            "view_order_totals",
+            "order_totals",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        let open = simple_view(
+            "view_open_orders",
+            "open_orders",
+            "SELECT count(*) AS total FROM sales.orders WHERE open",
+        );
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            vec![totals, open.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_view(
+            "view_order_totals",
+            "order_summaries",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        apply_view(
+            &mut schemas,
+            &view_update("order_totals", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].views(), &[renamed, open]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].name().as_str(), "sales");
+    }
+
+    #[test]
+    fn update_stores_the_view_sql_body_as_is_without_parsing() {
+        let mut schemas = vec![schema_with_view(
+            "sch_sales",
+            "sales",
+            simple_view(
+                "view_order_totals",
+                "order_totals",
+                "SELECT count(*) AS total FROM sales.orders",
+            ),
+        )];
+        let body = "  SELECT  /* keep this */  1 AS amount\nFROM  sales.orders  WHERE  true  ";
+        let updated = View::new(
+            id("view_order_totals"),
+            name("order_totals"),
+            vec![ViewColumn::new(name("amount"), data_type("numeric"), None)],
+            Definition::new(body).unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            Some("kept".into()),
+        );
+        apply_view(
+            &mut schemas,
+            &view_update("order_totals", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].views()[0].definition().as_str(), body);
+        assert_eq!(schemas[0].views()[0].columns()[0].name().as_str(), "amount");
+        assert_eq!(
+            schemas[0].views()[0].columns()[0].data_type().as_str(),
+            "numeric"
+        );
+        assert_eq!(schemas[0].views()[0], updated);
+    }
+
+    #[test]
+    fn update_view_does_not_rewrite_dependencies() {
+        let original = simple_view(
+            "view_order_totals",
+            "order_totals",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        let mut schemas = vec![schema_with_view("sch_sales", "sales", original)];
+        let renamed = simple_view(
+            "view_order_totals",
+            "order_summaries",
+            "SELECT count(*) AS total FROM sales.orders",
+        );
+        apply_view(&mut schemas, &view_update("order_totals", "sales", renamed)).unwrap();
+
+        assert_eq!(
+            schemas[0].views()[0].dependencies()[0].qualified_name(),
+            "sales.orders"
+        );
+    }
+
+    #[test]
+    fn update_looks_up_the_view_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_view(
+                    "view_order_totals",
+                    "order_totals",
+                    "SELECT count(*) AS total FROM sales.orders",
+                ),
+                simple_view(
+                    "view_open_orders",
+                    "open_orders",
+                    "SELECT count(*) AS total FROM sales.orders WHERE open",
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_view(
+            &mut schemas,
+            &view_update(
+                "order_totals",
+                "sales",
+                simple_view(
+                    "view_open_orders",
+                    "open_summaries",
+                    "SELECT count(*) AS total FROM sales.orders WHERE open",
+                ),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].views()[0].id().as_str(), "view_order_totals");
+        assert_eq!(schemas[0].views()[0].name().as_str(), "order_totals");
+        assert_eq!(schemas[0].views()[1].id().as_str(), "view_open_orders");
+        assert_eq!(schemas[0].views()[1].name().as_str(), "open_summaries");
+    }
+
+    #[test]
+    fn update_of_an_unknown_view_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_view(
+            "sch_sales",
+            "sales",
+            simple_view(
+                "view_order_totals",
+                "order_totals",
+                "SELECT count(*) AS total FROM sales.orders",
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_view(
+            &mut schemas,
+            &view_update(
+                "customers",
+                "sales",
+                simple_view(
+                    "view_customers",
+                    "customers",
+                    "SELECT count(*) AS total FROM sales.customers",
+                ),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyViewError::ViewNotFound {
+                id: "view_customers".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn view_delete_is_not_applied() {
+        let original = vec![schema_with_view(
+            "sch_sales",
+            "sales",
+            simple_view(
+                "view_order_totals",
+                "order_totals",
+                "SELECT count(*) AS total FROM sales.orders",
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_view(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("order_totals"), EntityKind::View).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyViewError::ViewDeleteNotApplied {
+                name: "order_totals".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_view() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err = apply_view(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyViewError::NotView {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].views().is_empty());
+    }
+
+    #[test]
+    fn non_view_operations_are_rejected_by_apply_view() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_view(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyViewError::NotView {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let matview_err = apply_view(
+            &mut schemas,
+            &matview_create(
+                "sales",
+                simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            matview_err,
+            ApplyViewError::NotView {
+                kind: EntityKind::MaterializedView,
+            }
+        );
+        assert!(schemas[0].views().is_empty());
+        assert!(schemas[0].materialized_views().is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_materialized_view_to_the_owning_schema() {
+        let sibling = simple_matview(
+            "matview_order_totals",
+            "order_totals_mv",
+            vec![btree_index(
+                "idx_total",
+                "order_totals_mv_total_idx",
+                "total",
+            )],
+        );
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            sibling.clone(),
+        )];
+        let created = simple_matview("matview_open_orders", "open_orders_mv", Vec::new());
+        apply_materialized_view(&mut schemas, &matview_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].materialized_views(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_materialized_view_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_matview("matview_order_totals", "order_totals_mv", Vec::new());
+        apply_materialized_view(&mut schemas, &matview_create("sales", created.clone())).unwrap();
+
+        assert_eq!(
+            schemas[0].materialized_views(),
+            std::slice::from_ref(&created)
+        );
+    }
+
+    #[test]
+    fn create_materialized_view_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_materialized_view(
+            &mut schemas,
+            &matview_create(
+                "sales",
+                simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyMaterializedViewError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_materialized_view_by_entity_id_and_preserves_siblings() {
+        let totals = simple_matview("matview_order_totals", "order_totals_mv", Vec::new());
+        let open = simple_matview("matview_open_orders", "open_orders_mv", Vec::new());
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            vec![totals, open.clone()],
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_matview("matview_order_totals", "order_summaries_mv", Vec::new());
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update("order_totals_mv", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].materialized_views(), &[renamed, open]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].name().as_str(), "sales");
+    }
+
+    #[test]
+    fn update_stores_the_materialized_view_sql_body_as_is_without_parsing() {
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+        )];
+        let body = "  SELECT  /* keep this */  1 AS amount\nFROM  sales.orders  WHERE  true  ";
+        let updated = MaterializedView::new(
+            id("matview_order_totals"),
+            name("order_totals_mv"),
+            vec![ViewColumn::new(name("amount"), data_type("numeric"), None)],
+            Definition::new(body).unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            Vec::new(),
+            Some("kept".into()),
+        );
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update("order_totals_mv", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].materialized_views()[0].definition().as_str(),
+            body
+        );
+        assert_eq!(
+            schemas[0].materialized_views()[0].columns()[0]
+                .name()
+                .as_str(),
+            "amount"
+        );
+        assert_eq!(schemas[0].materialized_views()[0], updated);
+    }
+
+    #[test]
+    fn update_materialized_view_does_not_rewrite_dependencies() {
+        let original = simple_matview("matview_order_totals", "order_totals_mv", Vec::new());
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            original,
+        )];
+        let renamed = simple_matview("matview_order_totals", "order_summaries_mv", Vec::new());
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update("order_totals_mv", "sales", renamed),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].materialized_views()[0].dependencies()[0].qualified_name(),
+            "sales.orders"
+        );
+    }
+
+    #[test]
+    fn update_materialized_view_keeps_indexes_carried_on_the_draft() {
+        let existing = btree_index("idx_total", "order_totals_mv_total_idx", "total");
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            simple_matview(
+                "matview_order_totals",
+                "order_totals_mv",
+                vec![existing.clone()],
+            ),
+        )];
+        let body = "SELECT count(*) AS total FROM sales.orders WHERE active";
+        let updated = MaterializedView::new(
+            id("matview_order_totals"),
+            name("order_totals_mv"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new(body).unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            vec![existing.clone()],
+            Some("kept".into()),
+        );
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update("order_totals_mv", "sales", updated),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].materialized_views()[0].indexes(),
+            std::slice::from_ref(&existing)
+        );
+        assert_eq!(
+            schemas[0].materialized_views()[0].definition().as_str(),
+            body
+        );
+    }
+
+    #[test]
+    fn update_materialized_view_replaces_indexes_with_the_draft_value() {
+        let existing = btree_index("idx_total", "order_totals_mv_total_idx", "total");
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            simple_matview("matview_order_totals", "order_totals_mv", vec![existing]),
+        )];
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update(
+                "order_totals_mv",
+                "sales",
+                simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+            ),
+        )
+        .unwrap();
+
+        assert!(schemas[0].materialized_views()[0].indexes().is_empty());
+    }
+
+    #[test]
+    fn update_looks_up_the_materialized_view_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+                simple_matview("matview_open_orders", "open_orders_mv", Vec::new()),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_materialized_view(
+            &mut schemas,
+            &matview_update(
+                "order_totals_mv",
+                "sales",
+                simple_matview("matview_open_orders", "open_summaries_mv", Vec::new()),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].materialized_views()[0].id().as_str(),
+            "matview_order_totals"
+        );
+        assert_eq!(
+            schemas[0].materialized_views()[0].name().as_str(),
+            "order_totals_mv"
+        );
+        assert_eq!(
+            schemas[0].materialized_views()[1].id().as_str(),
+            "matview_open_orders"
+        );
+        assert_eq!(
+            schemas[0].materialized_views()[1].name().as_str(),
+            "open_summaries_mv"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_materialized_view_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_materialized_view(
+            &mut schemas,
+            &matview_update(
+                "customers_mv",
+                "sales",
+                simple_matview("matview_customers", "customers_mv", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyMaterializedViewError::MaterializedViewNotFound {
+                id: "matview_customers".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn materialized_view_delete_is_not_applied() {
+        let original = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+            simple_matview("matview_order_totals", "order_totals_mv", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_materialized_view(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(
+                    name("sales"),
+                    name("order_totals_mv"),
+                    EntityKind::MaterializedView,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyMaterializedViewError::MaterializedViewDeleteNotApplied {
+                name: "order_totals_mv".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_materialized_view() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err = apply_materialized_view(&mut schemas, &EditOperation::Create(partition_draft()))
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyMaterializedViewError::NotMaterializedView {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].materialized_views().is_empty());
+    }
+
+    #[test]
+    fn non_materialized_view_operations_are_rejected_by_apply_materialized_view() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_materialized_view(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyMaterializedViewError::NotMaterializedView {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let view_err = apply_materialized_view(
+            &mut schemas,
+            &view_create(
+                "sales",
+                simple_view(
+                    "view_order_totals",
+                    "order_totals",
+                    "SELECT count(*) AS total FROM sales.orders",
+                ),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            view_err,
+            ApplyMaterializedViewError::NotMaterializedView {
+                kind: EntityKind::View,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
+        assert!(schemas[0].views().is_empty());
     }
 }

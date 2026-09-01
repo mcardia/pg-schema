@@ -6,9 +6,9 @@
 //! Task 4 landed contradictory-definition checks and the field-path
 //! grammar [`validation::FieldPath`] produces for C4 `Diagnostic.field`.
 //! Task 5 landed the schema create / rename apply function. Task 6 landed
-//! table and column apply. Task 7 landed constraint apply. This task
-//! (`specs/model-editing/tasks.md` task 8) lands index apply (partial,
-//! expression, operator class, INCLUDE; tables and materialized views).
+//! table and column apply. Task 7 landed constraint apply. Task 8 landed
+//! index apply. This task (`specs/model-editing/tasks.md` task 9) lands
+//! view and materialized-view apply (SQL body stored as-is, not parsed).
 //! Cascade delete, remaining entity apply, impact analysis, and ADR-011
 //! snapshot commit are later tasks in the same feature.
 
@@ -17,8 +17,9 @@ mod catalog;
 mod validation;
 
 pub use apply::{
-    ApplyConstraintError, ApplyIndexError, ApplySchemaError, ApplyTableColumnError, apply_column,
-    apply_constraint, apply_index, apply_schema, apply_table,
+    ApplyConstraintError, ApplyIndexError, ApplyMaterializedViewError, ApplySchemaError,
+    ApplyTableColumnError, ApplyViewError, apply_column, apply_constraint, apply_index,
+    apply_materialized_view, apply_schema, apply_table, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use validation::{
