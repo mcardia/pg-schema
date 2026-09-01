@@ -12,7 +12,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 3. Core: validation engine — namespace-aware name-uniqueness checks
 - [x] 4. Core: validation engine — contradictory-definition checks + field-level diagnostics type
 - [x] 5. Core: apply functions — schema lifecycle (create/rename; delete deferred to the cascade task)
-- [ ] 6. Core: apply functions — tables and columns
+- [x] 6. Core: apply functions — tables and columns
 - [ ] 7. Core: apply functions — constraints (PK, FK, unique, check, exclusion)
 - [ ] 8. Core: apply functions — indexes (including partial/expression, operator classes)
 - [ ] 9. Core: apply functions — views and materialized views (SQL body field)

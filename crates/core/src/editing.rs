@@ -5,16 +5,16 @@
 //! validation engine. Task 3 landed namespace-aware name uniqueness.
 //! Task 4 landed contradictory-definition checks and the field-path
 //! grammar [`validation::FieldPath`] produces for C4 `Diagnostic.field`.
-//! This task (`specs/model-editing/tasks.md` task 5) lands the schema
-//! create / rename apply function. Schema delete, other entity apply,
-//! impact analysis, and ADR-011 snapshot commit are later tasks in the
-//! same feature.
+//! Task 5 landed the schema create / rename apply function. This task
+//! (`specs/model-editing/tasks.md` task 6) lands table and column apply.
+//! Cascade delete, remaining entity apply, impact analysis, and ADR-011
+//! snapshot commit are later tasks in the same feature.
 
 mod apply;
 mod catalog;
 mod validation;
 
-pub use apply::{ApplySchemaError, apply_schema};
+pub use apply::{ApplySchemaError, ApplyTableColumnError, apply_column, apply_schema, apply_table};
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use validation::{
     Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
