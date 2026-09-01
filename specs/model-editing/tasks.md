@@ -17,7 +17,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 8. Core: apply functions — indexes (including partial/expression, operator classes)
 - [x] 9. Core: apply functions — views and materialized views (SQL body field)
 - [x] 10. Core: apply functions — functions, procedures, triggers
-- [ ] 11. Core: apply functions — sequences, enums, domains, composites
+- [x] 11. Core: apply functions — sequences, enums, domains, composites
 - [ ] 12. Core: apply functions — extensions, partitions, RLS policies
 - [ ] 13. Core: impact analyzer — dependents from the cross-reference graph
 - [ ] 14. Core: cascade deletion — consistent cascade, schema delete as full-content impact, external references informational

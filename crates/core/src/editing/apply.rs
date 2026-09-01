@@ -1,7 +1,8 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
 //! task 5), tables / columns (task 6), constraints (task 7), indexes
-//! (task 8), views / materialized views (task 9), and functions /
-//! procedures / triggers (task 10).
+//! (task 8), views / materialized views (task 9), functions /
+//! procedures / triggers (task 10), and sequences / enums / domains /
+//! composites (task 11).
 //!
 //! Pure functions over the existing [`SchemaModel`] list. This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
@@ -47,7 +48,14 @@
 //! trigger whose EntityId matches the draft trigger. Reconstruction
 //! goes through [`SchemaModel::new`],
 //! [`crate::model::Table::new`], and
-//! [`crate::model::MaterializedView::new`].
+//! [`crate::model::MaterializedView::new`]. Sequence create appends
+//! [`EntityDraft::Sequence`] to the owning schema; enum, domain, and
+//! composite create do the same for their draft entities. Update
+//! replaces by draft [`crate::model::EntityId`], never by
+//! [`super::EntityRef`] name. Domain `check_constraints` travel with
+//! [`crate::model::DomainType`] (they are not [`EntityDraft::Constraint`])
+//! and are reconstructed as the draft carries them. Sequence `owned_by`
+//! is copied as-is and not rewritten. Expressions are not parsed.
 //!
 //! ## Rename does not rewrite references
 //!
@@ -59,30 +67,32 @@
 //! materialized-view apply copy `dependencies` as-is; they do not parse
 //! the SQL body or rewrite those references. Function, procedure, and
 //! trigger apply copy their bodies and trigger-function references
-//! as-is. Rewriting those strings would be a separate engine this
-//! module does not own.
+//! as-is. Sequence apply copies `owned_by` as-is. Rewriting those
+//! strings would be a separate engine this module does not own.
 //!
 //! ## Delete is not this function
 //!
 //! [`EditOperation::Delete`] of a schema, table, column, constraint,
-//! index, view, materialized view, function, procedure, or trigger is
-//! owned by the cascade task (task 14: dangling FKs / views, schema
-//! delete as full-content impact). These entry points return a typed
-//! `*DeleteNotApplied` error rather than succeeding as a silent no-op
-//! or cascading. Function and procedure delete is not resolved by name
-//! either: [`super::EntityRef`] cannot distinguish overloads.
+//! index, view, materialized view, function, procedure, trigger,
+//! sequence, enum, domain, or composite is owned by the cascade task
+//! (task 14: dangling FKs / views, schema delete as full-content
+//! impact). These entry points return a typed `*DeleteNotApplied` error
+//! rather than succeeding as a silent no-op or cascading. Function and
+//! procedure delete is not resolved by name either:
+//! [`super::EntityRef`] cannot distinguish overloads.
 //!
 //! ## Partitions are not this function
 //!
 //! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
 //! rejected as not a table, column, constraint, index, view,
-//! materialized-view, function, procedure, or trigger operation.
+//! materialized-view, function, procedure, trigger, sequence, enum,
+//! domain, or composite operation.
 
 use thiserror::Error;
 
 use crate::model::{
-    Column, Constraint, Function, Index, MaterializedView, ObjectName, Procedure, SchemaModel,
-    Table, Trigger, View,
+    Column, CompositeType, Constraint, DomainType, EnumType, Function, Index, MaterializedView,
+    ObjectName, Procedure, SchemaModel, Sequence, Table, Trigger, View,
 };
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
@@ -298,6 +308,90 @@ pub enum ApplyTriggerError {
     /// The operation is not a trigger create or update.
     #[error("operation is not a trigger create or update")]
     NotTrigger { kind: EntityKind },
+}
+
+/// Failures from [`apply_sequence`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplySequenceError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a sequence [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("sequence {id} is not in the model")]
+    SequenceNotFound { id: String },
+    /// Sequence delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("sequence delete is not applied by this function")]
+    SequenceDeleteNotApplied { name: String },
+    /// The operation is not a sequence create or update.
+    #[error("operation is not a sequence create or update")]
+    NotSequence { kind: EntityKind },
+}
+
+/// Failures from [`apply_enum`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyEnumError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named an enum [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("enum {id} is not in the model")]
+    EnumNotFound { id: String },
+    /// Enum delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("enum delete is not applied by this function")]
+    EnumDeleteNotApplied { name: String },
+    /// The operation is not an enum create or update.
+    #[error("operation is not an enum create or update")]
+    NotEnum { kind: EntityKind },
+}
+
+/// Failures from [`apply_domain`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyDomainError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a domain [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("domain {id} is not in the model")]
+    DomainNotFound { id: String },
+    /// Domain delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("domain delete is not applied by this function")]
+    DomainDeleteNotApplied { name: String },
+    /// The operation is not a domain create or update.
+    #[error("operation is not a domain create or update")]
+    NotDomain { kind: EntityKind },
+}
+
+/// Failures from [`apply_composite`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyCompositeError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a composite [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("composite {id} is not in the model")]
+    CompositeNotFound { id: String },
+    /// Composite delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("composite delete is not applied by this function")]
+    CompositeDeleteNotApplied { name: String },
+    /// The operation is not a composite create or update.
+    #[error("operation is not a composite create or update")]
+    NotComposite { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -744,6 +838,199 @@ pub fn apply_trigger(
     }
 }
 
+/// Apply a sequence create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Sequence`] is appended to the schema named by
+/// `draft.schema`. An absent schema is [`ApplySequenceError::SchemaNotFound`],
+/// not an implicit schema create. Update: the sequence whose
+/// [`crate::model::EntityId`] matches the draft sequence is replaced;
+/// sibling sequences and every other entity array on the schema are
+/// copied unchanged. The draft `owned_by` [`crate::model::Reference`] is
+/// stored as-is and not rewritten. Delete is
+/// [`ApplySequenceError::SequenceDeleteNotApplied`].
+pub fn apply_sequence(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplySequenceError> {
+    match op {
+        EditOperation::Create(EntityDraft::Sequence { schema, sequence }) => {
+            let position = sequence_schema_position(schemas, schema)?;
+            let mut sequences = schemas[position].sequences().to_vec();
+            sequences.push(sequence.clone());
+            schemas[position] = with_sequences(&schemas[position], sequences);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::Sequence { schema, sequence },
+        } if target.kind() == EntityKind::Sequence => {
+            let position = sequence_schema_position(schemas, schema)?;
+            let mut sequences = schemas[position].sequences().to_vec();
+            let sequence_position = sequences
+                .iter()
+                .position(|existing| existing.id() == sequence.id())
+                .ok_or_else(|| ApplySequenceError::SequenceNotFound {
+                    id: sequence.id().as_str().to_string(),
+                })?;
+            sequences[sequence_position] = sequence.clone();
+            schemas[position] = with_sequences(&schemas[position], sequences);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Sequence => {
+            Err(ApplySequenceError::SequenceDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplySequenceError::NotSequence { kind: other.kind() }),
+    }
+}
+
+/// Apply an enum create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Enum`] is appended to the schema named by
+/// `draft.schema`. Update: the enum whose [`crate::model::EntityId`]
+/// matches the draft enum is replaced; sibling enums and every other
+/// entity array are copied unchanged. Value order is the draft's own
+/// (not reordered). Delete is [`ApplyEnumError::EnumDeleteNotApplied`].
+pub fn apply_enum(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<(), ApplyEnumError> {
+    match op {
+        EditOperation::Create(EntityDraft::Enum { schema, enum_type }) => {
+            let position = enum_schema_position(schemas, schema)?;
+            let mut enum_types = schemas[position].enum_types().to_vec();
+            enum_types.push(enum_type.clone());
+            schemas[position] = with_enum_types(&schemas[position], enum_types);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::Enum { schema, enum_type },
+        } if target.kind() == EntityKind::Enum => {
+            let position = enum_schema_position(schemas, schema)?;
+            let mut enum_types = schemas[position].enum_types().to_vec();
+            let enum_position = enum_types
+                .iter()
+                .position(|existing| existing.id() == enum_type.id())
+                .ok_or_else(|| ApplyEnumError::EnumNotFound {
+                    id: enum_type.id().as_str().to_string(),
+                })?;
+            enum_types[enum_position] = enum_type.clone();
+            schemas[position] = with_enum_types(&schemas[position], enum_types);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Enum => {
+            Err(ApplyEnumError::EnumDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyEnumError::NotEnum { kind: other.kind() }),
+    }
+}
+
+/// Apply a domain create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Domain`] is appended to the schema named by
+/// `draft.schema`. Update: the domain whose [`crate::model::EntityId`]
+/// matches the draft domain is replaced; sibling domains and every other
+/// entity array are copied unchanged. Domain CHECK constraints travel
+/// with the [`crate::model::DomainType`] draft (they are not
+/// [`EntityDraft::Constraint`]) and are reconstructed as the draft
+/// carries them. Expressions are not parsed. Delete is
+/// [`ApplyDomainError::DomainDeleteNotApplied`].
+pub fn apply_domain(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyDomainError> {
+    match op {
+        EditOperation::Create(EntityDraft::Domain {
+            schema,
+            domain_type,
+        }) => {
+            let position = domain_schema_position(schemas, schema)?;
+            let mut domain_types = schemas[position].domain_types().to_vec();
+            domain_types.push(domain_type.clone());
+            schemas[position] = with_domain_types(&schemas[position], domain_types);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Domain {
+                    schema,
+                    domain_type,
+                },
+        } if target.kind() == EntityKind::Domain => {
+            let position = domain_schema_position(schemas, schema)?;
+            let mut domain_types = schemas[position].domain_types().to_vec();
+            let domain_position = domain_types
+                .iter()
+                .position(|existing| existing.id() == domain_type.id())
+                .ok_or_else(|| ApplyDomainError::DomainNotFound {
+                    id: domain_type.id().as_str().to_string(),
+                })?;
+            domain_types[domain_position] = domain_type.clone();
+            schemas[position] = with_domain_types(&schemas[position], domain_types);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Domain => {
+            Err(ApplyDomainError::DomainDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyDomainError::NotDomain { kind: other.kind() }),
+    }
+}
+
+/// Apply a composite create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Composite`] is appended to the schema named by
+/// `draft.schema`. Update: the composite whose [`crate::model::EntityId`]
+/// matches the draft composite is replaced; sibling composites and every
+/// other entity array are copied unchanged. Attributes are the draft's
+/// own. Delete is [`ApplyCompositeError::CompositeDeleteNotApplied`].
+pub fn apply_composite(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyCompositeError> {
+    match op {
+        EditOperation::Create(EntityDraft::Composite {
+            schema,
+            composite_type,
+        }) => {
+            let position = composite_schema_position(schemas, schema)?;
+            let mut composite_types = schemas[position].composite_types().to_vec();
+            composite_types.push(composite_type.clone());
+            schemas[position] = with_composite_types(&schemas[position], composite_types);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Composite {
+                    schema,
+                    composite_type,
+                },
+        } if target.kind() == EntityKind::Composite => {
+            let position = composite_schema_position(schemas, schema)?;
+            let mut composite_types = schemas[position].composite_types().to_vec();
+            let composite_position = composite_types
+                .iter()
+                .position(|existing| existing.id() == composite_type.id())
+                .ok_or_else(|| ApplyCompositeError::CompositeNotFound {
+                    id: composite_type.id().as_str().to_string(),
+                })?;
+            composite_types[composite_position] = composite_type.clone();
+            schemas[position] = with_composite_types(&schemas[position], composite_types);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Composite => {
+            Err(ApplyCompositeError::CompositeDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyCompositeError::NotComposite { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -993,6 +1280,54 @@ fn procedure_schema_position(
         })
 }
 
+fn sequence_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplySequenceError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplySequenceError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
+fn enum_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyEnumError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyEnumError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
+fn domain_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyDomainError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyDomainError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
+fn composite_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyCompositeError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyCompositeError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
 fn empty_schema(draft: &SchemaDraft) -> SchemaModel {
     SchemaModel::new(
         draft.id().clone(),
@@ -1092,6 +1427,74 @@ fn with_procedures(schema: &SchemaModel, procedures: Vec<Procedure>) -> SchemaMo
         schema.materialized_views().to_vec(),
         schema.functions().to_vec(),
         procedures,
+    )
+}
+
+fn with_sequences(schema: &SchemaModel, sequences: Vec<Sequence>) -> SchemaModel {
+    SchemaModel::new(
+        schema.id().clone(),
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        sequences,
+        schema.enum_types().to_vec(),
+        schema.domain_types().to_vec(),
+        schema.composite_types().to_vec(),
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
+    )
+}
+
+fn with_enum_types(schema: &SchemaModel, enum_types: Vec<EnumType>) -> SchemaModel {
+    SchemaModel::new(
+        schema.id().clone(),
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.sequences().to_vec(),
+        enum_types,
+        schema.domain_types().to_vec(),
+        schema.composite_types().to_vec(),
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
+    )
+}
+
+fn with_domain_types(schema: &SchemaModel, domain_types: Vec<DomainType>) -> SchemaModel {
+    SchemaModel::new(
+        schema.id().clone(),
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.sequences().to_vec(),
+        schema.enum_types().to_vec(),
+        domain_types,
+        schema.composite_types().to_vec(),
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
+    )
+}
+
+fn with_composite_types(schema: &SchemaModel, composite_types: Vec<CompositeType>) -> SchemaModel {
+    SchemaModel::new(
+        schema.id().clone(),
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.sequences().to_vec(),
+        schema.enum_types().to_vec(),
+        schema.domain_types().to_vec(),
+        composite_types,
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
     )
 }
 
@@ -1205,10 +1608,11 @@ mod tests {
     use crate::editing::EntityRef;
     use crate::model::{
         AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
-        ColumnOrExpression, Constraint, ConstraintKind, DataType, Deferrability, Definition,
-        DeleteAction, EntityId, EnumType, ExclusionElement, Function, Index, IndexColumn, Language,
-        MatchType, MaterializedView, OperatorClass, ParallelSafety, Procedure, Reference,
-        ReferentialAction, RoutineSecurity, RowSecurity, SourceCode, Table, Trigger, TriggerEvent,
+        ColumnOrExpression, CompositeAttribute, CompositeType, Constraint, ConstraintKind,
+        DataType, Deferrability, Definition, DeleteAction, DomainCheckConstraint, DomainType,
+        EntityId, EnumType, ExclusionElement, Function, Index, IndexColumn, Language, MatchType,
+        MaterializedView, OperatorClass, ParallelSafety, Procedure, Reference, ReferentialAction,
+        RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent,
         TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
 
@@ -5026,5 +5430,1235 @@ mod tests {
             }
         );
         assert!(schemas[0].tables().is_empty());
+    }
+
+    fn simple_sequence(sequence_id: &str, sequence_name: &str, owned_by: Option<&str>) -> Sequence {
+        Sequence::new(
+            id(sequence_id),
+            name(sequence_name),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            i64::MAX,
+            1,
+            false,
+            owned_by.map(|qualified| Reference::new(qualified, false).unwrap()),
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_enum_type(enum_id: &str, enum_name: &str, values: &[&str]) -> EnumType {
+        EnumType::new(
+            id(enum_id),
+            name(enum_name),
+            values.iter().map(|value| (*value).to_string()).collect(),
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_domain(
+        domain_id: &str,
+        domain_name: &str,
+        checks: Vec<DomainCheckConstraint>,
+    ) -> DomainType {
+        DomainType::new(
+            id(domain_id),
+            name(domain_name),
+            data_type("text"),
+            None,
+            false,
+            None,
+            checks,
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_composite(
+        composite_id: &str,
+        composite_name: &str,
+        attributes: Vec<CompositeAttribute>,
+    ) -> CompositeType {
+        CompositeType::new(
+            id(composite_id),
+            name(composite_name),
+            attributes,
+            Some("kept".into()),
+        )
+    }
+
+    fn schema_with_sequence(schema_id: &str, schema_name: &str, sequence: Sequence) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            vec![sequence],
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_enum(schema_id: &str, schema_name: &str, enum_type: EnumType) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            vec![simple_sequence("seq_orders", "orders_id_seq", None)],
+            vec![enum_type],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_domain(
+        schema_id: &str,
+        schema_name: &str,
+        domain_type: DomainType,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            vec![domain_type],
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_composite(
+        schema_id: &str,
+        schema_name: &str,
+        composite_type: CompositeType,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            vec![composite_type],
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn sequence_create(schema: &str, sequence: Sequence) -> EditOperation {
+        EditOperation::Create(EntityDraft::Sequence {
+            schema: name(schema),
+            sequence,
+        })
+    }
+
+    fn sequence_update(target_name: &str, schema: &str, sequence: Sequence) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Sequence).unwrap(),
+            draft: EntityDraft::Sequence {
+                schema: name(schema),
+                sequence,
+            },
+        }
+    }
+
+    fn enum_create(schema: &str, enum_type: EnumType) -> EditOperation {
+        EditOperation::Create(EntityDraft::Enum {
+            schema: name(schema),
+            enum_type,
+        })
+    }
+
+    fn enum_update(target_name: &str, schema: &str, enum_type: EnumType) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Enum).unwrap(),
+            draft: EntityDraft::Enum {
+                schema: name(schema),
+                enum_type,
+            },
+        }
+    }
+
+    fn domain_create(schema: &str, domain_type: DomainType) -> EditOperation {
+        EditOperation::Create(EntityDraft::Domain {
+            schema: name(schema),
+            domain_type,
+        })
+    }
+
+    fn domain_update(target_name: &str, schema: &str, domain_type: DomainType) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Domain).unwrap(),
+            draft: EntityDraft::Domain {
+                schema: name(schema),
+                domain_type,
+            },
+        }
+    }
+
+    fn composite_create(schema: &str, composite_type: CompositeType) -> EditOperation {
+        EditOperation::Create(EntityDraft::Composite {
+            schema: name(schema),
+            composite_type,
+        })
+    }
+
+    fn composite_update(
+        target_name: &str,
+        schema: &str,
+        composite_type: CompositeType,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Composite).unwrap(),
+            draft: EntityDraft::Composite {
+                schema: name(schema),
+                composite_type,
+            },
+        }
+    }
+
+    #[test]
+    fn create_appends_a_sequence_to_the_owning_schema() {
+        let sibling = simple_sequence("seq_invoice", "invoice_seq", None);
+        let mut schemas = vec![schema_with_sequence("sch_sales", "sales", sibling.clone())];
+        let created = simple_sequence("seq_orders", "orders_id_seq", Some("sales.orders.id"));
+        apply_sequence(&mut schemas, &sequence_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].sequences(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_sequence_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_sequence("seq_invoice", "invoice_seq", None);
+        apply_sequence(&mut schemas, &sequence_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].sequences(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_sequence_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_sequence(
+            &mut schemas,
+            &sequence_create("sales", simple_sequence("seq_invoice", "invoice_seq", None)),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplySequenceError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_sequence_by_entity_id_and_preserves_siblings() {
+        let invoice = simple_sequence("seq_invoice", "invoice_seq", None);
+        let orders = simple_sequence("seq_orders", "orders_id_seq", None);
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            vec![invoice, orders.clone()],
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_sequence("seq_invoice", "invoice_numbers", None);
+        apply_sequence(
+            &mut schemas,
+            &sequence_update("invoice_seq", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].sequences(), &[renamed, orders]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].name().as_str(), "sales");
+    }
+
+    #[test]
+    fn update_looks_up_the_sequence_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![
+                simple_sequence("seq_invoice", "invoice_seq", None),
+                simple_sequence("seq_orders", "orders_id_seq", None),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_sequence(
+            &mut schemas,
+            &sequence_update(
+                "invoice_seq",
+                "sales",
+                simple_sequence("seq_orders", "order_numbers", None),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].sequences()[0].id().as_str(), "seq_invoice");
+        assert_eq!(schemas[0].sequences()[0].name().as_str(), "invoice_seq");
+        assert_eq!(schemas[0].sequences()[1].id().as_str(), "seq_orders");
+        assert_eq!(schemas[0].sequences()[1].name().as_str(), "order_numbers");
+    }
+
+    #[test]
+    fn update_does_not_rewrite_sequence_owned_by() {
+        let original = simple_sequence("seq_invoice", "invoice_seq", Some("sales.orders.id"));
+        let mut schemas = vec![schema_with_sequence("sch_sales", "sales", original)];
+        let renamed = simple_sequence("seq_invoice", "invoice_numbers", Some("sales.orders.id"));
+        apply_sequence(
+            &mut schemas,
+            &sequence_update("invoice_seq", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].sequences()[0]
+                .owned_by()
+                .map(Reference::qualified_name),
+            Some("sales.orders.id")
+        );
+        assert_eq!(schemas[0].sequences()[0], renamed);
+    }
+
+    #[test]
+    fn update_of_an_unknown_sequence_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_sequence(
+            "sch_sales",
+            "sales",
+            simple_sequence("seq_invoice", "invoice_seq", None),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_sequence(
+            &mut schemas,
+            &sequence_update(
+                "invoice_seq",
+                "sales",
+                simple_sequence("seq_missing", "missing_seq", None),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplySequenceError::SequenceNotFound {
+                id: "seq_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn sequence_delete_is_not_applied() {
+        let original = vec![schema_with_sequence(
+            "sch_sales",
+            "sales",
+            simple_sequence("seq_invoice", "invoice_seq", None),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_sequence(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("invoice_seq"), EntityKind::Sequence).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplySequenceError::SequenceDeleteNotApplied {
+                name: "invoice_seq".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_sequence() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_sequence(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplySequenceError::NotSequence {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].sequences().is_empty());
+    }
+
+    #[test]
+    fn non_sequence_operations_are_rejected_by_apply_sequence() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_sequence(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplySequenceError::NotSequence {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let enum_err = apply_sequence(
+            &mut schemas,
+            &enum_create(
+                "sales",
+                simple_enum_type("enm_status", "status", &["open", "closed"]),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            enum_err,
+            ApplySequenceError::NotSequence {
+                kind: EntityKind::Enum,
+            }
+        );
+        assert!(schemas[0].sequences().is_empty());
+        assert!(schemas[0].enum_types().is_empty());
+    }
+
+    #[test]
+    fn create_appends_an_enum_to_the_owning_schema() {
+        let sibling = simple_enum_type("enm_priority", "priority", &["low", "high"]);
+        let mut schemas = vec![schema_with_enum("sch_sales", "sales", sibling.clone())];
+        let created = simple_enum_type("enm_status", "status", &["open", "closed"]);
+        apply_enum(&mut schemas, &enum_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].enum_types(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].sequences()[0].name().as_str(), "orders_id_seq");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_enum_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_enum_type("enm_status", "status", &["open", "closed"]);
+        apply_enum(&mut schemas, &enum_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].enum_types(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_enum_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_enum(
+            &mut schemas,
+            &enum_create(
+                "sales",
+                simple_enum_type("enm_status", "status", &["open", "closed"]),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyEnumError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_enum_by_entity_id_and_preserves_siblings() {
+        let priority = simple_enum_type("enm_priority", "priority", &["low", "high"]);
+        let status = simple_enum_type("enm_status", "status", &["open", "closed"]);
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            vec![simple_sequence("seq_orders", "orders_id_seq", None)],
+            vec![priority, status.clone()],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_enum_type("enm_priority", "urgency", &["low", "high"]);
+        apply_enum(
+            &mut schemas,
+            &enum_update("priority", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].enum_types(), &[renamed, status]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].sequences()[0].name().as_str(), "orders_id_seq");
+    }
+
+    #[test]
+    fn update_preserves_enum_value_order_as_the_draft_carries_it() {
+        let mut schemas = vec![schema_with_enum(
+            "sch_sales",
+            "sales",
+            simple_enum_type("enm_status", "status", &["open", "closed"]),
+        )];
+        let updated = simple_enum_type("enm_status", "status", &["draft", "open", "closed"]);
+        apply_enum(
+            &mut schemas,
+            &enum_update("status", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].enum_types()[0].values(),
+            ["draft", "open", "closed"]
+        );
+        assert_eq!(schemas[0].enum_types()[0], updated);
+    }
+
+    #[test]
+    fn update_looks_up_the_enum_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            vec![
+                simple_enum_type("enm_priority", "priority", &["low", "high"]),
+                simple_enum_type("enm_status", "status", &["open", "closed"]),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_enum(
+            &mut schemas,
+            &enum_update(
+                "priority",
+                "sales",
+                simple_enum_type("enm_status", "lifecycle", &["open", "closed"]),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].enum_types()[0].id().as_str(), "enm_priority");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "priority");
+        assert_eq!(schemas[0].enum_types()[1].id().as_str(), "enm_status");
+        assert_eq!(schemas[0].enum_types()[1].name().as_str(), "lifecycle");
+    }
+
+    #[test]
+    fn update_of_an_unknown_enum_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_enum(
+            "sch_sales",
+            "sales",
+            simple_enum_type("enm_status", "status", &["open", "closed"]),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_enum(
+            &mut schemas,
+            &enum_update(
+                "status",
+                "sales",
+                simple_enum_type("enm_missing", "missing", &["x"]),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyEnumError::EnumNotFound {
+                id: "enm_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn enum_delete_is_not_applied() {
+        let original = vec![schema_with_enum(
+            "sch_sales",
+            "sales",
+            simple_enum_type("enm_status", "status", &["open", "closed"]),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_enum(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("status"), EntityKind::Enum).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyEnumError::EnumDeleteNotApplied {
+                name: "status".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_enum() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err = apply_enum(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyEnumError::NotEnum {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].enum_types().is_empty());
+    }
+
+    #[test]
+    fn non_enum_operations_are_rejected_by_apply_enum() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let sequence_err = apply_enum(
+            &mut schemas,
+            &sequence_create("sales", simple_sequence("seq_invoice", "invoice_seq", None)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            sequence_err,
+            ApplyEnumError::NotEnum {
+                kind: EntityKind::Sequence,
+            }
+        );
+        assert!(schemas[0].enum_types().is_empty());
+        assert!(schemas[0].sequences().is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_domain_to_the_owning_schema() {
+        let sibling = simple_domain("dom_phone", "phone", Vec::new());
+        let mut schemas = vec![schema_with_domain("sch_sales", "sales", sibling.clone())];
+        let created = simple_domain(
+            "dom_email",
+            "email",
+            vec![DomainCheckConstraint::new(None, "VALUE <> ''", false)],
+        );
+        apply_domain(&mut schemas, &domain_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].domain_types(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_domain_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_domain("dom_email", "email", Vec::new());
+        apply_domain(&mut schemas, &domain_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].domain_types(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_domain_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_domain(
+            &mut schemas,
+            &domain_create("sales", simple_domain("dom_email", "email", Vec::new())),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyDomainError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_domain_by_entity_id_and_preserves_siblings() {
+        let phone = simple_domain("dom_phone", "phone", Vec::new());
+        let email = simple_domain("dom_email", "email", Vec::new());
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            vec![phone, email.clone()],
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_domain("dom_phone", "phone_number", Vec::new());
+        apply_domain(
+            &mut schemas,
+            &domain_update("phone", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].domain_types(), &[renamed, email]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn update_keeps_domain_check_constraints_as_the_draft_carries_them() {
+        let mut schemas = vec![schema_with_domain(
+            "sch_sales",
+            "sales",
+            simple_domain("dom_email", "email", Vec::new()),
+        )];
+        let expression = "  VALUE  ~  /* keep this */  '^[^@]+@[^@]+$'  ";
+        let updated = simple_domain(
+            "dom_email",
+            "email",
+            vec![DomainCheckConstraint::new(
+                Some(name("email_check")),
+                expression,
+                true,
+            )],
+        );
+        apply_domain(
+            &mut schemas,
+            &domain_update("email", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].domain_types()[0].check_constraints()[0].expression(),
+            expression
+        );
+        assert!(schemas[0].domain_types()[0].check_constraints()[0].not_valid());
+        assert_eq!(
+            schemas[0].domain_types()[0].check_constraints()[0]
+                .name()
+                .map(ObjectName::as_str),
+            Some("email_check")
+        );
+        assert_eq!(schemas[0].domain_types()[0], updated);
+    }
+
+    #[test]
+    fn update_looks_up_the_domain_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_domain("dom_phone", "phone", Vec::new()),
+                simple_domain("dom_email", "email", Vec::new()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_domain(
+            &mut schemas,
+            &domain_update(
+                "phone",
+                "sales",
+                simple_domain("dom_email", "email_address", Vec::new()),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].domain_types()[0].id().as_str(), "dom_phone");
+        assert_eq!(schemas[0].domain_types()[0].name().as_str(), "phone");
+        assert_eq!(schemas[0].domain_types()[1].id().as_str(), "dom_email");
+        assert_eq!(
+            schemas[0].domain_types()[1].name().as_str(),
+            "email_address"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_domain_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_domain(
+            "sch_sales",
+            "sales",
+            simple_domain("dom_email", "email", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_domain(
+            &mut schemas,
+            &domain_update(
+                "email",
+                "sales",
+                simple_domain("dom_missing", "missing", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyDomainError::DomainNotFound {
+                id: "dom_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn domain_delete_is_not_applied() {
+        let original = vec![schema_with_domain(
+            "sch_sales",
+            "sales",
+            simple_domain("dom_email", "email", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_domain(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("email"), EntityKind::Domain).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyDomainError::DomainDeleteNotApplied {
+                name: "email".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_domain() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_domain(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyDomainError::NotDomain {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].domain_types().is_empty());
+    }
+
+    #[test]
+    fn non_domain_operations_are_rejected_by_apply_domain() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let composite_err = apply_domain(
+            &mut schemas,
+            &composite_create(
+                "sales",
+                simple_composite("cmp_address", "address", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            composite_err,
+            ApplyDomainError::NotDomain {
+                kind: EntityKind::Composite,
+            }
+        );
+        assert!(schemas[0].domain_types().is_empty());
+        assert!(schemas[0].composite_types().is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_composite_to_the_owning_schema() {
+        let sibling = simple_composite(
+            "cmp_point",
+            "point",
+            vec![CompositeAttribute::new(
+                name("x"),
+                data_type("integer"),
+                None,
+                None,
+            )],
+        );
+        let mut schemas = vec![schema_with_composite("sch_sales", "sales", sibling.clone())];
+        let created = simple_composite(
+            "cmp_address",
+            "address",
+            vec![CompositeAttribute::new(
+                name("city"),
+                data_type("text"),
+                None,
+                None,
+            )],
+        );
+        apply_composite(&mut schemas, &composite_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].composite_types(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_composite_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_composite("cmp_address", "address", Vec::new());
+        apply_composite(&mut schemas, &composite_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].composite_types(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_composite_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_composite(
+            &mut schemas,
+            &composite_create(
+                "sales",
+                simple_composite("cmp_address", "address", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyCompositeError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_composite_by_entity_id_and_preserves_siblings() {
+        let point = simple_composite(
+            "cmp_point",
+            "point",
+            vec![CompositeAttribute::new(
+                name("x"),
+                data_type("integer"),
+                None,
+                None,
+            )],
+        );
+        let address = simple_composite("cmp_address", "address", Vec::new());
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            vec![point, address.clone()],
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_composite(
+            "cmp_point",
+            "coord",
+            vec![CompositeAttribute::new(
+                name("x"),
+                data_type("integer"),
+                None,
+                None,
+            )],
+        );
+        apply_composite(
+            &mut schemas,
+            &composite_update("point", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].composite_types(), &[renamed, address]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn update_keeps_composite_attributes_as_the_draft_carries_them() {
+        let mut schemas = vec![schema_with_composite(
+            "sch_sales",
+            "sales",
+            simple_composite(
+                "cmp_address",
+                "address",
+                vec![CompositeAttribute::new(
+                    name("city"),
+                    data_type("text"),
+                    None,
+                    None,
+                )],
+            ),
+        )];
+        let updated = simple_composite(
+            "cmp_address",
+            "address",
+            vec![
+                CompositeAttribute::new(
+                    name("street"),
+                    data_type("text"),
+                    Some("en_US.utf8".into()),
+                    Some("line 1".into()),
+                ),
+                CompositeAttribute::new(name("city"), data_type("text"), None, None),
+            ],
+        );
+        apply_composite(
+            &mut schemas,
+            &composite_update("address", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].composite_types()[0].attributes()[0]
+                .name()
+                .as_str(),
+            "street"
+        );
+        assert_eq!(
+            schemas[0].composite_types()[0].attributes()[0].collation(),
+            Some("en_US.utf8")
+        );
+        assert_eq!(
+            schemas[0].composite_types()[0].attributes()[0].comment(),
+            Some("line 1")
+        );
+        assert_eq!(schemas[0].composite_types()[0], updated);
+    }
+
+    #[test]
+    fn update_looks_up_the_composite_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_composite("cmp_point", "point", Vec::new()),
+                simple_composite("cmp_address", "address", Vec::new()),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_composite(
+            &mut schemas,
+            &composite_update(
+                "point",
+                "sales",
+                simple_composite("cmp_address", "postal_address", Vec::new()),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].composite_types()[0].id().as_str(), "cmp_point");
+        assert_eq!(schemas[0].composite_types()[0].name().as_str(), "point");
+        assert_eq!(schemas[0].composite_types()[1].id().as_str(), "cmp_address");
+        assert_eq!(
+            schemas[0].composite_types()[1].name().as_str(),
+            "postal_address"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_composite_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_composite(
+            "sch_sales",
+            "sales",
+            simple_composite("cmp_address", "address", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_composite(
+            &mut schemas,
+            &composite_update(
+                "address",
+                "sales",
+                simple_composite("cmp_missing", "missing", Vec::new()),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyCompositeError::CompositeNotFound {
+                id: "cmp_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn composite_delete_is_not_applied() {
+        let original = vec![schema_with_composite(
+            "sch_sales",
+            "sales",
+            simple_composite("cmp_address", "address", Vec::new()),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_composite(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("address"), EntityKind::Composite).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyCompositeError::CompositeDeleteNotApplied {
+                name: "address".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_composite() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_composite(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyCompositeError::NotComposite {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].composite_types().is_empty());
+    }
+
+    #[test]
+    fn non_composite_operations_are_rejected_by_apply_composite() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let domain_err = apply_composite(
+            &mut schemas,
+            &domain_create("sales", simple_domain("dom_email", "email", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            domain_err,
+            ApplyCompositeError::NotComposite {
+                kind: EntityKind::Domain,
+            }
+        );
+        assert!(schemas[0].composite_types().is_empty());
+        assert!(schemas[0].domain_types().is_empty());
     }
 }

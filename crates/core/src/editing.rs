@@ -8,22 +8,25 @@
 //! Task 5 landed the schema create / rename apply function. Task 6 landed
 //! table and column apply. Task 7 landed constraint apply. Task 8 landed
 //! index apply. Task 9 landed view and materialized-view apply. This
-//! task (`specs/model-editing/tasks.md` task 10) lands function,
-//! procedure, and trigger apply (routine source stored as-is, not
-//! parsed; update looks up by draft EntityId so overloads are not
-//! resolved by name). Cascade delete, remaining entity apply, impact
-//! analysis, and ADR-011 snapshot commit are later tasks in the same
-//! feature.
+//! task (`specs/model-editing/tasks.md` task 10) landed function,
+//! procedure, and trigger apply. This task (task 11) lands sequence,
+//! enum, domain, and composite apply (update by draft EntityId; domain
+//! CHECK constraints travel with the domain draft; sequence `ownedBy`
+//! is not rewritten; expressions are not parsed). Cascade delete,
+//! remaining entity apply, impact analysis, and ADR-011 snapshot
+//! commit are later tasks in the same feature.
 
 mod apply;
 mod catalog;
 mod validation;
 
 pub use apply::{
-    ApplyConstraintError, ApplyFunctionError, ApplyIndexError, ApplyMaterializedViewError,
-    ApplyProcedureError, ApplySchemaError, ApplyTableColumnError, ApplyTriggerError,
-    ApplyViewError, apply_column, apply_constraint, apply_function, apply_index,
-    apply_materialized_view, apply_procedure, apply_schema, apply_table, apply_trigger, apply_view,
+    ApplyCompositeError, ApplyConstraintError, ApplyDomainError, ApplyEnumError,
+    ApplyFunctionError, ApplyIndexError, ApplyMaterializedViewError, ApplyProcedureError,
+    ApplySchemaError, ApplySequenceError, ApplyTableColumnError, ApplyTriggerError, ApplyViewError,
+    apply_column, apply_composite, apply_constraint, apply_domain, apply_enum, apply_function,
+    apply_index, apply_materialized_view, apply_procedure, apply_schema, apply_sequence,
+    apply_table, apply_trigger, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use validation::{
