@@ -1,5 +1,6 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
-//! task 5), tables / columns (task 6), and constraints (task 7).
+//! task 5), tables / columns (task 6), constraints (task 7), and indexes
+//! (task 8).
 //!
 //! Pure functions over the existing [`SchemaModel`] list. This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
@@ -20,8 +21,15 @@
 //! the constraint whose [`crate::model::EntityId`] matches the draft
 //! constraint. All five [`crate::model::ConstraintKind`] variants share
 //! one [`crate::model::Constraint`] type, so they share one apply path.
-//! Table, column, and constraint reconstruction goes through
-//! [`SchemaModel::new`] and [`crate::model::Table::new`].
+//! Index create appends [`EntityDraft::Index`]'s index to the parent
+//! (`draft.schema` + `draft.table` name). The parent is a table if one
+//! matches that name, otherwise a materialized view — the same lookup
+//! order as `parent_column_names` in the contradictory-definition
+//! checker. Index update replaces the index whose
+//! [`crate::model::EntityId`] matches the draft index on that parent.
+//! Reconstruction goes through [`SchemaModel::new`],
+//! [`crate::model::Table::new`], and
+//! [`crate::model::MaterializedView::new`].
 //!
 //! ## Rename does not rewrite references
 //!
@@ -34,20 +42,20 @@
 //!
 //! ## Delete is not this function
 //!
-//! [`EditOperation::Delete`] of a schema, table, column, or constraint
-//! is owned by the cascade task (task 14: dangling FKs / views, schema
-//! delete as full-content impact). These entry points return a typed
-//! `*DeleteNotApplied` error rather than succeeding as a silent no-op
-//! or cascading.
+//! [`EditOperation::Delete`] of a schema, table, column, constraint, or
+//! index is owned by the cascade task (task 14: dangling FKs / views,
+//! schema delete as full-content impact). These entry points return a
+//! typed `*DeleteNotApplied` error rather than succeeding as a silent
+//! no-op or cascading.
 //!
 //! ## Partitions are not this function
 //!
 //! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
-//! rejected as not a table, column, or constraint operation.
+//! rejected as not a table, column, constraint, or index operation.
 
 use thiserror::Error;
 
-use crate::model::{Column, Constraint, ObjectName, SchemaModel, Table};
+use crate::model::{Column, Constraint, Index, MaterializedView, ObjectName, SchemaModel, Table};
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
 
@@ -128,6 +136,31 @@ pub enum ApplyConstraintError {
     /// The operation is not a constraint create or update.
     #[error("operation is not a constraint create or update")]
     NotConstraint { kind: EntityKind },
+}
+
+/// Failures from [`apply_index`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyIndexError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// An index create or update named a parent table or materialized
+    /// view that is not in that schema.
+    #[error("parent {name} is not in schema {schema}")]
+    ParentNotFound { schema: String, name: String },
+    /// [`EditOperation::Update`] named an index [`crate::model::EntityId`]
+    /// that is not on the parent.
+    #[error("index {id} is not in the model")]
+    IndexNotFound { id: String },
+    /// Index delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("index delete is not applied by this function")]
+    IndexDeleteNotApplied { name: String },
+    /// The operation is not an index create or update.
+    #[error("operation is not an index create or update")]
+    NotIndex { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -306,6 +339,41 @@ pub fn apply_constraint(
     }
 }
 
+/// Apply an index create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Index`] is appended to the parent
+/// (`draft.schema` + `draft.table` name). The parent is looked up as a
+/// table first, then as a materialized view. Update: the index whose
+/// [`crate::model::EntityId`] matches the draft index is replaced on
+/// that parent; sibling indexes and every other parent field are copied
+/// unchanged. Delete is [`ApplyIndexError::IndexDeleteNotApplied`].
+pub fn apply_index(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<(), ApplyIndexError> {
+    match op {
+        EditOperation::Create(EntityDraft::Index {
+            schema,
+            table,
+            index,
+        }) => replace_index_on_parent(schemas, schema, table, IndexApply::Append(index)),
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Index {
+                    schema,
+                    table,
+                    index,
+                },
+        } if target.kind() == EntityKind::Index => {
+            replace_index_on_parent(schemas, schema, table, IndexApply::Replace(index))
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Index => {
+            Err(ApplyIndexError::IndexDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyIndexError::NotIndex { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -387,6 +455,71 @@ fn replace_constraint_on_parent(
     Ok(())
 }
 
+enum IndexApply<'a> {
+    Append(&'a Index),
+    Replace(&'a Index),
+}
+
+fn replace_index_on_parent(
+    schemas: &mut [SchemaModel],
+    schema_name: &ObjectName,
+    parent_name: &ObjectName,
+    apply: IndexApply<'_>,
+) -> Result<(), ApplyIndexError> {
+    let schema_position = schemas
+        .iter()
+        .position(|schema| schema.name() == schema_name)
+        .ok_or_else(|| ApplyIndexError::SchemaNotFound {
+            name: schema_name.as_str().to_string(),
+        })?;
+    if let Some(table_position) = schemas[schema_position]
+        .tables()
+        .iter()
+        .position(|existing| existing.name() == parent_name)
+    {
+        let mut tables = schemas[schema_position].tables().to_vec();
+        let mut indexes = tables[table_position].indexes().to_vec();
+        apply_to_indexes(&mut indexes, apply)?;
+        tables[table_position] = with_indexes(&tables[table_position], indexes);
+        schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+        return Ok(());
+    }
+    let mut materialized_views = schemas[schema_position].materialized_views().to_vec();
+    let view_position = materialized_views
+        .iter()
+        .position(|existing| existing.name() == parent_name)
+        .ok_or_else(|| ApplyIndexError::ParentNotFound {
+            schema: schema_name.as_str().to_string(),
+            name: parent_name.as_str().to_string(),
+        })?;
+    let mut indexes = materialized_views[view_position].indexes().to_vec();
+    apply_to_indexes(&mut indexes, apply)?;
+    materialized_views[view_position] =
+        with_matview_indexes(&materialized_views[view_position], indexes);
+    schemas[schema_position] =
+        with_materialized_views(&schemas[schema_position], materialized_views);
+    Ok(())
+}
+
+fn apply_to_indexes(
+    indexes: &mut Vec<Index>,
+    apply: IndexApply<'_>,
+) -> Result<(), ApplyIndexError> {
+    match apply {
+        IndexApply::Append(index) => indexes.push(index.clone()),
+        IndexApply::Replace(index) => {
+            let index_position = indexes
+                .iter()
+                .position(|existing| existing.id() == index.id())
+                .ok_or_else(|| ApplyIndexError::IndexNotFound {
+                    id: index.id().as_str().to_string(),
+                })?;
+            indexes[index_position] = index.clone();
+        }
+    }
+    Ok(())
+}
+
 fn schema_position_by_name(
     schemas: &[SchemaModel],
     name: &ObjectName,
@@ -421,7 +554,13 @@ fn with_name_and_comment(
     name: ObjectName,
     comment: Option<String>,
 ) -> SchemaModel {
-    reconstruct_schema(schema, name, comment, schema.tables().to_vec())
+    reconstruct_schema(
+        schema,
+        name,
+        comment,
+        schema.tables().to_vec(),
+        schema.materialized_views().to_vec(),
+    )
 }
 
 fn with_tables(schema: &SchemaModel, tables: Vec<Table>) -> SchemaModel {
@@ -430,6 +569,20 @@ fn with_tables(schema: &SchemaModel, tables: Vec<Table>) -> SchemaModel {
         schema.name().clone(),
         schema.comment().map(str::to_string),
         tables,
+        schema.materialized_views().to_vec(),
+    )
+}
+
+fn with_materialized_views(
+    schema: &SchemaModel,
+    materialized_views: Vec<MaterializedView>,
+) -> SchemaModel {
+    reconstruct_schema(
+        schema,
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.tables().to_vec(),
+        materialized_views,
     )
 }
 
@@ -438,6 +591,7 @@ fn reconstruct_schema(
     name: ObjectName,
     comment: Option<String>,
     tables: Vec<Table>,
+    materialized_views: Vec<MaterializedView>,
 ) -> SchemaModel {
     SchemaModel::new(
         schema.id().clone(),
@@ -449,21 +603,45 @@ fn reconstruct_schema(
         schema.composite_types().to_vec(),
         tables,
         schema.views().to_vec(),
-        schema.materialized_views().to_vec(),
+        materialized_views,
         schema.functions().to_vec(),
         schema.procedures().to_vec(),
     )
 }
 
 fn with_columns(table: &Table, columns: Vec<Column>) -> Table {
-    reconstruct_table(table, columns, table.constraints().to_vec())
+    reconstruct_table(
+        table,
+        columns,
+        table.constraints().to_vec(),
+        table.indexes().to_vec(),
+    )
 }
 
 fn with_constraints(table: &Table, constraints: Vec<Constraint>) -> Table {
-    reconstruct_table(table, table.columns().to_vec(), constraints)
+    reconstruct_table(
+        table,
+        table.columns().to_vec(),
+        constraints,
+        table.indexes().to_vec(),
+    )
 }
 
-fn reconstruct_table(table: &Table, columns: Vec<Column>, constraints: Vec<Constraint>) -> Table {
+fn with_indexes(table: &Table, indexes: Vec<Index>) -> Table {
+    reconstruct_table(
+        table,
+        table.columns().to_vec(),
+        table.constraints().to_vec(),
+        indexes,
+    )
+}
+
+fn reconstruct_table(
+    table: &Table,
+    columns: Vec<Column>,
+    constraints: Vec<Constraint>,
+    indexes: Vec<Index>,
+) -> Table {
     Table::new(
         table.id().clone(),
         table.name().clone(),
@@ -471,12 +649,25 @@ fn reconstruct_table(table: &Table, columns: Vec<Column>, constraints: Vec<Const
         table.unlogged(),
         columns,
         constraints,
-        table.indexes().to_vec(),
+        indexes,
         table.triggers().to_vec(),
         table.row_security(),
         table.rls_policies().to_vec(),
         table.partitioning().cloned(),
         table.partition_membership().cloned(),
+    )
+}
+
+fn with_matview_indexes(view: &MaterializedView, indexes: Vec<Index>) -> MaterializedView {
+    MaterializedView::new(
+        view.id().clone(),
+        view.name().clone(),
+        view.columns().to_vec(),
+        view.definition().clone(),
+        view.dependencies().to_vec(),
+        view.populated(),
+        indexes,
+        view.comment().map(str::to_string),
     )
 }
 
@@ -486,8 +677,9 @@ mod tests {
     use crate::editing::EntityRef;
     use crate::model::{
         AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
-        Constraint, ConstraintKind, DataType, Deferrability, DeleteAction, EntityId, EnumType,
-        ExclusionElement, MatchType, Reference, ReferentialAction, RowSecurity, Table,
+        Constraint, ConstraintKind, DataType, Deferrability, Definition, DeleteAction, EntityId,
+        EnumType, ExclusionElement, Index, IndexColumn, MatchType, MaterializedView, OperatorClass,
+        Reference, ReferentialAction, RowSecurity, Table, ViewColumn,
     };
 
     fn id(value: &str) -> EntityId {
@@ -1975,6 +2167,535 @@ mod tests {
             column_err,
             ApplyConstraintError::NotConstraint {
                 kind: EntityKind::Column,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
+    }
+
+    fn btree() -> AccessMethod {
+        AccessMethod::new("btree").unwrap()
+    }
+
+    fn index_column(column: &str) -> IndexColumn {
+        IndexColumn::new(
+            ColumnOrExpression::Column(column.to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn btree_index(index_id: &str, index_name: &str, column: &str) -> Index {
+        Index::new(
+            id(index_id),
+            name(index_name),
+            false,
+            btree(),
+            vec![index_column(column)],
+            Vec::new(),
+            false,
+            None,
+        )
+    }
+
+    fn rich_index() -> Index {
+        let mut parameters = std::collections::BTreeMap::new();
+        parameters.insert("siglen".to_string(), "32".to_string());
+        Index::new(
+            id("idx_rich"),
+            name("orders_email_lower_idx"),
+            false,
+            btree(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Expression("lower(email)".to_string()),
+                Some(OperatorClass::new("text_pattern_ops", parameters)),
+                None,
+                None,
+                None,
+            )],
+            vec!["id".into(), "code".into()],
+            false,
+            Some("active".into()),
+        )
+    }
+
+    fn table_with_indexes(
+        table_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        indexes: Vec<Index>,
+    ) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            Some("kept".into()),
+            false,
+            columns,
+            vec![primary_key("con_pk", "orders_pkey", &["id"])],
+            indexes,
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn simple_matview(view_id: &str, view_name: &str, indexes: Vec<Index>) -> MaterializedView {
+        MaterializedView::new(
+            id(view_id),
+            name(view_name),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT count(*) AS total FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            indexes,
+            Some("kept".into()),
+        )
+    }
+
+    fn schema_with_table_and_matview(
+        schema_id: &str,
+        schema_name: &str,
+        table: Table,
+        matview: MaterializedView,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![table],
+            Vec::new(),
+            vec![matview],
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn index_create(schema: &str, table: &str, index: Index) -> EditOperation {
+        EditOperation::Create(EntityDraft::Index {
+            schema: name(schema),
+            table: name(table),
+            index,
+        })
+    }
+
+    fn index_update(target_name: &str, schema: &str, table: &str, index: Index) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::with_parent_table(
+                name(schema),
+                name(table),
+                name(target_name),
+                EntityKind::Index,
+            )
+            .unwrap(),
+            draft: EntityDraft::Index {
+                schema: name(schema),
+                table: name(table),
+                index,
+            },
+        }
+    }
+
+    #[test]
+    fn create_appends_a_btree_index_to_the_parent_table() {
+        let existing = btree_index("idx_email", "orders_email_idx", "email");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![existing.clone()],
+            ),
+        )];
+        let added = btree_index("idx_id", "orders_id_idx", "id");
+        apply_index(
+            &mut schemas,
+            &index_create("sales", "orders", added.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].indexes(), &[existing, added]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[0].name().as_str(),
+            "orders_pkey"
+        );
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn create_preserves_expression_partial_operator_class_and_include() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                Vec::new(),
+            ),
+        )];
+        let created = rich_index();
+        apply_index(
+            &mut schemas,
+            &index_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        let stored = &schemas[0].tables()[0].indexes()[0];
+        assert_eq!(stored, &created);
+        assert_eq!(
+            stored.columns()[0].target().expression(),
+            Some("lower(email)")
+        );
+        assert_eq!(stored.columns()[0].target().column(), None);
+        assert_eq!(
+            stored.columns()[0].operator_class(),
+            Some("text_pattern_ops")
+        );
+        assert_eq!(
+            stored.columns()[0]
+                .operator_class_parameters()
+                .and_then(|parameters| parameters.get("siglen")),
+            Some(&"32".to_string())
+        );
+        assert_eq!(stored.include(), ["id".to_string(), "code".to_string()]);
+        assert_eq!(stored.predicate(), Some("active"));
+    }
+
+    #[test]
+    fn create_appends_an_index_to_a_materialized_view() {
+        let existing = btree_index("idx_total", "order_totals_mv_total_idx", "total");
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                Vec::new(),
+            ),
+            simple_matview(
+                "matview_order_totals",
+                "order_totals_mv",
+                vec![existing.clone()],
+            ),
+        )];
+        let added = btree_index("idx_mv_id", "order_totals_mv_id_idx", "id");
+        apply_index(
+            &mut schemas,
+            &index_create("sales", "order_totals_mv", added.clone()),
+        )
+        .unwrap();
+
+        assert!(schemas[0].tables()[0].indexes().is_empty());
+        assert_eq!(
+            schemas[0].materialized_views()[0].indexes(),
+            &[existing, added]
+        );
+        assert_eq!(schemas[0].materialized_views()[0].comment(), Some("kept"));
+        assert_eq!(
+            schemas[0].materialized_views()[0].columns()[0]
+                .name()
+                .as_str(),
+            "total"
+        );
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn create_index_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_index(
+            &mut schemas,
+            &index_create(
+                "sales",
+                "orders",
+                btree_index("idx_id", "orders_id_idx", "id"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyIndexError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn create_index_with_an_absent_parent_is_an_error() {
+        let original = vec![empty_schema_model("sch_sales", "sales", None)];
+        let mut schemas = original.clone();
+        let err = apply_index(
+            &mut schemas,
+            &index_create(
+                "sales",
+                "orders",
+                btree_index("idx_id", "orders_id_idx", "id"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyIndexError::ParentNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_index_by_entity_id_and_preserves_siblings() {
+        let btree = btree_index("idx_id", "orders_id_idx", "id");
+        let email = btree_index("idx_email", "orders_email_idx", "email");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![btree.clone(), email],
+            ),
+        )];
+        let renamed = btree_index("idx_email", "orders_email_lower_idx", "email");
+        apply_index(
+            &mut schemas,
+            &index_update("orders_email_idx", "sales", "orders", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].indexes(), &[btree, renamed]);
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[0].name().as_str(),
+            "orders_pkey"
+        );
+    }
+
+    #[test]
+    fn update_looks_up_the_index_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![
+                    btree_index("idx_id", "orders_id_idx", "id"),
+                    btree_index("idx_email", "orders_email_idx", "email"),
+                ],
+            ),
+        )];
+        apply_index(
+            &mut schemas,
+            &index_update(
+                "orders_id_idx",
+                "sales",
+                "orders",
+                btree_index("idx_email", "orders_email_uniq_idx", "email"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].indexes()[0].id().as_str(), "idx_id");
+        assert_eq!(
+            schemas[0].tables()[0].indexes()[0].name().as_str(),
+            "orders_id_idx"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].indexes()[1].id().as_str(),
+            "idx_email"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].indexes()[1].name().as_str(),
+            "orders_email_uniq_idx"
+        );
+    }
+
+    #[test]
+    fn update_replaces_an_index_on_a_materialized_view() {
+        let existing = btree_index("idx_total", "order_totals_mv_total_idx", "total");
+        let mut schemas = vec![schema_with_table_and_matview(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                Vec::new(),
+            ),
+            simple_matview("matview_order_totals", "order_totals_mv", vec![existing]),
+        )];
+        let updated = rich_index();
+        apply_index(
+            &mut schemas,
+            &index_update(
+                "order_totals_mv_total_idx",
+                "sales",
+                "order_totals_mv",
+                Index::new(
+                    id("idx_total"),
+                    name("order_totals_mv_rich_idx"),
+                    updated.unique(),
+                    updated.method().clone(),
+                    updated.columns().to_vec(),
+                    updated.include().to_vec(),
+                    updated.nulls_not_distinct(),
+                    updated.predicate().map(str::to_string),
+                ),
+            ),
+        )
+        .unwrap();
+
+        let stored = &schemas[0].materialized_views()[0].indexes()[0];
+        assert_eq!(stored.id().as_str(), "idx_total");
+        assert_eq!(stored.name().as_str(), "order_totals_mv_rich_idx");
+        assert_eq!(
+            stored.columns()[0].target().expression(),
+            Some("lower(email)")
+        );
+        assert_eq!(
+            stored.columns()[0].operator_class(),
+            Some("text_pattern_ops")
+        );
+        assert_eq!(stored.include(), ["id".to_string(), "code".to_string()]);
+        assert_eq!(stored.predicate(), Some("active"));
+        assert!(schemas[0].tables()[0].indexes().is_empty());
+    }
+
+    #[test]
+    fn update_of_an_unknown_index_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![btree_index("idx_id", "orders_id_idx", "id")],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_index(
+            &mut schemas,
+            &index_update(
+                "orders_email_idx",
+                "sales",
+                "orders",
+                btree_index("idx_email", "orders_email_idx", "email"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyIndexError::IndexNotFound {
+                id: "idx_email".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn index_delete_is_not_applied() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_indexes(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![btree_index("idx_id", "orders_id_idx", "id")],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_index(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::with_parent_table(
+                    name("sales"),
+                    name("orders"),
+                    name("orders_id_idx"),
+                    EntityKind::Index,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyIndexError::IndexDeleteNotApplied {
+                name: "orders_id_idx".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_index() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err = apply_index(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyIndexError::NotIndex {
+                kind: EntityKind::Partition,
+            }
+        );
+    }
+
+    #[test]
+    fn non_index_operations_are_rejected_by_apply_index() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_index(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyIndexError::NotIndex {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let constraint_err = apply_index(
+            &mut schemas,
+            &constraint_create(
+                "sales",
+                "orders",
+                primary_key("con_pk", "orders_pkey", &["id"]),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            constraint_err,
+            ApplyIndexError::NotIndex {
+                kind: EntityKind::Constraint,
             }
         );
         assert!(schemas[0].tables().is_empty());
