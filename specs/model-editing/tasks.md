@@ -7,7 +7,7 @@ audience: [engineering, AI agents]
 
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
-- [ ] 1. Core `editing/`: edit-operation catalog — typed create/update/delete payloads for every entity type including schema lifecycle (data structures + tests)
+- [x] 1. Core `editing/`: edit-operation catalog — typed create/update/delete payloads for every entity type including schema lifecycle (data structures + tests)
 - [ ] 2. Core: validation engine — PostgreSQL identifier rules, quoting, reserved-word non-blocking warning
 - [ ] 3. Core: validation engine — namespace-aware name-uniqueness checks
 - [ ] 4. Core: validation engine — contradictory-definition checks + field-level diagnostics type
