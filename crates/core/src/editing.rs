@@ -7,19 +7,23 @@
 //! grammar [`validation::FieldPath`] produces for C4 `Diagnostic.field`.
 //! Task 5 landed the schema create / rename apply function. Task 6 landed
 //! table and column apply. Task 7 landed constraint apply. Task 8 landed
-//! index apply. This task (`specs/model-editing/tasks.md` task 9) lands
-//! view and materialized-view apply (SQL body stored as-is, not parsed).
-//! Cascade delete, remaining entity apply, impact analysis, and ADR-011
-//! snapshot commit are later tasks in the same feature.
+//! index apply. Task 9 landed view and materialized-view apply. This
+//! task (`specs/model-editing/tasks.md` task 10) lands function,
+//! procedure, and trigger apply (routine source stored as-is, not
+//! parsed; update looks up by draft EntityId so overloads are not
+//! resolved by name). Cascade delete, remaining entity apply, impact
+//! analysis, and ADR-011 snapshot commit are later tasks in the same
+//! feature.
 
 mod apply;
 mod catalog;
 mod validation;
 
 pub use apply::{
-    ApplyConstraintError, ApplyIndexError, ApplyMaterializedViewError, ApplySchemaError,
-    ApplyTableColumnError, ApplyViewError, apply_column, apply_constraint, apply_index,
-    apply_materialized_view, apply_schema, apply_table, apply_view,
+    ApplyConstraintError, ApplyFunctionError, ApplyIndexError, ApplyMaterializedViewError,
+    ApplyProcedureError, ApplySchemaError, ApplyTableColumnError, ApplyTriggerError,
+    ApplyViewError, apply_column, apply_constraint, apply_function, apply_index,
+    apply_materialized_view, apply_procedure, apply_schema, apply_table, apply_trigger, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use validation::{

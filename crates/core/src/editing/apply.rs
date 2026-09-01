@@ -1,6 +1,7 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
 //! task 5), tables / columns (task 6), constraints (task 7), indexes
-//! (task 8), and views / materialized views (task 9).
+//! (task 8), views / materialized views (task 9), and functions /
+//! procedures / triggers (task 10).
 //!
 //! Pure functions over the existing [`SchemaModel`] list. This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
@@ -33,7 +34,17 @@
 //! views. Materialized-view create and update follow the same schema
 //! lookup and EntityId replace, carrying the draft's `indexes` as the
 //! new value. The view / materialized-view `definition` is an unstructured
-//! SQL body: apply stores it as-is and does not parse it. Reconstruction
+//! SQL body: apply stores it as-is and does not parse it. Function
+//! create appends [`EntityDraft::Function`]'s function to the owning
+//! schema; procedure create does the same for [`EntityDraft::Procedure`].
+//! Overloads that share a name but have different
+//! [`crate::model::EntityId`]s are both appendable. Function and
+//! procedure update replace by draft EntityId, never by name — catalog
+//! [`super::EntityRef`] is schema+name+kind and does not encode a
+//! routine signature. The function / procedure `source_code` is stored
+//! as-is (not parsed). Trigger create appends to the parent table
+//! (`draft.schema` + `draft.table` name). Trigger update replaces the
+//! trigger whose EntityId matches the draft trigger. Reconstruction
 //! goes through [`SchemaModel::new`],
 //! [`crate::model::Table::new`], and
 //! [`crate::model::MaterializedView::new`].
@@ -46,27 +57,32 @@
 //! apply does not rename tables; a foreign-key draft is copied as-is,
 //! including its `referenced_table` qualified name. View and
 //! materialized-view apply copy `dependencies` as-is; they do not parse
-//! the SQL body or rewrite those references. Rewriting those
-//! strings would be a separate engine this module does not own.
+//! the SQL body or rewrite those references. Function, procedure, and
+//! trigger apply copy their bodies and trigger-function references
+//! as-is. Rewriting those strings would be a separate engine this
+//! module does not own.
 //!
 //! ## Delete is not this function
 //!
 //! [`EditOperation::Delete`] of a schema, table, column, constraint,
-//! index, view, or materialized view is owned by the cascade task
-//! (task 14: dangling FKs / views, schema delete as full-content
-//! impact). These entry points return a typed `*DeleteNotApplied` error
-//! rather than succeeding as a silent no-op or cascading.
+//! index, view, materialized view, function, procedure, or trigger is
+//! owned by the cascade task (task 14: dangling FKs / views, schema
+//! delete as full-content impact). These entry points return a typed
+//! `*DeleteNotApplied` error rather than succeeding as a silent no-op
+//! or cascading. Function and procedure delete is not resolved by name
+//! either: [`super::EntityRef`] cannot distinguish overloads.
 //!
 //! ## Partitions are not this function
 //!
 //! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
-//! rejected as not a table, column, constraint, index, view, or
-//! materialized-view operation.
+//! rejected as not a table, column, constraint, index, view,
+//! materialized-view, function, procedure, or trigger operation.
 
 use thiserror::Error;
 
 use crate::model::{
-    Column, Constraint, Index, MaterializedView, ObjectName, SchemaModel, Table, View,
+    Column, Constraint, Function, Index, MaterializedView, ObjectName, Procedure, SchemaModel,
+    Table, Trigger, View,
 };
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
@@ -215,6 +231,73 @@ pub enum ApplyMaterializedViewError {
     /// The operation is not a materialized-view create or update.
     #[error("operation is not a materialized view create or update")]
     NotMaterializedView { kind: EntityKind },
+}
+
+/// Failures from [`apply_function`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyFunctionError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a function [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("function {id} is not in the model")]
+    FunctionNotFound { id: String },
+    /// Function delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("function delete is not applied by this function")]
+    FunctionDeleteNotApplied { name: String },
+    /// The operation is not a function create or update.
+    #[error("operation is not a function create or update")]
+    NotFunction { kind: EntityKind },
+}
+
+/// Failures from [`apply_procedure`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyProcedureError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// [`EditOperation::Update`] named a procedure [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("procedure {id} is not in the model")]
+    ProcedureNotFound { id: String },
+    /// Procedure delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("procedure delete is not applied by this function")]
+    ProcedureDeleteNotApplied { name: String },
+    /// The operation is not a procedure create or update.
+    #[error("operation is not a procedure create or update")]
+    NotProcedure { kind: EntityKind },
+}
+
+/// Failures from [`apply_trigger`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyTriggerError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// A trigger create or update named a parent table that is not in
+    /// that schema.
+    #[error("table {name} is not in schema {schema}")]
+    ParentTableNotFound { schema: String, name: String },
+    /// [`EditOperation::Update`] named a trigger [`crate::model::EntityId`]
+    /// that is not on the parent table.
+    #[error("trigger {id} is not in the model")]
+    TriggerNotFound { id: String },
+    /// Trigger delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("trigger delete is not applied by this function")]
+    TriggerDeleteNotApplied { name: String },
+    /// The operation is not a trigger create or update.
+    #[error("operation is not a trigger create or update")]
+    NotTrigger { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -526,6 +609,141 @@ pub fn apply_materialized_view(
     }
 }
 
+/// Apply a function create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Function`] is appended to the schema named by
+/// `draft.schema`. An absent schema is [`ApplyFunctionError::SchemaNotFound`],
+/// not an implicit schema create. Overloads that share a name but have
+/// different [`crate::model::EntityId`]s are both appendable. Update: the
+/// function whose EntityId matches the draft function is replaced;
+/// sibling functions (including overload siblings of the same name) and
+/// every other entity array on the schema are copied unchanged. The
+/// draft `source_code` is stored as-is (unstructured SQL/PL body; not
+/// parsed). Lookup uses the draft EntityId, not the [`super::EntityRef`]
+/// name — that ref does not encode a routine signature. Delete is
+/// [`ApplyFunctionError::FunctionDeleteNotApplied`].
+pub fn apply_function(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyFunctionError> {
+    match op {
+        EditOperation::Create(EntityDraft::Function { schema, function }) => {
+            let position = function_schema_position(schemas, schema)?;
+            let mut functions = schemas[position].functions().to_vec();
+            functions.push(function.clone());
+            schemas[position] = with_functions(&schemas[position], functions);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::Function { schema, function },
+        } if target.kind() == EntityKind::Function => {
+            let position = function_schema_position(schemas, schema)?;
+            let mut functions = schemas[position].functions().to_vec();
+            let function_position = functions
+                .iter()
+                .position(|existing| existing.id() == function.id())
+                .ok_or_else(|| ApplyFunctionError::FunctionNotFound {
+                    id: function.id().as_str().to_string(),
+                })?;
+            functions[function_position] = function.clone();
+            schemas[position] = with_functions(&schemas[position], functions);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Function => {
+            Err(ApplyFunctionError::FunctionDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyFunctionError::NotFunction { kind: other.kind() }),
+    }
+}
+
+/// Apply a procedure create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Procedure`] is appended to the schema named by
+/// `draft.schema`. Overloads that share a name but have different
+/// [`crate::model::EntityId`]s are both appendable. Update: the
+/// procedure whose EntityId matches the draft procedure is replaced;
+/// sibling procedures (including overload siblings) are copied unchanged.
+/// The draft `source_code` is stored as-is (not parsed). Lookup uses the
+/// draft EntityId, not the [`super::EntityRef`] name. Delete is
+/// [`ApplyProcedureError::ProcedureDeleteNotApplied`].
+pub fn apply_procedure(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyProcedureError> {
+    match op {
+        EditOperation::Create(EntityDraft::Procedure { schema, procedure }) => {
+            let position = procedure_schema_position(schemas, schema)?;
+            let mut procedures = schemas[position].procedures().to_vec();
+            procedures.push(procedure.clone());
+            schemas[position] = with_procedures(&schemas[position], procedures);
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::Procedure { schema, procedure },
+        } if target.kind() == EntityKind::Procedure => {
+            let position = procedure_schema_position(schemas, schema)?;
+            let mut procedures = schemas[position].procedures().to_vec();
+            let procedure_position = procedures
+                .iter()
+                .position(|existing| existing.id() == procedure.id())
+                .ok_or_else(|| ApplyProcedureError::ProcedureNotFound {
+                    id: procedure.id().as_str().to_string(),
+                })?;
+            procedures[procedure_position] = procedure.clone();
+            schemas[position] = with_procedures(&schemas[position], procedures);
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Procedure => {
+            Err(ApplyProcedureError::ProcedureDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyProcedureError::NotProcedure { kind: other.kind() }),
+    }
+}
+
+/// Apply a trigger create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Trigger`] is appended to the parent table
+/// (`draft.schema` + `draft.table` name). Update: the trigger whose
+/// [`crate::model::EntityId`] matches the draft trigger is replaced on
+/// that parent table; sibling triggers and every other table field are
+/// copied unchanged. Delete is
+/// [`ApplyTriggerError::TriggerDeleteNotApplied`].
+pub fn apply_trigger(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyTriggerError> {
+    match op {
+        EditOperation::Create(EntityDraft::Trigger {
+            schema,
+            table,
+            trigger,
+        }) => replace_trigger_on_parent(schemas, schema, table, TriggerApply::Append(trigger)),
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Trigger {
+                    schema,
+                    table,
+                    trigger,
+                },
+        } if target.kind() == EntityKind::Trigger => {
+            replace_trigger_on_parent(schemas, schema, table, TriggerApply::Replace(trigger))
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Trigger => {
+            Err(ApplyTriggerError::TriggerDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyTriggerError::NotTrigger { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -603,6 +821,49 @@ fn replace_constraint_on_parent(
         }
     }
     tables[table_position] = with_constraints(&tables[table_position], constraints);
+    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    Ok(())
+}
+
+enum TriggerApply<'a> {
+    Append(&'a Trigger),
+    Replace(&'a Trigger),
+}
+
+fn replace_trigger_on_parent(
+    schemas: &mut [SchemaModel],
+    schema_name: &ObjectName,
+    table_name: &ObjectName,
+    apply: TriggerApply<'_>,
+) -> Result<(), ApplyTriggerError> {
+    let schema_position = schemas
+        .iter()
+        .position(|schema| schema.name() == schema_name)
+        .ok_or_else(|| ApplyTriggerError::SchemaNotFound {
+            name: schema_name.as_str().to_string(),
+        })?;
+    let mut tables = schemas[schema_position].tables().to_vec();
+    let table_position = tables
+        .iter()
+        .position(|existing| existing.name() == table_name)
+        .ok_or_else(|| ApplyTriggerError::ParentTableNotFound {
+            schema: schema_name.as_str().to_string(),
+            name: table_name.as_str().to_string(),
+        })?;
+    let mut triggers = tables[table_position].triggers().to_vec();
+    match apply {
+        TriggerApply::Append(trigger) => triggers.push(trigger.clone()),
+        TriggerApply::Replace(trigger) => {
+            let trigger_position = triggers
+                .iter()
+                .position(|existing| existing.id() == trigger.id())
+                .ok_or_else(|| ApplyTriggerError::TriggerNotFound {
+                    id: trigger.id().as_str().to_string(),
+                })?;
+            triggers[trigger_position] = trigger.clone();
+        }
+    }
+    tables[table_position] = with_triggers(&tables[table_position], triggers);
     schemas[schema_position] = with_tables(&schemas[schema_position], tables);
     Ok(())
 }
@@ -708,6 +969,30 @@ fn matview_schema_position(
         })
 }
 
+fn function_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyFunctionError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyFunctionError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
+fn procedure_schema_position(
+    schemas: &[SchemaModel],
+    name: &ObjectName,
+) -> Result<usize, ApplyProcedureError> {
+    schemas
+        .iter()
+        .position(|schema| schema.name() == name)
+        .ok_or_else(|| ApplyProcedureError::SchemaNotFound {
+            name: name.as_str().to_string(),
+        })
+}
+
 fn empty_schema(draft: &SchemaDraft) -> SchemaModel {
     SchemaModel::new(
         draft.id().clone(),
@@ -737,6 +1022,8 @@ fn with_name_and_comment(
         schema.tables().to_vec(),
         schema.views().to_vec(),
         schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
     )
 }
 
@@ -748,6 +1035,8 @@ fn with_tables(schema: &SchemaModel, tables: Vec<Table>) -> SchemaModel {
         tables,
         schema.views().to_vec(),
         schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
     )
 }
 
@@ -759,6 +1048,8 @@ fn with_views(schema: &SchemaModel, views: Vec<View>) -> SchemaModel {
         schema.tables().to_vec(),
         views,
         schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
     )
 }
 
@@ -773,9 +1064,39 @@ fn with_materialized_views(
         schema.tables().to_vec(),
         schema.views().to_vec(),
         materialized_views,
+        schema.functions().to_vec(),
+        schema.procedures().to_vec(),
     )
 }
 
+fn with_functions(schema: &SchemaModel, functions: Vec<Function>) -> SchemaModel {
+    reconstruct_schema(
+        schema,
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        functions,
+        schema.procedures().to_vec(),
+    )
+}
+
+fn with_procedures(schema: &SchemaModel, procedures: Vec<Procedure>) -> SchemaModel {
+    reconstruct_schema(
+        schema,
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        schema.tables().to_vec(),
+        schema.views().to_vec(),
+        schema.materialized_views().to_vec(),
+        schema.functions().to_vec(),
+        procedures,
+    )
+}
+
+// Flat record reconstruction — same policy as `SchemaModel::new`.
+#[allow(clippy::too_many_arguments)] // mirrors SchemaModel::new's independent entity arrays
 fn reconstruct_schema(
     schema: &SchemaModel,
     name: ObjectName,
@@ -783,6 +1104,8 @@ fn reconstruct_schema(
     tables: Vec<Table>,
     views: Vec<View>,
     materialized_views: Vec<MaterializedView>,
+    functions: Vec<Function>,
+    procedures: Vec<Procedure>,
 ) -> SchemaModel {
     SchemaModel::new(
         schema.id().clone(),
@@ -795,8 +1118,8 @@ fn reconstruct_schema(
         tables,
         views,
         materialized_views,
-        schema.functions().to_vec(),
-        schema.procedures().to_vec(),
+        functions,
+        procedures,
     )
 }
 
@@ -806,6 +1129,7 @@ fn with_columns(table: &Table, columns: Vec<Column>) -> Table {
         columns,
         table.constraints().to_vec(),
         table.indexes().to_vec(),
+        table.triggers().to_vec(),
     )
 }
 
@@ -815,6 +1139,7 @@ fn with_constraints(table: &Table, constraints: Vec<Constraint>) -> Table {
         table.columns().to_vec(),
         constraints,
         table.indexes().to_vec(),
+        table.triggers().to_vec(),
     )
 }
 
@@ -824,6 +1149,17 @@ fn with_indexes(table: &Table, indexes: Vec<Index>) -> Table {
         table.columns().to_vec(),
         table.constraints().to_vec(),
         indexes,
+        table.triggers().to_vec(),
+    )
+}
+
+fn with_triggers(table: &Table, triggers: Vec<Trigger>) -> Table {
+    reconstruct_table(
+        table,
+        table.columns().to_vec(),
+        table.constraints().to_vec(),
+        table.indexes().to_vec(),
+        triggers,
     )
 }
 
@@ -832,6 +1168,7 @@ fn reconstruct_table(
     columns: Vec<Column>,
     constraints: Vec<Constraint>,
     indexes: Vec<Index>,
+    triggers: Vec<Trigger>,
 ) -> Table {
     Table::new(
         table.id().clone(),
@@ -841,7 +1178,7 @@ fn reconstruct_table(
         columns,
         constraints,
         indexes,
-        table.triggers().to_vec(),
+        triggers,
         table.row_security(),
         table.rls_policies().to_vec(),
         table.partitioning().cloned(),
@@ -867,10 +1204,12 @@ mod tests {
     use super::*;
     use crate::editing::EntityRef;
     use crate::model::{
-        AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
-        Constraint, ConstraintKind, DataType, Deferrability, Definition, DeleteAction, EntityId,
-        EnumType, ExclusionElement, Index, IndexColumn, MatchType, MaterializedView, OperatorClass,
-        Reference, ReferentialAction, RowSecurity, Table, View, ViewColumn,
+        AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
+        ColumnOrExpression, Constraint, ConstraintKind, DataType, Deferrability, Definition,
+        DeleteAction, EntityId, EnumType, ExclusionElement, Function, Index, IndexColumn, Language,
+        MatchType, MaterializedView, OperatorClass, ParallelSafety, Procedure, Reference,
+        ReferentialAction, RoutineSecurity, RowSecurity, SourceCode, Table, Trigger, TriggerEvent,
+        TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
 
     fn id(value: &str) -> EntityId {
@@ -3682,5 +4021,1010 @@ mod tests {
         );
         assert!(schemas[0].tables().is_empty());
         assert!(schemas[0].views().is_empty());
+    }
+
+    fn arg(ty: &str) -> Argument {
+        Argument::new(None, data_type(ty), ArgumentMode::In, None)
+    }
+
+    fn simple_function(
+        function_id: &str,
+        function_name: &str,
+        arg_types: &[&str],
+        body: &str,
+    ) -> Function {
+        Function::new(
+            id(function_id),
+            name(function_name),
+            arg_types.iter().copied().map(arg).collect(),
+            data_type("integer"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            true,
+            ParallelSafety::Safe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new(body).unwrap(),
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_procedure(
+        procedure_id: &str,
+        procedure_name: &str,
+        arg_types: &[&str],
+        body: &str,
+    ) -> Procedure {
+        Procedure::new(
+            id(procedure_id),
+            name(procedure_name),
+            arg_types.iter().copied().map(arg).collect(),
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            SourceCode::new(body).unwrap(),
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_trigger(trigger_id: &str, trigger_name: &str) -> Trigger {
+        Trigger::new(
+            id(trigger_id),
+            name(trigger_name),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new("audit.log_change", false).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            Some("kept".into()),
+        )
+    }
+
+    fn schema_with_function(schema_id: &str, schema_name: &str, function: Function) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![function],
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_procedure(
+        schema_id: &str,
+        schema_name: &str,
+        procedure: Procedure,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![procedure],
+        )
+    }
+
+    fn table_with_triggers(
+        table_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        triggers: Vec<Trigger>,
+    ) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            Some("kept".into()),
+            false,
+            columns,
+            Vec::new(),
+            Vec::new(),
+            triggers,
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn function_create(schema: &str, function: Function) -> EditOperation {
+        EditOperation::Create(EntityDraft::Function {
+            schema: name(schema),
+            function,
+        })
+    }
+
+    fn function_update(target_name: &str, schema: &str, function: Function) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Function).unwrap(),
+            draft: EntityDraft::Function {
+                schema: name(schema),
+                function,
+            },
+        }
+    }
+
+    fn procedure_create(schema: &str, procedure: Procedure) -> EditOperation {
+        EditOperation::Create(EntityDraft::Procedure {
+            schema: name(schema),
+            procedure,
+        })
+    }
+
+    fn procedure_update(target_name: &str, schema: &str, procedure: Procedure) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name(schema), name(target_name), EntityKind::Procedure).unwrap(),
+            draft: EntityDraft::Procedure {
+                schema: name(schema),
+                procedure,
+            },
+        }
+    }
+
+    fn trigger_create(schema: &str, table: &str, trigger: Trigger) -> EditOperation {
+        EditOperation::Create(EntityDraft::Trigger {
+            schema: name(schema),
+            table: name(table),
+            trigger,
+        })
+    }
+
+    fn trigger_update(
+        target_name: &str,
+        schema: &str,
+        table: &str,
+        trigger: Trigger,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::with_parent_table(
+                name(schema),
+                name(table),
+                name(target_name),
+                EntityKind::Trigger,
+            )
+            .unwrap(),
+            draft: EntityDraft::Trigger {
+                schema: name(schema),
+                table: name(table),
+                trigger,
+            },
+        }
+    }
+
+    #[test]
+    fn create_appends_a_function_to_the_owning_schema() {
+        let sibling = simple_function("fn_add_int", "add", &["integer"], "SELECT 1");
+        let mut schemas = vec![schema_with_function("sch_sales", "sales", sibling.clone())];
+        let created = simple_function("fn_add_text", "add", &["text"], "SELECT 2");
+        apply_function(&mut schemas, &function_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].functions(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_function_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_function("fn_add_int", "add", &["integer"], "SELECT 1");
+        apply_function(&mut schemas, &function_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].functions(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_appends_function_overloads_with_the_same_name_and_different_ids() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let int_overload = simple_function("fn_add_int", "add", &["integer"], "SELECT 1");
+        let text_overload = simple_function("fn_add_text", "add", &["text"], "SELECT 2");
+        apply_function(
+            &mut schemas,
+            &function_create("sales", int_overload.clone()),
+        )
+        .unwrap();
+        apply_function(
+            &mut schemas,
+            &function_create("sales", text_overload.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].functions(), &[int_overload, text_overload]);
+        assert_eq!(schemas[0].functions()[0].name().as_str(), "add");
+        assert_eq!(schemas[0].functions()[1].name().as_str(), "add");
+        assert_ne!(
+            schemas[0].functions()[0].id(),
+            schemas[0].functions()[1].id()
+        );
+    }
+
+    #[test]
+    fn create_function_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_function(
+            &mut schemas,
+            &function_create(
+                "sales",
+                simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyFunctionError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_function_by_entity_id_and_does_not_clobber_an_overload_sibling() {
+        let int_overload = simple_function("fn_add_int", "add", &["integer"], "SELECT 1");
+        let text_overload = simple_function("fn_add_text", "add", &["text"], "SELECT 2");
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![int_overload, text_overload.clone()],
+            Vec::new(),
+        )];
+        let renamed = simple_function("fn_add_int", "plus", &["integer"], "SELECT 1");
+        apply_function(
+            &mut schemas,
+            &function_update("add", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].functions(), &[renamed, text_overload]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].name().as_str(), "sales");
+    }
+
+    #[test]
+    fn update_stores_the_function_source_body_as_is_without_parsing() {
+        let mut schemas = vec![schema_with_function(
+            "sch_sales",
+            "sales",
+            simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+        )];
+        let body = "  SELECT  /* keep this */  $1 + 1  \n";
+        let updated = simple_function("fn_add_int", "add", &["integer"], body);
+        apply_function(
+            &mut schemas,
+            &function_update("add", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].functions()[0].source_code().as_str(), body);
+        assert_eq!(schemas[0].functions()[0], updated);
+    }
+
+    #[test]
+    fn update_looks_up_the_function_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+                simple_function("fn_add_text", "add", &["text"], "SELECT 2"),
+            ],
+            Vec::new(),
+        )];
+        apply_function(
+            &mut schemas,
+            &function_update(
+                "add",
+                "sales",
+                simple_function("fn_add_text", "plus", &["text"], "SELECT 2"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].functions()[0].id().as_str(), "fn_add_int");
+        assert_eq!(schemas[0].functions()[0].name().as_str(), "add");
+        assert_eq!(schemas[0].functions()[1].id().as_str(), "fn_add_text");
+        assert_eq!(schemas[0].functions()[1].name().as_str(), "plus");
+    }
+
+    #[test]
+    fn update_of_an_unknown_function_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_function(
+            "sch_sales",
+            "sales",
+            simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_function(
+            &mut schemas,
+            &function_update(
+                "add",
+                "sales",
+                simple_function("fn_missing", "add", &["bigint"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyFunctionError::FunctionNotFound {
+                id: "fn_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn function_delete_is_not_applied() {
+        let original = vec![schema_with_function(
+            "sch_sales",
+            "sales",
+            simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_function(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("add"), EntityKind::Function).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyFunctionError::FunctionDeleteNotApplied { name: "add".into() }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_function() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_function(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyFunctionError::NotFunction {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].functions().is_empty());
+    }
+
+    #[test]
+    fn non_function_operations_are_rejected_by_apply_function() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_function(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyFunctionError::NotFunction {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let procedure_err = apply_function(
+            &mut schemas,
+            &procedure_create(
+                "sales",
+                simple_procedure("prc_refresh", "refresh", &[], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            procedure_err,
+            ApplyFunctionError::NotFunction {
+                kind: EntityKind::Procedure,
+            }
+        );
+        assert!(schemas[0].functions().is_empty());
+        assert!(schemas[0].procedures().is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_procedure_to_the_owning_schema() {
+        let sibling = simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1");
+        let mut schemas = vec![schema_with_procedure("sch_sales", "sales", sibling.clone())];
+        let created = simple_procedure("prc_refresh_text", "refresh", &["text"], "SELECT 2");
+        apply_procedure(&mut schemas, &procedure_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].procedures(), &[sibling, created]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_procedure_in_an_existing_schema_is_valid() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let created = simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1");
+        apply_procedure(&mut schemas, &procedure_create("sales", created.clone())).unwrap();
+
+        assert_eq!(schemas[0].procedures(), std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn create_appends_procedure_overloads_with_the_same_name_and_different_ids() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let int_overload = simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1");
+        let text_overload = simple_procedure("prc_refresh_text", "refresh", &["text"], "SELECT 2");
+        apply_procedure(
+            &mut schemas,
+            &procedure_create("sales", int_overload.clone()),
+        )
+        .unwrap();
+        apply_procedure(
+            &mut schemas,
+            &procedure_create("sales", text_overload.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].procedures(), &[int_overload, text_overload]);
+    }
+
+    #[test]
+    fn create_procedure_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_procedure(
+            &mut schemas,
+            &procedure_create(
+                "sales",
+                simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyProcedureError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_procedure_by_entity_id_and_does_not_clobber_an_overload_sibling() {
+        let int_overload = simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1");
+        let text_overload = simple_procedure("prc_refresh_text", "refresh", &["text"], "SELECT 2");
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![int_overload, text_overload.clone()],
+        )];
+        let renamed = simple_procedure("prc_refresh_int", "archive", &["integer"], "SELECT 1");
+        apply_procedure(
+            &mut schemas,
+            &procedure_update("refresh", "sales", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].procedures(), &[renamed, text_overload]);
+        assert_eq!(schemas[0].tables()[0].name().as_str(), "orders");
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn update_stores_the_procedure_source_body_as_is_without_parsing() {
+        let mut schemas = vec![schema_with_procedure(
+            "sch_sales",
+            "sales",
+            simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1"),
+        )];
+        let body = "  CALL  /* keep this */  other($1)  \n";
+        let updated = simple_procedure("prc_refresh_int", "refresh", &["integer"], body);
+        apply_procedure(
+            &mut schemas,
+            &procedure_update("refresh", "sales", updated.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].procedures()[0].source_code().as_str(), body);
+        assert_eq!(schemas[0].procedures()[0], updated);
+    }
+
+    #[test]
+    fn update_looks_up_the_procedure_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1"),
+                simple_procedure("prc_refresh_text", "refresh", &["text"], "SELECT 2"),
+            ],
+        )];
+        apply_procedure(
+            &mut schemas,
+            &procedure_update(
+                "refresh",
+                "sales",
+                simple_procedure("prc_refresh_text", "archive", &["text"], "SELECT 2"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].procedures()[0].id().as_str(), "prc_refresh_int");
+        assert_eq!(schemas[0].procedures()[0].name().as_str(), "refresh");
+        assert_eq!(schemas[0].procedures()[1].id().as_str(), "prc_refresh_text");
+        assert_eq!(schemas[0].procedures()[1].name().as_str(), "archive");
+    }
+
+    #[test]
+    fn update_of_an_unknown_procedure_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_procedure(
+            "sch_sales",
+            "sales",
+            simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_procedure(
+            &mut schemas,
+            &procedure_update(
+                "refresh",
+                "sales",
+                simple_procedure("prc_missing", "refresh", &["bigint"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyProcedureError::ProcedureNotFound {
+                id: "prc_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn procedure_delete_is_not_applied() {
+        let original = vec![schema_with_procedure(
+            "sch_sales",
+            "sales",
+            simple_procedure("prc_refresh_int", "refresh", &["integer"], "SELECT 1"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_procedure(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::new(name("sales"), name("refresh"), EntityKind::Procedure).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyProcedureError::ProcedureDeleteNotApplied {
+                name: "refresh".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_procedure() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_procedure(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyProcedureError::NotProcedure {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(schemas[0].procedures().is_empty());
+    }
+
+    #[test]
+    fn non_procedure_operations_are_rejected_by_apply_procedure() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let function_err = apply_procedure(
+            &mut schemas,
+            &function_create(
+                "sales",
+                simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            function_err,
+            ApplyProcedureError::NotProcedure {
+                kind: EntityKind::Function,
+            }
+        );
+
+        let table_err = apply_procedure(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyProcedureError::NotProcedure {
+                kind: EntityKind::Table,
+            }
+        );
+        assert!(schemas[0].procedures().is_empty());
+        assert!(schemas[0].functions().is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_trigger_to_the_parent_table() {
+        let existing = simple_trigger("trg_orders_audit", "orders_audit");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_triggers(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![existing.clone()],
+            ),
+        )];
+        let added = simple_trigger("trg_orders_touch", "orders_touch");
+        apply_trigger(
+            &mut schemas,
+            &trigger_create("sales", "orders", added.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].triggers(), &[existing, added]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn create_first_trigger_on_an_existing_table_is_valid() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+        )];
+        let created = simple_trigger("trg_orders_audit", "orders_audit");
+        apply_trigger(
+            &mut schemas,
+            &trigger_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].triggers(),
+            std::slice::from_ref(&created)
+        );
+    }
+
+    #[test]
+    fn create_trigger_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_trigger(
+            &mut schemas,
+            &trigger_create(
+                "sales",
+                "orders",
+                simple_trigger("trg_orders_audit", "orders_audit"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyTriggerError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn create_trigger_with_an_absent_parent_table_is_an_error() {
+        let original = vec![empty_schema_model("sch_sales", "sales", None)];
+        let mut schemas = original.clone();
+        let err = apply_trigger(
+            &mut schemas,
+            &trigger_create(
+                "sales",
+                "orders",
+                simple_trigger("trg_orders_audit", "orders_audit"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyTriggerError::ParentTableNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_trigger_by_entity_id_and_preserves_siblings() {
+        let audit = simple_trigger("trg_orders_audit", "orders_audit");
+        let touch = simple_trigger("trg_orders_touch", "orders_touch");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_triggers(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![audit.clone(), touch],
+            ),
+        )];
+        let renamed = simple_trigger("trg_orders_touch", "orders_touched");
+        apply_trigger(
+            &mut schemas,
+            &trigger_update("orders_touch", "sales", "orders", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].triggers(), &[audit, renamed]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn update_looks_up_the_trigger_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_triggers(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![
+                    simple_trigger("trg_orders_audit", "orders_audit"),
+                    simple_trigger("trg_orders_touch", "orders_touch"),
+                ],
+            ),
+        )];
+        apply_trigger(
+            &mut schemas,
+            &trigger_update(
+                "orders_audit",
+                "sales",
+                "orders",
+                simple_trigger("trg_orders_touch", "orders_touched"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].triggers()[0].id().as_str(),
+            "trg_orders_audit"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].triggers()[0].name().as_str(),
+            "orders_audit"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].triggers()[1].id().as_str(),
+            "trg_orders_touch"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].triggers()[1].name().as_str(),
+            "orders_touched"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_trigger_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_triggers(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![simple_trigger("trg_orders_audit", "orders_audit")],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_trigger(
+            &mut schemas,
+            &trigger_update(
+                "orders_audit",
+                "sales",
+                "orders",
+                simple_trigger("trg_missing", "orders_missing"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyTriggerError::TriggerNotFound {
+                id: "trg_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn trigger_delete_is_not_applied() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_triggers(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![simple_trigger("trg_orders_audit", "orders_audit")],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_trigger(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::with_parent_table(
+                    name("sales"),
+                    name("orders"),
+                    name("orders_audit"),
+                    EntityKind::Trigger,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyTriggerError::TriggerDeleteNotApplied {
+                name: "orders_audit".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_trigger() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_trigger(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyTriggerError::NotTrigger {
+                kind: EntityKind::Partition,
+            }
+        );
+    }
+
+    #[test]
+    fn non_trigger_operations_are_rejected_by_apply_trigger() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_trigger(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyTriggerError::NotTrigger {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let function_err = apply_trigger(
+            &mut schemas,
+            &function_create(
+                "sales",
+                simple_function("fn_add_int", "add", &["integer"], "SELECT 1"),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            function_err,
+            ApplyTriggerError::NotTrigger {
+                kind: EntityKind::Function,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
     }
 }
