@@ -114,6 +114,8 @@ use pg_schema_core::ports::{DefinitionStoreError, SecretStoreError};
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use pg_schema_core::session::SessionRegistryError;
 
+use crate::project_ops::PROJECT_ERROR_KEYS;
+
 /// The `error-` namespace's fallback key (`docs/reference/translations.md`):
 /// renders when [`generic_error_message_key`] is given a code this mapper
 /// has no dedicated entry for. Its catalog body (`resources/i18n/en.ftl`)
@@ -311,6 +313,7 @@ pub fn all_message_keys() -> impl Iterator<Item = &'static str> {
                 .map(|error| introspection_failure_message_key(&error)),
         )
         .chain(std::iter::once(GENERIC_ERROR_KEY))
+        .chain(PROJECT_ERROR_KEYS.iter().copied())
 }
 
 #[cfg(test)]
@@ -465,13 +468,25 @@ mod tests {
             "error-session-not-connected",
             "error-import-connection-lost",
             "error-generic",
+            "error-project-no-working-project",
+            "error-project-inspect-target",
+            "error-project-unsafe-schema-name",
+            "error-project-write-create-dir",
+            "error-project-write-temp",
+            "error-project-write-fsync",
+            "error-project-write-rename",
+            "error-project-load-read",
+            "error-project-load-validate",
+            "error-project-load-semantic",
+            "error-project-recent-update-failed",
+            "error-project-missing-directory",
         ]);
 
         assert_eq!(keys, expected);
         assert_eq!(
             keys.len(),
-            20,
-            "19 mapped core-error keys plus the generic fallback"
+            32,
+            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys"
         );
     }
 }

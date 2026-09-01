@@ -284,6 +284,13 @@ pub mod qobject {
         #[cxx_name = "hasDiagramTab"]
         #[qinvokable]
         fn has_diagram_tab(self: &WorkspaceModel, schema_index: i32) -> bool;
+
+        /// Merges every diagram tab's live `layout_snapshot` into the
+        /// shared cell [`Self::configure_layout_cell`] installed. A no-op
+        /// when that cell was never configured (shell/tree QML tests).
+        #[cxx_name = "captureLayoutSnapshot"]
+        #[qinvokable]
+        fn capture_layout_snapshot(self: Pin<&mut WorkspaceModel>);
     }
 
     // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` — the module
@@ -353,7 +360,9 @@ use cxx_qt::Threading;
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QByteArray, QHash, QModelIndex, QString, QVariant};
 
-use pg_schema_core::layout::LayoutGraph;
+use std::sync::{Arc, Mutex};
+
+use pg_schema_core::layout::{LayoutGraph, LayoutSnapshot};
 use pg_schema_core::model::SchemaModel;
 
 use crate::diagram_canvas_state::LayoutJobSubmitter;
@@ -464,6 +473,8 @@ pub struct WorkspaceModelRust {
     diagram_layout_submit: Option<LayoutJobSubmitter>,
     diagram_tabs: Vec<DiagramTabResources>,
     diagram_tabs_graveyard: Vec<Vec<DiagramTabResources>>,
+    pending_layout: Option<LayoutSnapshot>,
+    layout_cell: Option<Arc<Mutex<LayoutSnapshot>>>,
 }
 
 /// Shared bounds-checked lookup for the three `diagramLayoutControllerFor`/
@@ -526,6 +537,46 @@ impl qobject::WorkspaceModel {
             self.as_mut().end_reset_model();
         }
         self.as_mut().rebuild_diagram_tabs();
+        self.as_mut().rust_mut().pending_layout = None;
+    }
+
+    /// Load path: [`Self::set_model`] plus a saved [`LayoutSnapshot`]
+    /// applied onto each rebuilt diagram tab (cancels the automatic
+    /// placement `load_graph` submits). Import keeps calling
+    /// [`Self::set_model`] so a fresh import still gets automatic layout.
+    pub fn set_model_with_layout(
+        mut self: Pin<&mut Self>,
+        schemas: Vec<SchemaModel>,
+        layout: LayoutSnapshot,
+    ) {
+        self.as_mut().rust_mut().pending_layout = Some(layout);
+        self.set_model(schemas);
+    }
+
+    /// Close project: drops the retained model and every diagram tab,
+    /// flipping `hasModel` back to `false` so `main.qml` redisplays the
+    /// pre-import empty state. Plain Rust method — QML never calls it;
+    /// [`crate::project_bridge`] queues this from the Qt thread after
+    /// the close prompt has already resolved.
+    pub fn clear_model(mut self: Pin<&mut Self>) {
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().state.clear();
+        self.as_mut()
+            .set_schema_names(qobject::QList_QString::default());
+        self.as_mut().set_has_model(false);
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().rebuild_diagram_tabs();
+        self.as_mut().rust_mut().pending_layout = None;
+    }
+
+    /// Shared cell [`crate::project_bridge`] reads at save time. Plain
+    /// Rust method — QML never calls it.
+    pub fn configure_layout_cell(mut self: Pin<&mut Self>, cell: Arc<Mutex<LayoutSnapshot>>) {
+        self.as_mut().rust_mut().layout_cell = Some(cell);
     }
 
     /// Wires this bridge to `submit` — module doc's own "Task 24" section.
@@ -554,6 +605,7 @@ impl qobject::WorkspaceModel {
             return;
         };
 
+        let pending_layout = self.pending_layout.clone();
         let mut tabs = Vec::new();
         for schema in self.state.schemas() {
             let graph = LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
@@ -580,6 +632,9 @@ impl qobject::WorkspaceModel {
                 connector_model.pin_mut().qt_thread(),
             );
             controller.pin_mut().load_graph(graph);
+            if let Some(snapshot) = pending_layout.clone() {
+                controller.pin_mut().restore_saved_layout(snapshot);
+            }
 
             tabs.push(DiagramTabResources {
                 controller,
@@ -637,6 +692,29 @@ impl qobject::WorkspaceModel {
             return false;
         };
         self.diagram_tabs.get(schema_index).is_some()
+    }
+
+    pub fn capture_layout_snapshot(self: Pin<&mut Self>) {
+        let Some(cell) = self.layout_cell.clone() else {
+            return;
+        };
+        let mut merged = LayoutSnapshot::new();
+        let mut mode = None;
+        for tab in &self.diagram_tabs {
+            let snapshot = tab.controller.layout_snapshot();
+            if mode.is_none() {
+                mode = Some(snapshot.layout_mode());
+            }
+            for position in snapshot.positions() {
+                merged.set_position(position.clone());
+            }
+        }
+        if let Some(mode) = mode {
+            merged.set_layout_mode(mode);
+        }
+        if let Ok(mut guard) = cell.lock() {
+            *guard = merged;
+        }
     }
 
     /// Task 24: mutable, Rust-typed access to one schema tab's own real

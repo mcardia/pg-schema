@@ -1098,6 +1098,80 @@ impl qobject::DiagramLayoutController {
         self.as_mut().rust_mut().current_job = Some(handle);
     }
 
+    /// Applies a persisted [`LayoutSnapshot`] onto this controller after
+    /// [`Self::load_graph`]: cancels the automatic placement that
+    /// `load_graph` just submitted and restores the saved positions
+    /// through [`submit_outcome_for_snapshot_job`] — the same path
+    /// [`Self::undo_layout`] uses. Seeds `layout_snapshot` immediately
+    /// so a save that races the restore job still writes the saved
+    /// positions, not an empty snapshot.
+    pub fn restore_saved_layout(mut self: Pin<&mut Self>, snapshot: LayoutSnapshot) {
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        if snapshot.node_count() == 0 {
+            return;
+        }
+
+        self.as_mut().rust_mut().layout_snapshot = snapshot.clone();
+        self.as_mut().sync_layout_properties();
+
+        if let Some(previous) = self.as_mut().rust_mut().current_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().live_tick_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().commit_job.take() {
+            previous.cancel();
+        }
+
+        let submit = self
+            .submit
+            .as_ref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let table_thread = self
+            .table_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let connector_thread = self
+            .connector_thread
+            .as_deref()
+            .expect("DiagramLayoutController::configure must be called before use")
+            .clone();
+        let controller_thread = self.as_mut().qt_thread();
+        let snapshot_for_apply = snapshot.clone();
+
+        let handle = submit_outcome_for_snapshot_job(
+            &submit,
+            graph,
+            snapshot,
+            Box::new(move |outcome: DiagramLayoutOutcome| {
+                let arrangement = arrangement_from_outcome(&outcome);
+                let DiagramLayoutOutcome { tables, connectors } = outcome;
+                let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
+                    model.as_mut().set_rows(tables);
+                });
+                let _ =
+                    connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
+                        model.as_mut().set_rows(connectors);
+                    });
+                let _ = controller_thread.queue(
+                    move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        let mut rust_mut = controller.as_mut().rust_mut();
+                        rust_mut.arrangement = Some(arrangement);
+                        rust_mut.layout_snapshot = snapshot_for_apply;
+                        controller.as_mut().sync_layout_properties();
+                    },
+                );
+            }),
+        );
+
+        self.as_mut().rust_mut().current_job = Some(handle);
+    }
+
     /// Task 22 (Fix 2 amendment): re-derives `isAutomaticLayoutMode`/
     /// `canUndoLayout` from `layout_snapshot`/`history` and hands them,
     /// unconditionally, to the generated `set_is_automatic_layout_mode`/

@@ -43,6 +43,7 @@ pub mod i18n_wiring;
 pub mod layout_jobs;
 pub mod locale_change_filter;
 pub mod project_service;
+pub mod project_wiring;
 pub mod qobject_variant;
 pub mod recent_projects;
 pub mod telemetry;

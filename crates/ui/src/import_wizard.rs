@@ -234,6 +234,7 @@ use crate::i18n::error_mapping::{introspection_failure_message_key, session_regi
 use crate::import_wizard_state::{
     DiscoverSchemasOutcome, ImportWizardState, SessionLookupError, extraction_phase_message_key,
 };
+use crate::project_ops::ImportedProjectSink;
 use crate::workspace_model::qobject::WorkspaceModel;
 
 /// The backing Rust struct for [`qobject::ImportWizardBridge`]. `state` is
@@ -263,6 +264,7 @@ pub struct ImportWizardBridgeRust {
     discover_handle: Option<Box<dyn CancellationHandle>>,
     import_handle: Option<Box<dyn CancellationHandle>>,
     workspace_model_thread: Option<Box<CxxQtThread<WorkspaceModel>>>,
+    imported_project_sink: Option<ImportedProjectSink>,
 }
 
 /// Builds the "no live session" rejection's `(message_key, detail)` pair —
@@ -307,6 +309,14 @@ impl qobject::ImportWizardBridge {
         let mut rust_mut = self.rust_mut();
         rust_mut.state = Some(ImportWizardState::new(introspector, sessions));
         rust_mut.workspace_model_thread = Some(Box::new(workspace_model_thread));
+    }
+
+    /// Optional: after a successful import, also hand the assembled
+    /// schemas/extensions to the project-save service so the first Save
+    /// is save-as rather than `NoWorkingProject`. Safe to skip — the
+    /// wizard itself does not require it.
+    pub fn configure_imported_project_sink(self: Pin<&mut Self>, sink: ImportedProjectSink) {
+        self.rust_mut().imported_project_sink = Some(sink);
     }
 
     fn state(&self) -> &ImportWizardState {
@@ -398,6 +408,7 @@ impl qobject::ImportWizardBridge {
         // `ImportWizardBridge` instance ends up running over its lifetime
         // (a `.take()` here would only work for the first one).
         let workspace_model_thread = self.workspace_model_thread.clone();
+        let imported_project_sink = self.imported_project_sink.clone();
 
         let warning_count = Arc::new(AtomicI32::new(0));
         let warning_count_for_warning = Arc::clone(&warning_count);
@@ -448,6 +459,9 @@ impl qobject::ImportWizardBridge {
                             // `crates/ui/src/import_wizard_state.rs`'s own
                             // tests exercise `ImportWizardState` directly,
                             // never through this bridge).
+                            if let Some(sink) = &imported_project_sink {
+                                sink(outcome.schemas().to_vec(), outcome.extensions().to_vec());
+                            }
                             if let Some(thread) = &workspace_model_thread {
                                 let schemas = outcome.schemas().to_vec();
                                 let _ =

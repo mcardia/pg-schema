@@ -155,6 +155,8 @@ pub mod qobject {
         );
     }
 
+    impl cxx_qt::Threading for UndoHistoryBridge {}
+
     #[namespace = "rust::cxxqtlib1"]
     unsafe extern "C++" {
         include!("cxx-qt-lib/common.h");
@@ -168,6 +170,7 @@ pub mod qobject {
 
 use std::collections::BTreeSet;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QString, QStringList};
@@ -195,6 +198,10 @@ pub struct UndoHistoryBridgeRust {
     state: UndoHistoryState,
     can_undo: bool,
     can_redo: bool,
+    /// Shared with [`crate::project_bridge`] so dirty-state re-reads the
+    /// live workspace after commit / undo / redo without this QObject
+    /// reaching that sibling directly.
+    current_slot: Option<Arc<Mutex<WorkspaceState>>>,
 }
 
 impl qobject::UndoHistoryBridge {
@@ -215,8 +222,18 @@ impl qobject::UndoHistoryBridge {
     /// docs/standards/logging-errors.md).
     pub fn commit(mut self: Pin<&mut Self>, state: WorkspaceState) {
         self.as_mut().state_mut().commit(state);
+        self.as_mut().publish_current();
         self.as_mut().sync_availability();
         tracing::debug!("workspace snapshot committed to undo history");
+    }
+
+    /// Hands `slot` to this bridge so every subsequent commit / undo /
+    /// redo / reset publishes the current workspace into it. Called once
+    /// from the composition root alongside
+    /// [`crate::project_bridge::qobject::ProjectBridge::configure`].
+    pub fn share_current_workspace(mut self: Pin<&mut Self>, slot: Arc<Mutex<WorkspaceState>>) {
+        self.as_mut().rust_mut().current_slot = Some(slot);
+        self.as_mut().publish_current();
     }
 
     /// Moves one step back — see the module doc's "Emission is decided by
@@ -228,6 +245,7 @@ impl qobject::UndoHistoryBridge {
     /// (never log user data at INFO or above).
     pub fn undo(mut self: Pin<&mut Self>) {
         let outcome = self.as_mut().state_mut().undo();
+        self.as_mut().publish_current();
         self.as_mut().sync_availability();
         if let Some(diff) = outcome {
             tracing::info!(
@@ -243,6 +261,7 @@ impl qobject::UndoHistoryBridge {
     /// top, including its logging.
     pub fn redo(mut self: Pin<&mut Self>) {
         let outcome = self.as_mut().state_mut().redo();
+        self.as_mut().publish_current();
         self.as_mut().sync_availability();
         if let Some(diff) = outcome {
             tracing::info!(
@@ -262,6 +281,7 @@ impl qobject::UndoHistoryBridge {
     /// successful apply (spec.md: "Reset on successful sync"), never QML.
     pub fn reset_to_baseline(mut self: Pin<&mut Self>) {
         self.as_mut().state_mut().reset_to_baseline();
+        self.as_mut().publish_current();
         self.as_mut().sync_availability();
         tracing::info!("undo history reset to baseline");
     }
@@ -279,6 +299,16 @@ impl qobject::UndoHistoryBridge {
     /// `set_can_redo` setters — see the module doc's "`canUndo`/`canRedo`
     /// notify only on an actual change" section for why no manual equality
     /// guard is needed here.
+    fn publish_current(self: Pin<&mut Self>) {
+        let Some(slot) = self.current_slot.clone() else {
+            return;
+        };
+        let current = self.state.current().cloned().unwrap_or_default();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = current;
+        }
+    }
+
     fn sync_availability(mut self: Pin<&mut Self>) {
         let can_undo = self.as_ref().state().can_undo();
         let can_redo = self.as_ref().state().can_redo();

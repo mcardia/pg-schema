@@ -39,6 +39,18 @@ error-definitions-save-failed = Failed to save the connection definitions.
 error-session-already-connected = A session is already connected for this definition.
 error-session-not-connected = No session is connected for this definition.
 error-import-connection-lost = The import was aborted: the connection was lost, or a required privilege was revoked mid-import.
+error-project-no-working-project = There is no project to save.
+error-project-inspect-target = The save target could not be inspected: { $detail }
+error-project-unsafe-schema-name = A schema name is not safe to use as a file name: { $detail }
+error-project-write-create-dir = The project directory could not be created: { $detail }
+error-project-write-temp = A project file could not be written: { $detail }
+error-project-write-fsync = A project file could not be flushed to disk: { $detail }
+error-project-write-rename = A project file could not be committed: { $detail }
+error-project-load-read = The project directory could not be read: { $detail }
+error-project-load-validate = A project file failed validation: { $detail }
+error-project-load-semantic = The project is internally inconsistent: { $detail }
+error-project-recent-update-failed = The recent-projects list could not be updated: { $detail }
+error-project-missing-directory = That project directory is missing or is not a directory: { $detail }
 
 ## The unmapped-code generic path (spec.md's "Core error mapping"
 ## exception): renders when a core error code has no dedicated error-*
@@ -60,6 +72,7 @@ settings-language-stale-override-notice = Your saved language is no longer avail
 ## title and common buttons shared across every feature surface.
 
 app-window-title = pg-schema
+app-window-title-dirty = pg-schema *
 app-settings-button = Settings
 
 ## connection-* — the connection-management surfaces (docs/reference/
@@ -126,6 +139,12 @@ undo-menu-redo-label = Redo
 ## menu-by-menu reasoning.
 
 workspace-menu-project = Project
+workspace-menu-project-open = Open…
+workspace-menu-project-recent = Recent projects
+workspace-menu-project-recent-empty = No recent projects
+workspace-menu-project-save = Save
+workspace-menu-project-save-as = Save as…
+workspace-menu-project-close = Close project
 workspace-menu-project-quit = Quit
 workspace-menu-edit = Edit
 workspace-menu-database = Database
@@ -139,6 +158,20 @@ workspace-empty-state-guidance = No project is open yet. Manage your database co
 workspace-empty-state-manage-connections-button = Manage connections
 workspace-empty-state-import-button = Import a database
 workspace-empty-state-open-project-button = Open a project
+workspace-empty-state-recent-heading = Recent projects
+workspace-empty-state-recent-missing = Missing
+
+project-open-dialog-title = Open project
+project-save-as-dialog-title = Save project as
+project-save-as-confirm-title = Replace existing files?
+project-save-as-confirm-message = The selected directory is not empty. Saving will write project files into it. Continue?
+project-close-prompt-title = Unsaved changes
+project-close-prompt-message = This project has unsaved changes. Save before closing?
+project-error-dialog-title = Project error
+project-recent-missing-title = Project not found
+project-recent-missing-message = This project directory is missing or has been moved. Remove it from the recent list?
+project-recents-recovery-title = Recent projects
+project-recents-recovery-message = The recent-projects list could not be read and was reset.
 
 ## import-wizard-* — the import wizard's own content namespace
 ## (specs/reverse-engineering/tasks.md task 21): schema selection,

@@ -59,6 +59,11 @@ impl UndoHistoryState {
         self.history.push(state);
     }
 
+    /// The cursor's current snapshot, if any entry has been committed.
+    pub fn current(&self) -> Option<&WorkspaceState> {
+        self.history.current()
+    }
+
     /// Moves one step back. `None` at the bottom — a no-op, per spec.md's
     /// "the UI never offers it": `can_undo()` was already `false`, the
     /// cursor does not move, and no diff is computed. `Some(diff)` on an

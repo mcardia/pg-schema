@@ -221,6 +221,15 @@ impl WorkspaceModelState {
         self.rebuild_rows();
     }
 
+    /// Returns this state to the pre-import empty workspace — Close
+    /// project (`specs/project-save-load/tasks.md` task 14).
+    pub fn clear(&mut self) {
+        self.schemas.clear();
+        self.collapsed.clear();
+        self.has_model = false;
+        self.rebuild_rows();
+    }
+
     /// Whether an import has ever populated this state — drives
     /// `crate::workspace_model::qobject::WorkspaceModel`'s own `hasModel`
     /// qproperty (module documentation).
@@ -632,6 +641,19 @@ mod tests {
             .map(|schema| schema.name().as_str())
             .collect();
         assert_eq!(names, ["hr", "sales"]);
+    }
+
+    #[test]
+    fn clear_returns_to_the_pre_import_empty_workspace() {
+        let mut state = WorkspaceModelState::new();
+        state.set_model(vec![empty_schema("hr")]);
+        assert!(state.has_model());
+
+        state.clear();
+
+        assert!(!state.has_model());
+        assert!(state.schemas().is_empty());
+        assert_eq!(state.row_count(), 0);
     }
 
     #[test]

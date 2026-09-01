@@ -54,6 +54,10 @@ fn main() {
         "qml/ImportWizardDialog.qml",
         "qml/SchemaWorkspace.qml",
         "qml/DiagramCanvas.qml",
+        "qml/ProjectController.qml",
+        "qml/ProjectClosePrompt.qml",
+        "qml/ProjectMessageDialog.qml",
+        "qml/ProjectYesNoDialog.qml",
         "qml/main.qml",
     ]);
 
@@ -68,6 +72,7 @@ fn main() {
         "src/diagram_table_model.rs",
         "src/diagram_connector_model.rs",
         "src/diagram_layout_controller.rs",
+        "src/project_bridge.rs",
         "src/qobject_variant.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its

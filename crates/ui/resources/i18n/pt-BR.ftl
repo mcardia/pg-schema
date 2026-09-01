@@ -34,6 +34,18 @@ error-definitions-save-failed = Falha ao salvar as definições de conexão.
 error-session-already-connected = Já existe uma sessão conectada para esta definição.
 error-session-not-connected = Nenhuma sessão está conectada para esta definição.
 error-import-connection-lost = A importação foi abortada: a conexão foi perdida, ou um privilégio necessário foi revogado durante a importação.
+error-project-no-working-project = Não há projeto para salvar.
+error-project-inspect-target = Não foi possível inspecionar o destino do salvamento: { $detail }
+error-project-unsafe-schema-name = Um nome de schema não é seguro para usar como nome de arquivo: { $detail }
+error-project-write-create-dir = Não foi possível criar o diretório do projeto: { $detail }
+error-project-write-temp = Não foi possível escrever um arquivo do projeto: { $detail }
+error-project-write-fsync = Não foi possível gravar um arquivo do projeto no disco: { $detail }
+error-project-write-rename = Não foi possível confirmar um arquivo do projeto: { $detail }
+error-project-load-read = Não foi possível ler o diretório do projeto: { $detail }
+error-project-load-validate = Um arquivo do projeto falhou na validação: { $detail }
+error-project-load-semantic = O projeto está internamente inconsistente: { $detail }
+error-project-recent-update-failed = Não foi possível atualizar a lista de projetos recentes: { $detail }
+error-project-missing-directory = Esse diretório de projeto está ausente ou não é um diretório: { $detail }
 
 ## { $code } is interpolated by the caller — see en.ftl's own note.
 error-generic = Ocorreu um erro inesperado (código: { $code }).
@@ -48,6 +60,7 @@ settings-language-stale-override-notice = O idioma salvo não está mais dispon�
 ## app-* — top-level app chrome.
 
 app-window-title = pg-schema
+app-window-title-dirty = pg-schema *
 app-settings-button = Configurações
 
 ## connection-* — the connection-management surfaces.
@@ -102,6 +115,12 @@ undo-menu-redo-label = Refazer
 ## workspace-* — mirrors en.ftl's workspace shell namespace.
 
 workspace-menu-project = Projeto
+workspace-menu-project-open = Abrir…
+workspace-menu-project-recent = Projetos recentes
+workspace-menu-project-recent-empty = Nenhum projeto recente
+workspace-menu-project-save = Salvar
+workspace-menu-project-save-as = Salvar como…
+workspace-menu-project-close = Fechar projeto
 workspace-menu-project-quit = Sair
 workspace-menu-edit = Editar
 workspace-menu-database = Banco de dados
@@ -115,6 +134,20 @@ workspace-empty-state-guidance = Nenhum projeto está aberto ainda. Gerencie sua
 workspace-empty-state-manage-connections-button = Gerenciar conexões
 workspace-empty-state-import-button = Importar um banco de dados
 workspace-empty-state-open-project-button = Abrir um projeto
+workspace-empty-state-recent-heading = Projetos recentes
+workspace-empty-state-recent-missing = Ausente
+
+project-open-dialog-title = Abrir projeto
+project-save-as-dialog-title = Salvar projeto como
+project-save-as-confirm-title = Substituir arquivos existentes?
+project-save-as-confirm-message = O diretório selecionado não está vazio. O salvamento gravará arquivos do projeto nele. Continuar?
+project-close-prompt-title = Alterações não salvas
+project-close-prompt-message = Este projeto tem alterações não salvas. Salvar antes de fechar?
+project-error-dialog-title = Erro do projeto
+project-recent-missing-title = Projeto não encontrado
+project-recent-missing-message = Este diretório de projeto está ausente ou foi movido. Removê-lo da lista de recentes?
+project-recents-recovery-title = Projetos recentes
+project-recents-recovery-message = A lista de projetos recentes não pôde ser lida e foi redefinida.
 
 ## import-wizard-* — mirrors en.ftl's import wizard content namespace.
 

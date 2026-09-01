@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import PgSchema.ConnectionManagement 1.0
 
@@ -43,19 +44,11 @@ import PgSchema.ConnectionManagement 1.0
 // entries." Applied against AGENTS.md's numbered feature list, at this
 // task's own position (reverse-engineering, position 4, task 20 of 24):
 //
-// - **Project**: `connection-management`/`i18n`/`undo-history` (positions
-//   1-3) carry no Project-menu obligation of their own; `project-save-load`
-//   (position 6: open, recent projects, save, save as, close project) has
-//   not started. Per the acceptance criterion's own "standard shortcuts
-//   active for the features present" wording, Ctrl+S/Ctrl+O belong to that
-//   same unlanded feature and stay unwired along with their menu entries —
-//   a shortcut and its menu entry are never decoupled here, exactly as a
-//   disabled/absent *entry* would never fire a shortcut that outlived it.
-//   **Quit** (Ctrl+Q) is the one Project-menu entry present: it belongs to
-//   no feature-specific spec, `Qt.quit()` is meaningful the moment a window
-//   exists, and spec.md lists Ctrl+Q alongside Ctrl+S/Ctrl+O as one of the
-//   shell's own "standard shortcuts" without tying it to project-save-load's
-//   own FR the way open/save/recents are.
+// - **Project**: `project-save-load` (position 6) registers Open (Ctrl+O),
+//   Recents, Save (Ctrl+S), Save As, Close project, then Quit (Ctrl+Q).
+//   Actions come from `ProjectController.qml`; folder pickers are
+//   `QtQuick.Dialogs.FolderDialog` (project is a directory). A dirty
+//   project prompts Save / Discard / Cancel on Close and on window close.
 // - **Edit**: `undo-history` (position 3) is complete and registers exactly
 //   here — `UndoRedoController.qml`'s own module doc names this file's mount
 //   point explicitly ("not yet mounted anywhere ... ready for that later
@@ -103,6 +96,7 @@ ApplicationWindow {
     required property UndoHistoryBridge undoHistoryBridge
     required property ImportWizardBridge importWizardBridge
     required property WorkspaceModel workspaceModel
+    required property ProjectBridge projectBridge
 
     // Exposes the re-hosted Connections dialog's open state as a plain,
     // public property, so `crates/ui/tests/` can observe whether the
@@ -134,6 +128,10 @@ ApplicationWindow {
     // *actual, live result* observable from a test, not merely its own
     // input property in isolation.
     readonly property alias schemaWorkspaceVisible: schemaWorkspace.visible
+    readonly property alias closePromptVisible: closePrompt.visible
+    readonly property alias saveAsConfirmVisible: saveAsConfirmDialog.visible
+    readonly property bool projectDirty: projectBridge.dirty
+    readonly property alias recentsRecoveryVisible: recentsRecoveryDialog.visible
 
     // Cross-feature regression fix, ordered directly by the operator (not
     // one of this feature's own `tasks.md` items): `specs/reverse-
@@ -178,6 +176,11 @@ ApplicationWindow {
         if (appWindow.definitionsModel.hasRecoveryWarning()) {
             connectionsDialog.open();
         }
+        if (appWindow.projectBridge.hasRecoveryWarning()) {
+            recentsRecoveryDialog.open();
+            appWindow.projectBridge.takeRecoveryWarning();
+        }
+        appWindow.projectBridge.refreshRecents();
     }
 
     visible: true
@@ -185,7 +188,19 @@ ApplicationWindow {
     height: 720
     title: {
         appWindow.translationBridge.revision;
+        appWindow.projectBridge.dirty;
+        appWindow.projectBridge.hasProject;
+        if (appWindow.projectBridge.hasProject && appWindow.projectBridge.dirty) {
+            return appWindow.translationBridge.tr("app-window-title-dirty");
+        }
         return appWindow.translationBridge.tr("app-window-title");
+    }
+
+    onClosing: close => {
+        if (appWindow.projectBridge.hasProject && appWindow.projectBridge.dirty) {
+            close.accepted = false;
+            projectController.requestClose("window");
+        }
     }
 
     menuBar: MenuBar {
@@ -196,7 +211,37 @@ ApplicationWindow {
             }
 
             MenuItem {
-                action: quitAction
+                action: projectController.openAction
+            }
+            Menu {
+                id: recentsMenu
+
+                title: {
+                    appWindow.translationBridge.revision;
+                    return appWindow.translationBridge.tr("workspace-menu-project-recent");
+                }
+
+                MenuItem {
+                    enabled: false
+                    visible: appWindow.projectBridge.recentCount === 0
+                    text: {
+                        appWindow.translationBridge.revision;
+                        return appWindow.translationBridge.tr("workspace-menu-project-recent-empty");
+                    }
+                }
+            }
+            MenuItem {
+                action: projectController.saveAction
+            }
+            MenuItem {
+                action: projectController.saveAsAction
+            }
+            MenuItem {
+                action: projectController.closeAction
+            }
+            MenuSeparator {}
+            MenuItem {
+                action: projectController.quitAction
             }
         }
 
@@ -272,22 +317,69 @@ ApplicationWindow {
     // above resolves `quitAction`/`undoRedoController` by `id` regardless of
     // this file's own textual order — QML's own id/binding resolution is
     // lazy, not declaration-order-dependent.
-    Action {
-        id: quitAction
-
-        text: {
-            appWindow.translationBridge.revision;
-            return appWindow.translationBridge.tr("workspace-menu-project-quit");
-        }
-        shortcut: "Ctrl+Q"
-        onTriggered: Qt.quit()
-    }
-
     UndoRedoController {
         id: undoRedoController
 
         bridge: appWindow.undoHistoryBridge
         translationBridge: appWindow.translationBridge
+    }
+
+    ProjectController {
+        id: projectController
+
+        bridge: appWindow.projectBridge
+        translationBridge: appWindow.translationBridge
+        workspaceModel: appWindow.workspaceModel
+        onOpenFolderRequested: openFolderDialog.active = true
+        onSaveAsFolderRequested: saveAsFolderDialog.active = true
+        onClosePromptRequested: closePrompt.open()
+        onSaveAsConfirmRequested: saveAsConfirmDialog.open()
+        onErrorRequested: (messageKey, detail) => {
+            errorDialog.messageKey = messageKey;
+            errorDialog.messageArgs = {
+                "detail": detail
+            };
+            errorDialog.open();
+        }
+        onMissingRecentRequested: missingRecentDialog.open()
+        onRecentsRecoveryRequested: recentsRecoveryDialog.open()
+    }
+
+    Instantiator {
+        model: appWindow.projectBridge.recentCount
+        delegate: MenuItem {
+            required property int index
+            text: {
+                appWindow.translationBridge.revision;
+                var path = appWindow.projectBridge.recentPaths[index];
+                var missing = appWindow.projectBridge.recentMissing[index] === "true";
+                if (missing) {
+                    return path + " — " + appWindow.translationBridge.tr("workspace-empty-state-recent-missing");
+                }
+                return path;
+            }
+            onTriggered: {
+                var path = appWindow.projectBridge.recentPaths[index];
+                var missing = appWindow.projectBridge.recentMissing[index] === "true";
+                projectController.openRecent(path, missing);
+            }
+        }
+        onObjectAdded: (index, object) => recentsMenu.insertItem(index + 1, object)
+        onObjectRemoved: (index, object) => recentsMenu.removeItem(object)
+    }
+
+    Connections {
+        target: appWindow.undoHistoryBridge
+
+        function onRestored(changedModelIds, changedLayoutIds) {
+            appWindow.projectBridge.refreshDirty();
+        }
+        function onCanUndoChanged() {
+            appWindow.projectBridge.refreshDirty();
+        }
+        function onCanRedoChanged() {
+            appWindow.projectBridge.refreshDirty();
+        }
     }
 
     // Empty-state-versus-loaded-workspace switch (`specs/reverse-engineering/
@@ -310,8 +402,11 @@ ApplicationWindow {
         anchors.fill: parent
         visible: !appWindow.workspaceModel.hasModel
         translationBridge: appWindow.translationBridge
+        projectBridge: appWindow.projectBridge
         onManageConnectionsRequested: connectionsDialog.open()
         onImportRequested: importWizardDialog.open()
+        onOpenProjectRequested: projectController.openAction.trigger()
+        onOpenRecentRequested: (path, missing) => projectController.openRecent(path, missing)
     }
 
     SchemaWorkspace {
@@ -351,5 +446,88 @@ ApplicationWindow {
         id: settingsDialog
 
         translationBridge: appWindow.translationBridge
+    }
+
+    ProjectClosePrompt {
+        id: closePrompt
+
+        translationBridge: appWindow.translationBridge
+        onAccepted: projectController.confirmCloseSave()
+        onDiscarded: projectController.confirmCloseDiscard()
+        onRejected: projectController.cancelClose()
+    }
+
+    ProjectYesNoDialog {
+        id: saveAsConfirmDialog
+
+        translationBridge: appWindow.translationBridge
+        titleKey: "project-save-as-confirm-title"
+        messageKey: "project-save-as-confirm-message"
+        onAccepted: projectController.confirmSaveAs()
+        onRejected: projectController.cancelClose()
+    }
+
+    ProjectMessageDialog {
+        id: errorDialog
+
+        translationBridge: appWindow.translationBridge
+        titleKey: "project-error-dialog-title"
+        messageKey: "error-generic"
+    }
+
+    ProjectYesNoDialog {
+        id: missingRecentDialog
+
+        translationBridge: appWindow.translationBridge
+        titleKey: "project-recent-missing-title"
+        messageKey: "project-recent-missing-message"
+        onAccepted: projectController.removePendingMissing()
+    }
+
+    ProjectMessageDialog {
+        id: recentsRecoveryDialog
+
+        translationBridge: appWindow.translationBridge
+        titleKey: "project-recents-recovery-title"
+        messageKey: "project-recents-recovery-message"
+    }
+
+    Loader {
+        id: openFolderDialog
+
+        active: false
+        sourceComponent: FolderDialog {
+            title: {
+                appWindow.translationBridge.revision;
+                return appWindow.translationBridge.tr("project-open-dialog-title");
+            }
+            onAccepted: {
+                appWindow.projectBridge.load(projectController.folderPath(selectedFolder));
+                openFolderDialog.active = false;
+            }
+            onRejected: openFolderDialog.active = false
+        }
+        onLoaded: item.open()
+    }
+
+    Loader {
+        id: saveAsFolderDialog
+
+        active: false
+        sourceComponent: FolderDialog {
+            title: {
+                appWindow.translationBridge.revision;
+                return appWindow.translationBridge.tr("project-save-as-dialog-title");
+            }
+            onAccepted: {
+                projectController.saveAsUnconfirmed(projectController.folderPath(selectedFolder));
+                saveAsFolderDialog.active = false;
+            }
+            onRejected: {
+                projectController.cancelClose();
+                saveAsFolderDialog.active = false;
+            }
+        }
+        onLoaded: item.open()
     }
 }

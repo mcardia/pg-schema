@@ -260,6 +260,34 @@ impl ProjectService {
         self.lock().dirty.is_dirty(current)
     }
 
+    /// Close project: drops the working state and directory so the next
+    /// save is a first-time save-as. Dirty baseline resets to "never
+    /// saved" — there is no open project to be dirty against.
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.directory = None;
+        inner.working = None;
+        inner.dirty = DirtyState::new();
+    }
+
+    /// Replaces the working project's live layout without touching
+    /// schemas, extensions, or the dirty baseline. The UI gathers
+    /// `DiagramLayoutController::layout_snapshot` immediately before
+    /// save so the write serializes the canvas, not the last import
+    /// or load snapshot.
+    pub fn replace_layout(&self, layout: LayoutSnapshot) {
+        if let Some(working) = self.lock().working.as_mut() {
+            working.layout = layout;
+        }
+    }
+
+    /// Records `workspace` as the last-saved version
+    /// ([`DirtyState::mark_saved`]). Used after load once the UI has
+    /// published the loaded baseline into the shared slot.
+    pub fn mark_saved(&self, workspace: &WorkspaceState) {
+        self.lock().dirty.mark_saved(workspace);
+    }
+
     /// Subsequent save to the already-known directory. First-time save
     /// (no directory yet) completes with
     /// [`ProjectSaveError::SaveAsRequired`]. On success,
@@ -320,13 +348,13 @@ impl ProjectService {
     /// refusal does the same (spec.md's Strict validated loading).
     #[tracing::instrument(
         name = "project_service.load",
-        skip(self, workspace, on_complete),
+        skip(self, _workspace, on_complete),
         fields(path = %path.display())
     )]
     pub fn load(
         &self,
         path: PathBuf,
-        workspace: WorkspaceState,
+        _workspace: WorkspaceState,
         on_complete: Box<dyn FnOnce(Result<LoadedProject, ProjectLoadError>) + Send>,
     ) -> Box<dyn CancellationHandle> {
         let inner = Arc::clone(&self.inner);
@@ -340,7 +368,13 @@ impl ProjectService {
                     );
                     guard.working = Some(WorkingProject::from_loaded(loaded));
                     guard.directory = Some(path);
-                    guard.dirty.mark_saved(&workspace);
+                    // The caller’s pre-load `workspace` is the previous
+                    // project (or empty). ADR-011 dirty derivation must
+                    // key off the *loaded* baseline; `WorkspaceState` is
+                    // still the placeholder type, so that baseline is
+                    // `WorkspaceState::new()`. The UI then publishes the
+                    // same value into the shared slot.
+                    guard.dirty.mark_saved(&WorkspaceState::new());
                     tracing::info!(schemas = loaded.schemas().len(), "project loaded");
                 });
                 on_complete(result);
@@ -844,8 +878,12 @@ mod tests {
         assert_eq!(working.schemas()[0].name().as_str(), "hr");
         assert_eq!(service.directory().as_deref(), Some(dir.path()));
         assert!(
-            !service.is_dirty(&ws),
-            "DirtyState::mark_saved must run on a successful load"
+            !service.is_dirty(&WorkspaceState::new()),
+            "DirtyState::mark_saved must record the loaded baseline, not the caller's pre-load workspace"
+        );
+        assert!(
+            service.is_dirty(&ws),
+            "the pre-load workspace must not be the post-load dirty baseline"
         );
     }
 

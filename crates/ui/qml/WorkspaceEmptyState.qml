@@ -10,17 +10,11 @@ import PgSchema.ConnectionManagement 1.0
 // actions: manage connections, import a database, open a project"). All
 // three actions are rendered unconditionally — unlike the menu bar's own
 // entries (`main.qml`'s own doc), this acceptance criterion names all three
-// with no "if landed" qualifier. "Manage connections" and "Import a
-// database" are both fully wired (`manageConnectionsRequested`/
-// `importRequested`, specs/reverse-engineering/tasks.md task 21 adding the
-// latter — mirroring the Database menu's own "Connections…"/"Import…"
-// entries: each pair opens the same dialog instance, owned by whichever
-// host mounts this component, per `main.qml`). "Open a project" has
-// nothing to open yet — project open (specs/project-save-load/, not yet
-// started) does not exist — so it stays present but disabled, the same
-// "enabled reflects real availability" idiom `UndoRedoController.qml`
-// already established (`enabled: root.bridge.canUndo`) rather than a
-// dead click.
+// with no "if landed" qualifier. "Manage connections", "Import a
+// database", and "Open a project" are all wired
+// (`manageConnectionsRequested` / `importRequested` /
+// `openProjectRequested`). Recent projects, when present, emit
+// `openRecentRequested`.
 //
 // The three actions are exposed as root-level `readonly property Action`
 // values — mirroring `UndoRedoController.qml`'s own `undoAction`/
@@ -31,9 +25,12 @@ Pane {
     id: root
 
     required property TranslationBridge translationBridge
+    property ProjectBridge projectBridge
 
     signal manageConnectionsRequested
     signal importRequested
+    signal openProjectRequested
+    signal openRecentRequested(string path, bool missing)
 
     readonly property Action manageConnectionsAction: Action {
         text: {
@@ -52,11 +49,11 @@ Pane {
     }
 
     readonly property Action openProjectAction: Action {
-        enabled: false
         text: {
             root.translationBridge.revision;
             return root.translationBridge.tr("workspace-empty-state-open-project-button");
         }
+        onTriggered: root.openProjectRequested()
     }
 
     ColumnLayout {
@@ -96,6 +93,44 @@ Pane {
                 id: openProjectButton
 
                 action: root.openProjectAction
+            }
+        }
+
+        Label {
+            visible: root.projectBridge && root.projectBridge.recentCount > 0
+            Layout.alignment: Qt.AlignHCenter
+            text: {
+                root.translationBridge.revision;
+                return root.translationBridge.tr("workspace-empty-state-recent-heading");
+            }
+        }
+
+        ListView {
+            id: recentList
+
+            visible: root.projectBridge && root.projectBridge.recentCount > 0
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: 480
+            Layout.preferredHeight: Math.min(contentHeight, 160)
+            clip: true
+            model: root.projectBridge ? root.projectBridge.recentCount : 0
+            delegate: ItemDelegate {
+                required property int index
+                width: recentList.width
+                text: {
+                    root.translationBridge.revision;
+                    var path = root.projectBridge.recentPaths[index];
+                    var missing = root.projectBridge.recentMissing[index] === "true";
+                    if (missing) {
+                        return path + " — " + root.translationBridge.tr("workspace-empty-state-recent-missing");
+                    }
+                    return path;
+                }
+                onClicked: {
+                    var path = root.projectBridge.recentPaths[index];
+                    var missing = root.projectBridge.recentMissing[index] === "true";
+                    root.openRecentRequested(path, missing);
+                }
             }
         }
     }

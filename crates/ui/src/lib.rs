@@ -99,6 +99,10 @@
 //!   via `CxxQtThread::queue(...)`. See its own module doc for the full
 //!   hand-off and the crate-boundary reasoning behind
 //!   [`diagram_canvas_state::LayoutJobSubmitter`].
+//! - [`project_ops`] / `project_bridge` — crate-boundary save/load + recents
+//!   ports and the `cxx-qt` `ProjectBridge` (`specs/project-save-load/
+//!   tasks.md` task 14). `crates/app` wraps its `ProjectService` /
+//!   `RecentProjects` into those ports; this crate never names `app`.
 //!
 //! ## Threading (ADR-006, docs/standards/CXX-QT.md)
 //!
@@ -138,6 +142,8 @@ pub mod i18n_bridge;
 pub mod i18n_system_locale;
 pub mod import_wizard;
 pub mod import_wizard_state;
+pub mod project_bridge;
+pub mod project_ops;
 #[cfg(feature = "test-support")]
 pub mod qml_smoke_probe;
 #[cfg(feature = "test-support")]

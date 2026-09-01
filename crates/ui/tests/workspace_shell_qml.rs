@@ -95,6 +95,7 @@ use ui::i18n::resolver::Resolver;
 use ui::i18n::selector::LanguageOverride;
 use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::import_wizard::qobject::ImportWizardBridge;
+use ui::project_bridge::qobject::ProjectBridge;
 use ui::qml_smoke_probe::qobject::QmlSmokeProbe;
 use ui::qml_test_qobject_variant::qobject_to_qvariant;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
@@ -162,6 +163,7 @@ Item {
     required property UndoHistoryBridge undoHistoryBridge
     required property ImportWizardBridge importWizardBridge
     required property WorkspaceModel workspaceModel
+    required property ProjectBridge projectBridge
     required property QmlSmokeProbe probe
 
     Loader {
@@ -180,7 +182,19 @@ Item {
             const projectMenu = menuBar.menuAt(0);
             root.probe.record("project-menu-title", projectMenu.title);
             root.probe.record("project-menu-count", projectMenu.count.toString());
-            const quitItem = projectMenu.itemAt(0);
+            const openItem = projectMenu.itemAt(0);
+            root.probe.record("open-text", openItem.text);
+            root.probe.record("open-shortcut", openItem.action.shortcut.toString());
+            const recentsItem = projectMenu.itemAt(1);
+            root.probe.record("recents-title", recentsItem.title ? recentsItem.title : recentsItem.text);
+            const saveItem = projectMenu.itemAt(2);
+            root.probe.record("save-text", saveItem.text);
+            root.probe.record("save-shortcut", saveItem.action.shortcut.toString());
+            const saveAsItem = projectMenu.itemAt(3);
+            root.probe.record("save-as-text", saveAsItem.text);
+            const closeItem = projectMenu.itemAt(4);
+            root.probe.record("close-text", closeItem.text);
+            const quitItem = projectMenu.itemAt(6);
             root.probe.record("quit-text", quitItem.text);
             root.probe.record("quit-shortcut", quitItem.action.shortcut.toString());
 
@@ -232,7 +246,8 @@ Item {
             "translationBridge": root.translationBridge,
             "undoHistoryBridge": root.undoHistoryBridge,
             "importWizardBridge": root.importWizardBridge,
-            "workspaceModel": root.workspaceModel
+            "workspaceModel": root.workspaceModel,
+            "projectBridge": root.projectBridge
         });
     }
 }
@@ -273,6 +288,7 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     // this test mutates it directly below to prove the switch, mirroring
     // how it already mutates `undo_bridge` directly further down.
     let mut workspace_model = WorkspaceModel::new();
+    let mut project_bridge = ProjectBridge::new();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -310,6 +326,10 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     initial_properties.insert(
         QString::from("workspaceModel"),
         qobject_to_qvariant(workspace_model.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("projectBridge"),
+        qobject_to_qvariant(project_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),
@@ -382,14 +402,48 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
             .to_string()
     );
 
-    // --- Project: exactly Quit, with the Ctrl+Q shortcut (project-save-load,
-    // position 6, has not landed -- open/recents/save/save-as/close are all
-    // absent) ----------------------------------------------------------------
+    // --- Project: Open, Recents, Save, Save As, Close, separator, Quit ----
     assert_eq!(
         recorded(&mut probe, "project-menu-count"),
-        "1",
-        "only Quit -- project-save-load has not landed, so open/recents/save/save-as/close are \
-         all absent, not disabled"
+        "7",
+        "Open, Recents, Save, Save As, Close, separator, Quit"
+    );
+    assert_eq!(
+        recorded(&mut probe, "open-text"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-project-open"))
+            .to_string()
+    );
+    assert_eq!(recorded(&mut probe, "open-shortcut"), "Ctrl+O");
+    assert_eq!(
+        recorded(&mut probe, "recents-title"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-project-recent"))
+            .to_string()
+    );
+    assert_eq!(
+        recorded(&mut probe, "save-text"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-project-save"))
+            .to_string()
+    );
+    assert_eq!(recorded(&mut probe, "save-shortcut"), "Ctrl+S");
+    assert_eq!(
+        recorded(&mut probe, "save-as-text"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-project-save-as"))
+            .to_string()
+    );
+    assert_eq!(
+        recorded(&mut probe, "close-text"),
+        translation_bridge
+            .pin_mut()
+            .tr(&QString::from("workspace-menu-project-close"))
+            .to_string()
     );
     assert_eq!(
         recorded(&mut probe, "quit-text"),

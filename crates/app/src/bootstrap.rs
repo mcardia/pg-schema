@@ -164,8 +164,8 @@
 //! assumed another was still alive at that point — worth re-checking
 //! against this section if that ever changes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use cxx_qt::Threading;
@@ -176,6 +176,8 @@ use cxx_qt_lib::{
 use tracing_appender::non_blocking::WorkerGuard;
 
 use adapter_config::{JsonDefinitionStore, JsonLanguageOverrideStore};
+use pg_schema_core::layout::LayoutSnapshot;
+use pg_schema_core::workspace_state::WorkspaceState;
 use ui::connection_manager::qobject::ConnectionManagerBridge;
 use ui::definitions_model::qobject::DefinitionsModel;
 use ui::i18n::bridge_state::LanguageOverridePersister;
@@ -183,10 +185,14 @@ use ui::i18n::catalog::CatalogRegistry;
 use ui::i18n::resolver::Resolver;
 use ui::i18n_bridge::qobject::TranslationBridge;
 use ui::import_wizard::qobject::ImportWizardBridge;
+use ui::project_bridge::qobject::ProjectBridge;
 use ui::undo_bridge::qobject::UndoHistoryBridge;
 use ui::workspace_model::qobject::WorkspaceModel;
 
 use crate::composition::{self, Composition};
+use crate::project_service::WorkingProject;
+use crate::project_wiring::{ProjectServicePort, RecentProjectsPort};
+use crate::recent_projects::RecentProjects;
 use crate::{i18n_wiring, locale_change_filter, qobject_variant, telemetry};
 
 /// The application's root QML document: `crates/ui/qml/main.qml`, compiled
@@ -212,6 +218,7 @@ pub struct Bootstrap {
     pub workspace_model: cxx::UniquePtr<WorkspaceModel>,
     pub import_wizard_bridge: cxx::UniquePtr<ImportWizardBridge>,
     pub undo_history_bridge: cxx::UniquePtr<UndoHistoryBridge>,
+    pub project_bridge: cxx::UniquePtr<ProjectBridge>,
     pub translation_bridge: cxx::UniquePtr<TranslationBridge>,
     pub engine: cxx::UniquePtr<QQmlApplicationEngine>,
     pub app: cxx::UniquePtr<QGuiApplication>,
@@ -362,6 +369,48 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
     // 20): no `configure` call, no adapter -- see the module doc's own "The
     // undo-history bridge" section.
     let mut undo_history_bridge = UndoHistoryBridge::new();
+    let workspace_slot = Arc::new(Mutex::new(WorkspaceState::new()));
+    undo_history_bridge
+        .pin_mut()
+        .share_current_workspace(Arc::clone(&workspace_slot));
+
+    let recents = Arc::new(
+        RecentProjects::xdg()
+            .context("failed to resolve the recent-projects XDG config directory")?,
+    );
+    let layout_cell = Arc::new(Mutex::new(LayoutSnapshot::new()));
+    workspace_model
+        .pin_mut()
+        .configure_layout_cell(Arc::clone(&layout_cell));
+
+    let mut project_bridge = ProjectBridge::new();
+    project_bridge.pin_mut().configure(
+        Arc::new(ProjectServicePort::new(Arc::clone(&composition.project))),
+        Arc::new(RecentProjectsPort::new(Arc::clone(&recents))),
+        workspace_slot,
+        workspace_model.pin_mut().qt_thread(),
+    );
+    project_bridge.pin_mut().configure_layout_cell(layout_cell);
+    project_bridge
+        .pin_mut()
+        .configure_undo(undo_history_bridge.pin_mut().qt_thread());
+
+    {
+        let project = Arc::clone(&composition.project);
+        let project_thread = project_bridge.pin_mut().qt_thread();
+        import_wizard_bridge
+            .pin_mut()
+            .configure_imported_project_sink(Arc::new(move |schemas, extensions| {
+                project.set_working(WorkingProject::new(
+                    schemas,
+                    extensions,
+                    LayoutSnapshot::new(),
+                ));
+                let _ = project_thread.queue(|bridge| {
+                    bridge.notify_imported();
+                });
+            }));
+    }
 
     // The real system locale (`QLocale::system().bcp47Name()`) is read only
     // now, after `QGuiApplication::new()` above has run.
@@ -407,6 +456,10 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
         QString::from("workspaceModel"),
         qobject_variant::qobject_to_qvariant(workspace_model.pin_mut().upcast_pin()),
     );
+    initial_properties.insert(
+        QString::from("projectBridge"),
+        qobject_variant::qobject_to_qvariant(project_bridge.pin_mut().upcast_pin()),
+    );
     engine_pin
         .as_mut()
         .set_initial_properties(&initial_properties);
@@ -447,6 +500,7 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
         workspace_model,
         import_wizard_bridge,
         undo_history_bridge,
+        project_bridge,
         translation_bridge,
         engine,
         app,
