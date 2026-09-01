@@ -34,7 +34,7 @@ next time the app starts, with no rebuild or reinstall required.
 - Import every PostgreSQL entity type — tables (including partitioned tables and partitions), columns, every data type (enums, domains, composites), constraints and indexes (including partial/expression indexes and operator classes), views, materialized views, functions, procedures, triggers, sequences, extensions (tracked once per database, not per schema), and row-level security policies
 - Get identical results whether the target server runs PostgreSQL 14, 15, 16, or 17, and import a database of around 200 tables in well under a second — comfortably inside the PRD's 30-second target
 - Trust that a dropped connection or a privilege revoked mid-import aborts cleanly with a clear message, leaving any existing model untouched
-- Launch into a main window with a menu bar (Project, Edit, Database) that fills in as each feature lands, and a startup screen offering to manage connections or import a database — reached well under two seconds after a cold start
+- Launch into a main window with a menu bar (Project, Edit, Database) that fills in as each feature lands, and a startup screen offering to manage connections, import a database, or open a recent project — reached well under two seconds after a cold start
 - See a completed import laid out as one tab per schema, with a single tree on the left, collapsible per schema, listing every imported object grouped by kind
 
 **Diagram layout is implemented.** Each schema tab renders a real, interactive diagram of that schema's tables:
@@ -44,7 +44,16 @@ next time the app starts, with no rebuild or reinstall required.
 - Two layout modes: *preserve my layout* (the default) keeps your arrangement when the underlying model changes, placing any new tables intelligently around it; *accept automatic changes* lets the engine re-place freely
 - Reset a diagram to a fresh automatic layout on demand — confirmation is asked first whenever it would discard an arrangement you made — and undo any individual move or reset
 - Missing or corrupted layout data recovers automatically to a fresh automatic layout, with a warning, never a crash
-- Two narrow, known limitations: a self-referencing relationship and a relationship that crosses schemas do not currently draw a connector line, though the related tables still appear; saving and reopening a project does not yet restore an arrangement, since project files aren't implemented yet (below)
+- Two narrow, known limitations: a self-referencing relationship and a relationship that crosses schemas do not currently draw a connector line, though the related tables still appear
+
+**Project save and load is implemented.** Users can:
+
+- Save the current model and diagram layout as a project directory of pretty-printed JSON — one model file per database schema, a separate layout file, and a manifest — and open that directory back into the same working state, including table positions
+- Save As into a new folder; the first save asks where to put the project; saving into a folder that already has files asks for confirmation first
+- See unsaved changes in the window title, and get a Save / Discard / Cancel prompt when closing the project or quitting the app
+- Reopen recent projects from the Project menu or the startup screen; a folder that has been moved or deleted stays listed and can be removed
+- Trust that a crash mid-save leaves the last good project loadable, that a second save with no edits produces no git diff, that an edit to one schema or a table move touches only the files that changed, and that a damaged or invalid file is refused with the file and field named — never a half-loaded project
+- Edit the JSON by hand or with an AI: unknown fields survive the next save where the format says so, and no connection host or password is ever written into the project
 
 **Undo history is implemented.** Every diagram change made during an editing session can be undone and redone:
 
@@ -55,12 +64,11 @@ next time the app starts, with no rebuild or reinstall required.
 
 **Planned next**, in implementation order:
 
-1. Saving and loading projects
-2. Visual editing of every PostgreSQL entity type, including row-level security policies
-3. DDL generation from the model
-4. Live synchronization to a connected database, with drift detection
-5. Read-only, paged data browsing
-6. Theming that follows the desktop's dark/light preference, with manual override
+1. Visual editing of every PostgreSQL entity type, including row-level security policies
+2. DDL generation from the model
+3. Live synchronization to a connected database, with drift detection
+4. Read-only, paged data browsing
+5. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 

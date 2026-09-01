@@ -21,4 +21,4 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 12. App: save/save-as/load service on the background runtime; save-as onto non-empty directory confirmation; 200-table performance test (save < 1 s, load < 2 s, UI responsive)
 - [x] 13. App: recent-projects list via the app-level config mechanism — round-trip, missing-path flagging, corrupt-list reset
 - [x] 14. UI: native save-as/open dialogs, dirty indicator, save/discard/cancel close prompt, recent-projects menu
-- [ ] 15. Docs gate (writer fields all documented + schema-covered) + README feature-summary update
+- [x] 15. Docs gate (writer fields all documented + schema-covered) + README feature-summary update
