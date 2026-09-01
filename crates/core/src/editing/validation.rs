@@ -2,10 +2,9 @@
 //! identifier rules, quoting support, and the reserved-word non-blocking
 //! warning.
 //!
-//! This module is the identifier slice of the engine C4 names
-//! `ValidationEngine`. Namespace-aware uniqueness (task 3) and
-//! contradictory-definition checks (task 4) are not here. There is no
-//! apply / commit pipeline.
+//! This module is the identifier and uniqueness slices of the engine C4
+//! names `ValidationEngine`. Contradictory-definition checks (task 4)
+//! are not here. There is no apply / commit pipeline.
 //!
 //! ## ObjectName is the name; this module does not invent a second grammar
 //!
@@ -28,6 +27,10 @@
 
 use thiserror::Error;
 
+mod uniqueness;
+
+pub use uniqueness::validate_name_uniqueness;
+
 /// PostgreSQL `NAMEDATALEN` - 1: the maximum identifier length in bytes.
 pub const MAX_IDENTIFIER_BYTES: usize = 63;
 
@@ -40,8 +43,8 @@ pub enum Severity {
     Warning,
 }
 
-/// Machine-readable identifier-check outcome. `Display` is for logs
-/// only — the UI maps each variant to an i18n key
+/// Machine-readable validation outcome. `Display` is for logs only —
+/// the UI maps each variant to an i18n key
 /// (docs/standards/logging-errors.md).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DiagnosticKind {
@@ -60,6 +63,10 @@ pub enum DiagnosticKind {
     /// severity is always [`Severity::Warning`].
     #[error("reserved word used as an identifier")]
     ReservedWord,
+    /// The catalog name is already taken in the PostgreSQL namespace
+    /// this entity belongs to. `name` is the colliding catalog name.
+    #[error("name {name} is already used in this namespace")]
+    DuplicateName { name: String },
 }
 
 /// Field-level diagnostic (C4 `Diagnostic`).
@@ -71,6 +78,14 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn error(field: &str, kind: DiagnosticKind) -> Self {
+        Self {
+            field: Some(field.to_string()),
+            severity: Severity::Error,
+            kind,
+        }
+    }
+
     pub fn field(&self) -> Option<&str> {
         self.field.as_deref()
     }
@@ -91,6 +106,10 @@ pub struct ValidationReport {
 }
 
 impl ValidationReport {
+    fn push(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+    }
+
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
