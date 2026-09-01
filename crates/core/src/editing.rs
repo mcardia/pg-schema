@@ -2,9 +2,10 @@
 //! delete operations over the in-memory ADR-007 model (ADR-003: all
 //! editing semantics live in the pure domain core). Task 1 landed the
 //! edit-operation catalog. Task 2 landed the identifier slice of the
-//! validation engine. This task (`specs/model-editing/tasks.md` task 3)
-//! lands namespace-aware name uniqueness — [`validation`]'s own module
-//! docs name the coverage. Contradictory-definition checks, apply,
+//! validation engine. Task 3 landed namespace-aware name uniqueness.
+//! This task (`specs/model-editing/tasks.md` task 4) lands
+//! contradictory-definition checks and the field-path grammar
+//! [`validation::FieldPath`] produces for C4 `Diagnostic.field`. Apply,
 //! impact analysis, and ADR-011 snapshot commit are later tasks in the
 //! same feature.
 
@@ -13,6 +14,6 @@ mod validation;
 
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use validation::{
-    Diagnostic, DiagnosticKind, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
-    validate_identifier, validate_name_uniqueness,
+    Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
+    validate_contradictory_definitions, validate_identifier, validate_name_uniqueness,
 };

@@ -1,7 +1,10 @@
 //! Namespace-aware name uniqueness (`specs/model-editing/tasks.md` task 3).
 //!
 //! Namespaces follow PostgreSQL catalog rules, not a flattened
-//! schema-wide name set. The in-memory model is the same split
+//! schema-wide name set. Nested name clashes emit [`super::FieldPath`]
+//! strings (`columns[1].name`, `indexes[0].name`, …) so the diagnostic
+//! points at the draft field; the entity's own catalog name still uses
+//! `name`. The in-memory model is the same split
 //! [`crate::model::SchemaModel`] / [`crate::model::Extension`] already
 //! use (`SchemaModel` is per-schema; extensions are database-scoped).
 //!
@@ -46,7 +49,7 @@
 //!
 //! Delete never introduces a name clash and returns an empty report.
 
-use super::{Diagnostic, DiagnosticKind, ValidationReport};
+use super::{Diagnostic, DiagnosticKind, FieldPath, ValidationReport};
 use crate::editing::{EditOperation, EntityDraft};
 use crate::model::{
     Argument, ArgumentMode, ConstraintKind, EntityId, Extension, MaterializedView, ObjectName,
@@ -54,7 +57,9 @@ use crate::model::{
 };
 use std::collections::HashSet;
 
-const NAME_FIELD: &str = "name";
+fn name_path() -> FieldPath {
+    FieldPath::new("name")
+}
 
 /// Validates that `operation`'s proposed name is free in the PostgreSQL
 /// catalog namespace it belongs to, against `schemas` plus the
@@ -189,6 +194,7 @@ fn check_draft(
             }
             reject_duplicate_names(
                 &mut report,
+                "columns",
                 view.columns().iter().map(|column| column.name()),
             );
         }
@@ -196,7 +202,7 @@ fn check_draft(
             schema,
             materialized_view,
         } => {
-            reject_duplicate_names(&mut report, matview_pg_class_names(materialized_view));
+            reject_intra_draft_matview_pg_class(&mut report, materialized_view);
             if let Some(owner) = schema_named(schemas, schema) {
                 let relation_skip = skip_nested_pg_class_vacated_by_matview(
                     matview_by_id(schemas, materialized_view.id()),
@@ -208,12 +214,19 @@ fn check_draft(
                     materialized_view.name(),
                     &relation_skip,
                 );
-                for index in materialized_view.indexes() {
-                    reject_if_taken(&mut report, pg_class_occupants(owner), index.name(), skip);
+                for (index, index_def) in materialized_view.indexes().iter().enumerate() {
+                    reject_at(
+                        &mut report,
+                        pg_class_occupants(owner),
+                        index_def.name(),
+                        skip,
+                        &FieldPath::new("indexes").at(index).field("name"),
+                    );
                 }
             }
             reject_duplicate_names(
                 &mut report,
+                "columns",
                 materialized_view
                     .columns()
                     .iter()
@@ -221,6 +234,7 @@ fn check_draft(
             );
             reject_duplicate_names(
                 &mut report,
+                "indexes",
                 materialized_view.indexes().iter().map(|index| index.name()),
             );
         }
@@ -286,14 +300,21 @@ fn check_draft(
                     domain_type.name(),
                     skip,
                 );
-                for check in domain_type.check_constraints() {
+                for (index, check) in domain_type.check_constraints().iter().enumerate() {
                     if let Some(name) = check.name() {
-                        reject_if_taken(&mut report, constraint_occupants(owner), name, skip);
+                        reject_at(
+                            &mut report,
+                            constraint_occupants(owner),
+                            name,
+                            skip,
+                            &FieldPath::new("checkConstraints").at(index).field("name"),
+                        );
                     }
                 }
             }
             reject_duplicate_names(
                 &mut report,
+                "checkConstraints",
                 domain_type
                     .check_constraints()
                     .iter()
@@ -314,6 +335,7 @@ fn check_draft(
             }
             reject_duplicate_names(
                 &mut report,
+                "attributes",
                 composite_type
                     .attributes()
                     .iter()
@@ -348,7 +370,7 @@ fn check_table_like(
     table: &Table,
     skip: &HashSet<EntityId>,
 ) {
-    reject_duplicate_names(report, table_pg_class_names(table));
+    reject_intra_draft_pg_class(report, table);
     if let Some(owner) = schema_named(schemas, schema) {
         let relation_skip =
             skip_nested_pg_class_vacated_by_table(table_by_id(schemas, table.id()), table);
@@ -358,31 +380,61 @@ fn check_table_like(
             table.name(),
             &relation_skip,
         );
-        for constraint in table.constraints() {
-            reject_if_taken(report, constraint_occupants(owner), constraint.name(), skip);
+        for (index, constraint) in table.constraints().iter().enumerate() {
+            let path = FieldPath::new("constraints").at(index).field("name");
+            reject_at(
+                report,
+                constraint_occupants(owner),
+                constraint.name(),
+                skip,
+                &path,
+            );
             if constraint_occupies_pg_class(constraint.kind()) {
-                reject_if_taken(report, pg_class_occupants(owner), constraint.name(), skip);
+                reject_at(
+                    report,
+                    pg_class_occupants(owner),
+                    constraint.name(),
+                    skip,
+                    &path,
+                );
             }
         }
-        for index in table.indexes() {
-            reject_if_taken(report, pg_class_occupants(owner), index.name(), skip);
+        for (index, index_def) in table.indexes().iter().enumerate() {
+            reject_at(
+                report,
+                pg_class_occupants(owner),
+                index_def.name(),
+                skip,
+                &FieldPath::new("indexes").at(index).field("name"),
+            );
         }
     }
-    reject_duplicate_names(report, table.columns().iter().map(|column| column.name()));
     reject_duplicate_names(
         report,
+        "columns",
+        table.columns().iter().map(|column| column.name()),
+    );
+    reject_duplicate_names(
+        report,
+        "constraints",
         table
             .constraints()
             .iter()
             .map(|constraint| constraint.name()),
     );
-    reject_duplicate_names(report, table.indexes().iter().map(|index| index.name()));
     reject_duplicate_names(
         report,
+        "indexes",
+        table.indexes().iter().map(|index| index.name()),
+    );
+    reject_duplicate_names(
+        report,
+        "rlsPolicies",
         table.rls_policies().iter().map(|policy| policy.name()),
     );
     reject_duplicate_names(
         report,
+        "triggers",
         table.triggers().iter().map(|trigger| trigger.name()),
     );
 }
@@ -393,11 +445,21 @@ fn reject_if_taken(
     name: &ObjectName,
     skip: &HashSet<EntityId>,
 ) {
+    reject_at(report, occupants, name, skip, &name_path());
+}
+
+fn reject_at(
+    report: &mut ValidationReport,
+    occupants: Vec<Named>,
+    name: &ObjectName,
+    skip: &HashSet<EntityId>,
+    field: &FieldPath,
+) {
     if occupants
         .iter()
         .any(|occupant| occupant.name == *name && !skip.contains(&occupant.id))
     {
-        push_duplicate(report, name);
+        push_duplicate(report, field, name);
     }
 }
 
@@ -413,23 +475,67 @@ fn reject_if_routine_taken(
             && occupant.input_types == input_types
             && !skip.contains(&occupant.id)
     }) {
-        push_duplicate(report, name);
+        push_duplicate(report, &name_path(), name);
     }
 }
 
 fn reject_duplicate_names<'a>(
     report: &mut ValidationReport,
+    array_field: &'static str,
     names: impl IntoIterator<Item = &'a ObjectName>,
 ) {
     let mut seen = HashSet::new();
-    for name in names {
+    for (index, name) in names.into_iter().enumerate() {
         if !seen.insert(name.as_str()) {
-            push_duplicate(report, name);
+            push_duplicate(
+                report,
+                &FieldPath::new(array_field).at(index).field("name"),
+                name,
+            );
         }
     }
 }
 
-fn push_duplicate(report: &mut ValidationReport, name: &ObjectName) {
+fn reject_intra_draft_pg_class(report: &mut ValidationReport, table: &Table) {
+    let mut seen = HashSet::new();
+    seen.insert(table.name().as_str());
+    for (index, index_def) in table.indexes().iter().enumerate() {
+        if !seen.insert(index_def.name().as_str()) {
+            push_duplicate(
+                report,
+                &FieldPath::new("indexes").at(index).field("name"),
+                index_def.name(),
+            );
+        }
+    }
+    for (index, constraint) in table.constraints().iter().enumerate() {
+        if constraint_occupies_pg_class(constraint.kind())
+            && !seen.insert(constraint.name().as_str())
+        {
+            push_duplicate(
+                report,
+                &FieldPath::new("constraints").at(index).field("name"),
+                constraint.name(),
+            );
+        }
+    }
+}
+
+fn reject_intra_draft_matview_pg_class(report: &mut ValidationReport, view: &MaterializedView) {
+    let mut seen = HashSet::new();
+    seen.insert(view.name().as_str());
+    for (index, index_def) in view.indexes().iter().enumerate() {
+        if !seen.insert(index_def.name().as_str()) {
+            push_duplicate(
+                report,
+                &FieldPath::new("indexes").at(index).field("name"),
+                index_def.name(),
+            );
+        }
+    }
+}
+
+fn push_duplicate(report: &mut ValidationReport, field: &FieldPath, name: &ObjectName) {
     if report
         .diagnostics()
         .iter()
@@ -437,7 +543,7 @@ fn push_duplicate(report: &mut ValidationReport, name: &ObjectName) {
     {
         return;
     }
-    report.push(Diagnostic::error(NAME_FIELD, duplicate_kind(name)));
+    report.push(Diagnostic::at(field, duplicate_kind(name)));
 }
 
 fn duplicate_kind(name: &ObjectName) -> DiagnosticKind {
@@ -513,22 +619,6 @@ fn matview_by_id<'a>(schemas: &'a [SchemaModel], id: &EntityId) -> Option<&'a Ma
         .iter()
         .flat_map(SchemaModel::materialized_views)
         .find(|view| view.id() == id)
-}
-
-fn table_pg_class_names(table: &Table) -> impl Iterator<Item = &ObjectName> + '_ {
-    std::iter::once(table.name())
-        .chain(table.indexes().iter().map(|index| index.name()))
-        .chain(
-            table
-                .constraints()
-                .iter()
-                .filter(|constraint| constraint_occupies_pg_class(constraint.kind()))
-                .map(|constraint| constraint.name()),
-        )
-}
-
-fn matview_pg_class_names(view: &MaterializedView) -> impl Iterator<Item = &ObjectName> + '_ {
-    std::iter::once(view.name()).chain(view.indexes().iter().map(|index| index.name()))
 }
 
 fn nested_pg_class(table: &Table) -> impl Iterator<Item = (&EntityId, &ObjectName)> + '_ {
@@ -1104,10 +1194,14 @@ mod tests {
     }
 
     fn assert_duplicate(report: &ValidationReport, name: &str) {
+        assert_duplicate_at(report, name, "name");
+    }
+
+    fn assert_duplicate_at(report: &ValidationReport, name: &str, field: &str) {
         assert!(!report.is_valid());
         assert_eq!(report.diagnostics().len(), 1);
         let diagnostic = &report.diagnostics()[0];
-        assert_eq!(diagnostic.field(), Some(NAME_FIELD));
+        assert_eq!(diagnostic.field(), Some(field));
         assert_eq!(diagnostic.severity(), super::super::Severity::Error);
         assert_eq!(duplicate(report), Some(name));
     }
@@ -1874,9 +1968,10 @@ mod tests {
                 vec![],
             ),
         });
-        assert_duplicate(
+        assert_duplicate_at(
             &validate_name_uniqueness(&schemas, &[], &operation),
             "orders",
+            "indexes[0].name",
         );
     }
 
@@ -1894,9 +1989,10 @@ mod tests {
                 vec![],
             ),
         });
-        assert_duplicate(
+        assert_duplicate_at(
             &validate_name_uniqueness(&schemas, &[], &operation),
             "orders",
+            "constraints[0].name",
         );
     }
 
@@ -1914,7 +2010,11 @@ mod tests {
                 vec![],
             ),
         });
-        assert_duplicate(&validate_name_uniqueness(&schemas, &[], &operation), "foo");
+        assert_duplicate_at(
+            &validate_name_uniqueness(&schemas, &[], &operation),
+            "foo",
+            "constraints[0].name",
+        );
     }
 
     #[test]
@@ -1950,9 +2050,10 @@ mod tests {
                 None,
             ),
         });
-        assert_duplicate(
+        assert_duplicate_at(
             &validate_name_uniqueness(&schemas, &[], &operation),
             "order_totals",
+            "indexes[0].name",
         );
     }
 
@@ -1997,9 +2098,10 @@ mod tests {
                 vec![],
             ),
         });
-        assert_duplicate(
+        assert_duplicate_at(
             &validate_name_uniqueness(&schemas, &[], &operation),
             "positive_id",
+            "constraints[0].name",
         );
     }
 
@@ -2024,7 +2126,11 @@ mod tests {
                 ],
             ),
         });
-        assert_duplicate(&validate_name_uniqueness(&schemas, &[], &operation), "id");
+        assert_duplicate_at(
+            &validate_name_uniqueness(&schemas, &[], &operation),
+            "id",
+            "columns[1].name",
+        );
     }
 
     #[test]
@@ -2093,9 +2199,10 @@ mod tests {
                 table: renamed,
             },
         };
-        assert_duplicate(
+        assert_duplicate_at(
             &validate_name_uniqueness(&schemas, &[], &operation),
             "orders_idx",
+            "indexes[0].name",
         );
     }
 

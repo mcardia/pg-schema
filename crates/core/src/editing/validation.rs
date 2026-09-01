@@ -2,9 +2,9 @@
 //! identifier rules, quoting support, and the reserved-word non-blocking
 //! warning.
 //!
-//! This module is the identifier and uniqueness slices of the engine C4
-//! names `ValidationEngine`. Contradictory-definition checks (task 4)
-//! are not here. There is no apply / commit pipeline.
+//! This module is the identifier, uniqueness, and contradictory-
+//! definition slices of the engine C4 names `ValidationEngine`. There
+//! is no apply / commit pipeline.
 //!
 //! ## ObjectName is the name; this module does not invent a second grammar
 //!
@@ -27,8 +27,12 @@
 
 use thiserror::Error;
 
+mod contradictions;
+mod field_path;
 mod uniqueness;
 
+pub use contradictions::validate_contradictory_definitions;
+pub use field_path::FieldPath;
 pub use uniqueness::validate_name_uniqueness;
 
 /// PostgreSQL `NAMEDATALEN` - 1: the maximum identifier length in bytes.
@@ -67,6 +71,25 @@ pub enum DiagnosticKind {
     /// this entity belongs to. `name` is the colliding catalog name.
     #[error("name {name} is already used in this namespace")]
     DuplicateName { name: String },
+    /// `serial` / `bigserial` / `smallserial` combined with a generated
+    /// expression or identity. `data_type` is the catalog type string.
+    #[error("serial type {data_type} cannot combine with generated or identity")]
+    SerialAndGenerated { data_type: String },
+    /// A foreign key `referencedTable` is not in the model and is not
+    /// marked external.
+    #[error("referenced table {qualified_name} is not in the model")]
+    MissingReferencedTable { qualified_name: String },
+    /// A foreign key `referencedColumns` entry is not on the target
+    /// table. `qualified_name` is the referenced table.
+    #[error("referenced column {column} is not on {qualified_name}")]
+    MissingReferencedColumn {
+        qualified_name: String,
+        column: String,
+    },
+    /// A PK, unique, index, or FK names a column that is not on the
+    /// parent table.
+    #[error("column {column} is not on the parent table")]
+    MissingParentColumn { column: String },
 }
 
 /// Field-level diagnostic (C4 `Diagnostic`).
@@ -84,6 +107,10 @@ impl Diagnostic {
             severity: Severity::Error,
             kind,
         }
+    }
+
+    fn at(field: &FieldPath, kind: DiagnosticKind) -> Self {
+        Self::error(&field.to_string(), kind)
     }
 
     pub fn field(&self) -> Option<&str> {
