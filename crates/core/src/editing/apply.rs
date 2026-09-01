@@ -1,10 +1,12 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
 //! task 5), tables / columns (task 6), constraints (task 7), indexes
 //! (task 8), views / materialized views (task 9), functions /
-//! procedures / triggers (task 10), and sequences / enums / domains /
-//! composites (task 11).
+//! procedures / triggers (task 10), sequences / enums / domains /
+//! composites (task 11), and extensions / partitions / RLS policies
+//! (task 12).
 //!
-//! Pure functions over the existing [`SchemaModel`] list. This is the
+//! Pure functions over the existing [`SchemaModel`] list (and, for
+//! extensions, the database-scoped [`crate::model::Extension`] list). This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
 //! pipeline (validate → apply → commit), which task 15 owns.
 //!
@@ -56,6 +58,22 @@
 //! [`crate::model::DomainType`] (they are not [`EntityDraft::Constraint`])
 //! and are reconstructed as the draft carries them. Sequence `owned_by`
 //! is copied as-is and not rewritten. Expressions are not parsed.
+//! Extension create appends [`EntityDraft::Extension`] to the
+//! database-scoped extensions list (`&mut Vec<Extension>`), not a
+//! schema array — [`SchemaModel`] has no extensions field. Extension
+//! update replaces by draft EntityId. Partition create appends the
+//! draft's [`Table`] to the owning schema's `tables()` (partitions live
+//! in the same list as reverse-engineering). Parent context is
+//! `draft.schema` + `draft.parent_table`; apply does not create a second
+//! table list. Partition update replaces that Table by EntityId and
+//! preserves sibling tables. RLS-policy create appends to the parent
+//! table (`draft.schema` + `draft.table` name). RLS-policy update
+//! replaces by draft policy EntityId; reconstruction goes through
+//! [`crate::model::Table::new`] then [`SchemaModel::new`]. Table
+//! `rowSecurityEnabled` / `rowSecurityForced` are not this operation
+//! (those fields live on [`crate::model::Table`] and would be a table
+//! Update). Expressions on policies and partition bounds are stored
+//! as-is and not parsed.
 //!
 //! ## Rename does not rewrite references
 //!
@@ -74,25 +92,19 @@
 //!
 //! [`EditOperation::Delete`] of a schema, table, column, constraint,
 //! index, view, materialized view, function, procedure, trigger,
-//! sequence, enum, domain, or composite is owned by the cascade task
-//! (task 14: dangling FKs / views, schema delete as full-content
-//! impact). These entry points return a typed `*DeleteNotApplied` error
-//! rather than succeeding as a silent no-op or cascading. Function and
-//! procedure delete is not resolved by name either:
-//! [`super::EntityRef`] cannot distinguish overloads.
-//!
-//! ## Partitions are not this function
-//!
-//! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
-//! rejected as not a table, column, constraint, index, view,
-//! materialized-view, function, procedure, trigger, sequence, enum,
-//! domain, or composite operation.
+//! sequence, enum, domain, composite, extension, partition, or RLS
+//! policy is owned by the cascade task (task 14: dangling FKs / views,
+//! schema delete as full-content impact). These entry points return a
+//! typed `*DeleteNotApplied` error rather than succeeding as a silent
+//! no-op or cascading. Function and procedure delete is not resolved
+//! by name either: [`super::EntityRef`] cannot distinguish overloads.
 
 use thiserror::Error;
 
 use crate::model::{
-    Column, CompositeType, Constraint, DomainType, EnumType, Function, Index, MaterializedView,
-    ObjectName, Procedure, SchemaModel, Sequence, Table, Trigger, View,
+    Column, CompositeType, Constraint, DomainType, EnumType, Extension, Function, Index,
+    MaterializedView, ObjectName, Procedure, RlsPolicy, SchemaModel, Sequence, Table, Trigger,
+    View,
 };
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
@@ -392,6 +404,74 @@ pub enum ApplyCompositeError {
     /// The operation is not a composite create or update.
     #[error("operation is not a composite create or update")]
     NotComposite { kind: EntityKind },
+}
+
+/// Failures from [`apply_extension`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyExtensionError {
+    /// [`EditOperation::Update`] named an extension [`crate::model::EntityId`]
+    /// that is not in the extensions list.
+    #[error("extension {id} is not in the model")]
+    ExtensionNotFound { id: String },
+    /// Extension delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("extension delete is not applied by this function")]
+    ExtensionDeleteNotApplied { name: String },
+    /// The operation is not an extension create or update.
+    #[error("operation is not an extension create or update")]
+    NotExtension { kind: EntityKind },
+}
+
+/// Failures from [`apply_partition`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyPartitionError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// A partition create or update named a parent table that is not in
+    /// that schema.
+    #[error("table {name} is not in schema {schema}")]
+    ParentTableNotFound { schema: String, name: String },
+    /// [`EditOperation::Update`] named a partition [`crate::model::EntityId`]
+    /// that is not in the owning schema.
+    #[error("partition {id} is not in the model")]
+    PartitionNotFound { id: String },
+    /// Partition delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("partition delete is not applied by this function")]
+    PartitionDeleteNotApplied { name: String },
+    /// The operation is not a partition create or update.
+    #[error("operation is not a partition create or update")]
+    NotPartition { kind: EntityKind },
+}
+
+/// Failures from [`apply_rls_policy`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyRlsPolicyError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// An RLS-policy create or update named a parent table that is not
+    /// in that schema.
+    #[error("table {name} is not in schema {schema}")]
+    ParentTableNotFound { schema: String, name: String },
+    /// [`EditOperation::Update`] named an RLS-policy [`crate::model::EntityId`]
+    /// that is not on the parent table.
+    #[error("rls policy {id} is not in the model")]
+    RlsPolicyNotFound { id: String },
+    /// RLS-policy delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("rls policy delete is not applied by this function")]
+    RlsPolicyDeleteNotApplied { name: String },
+    /// The operation is not an RLS-policy create or update.
+    #[error("operation is not an rls policy create or update")]
+    NotRlsPolicy { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -1031,6 +1111,135 @@ pub fn apply_composite(
     }
 }
 
+/// Apply an extension create or update to `extensions`.
+///
+/// Create: [`EntityDraft::Extension`] is appended to the database-scoped
+/// list. This is not a schema array — [`SchemaModel`] has no extensions
+/// field. Update: the extension whose [`crate::model::EntityId`] matches
+/// the draft is replaced; sibling extensions are copied unchanged.
+/// Lookup uses the draft EntityId, not the [`super::EntityRef`] name.
+/// Delete is [`ApplyExtensionError::ExtensionDeleteNotApplied`].
+pub fn apply_extension(
+    extensions: &mut Vec<Extension>,
+    op: &EditOperation,
+) -> Result<(), ApplyExtensionError> {
+    match op {
+        EditOperation::Create(EntityDraft::Extension(extension)) => {
+            extensions.push(extension.clone());
+            Ok(())
+        }
+        EditOperation::Update {
+            target,
+            draft: EntityDraft::Extension(extension),
+        } if target.kind() == EntityKind::Extension => {
+            let position = extensions
+                .iter()
+                .position(|existing| existing.id() == extension.id())
+                .ok_or_else(|| ApplyExtensionError::ExtensionNotFound {
+                    id: extension.id().as_str().to_string(),
+                })?;
+            extensions[position] = extension.clone();
+            Ok(())
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::Extension => {
+            Err(ApplyExtensionError::ExtensionDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyExtensionError::NotExtension { kind: other.kind() }),
+    }
+}
+
+/// Apply a partition create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Partition`]'s [`Table`] is appended to the
+/// schema named by `draft.schema` (partitions live in
+/// [`SchemaModel::tables`], the same list reverse-engineering writes).
+/// The parent table (`draft.parent_table`) must already exist in that
+/// schema; apply does not create a second table list. An absent schema
+/// is [`ApplyPartitionError::SchemaNotFound`]; an absent parent is
+/// [`ApplyPartitionError::ParentTableNotFound`]. Update: the table whose
+/// [`crate::model::EntityId`] matches the draft partition is replaced;
+/// sibling tables (including the parent) and every other entity array
+/// are copied unchanged. Lookup uses the draft EntityId, not the
+/// [`super::EntityRef`] name. Delete is
+/// [`ApplyPartitionError::PartitionDeleteNotApplied`].
+pub fn apply_partition(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyPartitionError> {
+    match op {
+        EditOperation::Create(EntityDraft::Partition {
+            schema,
+            parent_table,
+            partition,
+        }) => replace_partition_in_schema(
+            schemas,
+            schema,
+            parent_table,
+            PartitionApply::Append(partition),
+        ),
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Partition {
+                    schema,
+                    parent_table,
+                    partition,
+                },
+        } if target.kind() == EntityKind::Partition => replace_partition_in_schema(
+            schemas,
+            schema,
+            parent_table,
+            PartitionApply::Replace(partition),
+        ),
+        EditOperation::Delete(target) if target.kind() == EntityKind::Partition => {
+            Err(ApplyPartitionError::PartitionDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyPartitionError::NotPartition { kind: other.kind() }),
+    }
+}
+
+/// Apply an RLS-policy create or update to `schemas`.
+///
+/// Create: [`EntityDraft::RlsPolicy`] is appended to the parent table
+/// (`draft.schema` + `draft.table` name). Update: the policy whose
+/// [`crate::model::EntityId`] matches the draft policy is replaced on
+/// that parent table; sibling policies and every other table field —
+/// including [`crate::model::RowSecurity`] flags — are copied unchanged.
+/// Delete is [`ApplyRlsPolicyError::RlsPolicyDeleteNotApplied`].
+pub fn apply_rls_policy(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyRlsPolicyError> {
+    match op {
+        EditOperation::Create(EntityDraft::RlsPolicy {
+            schema,
+            table,
+            policy,
+        }) => replace_rls_policy_on_parent(schemas, schema, table, RlsPolicyApply::Append(policy)),
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::RlsPolicy {
+                    schema,
+                    table,
+                    policy,
+                },
+        } if target.kind() == EntityKind::RlsPolicy => {
+            replace_rls_policy_on_parent(schemas, schema, table, RlsPolicyApply::Replace(policy))
+        }
+        EditOperation::Delete(target) if target.kind() == EntityKind::RlsPolicy => {
+            Err(ApplyRlsPolicyError::RlsPolicyDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyRlsPolicyError::NotRlsPolicy { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -1151,6 +1360,92 @@ fn replace_trigger_on_parent(
         }
     }
     tables[table_position] = with_triggers(&tables[table_position], triggers);
+    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    Ok(())
+}
+
+enum PartitionApply<'a> {
+    Append(&'a Table),
+    Replace(&'a Table),
+}
+
+fn replace_partition_in_schema(
+    schemas: &mut [SchemaModel],
+    schema_name: &ObjectName,
+    parent_table: &ObjectName,
+    apply: PartitionApply<'_>,
+) -> Result<(), ApplyPartitionError> {
+    let schema_position = schemas
+        .iter()
+        .position(|schema| schema.name() == schema_name)
+        .ok_or_else(|| ApplyPartitionError::SchemaNotFound {
+            name: schema_name.as_str().to_string(),
+        })?;
+    let mut tables = schemas[schema_position].tables().to_vec();
+    if !tables
+        .iter()
+        .any(|existing| existing.name() == parent_table)
+    {
+        return Err(ApplyPartitionError::ParentTableNotFound {
+            schema: schema_name.as_str().to_string(),
+            name: parent_table.as_str().to_string(),
+        });
+    }
+    match apply {
+        PartitionApply::Append(partition) => tables.push(partition.clone()),
+        PartitionApply::Replace(partition) => {
+            let partition_position = tables
+                .iter()
+                .position(|existing| existing.id() == partition.id())
+                .ok_or_else(|| ApplyPartitionError::PartitionNotFound {
+                    id: partition.id().as_str().to_string(),
+                })?;
+            tables[partition_position] = partition.clone();
+        }
+    }
+    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    Ok(())
+}
+
+enum RlsPolicyApply<'a> {
+    Append(&'a RlsPolicy),
+    Replace(&'a RlsPolicy),
+}
+
+fn replace_rls_policy_on_parent(
+    schemas: &mut [SchemaModel],
+    schema_name: &ObjectName,
+    table_name: &ObjectName,
+    apply: RlsPolicyApply<'_>,
+) -> Result<(), ApplyRlsPolicyError> {
+    let schema_position = schemas
+        .iter()
+        .position(|schema| schema.name() == schema_name)
+        .ok_or_else(|| ApplyRlsPolicyError::SchemaNotFound {
+            name: schema_name.as_str().to_string(),
+        })?;
+    let mut tables = schemas[schema_position].tables().to_vec();
+    let table_position = tables
+        .iter()
+        .position(|existing| existing.name() == table_name)
+        .ok_or_else(|| ApplyRlsPolicyError::ParentTableNotFound {
+            schema: schema_name.as_str().to_string(),
+            name: table_name.as_str().to_string(),
+        })?;
+    let mut policies = tables[table_position].rls_policies().to_vec();
+    match apply {
+        RlsPolicyApply::Append(policy) => policies.push(policy.clone()),
+        RlsPolicyApply::Replace(policy) => {
+            let policy_position = policies
+                .iter()
+                .position(|existing| existing.id() == policy.id())
+                .ok_or_else(|| ApplyRlsPolicyError::RlsPolicyNotFound {
+                    id: policy.id().as_str().to_string(),
+                })?;
+            policies[policy_position] = policy.clone();
+        }
+    }
+    tables[table_position] = with_rls_policies(&tables[table_position], policies);
     schemas[schema_position] = with_tables(&schemas[schema_position], tables);
     Ok(())
 }
@@ -1533,6 +1828,7 @@ fn with_columns(table: &Table, columns: Vec<Column>) -> Table {
         table.constraints().to_vec(),
         table.indexes().to_vec(),
         table.triggers().to_vec(),
+        table.rls_policies().to_vec(),
     )
 }
 
@@ -1543,6 +1839,7 @@ fn with_constraints(table: &Table, constraints: Vec<Constraint>) -> Table {
         constraints,
         table.indexes().to_vec(),
         table.triggers().to_vec(),
+        table.rls_policies().to_vec(),
     )
 }
 
@@ -1553,6 +1850,7 @@ fn with_indexes(table: &Table, indexes: Vec<Index>) -> Table {
         table.constraints().to_vec(),
         indexes,
         table.triggers().to_vec(),
+        table.rls_policies().to_vec(),
     )
 }
 
@@ -1563,6 +1861,18 @@ fn with_triggers(table: &Table, triggers: Vec<Trigger>) -> Table {
         table.constraints().to_vec(),
         table.indexes().to_vec(),
         triggers,
+        table.rls_policies().to_vec(),
+    )
+}
+
+fn with_rls_policies(table: &Table, rls_policies: Vec<RlsPolicy>) -> Table {
+    reconstruct_table(
+        table,
+        table.columns().to_vec(),
+        table.constraints().to_vec(),
+        table.indexes().to_vec(),
+        table.triggers().to_vec(),
+        rls_policies,
     )
 }
 
@@ -1572,6 +1882,7 @@ fn reconstruct_table(
     constraints: Vec<Constraint>,
     indexes: Vec<Index>,
     triggers: Vec<Trigger>,
+    rls_policies: Vec<RlsPolicy>,
 ) -> Table {
     Table::new(
         table.id().clone(),
@@ -1583,7 +1894,7 @@ fn reconstruct_table(
         indexes,
         triggers,
         table.row_security(),
-        table.rls_policies().to_vec(),
+        rls_policies,
         table.partitioning().cloned(),
         table.partition_membership().cloned(),
     )
@@ -1610,8 +1921,9 @@ mod tests {
         AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
         ColumnOrExpression, CompositeAttribute, CompositeType, Constraint, ConstraintKind,
         DataType, Deferrability, Definition, DeleteAction, DomainCheckConstraint, DomainType,
-        EntityId, EnumType, ExclusionElement, Function, Index, IndexColumn, Language, MatchType,
-        MaterializedView, OperatorClass, ParallelSafety, Procedure, Reference, ReferentialAction,
+        EntityId, EnumType, ExclusionElement, Extension, ExtensionVersion, Function, Index,
+        IndexColumn, Language, MatchType, MaterializedView, OperatorClass, ParallelSafety,
+        PartitionMembership, PolicyCommand, Procedure, Reference, ReferentialAction, RlsPolicy,
         RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent,
         TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
@@ -6660,5 +6972,868 @@ mod tests {
         );
         assert!(schemas[0].composite_types().is_empty());
         assert!(schemas[0].domain_types().is_empty());
+    }
+
+    fn simple_extension(extension_id: &str, extension_name: &str, version: &str) -> Extension {
+        Extension::new(
+            id(extension_id),
+            name(extension_name),
+            ExtensionVersion::new(version).unwrap(),
+            true,
+            Reference::new("public", false).unwrap(),
+            Some("kept".into()),
+        )
+    }
+
+    fn simple_partition(partition_id: &str, partition_name: &str, parent_qualified: &str) -> Table {
+        Table::new(
+            id(partition_id),
+            name(partition_name),
+            Some("kept".into()),
+            false,
+            vec![simple_column("col_id", "id")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            Some(PartitionMembership::new(
+                Reference::new(parent_qualified, false).unwrap(),
+                "FOR VALUES FROM (0) TO (100)",
+                false,
+            )),
+        )
+    }
+
+    fn simple_policy(policy_id: &str, policy_name: &str) -> RlsPolicy {
+        RlsPolicy::new(
+            id(policy_id),
+            name(policy_name),
+            true,
+            PolicyCommand::Select,
+            Vec::new(),
+            Some("true".into()),
+            None,
+            None,
+        )
+    }
+
+    fn table_with_policies(
+        table_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        policies: Vec<RlsPolicy>,
+        row_security: RowSecurity,
+    ) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            Some("kept".into()),
+            false,
+            columns,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            row_security,
+            policies,
+            None,
+            None,
+        )
+    }
+
+    fn extension_create(extension: Extension) -> EditOperation {
+        EditOperation::Create(EntityDraft::Extension(extension))
+    }
+
+    fn extension_update(target_name: &str, extension: Extension) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::new(name("public"), name(target_name), EntityKind::Extension)
+                .unwrap(),
+            draft: EntityDraft::Extension(extension),
+        }
+    }
+
+    fn partition_create(schema: &str, parent_table: &str, partition: Table) -> EditOperation {
+        EditOperation::Create(EntityDraft::Partition {
+            schema: name(schema),
+            parent_table: name(parent_table),
+            partition,
+        })
+    }
+
+    fn partition_update(
+        target_name: &str,
+        schema: &str,
+        parent_table: &str,
+        partition: Table,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::with_parent_table(
+                name(schema),
+                name(parent_table),
+                name(target_name),
+                EntityKind::Partition,
+            )
+            .unwrap(),
+            draft: EntityDraft::Partition {
+                schema: name(schema),
+                parent_table: name(parent_table),
+                partition,
+            },
+        }
+    }
+
+    fn rls_policy_create(schema: &str, table: &str, policy: RlsPolicy) -> EditOperation {
+        EditOperation::Create(EntityDraft::RlsPolicy {
+            schema: name(schema),
+            table: name(table),
+            policy,
+        })
+    }
+
+    fn rls_policy_update(
+        target_name: &str,
+        schema: &str,
+        table: &str,
+        policy: RlsPolicy,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::with_parent_table(
+                name(schema),
+                name(table),
+                name(target_name),
+                EntityKind::RlsPolicy,
+            )
+            .unwrap(),
+            draft: EntityDraft::RlsPolicy {
+                schema: name(schema),
+                table: name(table),
+                policy,
+            },
+        }
+    }
+
+    #[test]
+    fn create_appends_an_extension_to_the_list() {
+        let sibling = simple_extension("ext_citext", "citext", "1.6");
+        let mut extensions = vec![sibling.clone()];
+        let created = simple_extension("ext_pgcrypto", "pgcrypto", "1.3");
+        apply_extension(&mut extensions, &extension_create(created.clone())).unwrap();
+
+        assert_eq!(extensions, vec![sibling, created]);
+    }
+
+    #[test]
+    fn create_first_extension_into_an_empty_list_is_valid() {
+        let mut extensions = Vec::new();
+        let created = simple_extension("ext_pgcrypto", "pgcrypto", "1.3");
+        apply_extension(&mut extensions, &extension_create(created.clone())).unwrap();
+
+        assert_eq!(extensions, std::slice::from_ref(&created));
+    }
+
+    #[test]
+    fn update_replaces_the_extension_by_entity_id_and_preserves_siblings() {
+        let citext = simple_extension("ext_citext", "citext", "1.6");
+        let pgcrypto = simple_extension("ext_pgcrypto", "pgcrypto", "1.3");
+        let mut extensions = vec![citext.clone(), pgcrypto];
+        let renamed = simple_extension("ext_pgcrypto", "pgcrypto_renamed", "1.4");
+        apply_extension(
+            &mut extensions,
+            &extension_update("pgcrypto", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(extensions, vec![citext, renamed]);
+    }
+
+    #[test]
+    fn update_looks_up_the_extension_by_draft_entity_id_not_target_name() {
+        let mut extensions = vec![
+            simple_extension("ext_citext", "citext", "1.6"),
+            simple_extension("ext_pgcrypto", "pgcrypto", "1.3"),
+        ];
+        apply_extension(
+            &mut extensions,
+            &extension_update(
+                "citext",
+                simple_extension("ext_pgcrypto", "pgcrypto_renamed", "1.4"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(extensions[0].id().as_str(), "ext_citext");
+        assert_eq!(extensions[0].name().as_str(), "citext");
+        assert_eq!(extensions[1].id().as_str(), "ext_pgcrypto");
+        assert_eq!(extensions[1].name().as_str(), "pgcrypto_renamed");
+        assert_eq!(extensions[1].version().as_str(), "1.4");
+    }
+
+    #[test]
+    fn update_of_an_unknown_extension_entity_id_returns_a_typed_error() {
+        let original = vec![simple_extension("ext_citext", "citext", "1.6")];
+        let mut extensions = original.clone();
+        let err = apply_extension(
+            &mut extensions,
+            &extension_update("citext", simple_extension("ext_missing", "missing", "1.0")),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyExtensionError::ExtensionNotFound {
+                id: "ext_missing".into(),
+            }
+        );
+        assert_eq!(extensions, original);
+    }
+
+    #[test]
+    fn extension_delete_is_not_applied() {
+        let original = vec![simple_extension("ext_pgcrypto", "pgcrypto", "1.3")];
+        let mut extensions = original.clone();
+        let err = apply_extension(
+            &mut extensions,
+            &EditOperation::Delete(
+                EntityRef::new(name("public"), name("pgcrypto"), EntityKind::Extension).unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyExtensionError::ExtensionDeleteNotApplied {
+                name: "pgcrypto".into(),
+            }
+        );
+        assert_eq!(extensions, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_extension() {
+        let mut extensions = Vec::new();
+        let err = apply_extension(&mut extensions, &EditOperation::Create(partition_draft()))
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyExtensionError::NotExtension {
+                kind: EntityKind::Partition,
+            }
+        );
+        assert!(extensions.is_empty());
+    }
+
+    #[test]
+    fn non_extension_operations_are_rejected_by_apply_extension() {
+        let mut extensions = Vec::new();
+        let table_err = apply_extension(
+            &mut extensions,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyExtensionError::NotExtension {
+                kind: EntityKind::Table,
+            }
+        );
+        assert!(extensions.is_empty());
+    }
+
+    #[test]
+    fn create_appends_a_partition_to_the_owning_schema_tables() {
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let sibling = simple_table(
+            "tbl_invoices",
+            "invoices",
+            vec![simple_column("col_id", "id")],
+        );
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![parent.clone(), sibling.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let created = simple_partition("tbl_orders_p0", "orders_p0", "sales.orders");
+        apply_partition(
+            &mut schemas,
+            &partition_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables(), &[parent, sibling, created]);
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].comment(), Some("stock"));
+    }
+
+    #[test]
+    fn create_first_partition_alongside_the_parent_is_valid() {
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let mut schemas = vec![schema_with_table("sch_sales", "sales", parent.clone())];
+        let created = simple_partition("tbl_orders_p0", "orders_p0", "sales.orders");
+        apply_partition(
+            &mut schemas,
+            &partition_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables(), &[parent, created]);
+    }
+
+    #[test]
+    fn create_partition_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_partition(
+            &mut schemas,
+            &partition_create(
+                "sales",
+                "orders",
+                simple_partition("tbl_orders_p0", "orders_p0", "sales.orders"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn create_partition_with_an_absent_parent_table_is_an_error() {
+        let original = vec![empty_schema_model("sch_sales", "sales", None)];
+        let mut schemas = original.clone();
+        let err = apply_partition(
+            &mut schemas,
+            &partition_create(
+                "sales",
+                "orders",
+                simple_partition("tbl_orders_p0", "orders_p0", "sales.orders"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::ParentTableNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_partition_by_entity_id_and_preserves_siblings() {
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let p0 = simple_partition("tbl_orders_p0", "orders_p0", "sales.orders");
+        let p1 = simple_partition("tbl_orders_p1", "orders_p1", "sales.orders");
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("stock".into()),
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![parent.clone(), p0, p1.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let renamed = simple_partition("tbl_orders_p0", "orders_part0", "sales.orders");
+        apply_partition(
+            &mut schemas,
+            &partition_update("orders_p0", "sales", "orders", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables(), &[parent, renamed, p1]);
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+        assert_eq!(schemas[0].name().as_str(), "sales");
+    }
+
+    #[test]
+    fn update_looks_up_the_partition_by_draft_entity_id_not_target_name() {
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                parent,
+                simple_partition("tbl_orders_p0", "orders_p0", "sales.orders"),
+                simple_partition("tbl_orders_p1", "orders_p1", "sales.orders"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        apply_partition(
+            &mut schemas,
+            &partition_update(
+                "orders_p0",
+                "sales",
+                "orders",
+                simple_partition("tbl_orders_p1", "orders_part1", "sales.orders"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[1].id().as_str(), "tbl_orders_p0");
+        assert_eq!(schemas[0].tables()[1].name().as_str(), "orders_p0");
+        assert_eq!(schemas[0].tables()[2].id().as_str(), "tbl_orders_p1");
+        assert_eq!(schemas[0].tables()[2].name().as_str(), "orders_part1");
+    }
+
+    #[test]
+    fn update_of_an_unknown_partition_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_partition(
+            &mut schemas,
+            &partition_update(
+                "orders_p0",
+                "sales",
+                "orders",
+                simple_partition("tbl_missing", "orders_missing", "sales.orders"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::PartitionNotFound {
+                id: "tbl_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_partition_with_an_absent_parent_table_is_an_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_partition("tbl_orders_p0", "orders_p0", "sales.orders"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_partition(
+            &mut schemas,
+            &partition_update(
+                "orders_p0",
+                "sales",
+                "orders",
+                simple_partition("tbl_orders_p0", "orders_part0", "sales.orders"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::ParentTableNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_delete_is_not_applied() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_partition("tbl_orders_p0", "orders_p0", "sales.orders"),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_partition(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::with_parent_table(
+                    name("sales"),
+                    name("orders"),
+                    name("orders_p0"),
+                    EntityKind::Partition,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::PartitionDeleteNotApplied {
+                name: "orders_p0".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn table_draft_is_rejected_by_apply_partition() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err = apply_partition(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyPartitionError::NotPartition {
+                kind: EntityKind::Table,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
+    }
+
+    #[test]
+    fn non_partition_operations_are_rejected_by_apply_partition() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let extension_err = apply_partition(
+            &mut schemas,
+            &extension_create(simple_extension("ext_pgcrypto", "pgcrypto", "1.3")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            extension_err,
+            ApplyPartitionError::NotPartition {
+                kind: EntityKind::Extension,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
+    }
+
+    #[test]
+    fn create_appends_an_rls_policy_to_the_parent_table() {
+        let existing = simple_policy("pol_orders_select", "orders_select");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![existing.clone()],
+                RowSecurity::new(false, false),
+            ),
+        )];
+        let added = simple_policy("pol_orders_admin", "orders_admin");
+        apply_rls_policy(
+            &mut schemas,
+            &rls_policy_create("sales", "orders", added.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].rls_policies(), &[existing, added]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn create_first_rls_policy_on_an_existing_table_is_valid() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+        )];
+        let created = simple_policy("pol_orders_select", "orders_select");
+        apply_rls_policy(
+            &mut schemas,
+            &rls_policy_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].rls_policies(),
+            std::slice::from_ref(&created)
+        );
+    }
+
+    #[test]
+    fn create_rls_policy_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_rls_policy(
+            &mut schemas,
+            &rls_policy_create(
+                "sales",
+                "orders",
+                simple_policy("pol_orders_select", "orders_select"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyRlsPolicyError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn create_rls_policy_with_an_absent_parent_table_is_an_error() {
+        let original = vec![empty_schema_model("sch_sales", "sales", None)];
+        let mut schemas = original.clone();
+        let err = apply_rls_policy(
+            &mut schemas,
+            &rls_policy_create(
+                "sales",
+                "orders",
+                simple_policy("pol_orders_select", "orders_select"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyRlsPolicyError::ParentTableNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_rls_policy_by_entity_id_and_preserves_siblings() {
+        let select = simple_policy("pol_orders_select", "orders_select");
+        let admin = simple_policy("pol_orders_admin", "orders_admin");
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![select.clone(), admin],
+                RowSecurity::new(false, false),
+            ),
+        )];
+        let renamed = simple_policy("pol_orders_admin", "orders_admins");
+        apply_rls_policy(
+            &mut schemas,
+            &rls_policy_update("orders_admin", "sales", "orders", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].rls_policies(), &[select, renamed]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn update_looks_up_the_rls_policy_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![
+                    simple_policy("pol_orders_select", "orders_select"),
+                    simple_policy("pol_orders_admin", "orders_admin"),
+                ],
+                RowSecurity::new(false, false),
+            ),
+        )];
+        apply_rls_policy(
+            &mut schemas,
+            &rls_policy_update(
+                "orders_select",
+                "sales",
+                "orders",
+                simple_policy("pol_orders_admin", "orders_admins"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].rls_policies()[0].id().as_str(),
+            "pol_orders_select"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].rls_policies()[0].name().as_str(),
+            "orders_select"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].rls_policies()[1].id().as_str(),
+            "pol_orders_admin"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].rls_policies()[1].name().as_str(),
+            "orders_admins"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_rls_policy_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![simple_policy("pol_orders_select", "orders_select")],
+                RowSecurity::new(false, false),
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_rls_policy(
+            &mut schemas,
+            &rls_policy_update(
+                "orders_select",
+                "sales",
+                "orders",
+                simple_policy("pol_missing", "orders_missing"),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyRlsPolicyError::RlsPolicyNotFound {
+                id: "pol_missing".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn rls_policy_apply_does_not_change_row_security_flags() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                Vec::new(),
+                RowSecurity::new(true, true),
+            ),
+        )];
+        apply_rls_policy(
+            &mut schemas,
+            &rls_policy_create(
+                "sales",
+                "orders",
+                simple_policy("pol_orders_select", "orders_select"),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].row_security(),
+            RowSecurity::new(true, true)
+        );
+    }
+
+    #[test]
+    fn rls_policy_delete_is_not_applied() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_policies(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![simple_policy("pol_orders_select", "orders_select")],
+                RowSecurity::new(false, false),
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_rls_policy(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::with_parent_table(
+                    name("sales"),
+                    name("orders"),
+                    name("orders_select"),
+                    EntityKind::RlsPolicy,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyRlsPolicyError::RlsPolicyDeleteNotApplied {
+                name: "orders_select".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_rls_policy() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_rls_policy(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyRlsPolicyError::NotRlsPolicy {
+                kind: EntityKind::Partition,
+            }
+        );
+    }
+
+    #[test]
+    fn non_rls_policy_operations_are_rejected_by_apply_rls_policy() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_rls_policy(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyRlsPolicyError::NotRlsPolicy {
+                kind: EntityKind::Table,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
     }
 }
