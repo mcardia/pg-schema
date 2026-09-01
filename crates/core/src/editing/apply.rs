@@ -1,5 +1,5 @@
 //! Apply functions for schema lifecycle (`specs/model-editing/tasks.md`
-//! task 5) and tables / columns (task 6).
+//! task 5), tables / columns (task 6), and constraints (task 7).
 //!
 //! Pure functions over the existing [`SchemaModel`] list. This is the
 //! apply *function* layer, not the C4 `EditOperationService.apply`
@@ -14,33 +14,40 @@
 //! [`crate::model::EntityId`] matches the draft table, preserving sibling
 //! tables. Column create appends to the parent table (`draft.schema` +
 //! `draft.table` name). Column update replaces the column whose
-//! [`crate::model::EntityId`] matches the draft column. Table and column
-//! reconstruction goes through [`SchemaModel::new`] and
-//! [`crate::model::Table::new`].
+//! [`crate::model::EntityId`] matches the draft column. Constraint
+//! create appends [`EntityDraft::Constraint`]'s constraint to the parent
+//! table (same schema + table name lookup). Constraint update replaces
+//! the constraint whose [`crate::model::EntityId`] matches the draft
+//! constraint. All five [`crate::model::ConstraintKind`] variants share
+//! one [`crate::model::Constraint`] type, so they share one apply path.
+//! Table, column, and constraint reconstruction goes through
+//! [`SchemaModel::new`] and [`crate::model::Table::new`].
 //!
 //! ## Rename does not rewrite references
 //!
 //! A schema or table rename changes only that record.
 //! [`crate::model::Reference`] `qualifiedName` values inside tables,
-//! foreign keys, and other entities are left as they are. Rewriting
-//! those strings would be a separate engine this module does not own.
+//! foreign keys, and other entities are left as they are. Constraint
+//! apply does not rename tables; a foreign-key draft is copied as-is,
+//! including its `referenced_table` qualified name. Rewriting those
+//! strings would be a separate engine this module does not own.
 //!
 //! ## Delete is not this function
 //!
-//! [`EditOperation::Delete`] of a schema, table, or column is owned by
-//! the cascade task (task 14: dangling FKs / views, schema delete as
-//! full-content impact). These entry points return a typed
+//! [`EditOperation::Delete`] of a schema, table, column, or constraint
+//! is owned by the cascade task (task 14: dangling FKs / views, schema
+//! delete as full-content impact). These entry points return a typed
 //! `*DeleteNotApplied` error rather than succeeding as a silent no-op
 //! or cascading.
 //!
 //! ## Partitions are not this function
 //!
 //! [`EntityDraft::Partition`] is owned by task 12. Arriving here is
-//! rejected as not a table or column operation.
+//! rejected as not a table, column, or constraint operation.
 
 use thiserror::Error;
 
-use crate::model::{Column, ObjectName, SchemaModel, Table};
+use crate::model::{Column, Constraint, ObjectName, SchemaModel, Table};
 
 use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
 
@@ -96,6 +103,31 @@ pub enum ApplyTableColumnError {
     /// The operation is not a column create or update.
     #[error("operation is not a column create or update")]
     NotColumn { kind: EntityKind },
+}
+
+/// Failures from [`apply_constraint`]. Display is for logs only — the UI
+/// maps each variant to an i18n key
+/// (`docs/standards/logging-errors.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApplyConstraintError {
+    /// The draft named a schema that is not in the list.
+    #[error("schema {name} is not in the model")]
+    SchemaNotFound { name: String },
+    /// A constraint create or update named a parent table that is not in
+    /// that schema.
+    #[error("table {name} is not in schema {schema}")]
+    ParentTableNotFound { schema: String, name: String },
+    /// [`EditOperation::Update`] named a constraint [`crate::model::EntityId`]
+    /// that is not on the parent table.
+    #[error("constraint {id} is not in the model")]
+    ConstraintNotFound { id: String },
+    /// Constraint delete is owned by the cascade task; this function does
+    /// not apply it.
+    #[error("constraint delete is not applied by this function")]
+    ConstraintDeleteNotApplied { name: String },
+    /// The operation is not a constraint create or update.
+    #[error("operation is not a constraint create or update")]
+    NotConstraint { kind: EntityKind },
 }
 
 /// Apply a schema create or rename to `schemas`.
@@ -226,6 +258,54 @@ pub fn apply_column(
     }
 }
 
+/// Apply a constraint create or update to `schemas`.
+///
+/// Create: [`EntityDraft::Constraint`] is appended to the parent table
+/// (`draft.schema` + `draft.table` name). Update: the constraint whose
+/// [`crate::model::EntityId`] matches the draft constraint is replaced
+/// on that parent table; sibling constraints and every other table field
+/// are copied unchanged. All five [`crate::model::ConstraintKind`]
+/// variants travel as one [`Constraint`], so this function does not
+/// branch on kind. Delete is
+/// [`ApplyConstraintError::ConstraintDeleteNotApplied`].
+pub fn apply_constraint(
+    schemas: &mut [SchemaModel],
+    op: &EditOperation,
+) -> Result<(), ApplyConstraintError> {
+    match op {
+        EditOperation::Create(EntityDraft::Constraint {
+            schema,
+            table,
+            constraint,
+        }) => replace_constraint_on_parent(
+            schemas,
+            schema,
+            table,
+            ConstraintApply::Append(constraint),
+        ),
+        EditOperation::Update {
+            target,
+            draft:
+                EntityDraft::Constraint {
+                    schema,
+                    table,
+                    constraint,
+                },
+        } if target.kind() == EntityKind::Constraint => replace_constraint_on_parent(
+            schemas,
+            schema,
+            table,
+            ConstraintApply::Replace(constraint),
+        ),
+        EditOperation::Delete(target) if target.kind() == EntityKind::Constraint => {
+            Err(ApplyConstraintError::ConstraintDeleteNotApplied {
+                name: target.name().as_str().to_string(),
+            })
+        }
+        other => Err(ApplyConstraintError::NotConstraint { kind: other.kind() }),
+    }
+}
+
 enum ColumnApply<'a> {
     Append(&'a Column),
     Replace(&'a Column),
@@ -260,6 +340,49 @@ fn replace_column_on_parent(
         }
     }
     tables[table_position] = with_columns(&tables[table_position], columns);
+    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    Ok(())
+}
+
+enum ConstraintApply<'a> {
+    Append(&'a Constraint),
+    Replace(&'a Constraint),
+}
+
+fn replace_constraint_on_parent(
+    schemas: &mut [SchemaModel],
+    schema_name: &ObjectName,
+    table_name: &ObjectName,
+    apply: ConstraintApply<'_>,
+) -> Result<(), ApplyConstraintError> {
+    let schema_position = schemas
+        .iter()
+        .position(|schema| schema.name() == schema_name)
+        .ok_or_else(|| ApplyConstraintError::SchemaNotFound {
+            name: schema_name.as_str().to_string(),
+        })?;
+    let mut tables = schemas[schema_position].tables().to_vec();
+    let table_position = tables
+        .iter()
+        .position(|existing| existing.name() == table_name)
+        .ok_or_else(|| ApplyConstraintError::ParentTableNotFound {
+            schema: schema_name.as_str().to_string(),
+            name: table_name.as_str().to_string(),
+        })?;
+    let mut constraints = tables[table_position].constraints().to_vec();
+    match apply {
+        ConstraintApply::Append(constraint) => constraints.push(constraint.clone()),
+        ConstraintApply::Replace(constraint) => {
+            let constraint_position = constraints
+                .iter()
+                .position(|existing| existing.id() == constraint.id())
+                .ok_or_else(|| ApplyConstraintError::ConstraintNotFound {
+                    id: constraint.id().as_str().to_string(),
+                })?;
+            constraints[constraint_position] = constraint.clone();
+        }
+    }
+    tables[table_position] = with_constraints(&tables[table_position], constraints);
     schemas[schema_position] = with_tables(&schemas[schema_position], tables);
     Ok(())
 }
@@ -333,13 +456,21 @@ fn reconstruct_schema(
 }
 
 fn with_columns(table: &Table, columns: Vec<Column>) -> Table {
+    reconstruct_table(table, columns, table.constraints().to_vec())
+}
+
+fn with_constraints(table: &Table, constraints: Vec<Constraint>) -> Table {
+    reconstruct_table(table, table.columns().to_vec(), constraints)
+}
+
+fn reconstruct_table(table: &Table, columns: Vec<Column>, constraints: Vec<Constraint>) -> Table {
     Table::new(
         table.id().clone(),
         table.name().clone(),
         table.comment().map(str::to_string),
         table.unlogged(),
         columns,
-        table.constraints().to_vec(),
+        constraints,
         table.indexes().to_vec(),
         table.triggers().to_vec(),
         table.row_security(),
@@ -354,9 +485,9 @@ mod tests {
     use super::*;
     use crate::editing::EntityRef;
     use crate::model::{
-        Column, ColumnGenerationRule, Constraint, ConstraintKind, DataType, Deferrability,
-        DeleteAction, EntityId, EnumType, MatchType, Reference, ReferentialAction, RowSecurity,
-        Table,
+        AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
+        Constraint, ConstraintKind, DataType, Deferrability, DeleteAction, EntityId, EnumType,
+        ExclusionElement, MatchType, Reference, ReferentialAction, RowSecurity, Table,
     };
 
     fn id(value: &str) -> EntityId {
@@ -1322,6 +1453,528 @@ mod tests {
             table_err,
             ApplyTableColumnError::NotColumn {
                 kind: EntityKind::Table,
+            }
+        );
+        assert!(schemas[0].tables().is_empty());
+    }
+
+    fn primary_key(constraint_id: &str, constraint_name: &str, columns: &[&str]) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::PrimaryKey {
+                columns: columns.iter().map(|column| (*column).to_string()).collect(),
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        )
+    }
+
+    fn unique_key(constraint_id: &str, constraint_name: &str, columns: &[&str]) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::Unique {
+                columns: columns.iter().map(|column| (*column).to_string()).collect(),
+                include: vec![],
+                nulls_not_distinct: false,
+                deferrability: Deferrability::NotDeferrable,
+            },
+        )
+    }
+
+    fn foreign_key(
+        constraint_id: &str,
+        constraint_name: &str,
+        columns: &[&str],
+        qualified: &str,
+        referenced_columns: &[&str],
+    ) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::ForeignKey {
+                columns: columns.iter().map(|column| (*column).to_string()).collect(),
+                referenced_table: Reference::new(qualified, false).unwrap(),
+                referenced_columns: referenced_columns
+                    .iter()
+                    .map(|column| (*column).to_string())
+                    .collect(),
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        )
+    }
+
+    fn check_constraint(
+        constraint_id: &str,
+        constraint_name: &str,
+        expression: &str,
+    ) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::Check(CheckConstraintDetails::new(expression, false, false).unwrap()),
+        )
+    }
+
+    fn exclusion_constraint(
+        constraint_id: &str,
+        constraint_name: &str,
+        column: &str,
+        operator: &str,
+    ) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::Exclusion {
+                using: AccessMethod::new("gist").unwrap(),
+                elements: vec![ExclusionElement::new(
+                    ColumnOrExpression::Column(column.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    operator,
+                )],
+                predicate: None,
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        )
+    }
+
+    fn table_with_constraints(
+        table_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        constraints: Vec<Constraint>,
+    ) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            Some("kept".into()),
+            false,
+            columns,
+            constraints,
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn constraint_create(schema: &str, table: &str, constraint: Constraint) -> EditOperation {
+        EditOperation::Create(EntityDraft::Constraint {
+            schema: name(schema),
+            table: name(table),
+            constraint,
+        })
+    }
+
+    fn constraint_update(
+        target_name: &str,
+        schema: &str,
+        table: &str,
+        constraint: Constraint,
+    ) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::with_parent_table(
+                name(schema),
+                name(table),
+                name(target_name),
+                EntityKind::Constraint,
+            )
+            .unwrap(),
+            draft: EntityDraft::Constraint {
+                schema: name(schema),
+                table: name(table),
+                constraint,
+            },
+        }
+    }
+
+    fn all_constraint_kinds() -> [Constraint; 5] {
+        [
+            primary_key("con_pk", "orders_pkey", &["id"]),
+            unique_key("con_unique", "orders_email_key", &["email"]),
+            foreign_key(
+                "con_fk",
+                "orders_customer_fk",
+                &["customer_id"],
+                "sales.customers",
+                &["id"],
+            ),
+            check_constraint("con_check", "orders_total_chk", "total >= 0"),
+            exclusion_constraint("con_excl", "orders_during_excl", "during", "&&"),
+        ]
+    }
+
+    #[test]
+    fn create_appends_a_constraint_to_the_parent_table() {
+        let existing = unique_key("con_unique", "orders_email_key", &["email"]);
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![existing.clone()],
+            ),
+        )];
+        let added = primary_key("con_pk", "orders_pkey", &["id"]);
+        apply_constraint(
+            &mut schemas,
+            &constraint_create("sales", "orders", added.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].constraints(), &[existing, added]);
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].enum_types()[0].name().as_str(), "status");
+    }
+
+    #[test]
+    fn create_appends_each_constraint_kind() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                Vec::new(),
+            ),
+        )];
+        let kinds = all_constraint_kinds();
+        for constraint in &kinds {
+            apply_constraint(
+                &mut schemas,
+                &constraint_create("sales", "orders", constraint.clone()),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(schemas[0].tables()[0].constraints(), &kinds);
+    }
+
+    #[test]
+    fn create_first_constraint_on_an_existing_table_is_valid() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+        )];
+        let created = primary_key("con_pk", "orders_pkey", &["id"]);
+        apply_constraint(
+            &mut schemas,
+            &constraint_create("sales", "orders", created.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].constraints(),
+            std::slice::from_ref(&created)
+        );
+    }
+
+    #[test]
+    fn create_constraint_with_an_absent_schema_is_an_error() {
+        let original = vec![empty_schema_model("sch_hr", "hr", None)];
+        let mut schemas = original.clone();
+        let err = apply_constraint(
+            &mut schemas,
+            &constraint_create(
+                "sales",
+                "orders",
+                primary_key("con_pk", "orders_pkey", &["id"]),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyConstraintError::SchemaNotFound {
+                name: "sales".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn create_constraint_with_an_absent_parent_table_is_an_error() {
+        let original = vec![empty_schema_model("sch_sales", "sales", None)];
+        let mut schemas = original.clone();
+        let err = apply_constraint(
+            &mut schemas,
+            &constraint_create(
+                "sales",
+                "orders",
+                primary_key("con_pk", "orders_pkey", &["id"]),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyConstraintError::ParentTableNotFound {
+                schema: "sales".into(),
+                name: "orders".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn update_replaces_the_constraint_by_entity_id_and_preserves_siblings() {
+        let pk = primary_key("con_pk", "orders_pkey", &["id"]);
+        let unique = unique_key("con_unique", "orders_email_key", &["email"]);
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![pk.clone(), unique],
+            ),
+        )];
+        let renamed = unique_key("con_unique", "orders_email_uniq", &["email"]);
+        apply_constraint(
+            &mut schemas,
+            &constraint_update("orders_email_key", "sales", "orders", renamed.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(schemas[0].tables()[0].constraints(), &[pk, renamed]);
+        assert_eq!(schemas[0].tables()[0].comment(), Some("kept"));
+        assert_eq!(schemas[0].tables()[0].columns()[0].name().as_str(), "id");
+    }
+
+    #[test]
+    fn update_replaces_each_constraint_kind() {
+        let original = all_constraint_kinds();
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                original.to_vec(),
+            ),
+        )];
+        let updated = [
+            primary_key("con_pk", "orders_pk", &["id", "code"]),
+            Constraint::new(
+                id("con_unique"),
+                name("orders_email_uniq"),
+                ConstraintKind::Unique {
+                    columns: vec!["email".into()],
+                    include: vec![],
+                    nulls_not_distinct: true,
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            ),
+            Constraint::new(
+                id("con_fk"),
+                name("orders_customer_fkey"),
+                ConstraintKind::ForeignKey {
+                    columns: vec!["customer_id".into()],
+                    referenced_table: Reference::new("sales.customers", false).unwrap(),
+                    referenced_columns: vec!["id".into()],
+                    on_delete: DeleteAction::Cascade,
+                    on_update: ReferentialAction::NoAction,
+                    match_type: MatchType::Simple,
+                    deferrability: Deferrability::NotDeferrable,
+                    not_valid: false,
+                },
+            ),
+            check_constraint("con_check", "orders_total_pos", "total > 0"),
+            exclusion_constraint("con_excl", "orders_slot_excl", "during", "="),
+        ];
+        let names = [
+            "orders_pkey",
+            "orders_email_key",
+            "orders_customer_fk",
+            "orders_total_chk",
+            "orders_during_excl",
+        ];
+        for (target_name, constraint) in names.iter().zip(updated.iter()) {
+            apply_constraint(
+                &mut schemas,
+                &constraint_update(target_name, "sales", "orders", constraint.clone()),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(schemas[0].tables()[0].constraints(), &updated);
+        match schemas[0].tables()[0].constraints()[2].kind() {
+            ConstraintKind::ForeignKey {
+                referenced_table, ..
+            } => assert_eq!(referenced_table.qualified_name(), "sales.customers"),
+            other => panic!("expected foreign key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_looks_up_the_constraint_by_draft_entity_id_not_target_name() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![
+                    primary_key("con_pk", "orders_pkey", &["id"]),
+                    unique_key("con_unique", "orders_email_key", &["email"]),
+                ],
+            ),
+        )];
+        apply_constraint(
+            &mut schemas,
+            &constraint_update(
+                "orders_pkey",
+                "sales",
+                "orders",
+                unique_key("con_unique", "orders_email_uniq", &["email"]),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[0].id().as_str(),
+            "con_pk"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[0].name().as_str(),
+            "orders_pkey"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[1].id().as_str(),
+            "con_unique"
+        );
+        assert_eq!(
+            schemas[0].tables()[0].constraints()[1].name().as_str(),
+            "orders_email_uniq"
+        );
+    }
+
+    #[test]
+    fn update_of_an_unknown_constraint_entity_id_returns_a_typed_error() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![primary_key("con_pk", "orders_pkey", &["id"])],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_constraint(
+            &mut schemas,
+            &constraint_update(
+                "orders_email_key",
+                "sales",
+                "orders",
+                unique_key("con_unique", "orders_email_key", &["email"]),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyConstraintError::ConstraintNotFound {
+                id: "con_unique".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn constraint_delete_is_not_applied() {
+        let original = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_constraints(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+                vec![primary_key("con_pk", "orders_pkey", &["id"])],
+            ),
+        )];
+        let mut schemas = original.clone();
+        let err = apply_constraint(
+            &mut schemas,
+            &EditOperation::Delete(
+                EntityRef::with_parent_table(
+                    name("sales"),
+                    name("orders"),
+                    name("orders_pkey"),
+                    EntityKind::Constraint,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyConstraintError::ConstraintDeleteNotApplied {
+                name: "orders_pkey".into(),
+            }
+        );
+        assert_eq!(schemas, original);
+    }
+
+    #[test]
+    fn partition_draft_is_rejected_by_apply_constraint() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let err =
+            apply_constraint(&mut schemas, &EditOperation::Create(partition_draft())).unwrap_err();
+
+        assert_eq!(
+            err,
+            ApplyConstraintError::NotConstraint {
+                kind: EntityKind::Partition,
+            }
+        );
+    }
+
+    #[test]
+    fn non_constraint_operations_are_rejected_by_apply_constraint() {
+        let mut schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let table_err = apply_constraint(
+            &mut schemas,
+            &table_create("sales", simple_table("tbl_orders", "orders", Vec::new())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            table_err,
+            ApplyConstraintError::NotConstraint {
+                kind: EntityKind::Table,
+            }
+        );
+
+        let column_err = apply_constraint(
+            &mut schemas,
+            &column_create("sales", "orders", simple_column("col_id", "id")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            column_err,
+            ApplyConstraintError::NotConstraint {
+                kind: EntityKind::Column,
             }
         );
         assert!(schemas[0].tables().is_empty());
