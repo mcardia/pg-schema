@@ -16,11 +16,14 @@
 //! lands extension, partition, and RLS-policy apply (extensions mutate
 //! a database-scoped list, not a schema array; partitions are `Table`
 //! values appended to `SchemaModel.tables()`; RLS-policy apply does not
-//! change table `rowSecurity` flags). Cascade delete, impact analysis,
-//! and ADR-011 snapshot commit are later tasks in the same feature.
+//! change table `rowSecurity` flags). This task (task 13) lands the
+//! analyze half of C4 `ImpactAnalyzer` — dependents from the
+//! cross-reference graph; cascade removal is task 14. ADR-011 snapshot
+//! commit is a later task in the same feature.
 
 mod apply;
 mod catalog;
+mod impact;
 mod validation;
 
 pub use apply::{
@@ -33,6 +36,7 @@ pub use apply::{
     apply_schema, apply_sequence, apply_table, apply_trigger, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
+pub use impact::{DependencyKind, Dependent, ImpactReport, analyze};
 pub use validation::{
     Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
     validate_contradictory_definitions, validate_identifier, validate_name_uniqueness,
