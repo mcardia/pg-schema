@@ -71,7 +71,13 @@
 //!   function, procedure, and trigger editors (`ViewEditor.qml`,
 //!   `ViewColumnEditor.qml`, `MaterializedViewEditor.qml`,
 //!   `MatViewIndexEditor.qml`, `FunctionEditor.qml`, `ProcedureEditor.qml`,
-//!   `ArgumentEditor.qml`, `TriggerEditor.qml`; task 20).
+//!   `ArgumentEditor.qml`, `TriggerEditor.qml`; task 20) and the schema,
+//!   sequence, enum, domain, composite, extension, partition, and
+//!   RLS-policy editors (`SchemaEditor.qml`, `SequenceEditor.qml`,
+//!   `EnumEditor.qml`, `DomainEditor.qml`, `DomainCheckEditor.qml`,
+//!   `CompositeEditor.qml`, `CompositeAttributeEditor.qml`,
+//!   `ExtensionEditor.qml`, `PartitionEditor.qml`, `RlsPolicyEditor.qml`;
+//!   task 21).
 //!   Declarative only, per-field validation feedback presentational
 //!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD

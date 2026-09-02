@@ -1,8 +1,8 @@
 //! The `cxx-qt` bridge for the model-editing edit session
-//! (`specs/model-editing/tasks.md` tasks 17, 18, 19, and 20): loads an entity
-//! or a create draft into QML properties, exposes confirm / confirm-delete
-//! invokables, and surfaces per-field diagnostics keyed by C4
-//! `FieldPath` strings. See [`crate::edit_session_state`] for the actual
+//! (`specs/model-editing/tasks.md` tasks 17, 18, 19, 20, and 21): loads an
+//! entity or a create draft into QML properties, exposes confirm /
+//! confirm-delete invokables, and surfaces per-field diagnostics keyed by
+//! C4 `FieldPath` strings. See [`crate::edit_session_state`] for the actual
 //! logic — this file converts boundary types and emits the Qt-visible
 //! property changes; it makes no validation or apply decision of its
 //! own (mirrors [`crate::undo_bridge`]).
@@ -116,6 +116,34 @@ pub mod qobject {
         #[qproperty(i32, trigger_argument_count, cxx_name = "triggerArgumentCount")]
         #[qproperty(i32, update_of_column_count, cxx_name = "updateOfColumnCount")]
         #[qproperty(i32, mat_view_index_count, cxx_name = "matViewIndexCount")]
+        #[qproperty(QString, seq_start, cxx_name = "seqStart")]
+        #[qproperty(QString, seq_increment, cxx_name = "seqIncrement")]
+        #[qproperty(QString, seq_min, cxx_name = "seqMin")]
+        #[qproperty(QString, seq_max, cxx_name = "seqMax")]
+        #[qproperty(QString, seq_cache, cxx_name = "seqCache")]
+        #[qproperty(bool, seq_cycle, cxx_name = "seqCycle")]
+        #[qproperty(QString, owned_by, cxx_name = "ownedBy")]
+        #[qproperty(bool, owned_by_external, cxx_name = "ownedByExternal")]
+        #[qproperty(QString, collation, cxx_name = "collation")]
+        #[qproperty(bool, not_null, cxx_name = "notNull")]
+        #[qproperty(QString, default_expression, cxx_name = "defaultExpression")]
+        #[qproperty(QString, extension_version, cxx_name = "extensionVersion")]
+        #[qproperty(bool, relocatable, cxx_name = "relocatable")]
+        #[qproperty(QString, install_schema, cxx_name = "installSchema")]
+        #[qproperty(bool, install_schema_external, cxx_name = "installSchemaExternal")]
+        #[qproperty(QString, partition_strategy, cxx_name = "partitionStrategy")]
+        #[qproperty(QString, partition_of, cxx_name = "partitionOf")]
+        #[qproperty(bool, partition_of_external, cxx_name = "partitionOfExternal")]
+        #[qproperty(QString, partition_bound, cxx_name = "partitionBound")]
+        #[qproperty(bool, is_default_partition, cxx_name = "isDefaultPartition")]
+        #[qproperty(bool, permissive, cxx_name = "permissive")]
+        #[qproperty(QString, policy_command, cxx_name = "policyCommand")]
+        #[qproperty(QString, using_expression, cxx_name = "usingExpression")]
+        #[qproperty(QString, with_check_expression, cxx_name = "withCheckExpression")]
+        #[qproperty(i32, enum_value_count, cxx_name = "enumValueCount")]
+        #[qproperty(i32, domain_check_count, cxx_name = "domainCheckCount")]
+        #[qproperty(i32, partition_key_count, cxx_name = "partitionKeyCount")]
+        #[qproperty(i32, role_count, cxx_name = "roleCount")]
         type EditSessionBridge = super::EditSessionBridgeRust;
 
         /// Opens a schema create draft with a default name.
@@ -231,6 +259,89 @@ pub mod qobject {
         #[cxx_name = "loadTrigger"]
         #[qinvokable]
         fn load_trigger(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+            name: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadCreateSequence"]
+        #[qinvokable]
+        fn load_create_sequence(self: Pin<&mut EditSessionBridge>, schema: &QString) -> bool;
+
+        #[cxx_name = "loadSequence"]
+        #[qinvokable]
+        fn load_sequence(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            name: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadCreateEnum"]
+        #[qinvokable]
+        fn load_create_enum(self: Pin<&mut EditSessionBridge>, schema: &QString) -> bool;
+
+        #[cxx_name = "loadEnum"]
+        #[qinvokable]
+        fn load_enum(self: Pin<&mut EditSessionBridge>, schema: &QString, name: &QString) -> bool;
+
+        #[cxx_name = "loadCreateDomain"]
+        #[qinvokable]
+        fn load_create_domain(self: Pin<&mut EditSessionBridge>, schema: &QString) -> bool;
+
+        #[cxx_name = "loadDomain"]
+        #[qinvokable]
+        fn load_domain(self: Pin<&mut EditSessionBridge>, schema: &QString, name: &QString)
+        -> bool;
+
+        #[cxx_name = "loadCreateComposite"]
+        #[qinvokable]
+        fn load_create_composite(self: Pin<&mut EditSessionBridge>, schema: &QString) -> bool;
+
+        #[cxx_name = "loadComposite"]
+        #[qinvokable]
+        fn load_composite(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            name: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadCreateExtension"]
+        #[qinvokable]
+        fn load_create_extension(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "loadExtension"]
+        #[qinvokable]
+        fn load_extension(self: Pin<&mut EditSessionBridge>, name: &QString) -> bool;
+
+        #[cxx_name = "loadCreatePartition"]
+        #[qinvokable]
+        fn load_create_partition(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadPartition"]
+        #[qinvokable]
+        fn load_partition(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+            name: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadCreateRlsPolicy"]
+        #[qinvokable]
+        fn load_create_rls_policy(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadRlsPolicy"]
+        #[qinvokable]
+        fn load_rls_policy(
             self: Pin<&mut EditSessionBridge>,
             schema: &QString,
             table: &QString,
@@ -1101,6 +1212,98 @@ pub mod qobject {
             value: &QString,
         );
 
+        #[cxx_name = "enumValue"]
+        #[qinvokable]
+        fn enum_value(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setEnumValue"]
+        #[qinvokable]
+        fn set_enum_value(self: Pin<&mut EditSessionBridge>, index: i32, value: &QString);
+
+        #[cxx_name = "addEnumValue"]
+        #[qinvokable]
+        fn add_enum_value(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeEnumValue"]
+        #[qinvokable]
+        fn remove_enum_value(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "domainCheckName"]
+        #[qinvokable]
+        fn domain_check_name(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setDomainCheckName"]
+        #[qinvokable]
+        fn set_domain_check_name(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "domainCheckExpression"]
+        #[qinvokable]
+        fn domain_check_expression(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setDomainCheckExpression"]
+        #[qinvokable]
+        fn set_domain_check_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "domainCheckNotValid"]
+        #[qinvokable]
+        fn domain_check_not_valid(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setDomainCheckNotValid"]
+        #[qinvokable]
+        fn set_domain_check_not_valid(self: Pin<&mut EditSessionBridge>, index: i32, value: bool);
+
+        #[cxx_name = "addDomainCheck"]
+        #[qinvokable]
+        fn add_domain_check(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeDomainCheck"]
+        #[qinvokable]
+        fn remove_domain_check(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "partitionKey"]
+        #[qinvokable]
+        fn partition_key(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setPartitionKey"]
+        #[qinvokable]
+        fn set_partition_key(self: Pin<&mut EditSessionBridge>, index: i32, value: &QString);
+
+        #[cxx_name = "addPartitionKey"]
+        #[qinvokable]
+        fn add_partition_key(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removePartitionKey"]
+        #[qinvokable]
+        fn remove_partition_key(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "applyPartitionStrategy"]
+        #[qinvokable]
+        fn apply_partition_strategy(self: Pin<&mut EditSessionBridge>, value: &QString);
+
+        #[cxx_name = "applyIsDefaultPartition"]
+        #[qinvokable]
+        fn apply_is_default_partition(self: Pin<&mut EditSessionBridge>, value: bool);
+
+        #[cxx_name = "role"]
+        #[qinvokable]
+        fn role(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setRole"]
+        #[qinvokable]
+        fn set_role(self: Pin<&mut EditSessionBridge>, index: i32, value: &QString);
+
+        #[cxx_name = "addRole"]
+        #[qinvokable]
+        fn add_role(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeRole"]
+        #[qinvokable]
+        fn remove_role(self: Pin<&mut EditSessionBridge>, index: i32);
+
         /// Populate the delete-impact lists from [`analyze`].
         #[cxx_name = "analyzeDelete"]
         #[qinvokable]
@@ -1239,6 +1442,34 @@ pub struct EditSessionBridgeRust {
     trigger_argument_count: i32,
     update_of_column_count: i32,
     mat_view_index_count: i32,
+    seq_start: QString,
+    seq_increment: QString,
+    seq_min: QString,
+    seq_max: QString,
+    seq_cache: QString,
+    seq_cycle: bool,
+    owned_by: QString,
+    owned_by_external: bool,
+    collation: QString,
+    not_null: bool,
+    default_expression: QString,
+    extension_version: QString,
+    relocatable: bool,
+    install_schema: QString,
+    install_schema_external: bool,
+    partition_strategy: QString,
+    partition_of: QString,
+    partition_of_external: bool,
+    partition_bound: QString,
+    is_default_partition: bool,
+    permissive: bool,
+    policy_command: QString,
+    using_expression: QString,
+    with_check_expression: QString,
+    enum_value_count: i32,
+    domain_check_count: i32,
+    partition_key_count: i32,
+    role_count: i32,
 }
 
 impl Default for EditSessionBridgeRust {
@@ -1327,6 +1558,34 @@ impl Default for EditSessionBridgeRust {
             trigger_argument_count: 0,
             update_of_column_count: 0,
             mat_view_index_count: 0,
+            seq_start: QString::from("1"),
+            seq_increment: QString::from("1"),
+            seq_min: QString::from("1"),
+            seq_max: QString::from(i64::MAX.to_string()),
+            seq_cache: QString::from("1"),
+            seq_cycle: false,
+            owned_by: QString::default(),
+            owned_by_external: false,
+            collation: QString::default(),
+            not_null: false,
+            default_expression: QString::default(),
+            extension_version: QString::from("1.0"),
+            relocatable: true,
+            install_schema: QString::from("public"),
+            install_schema_external: false,
+            partition_strategy: QString::default(),
+            partition_of: QString::default(),
+            partition_of_external: false,
+            partition_bound: QString::default(),
+            is_default_partition: false,
+            permissive: true,
+            policy_command: QString::from("all"),
+            using_expression: QString::default(),
+            with_check_expression: QString::default(),
+            enum_value_count: 0,
+            domain_check_count: 0,
+            partition_key_count: 0,
+            role_count: 0,
         }
     }
 }
@@ -1520,6 +1779,145 @@ impl qobject::EditSessionBridge {
         name: &QString,
     ) -> bool {
         let found = self.as_mut().state_mut().load_trigger(
+            &schema.to_string(),
+            &table.to_string(),
+            &name.to_string(),
+        );
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_sequence(mut self: Pin<&mut Self>, schema: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_sequence(&schema.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_sequence(mut self: Pin<&mut Self>, schema: &QString, name: &QString) -> bool {
+        let found = self
+            .as_mut()
+            .state_mut()
+            .load_sequence(&schema.to_string(), &name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_enum(mut self: Pin<&mut Self>, schema: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_enum(&schema.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_enum(mut self: Pin<&mut Self>, schema: &QString, name: &QString) -> bool {
+        let found = self
+            .as_mut()
+            .state_mut()
+            .load_enum(&schema.to_string(), &name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_domain(mut self: Pin<&mut Self>, schema: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_domain(&schema.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_domain(mut self: Pin<&mut Self>, schema: &QString, name: &QString) -> bool {
+        let found = self
+            .as_mut()
+            .state_mut()
+            .load_domain(&schema.to_string(), &name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_composite(mut self: Pin<&mut Self>, schema: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_composite(&schema.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_composite(mut self: Pin<&mut Self>, schema: &QString, name: &QString) -> bool {
+        let found = self
+            .as_mut()
+            .state_mut()
+            .load_composite(&schema.to_string(), &name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_extension(mut self: Pin<&mut Self>) {
+        self.as_mut().state_mut().load_create_extension();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn load_extension(mut self: Pin<&mut Self>, name: &QString) -> bool {
+        let found = self.as_mut().state_mut().load_extension(&name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_partition(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+    ) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_partition(&schema.to_string(), &table.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_partition(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+        name: &QString,
+    ) -> bool {
+        let found = self.as_mut().state_mut().load_partition(
+            &schema.to_string(),
+            &table.to_string(),
+            &name.to_string(),
+        );
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_rls_policy(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+    ) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_rls_policy(&schema.to_string(), &table.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_rls_policy(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+        name: &QString,
+    ) -> bool {
+        let found = self.as_mut().state_mut().load_rls_policy(
             &schema.to_string(),
             &table.to_string(),
             &name.to_string(),
@@ -2800,6 +3198,160 @@ impl qobject::EditSessionBridge {
         }
     }
 
+    pub fn enum_value(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.enum_value(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_enum_value(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_enum_value(index, value.to_string());
+        }
+    }
+
+    pub fn add_enum_value(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_enum_value();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_enum_value(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_enum_value(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn domain_check_name(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.domain_check_name(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_domain_check_name(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_domain_check_name(index, name.to_string());
+        }
+    }
+
+    pub fn domain_check_expression(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.domain_check_expression(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_domain_check_expression(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_domain_check_expression(index, value.to_string());
+        }
+    }
+
+    pub fn domain_check_not_valid(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.domain_check_not_valid(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_domain_check_not_valid(mut self: Pin<&mut Self>, index: i32, value: bool) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_domain_check_not_valid(index, value);
+        }
+    }
+
+    pub fn add_domain_check(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_domain_check();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_domain_check(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_domain_check(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn partition_key(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.partition_key(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_partition_key(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_partition_key(index, value.to_string());
+        }
+    }
+
+    pub fn add_partition_key(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_partition_key();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_partition_key(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_partition_key(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn apply_partition_strategy(mut self: Pin<&mut Self>, value: &QString) {
+        self.as_mut().flush_scalar_qproperties();
+        self.as_mut()
+            .state_mut()
+            .apply_partition_strategy(value.to_string());
+        self.as_mut().sync_from_state();
+        self.as_mut().notify_columns();
+    }
+
+    pub fn apply_is_default_partition(mut self: Pin<&mut Self>, value: bool) {
+        self.as_mut().flush_scalar_qproperties();
+        self.as_mut().state_mut().apply_is_default_partition(value);
+        self.as_mut().sync_from_state();
+        self.as_mut().notify_columns();
+    }
+
+    pub fn role(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.role(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_role(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().state_mut().set_role(index, value.to_string());
+        }
+    }
+
+    pub fn add_role(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_role();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_role(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_role(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
     pub fn analyze_delete(
         mut self: Pin<&mut Self>,
         kind: &QString,
@@ -2963,6 +3515,30 @@ impl qobject::EditSessionBridge {
         let sql_body = self.sql_body().to_string();
         let data_type = self.data_type().to_string();
         let selected_column = self.selected_column().to_string();
+        let seq_start = self.seq_start().to_string();
+        let seq_increment = self.seq_increment().to_string();
+        let seq_min = self.seq_min().to_string();
+        let seq_max = self.seq_max().to_string();
+        let seq_cache = self.seq_cache().to_string();
+        let seq_cycle = *self.seq_cycle();
+        let owned_by = self.owned_by().to_string();
+        let owned_by_external = *self.owned_by_external();
+        let collation = self.collation().to_string();
+        let not_null = *self.not_null();
+        let default_expression = self.default_expression().to_string();
+        let extension_version = self.extension_version().to_string();
+        let relocatable = *self.relocatable();
+        let install_schema = self.install_schema().to_string();
+        let install_schema_external = *self.install_schema_external();
+        let partition_strategy = self.partition_strategy().to_string();
+        let partition_of = self.partition_of().to_string();
+        let partition_of_external = *self.partition_of_external();
+        let partition_bound = self.partition_bound().to_string();
+        let is_default_partition = *self.is_default_partition();
+        let permissive = *self.permissive();
+        let policy_command = self.policy_command().to_string();
+        let using_expression = self.using_expression().to_string();
+        let with_check_expression = self.with_check_expression().to_string();
         self.as_mut().state_mut().set_name(name);
         self.as_mut().state_mut().set_comment(comment);
         self.as_mut().state_mut().set_unlogged(unlogged);
@@ -3049,6 +3625,50 @@ impl qobject::EditSessionBridge {
         self.as_mut()
             .state_mut()
             .set_selected_column(selected_column);
+        self.as_mut().state_mut().set_seq_start(seq_start);
+        self.as_mut().state_mut().set_seq_increment(seq_increment);
+        self.as_mut().state_mut().set_seq_min(seq_min);
+        self.as_mut().state_mut().set_seq_max(seq_max);
+        self.as_mut().state_mut().set_seq_cache(seq_cache);
+        self.as_mut().state_mut().set_seq_cycle(seq_cycle);
+        self.as_mut().state_mut().set_owned_by(owned_by);
+        self.as_mut()
+            .state_mut()
+            .set_owned_by_external(owned_by_external);
+        self.as_mut().state_mut().set_collation(collation);
+        self.as_mut().state_mut().set_not_null(not_null);
+        self.as_mut()
+            .state_mut()
+            .set_default_expression(default_expression);
+        self.as_mut()
+            .state_mut()
+            .set_extension_version(extension_version);
+        self.as_mut().state_mut().set_relocatable(relocatable);
+        self.as_mut().state_mut().set_install_schema(install_schema);
+        self.as_mut()
+            .state_mut()
+            .set_install_schema_external(install_schema_external);
+        self.as_mut()
+            .state_mut()
+            .set_partition_strategy(partition_strategy);
+        self.as_mut().state_mut().set_partition_of(partition_of);
+        self.as_mut()
+            .state_mut()
+            .set_partition_of_external(partition_of_external);
+        self.as_mut()
+            .state_mut()
+            .set_partition_bound(partition_bound);
+        self.as_mut()
+            .state_mut()
+            .set_is_default_partition(is_default_partition);
+        self.as_mut().state_mut().set_permissive(permissive);
+        self.as_mut().state_mut().set_policy_command(policy_command);
+        self.as_mut()
+            .state_mut()
+            .set_using_expression(using_expression);
+        self.as_mut()
+            .state_mut()
+            .set_with_check_expression(with_check_expression);
     }
 
     fn notify_columns(mut self: Pin<&mut Self>) {
@@ -3154,6 +3774,34 @@ impl qobject::EditSessionBridge {
         let trigger_argument_count = count_i32(self.as_ref().state().trigger_argument_count());
         let update_of_column_count = count_i32(self.as_ref().state().update_of_column_count());
         let mat_view_index_count = count_i32(self.as_ref().state().mat_view_index_count());
+        let seq_start = QString::from(self.as_ref().state().seq_start());
+        let seq_increment = QString::from(self.as_ref().state().seq_increment());
+        let seq_min = QString::from(self.as_ref().state().seq_min());
+        let seq_max = QString::from(self.as_ref().state().seq_max());
+        let seq_cache = QString::from(self.as_ref().state().seq_cache());
+        let seq_cycle = self.as_ref().state().seq_cycle();
+        let owned_by = QString::from(self.as_ref().state().owned_by());
+        let owned_by_external = self.as_ref().state().owned_by_external();
+        let collation = QString::from(self.as_ref().state().collation());
+        let not_null = self.as_ref().state().not_null();
+        let default_expression = QString::from(self.as_ref().state().default_expression());
+        let extension_version = QString::from(self.as_ref().state().extension_version());
+        let relocatable = self.as_ref().state().relocatable();
+        let install_schema = QString::from(self.as_ref().state().install_schema());
+        let install_schema_external = self.as_ref().state().install_schema_external();
+        let partition_strategy = QString::from(self.as_ref().state().partition_strategy());
+        let partition_of = QString::from(self.as_ref().state().partition_of());
+        let partition_of_external = self.as_ref().state().partition_of_external();
+        let partition_bound = QString::from(self.as_ref().state().partition_bound());
+        let is_default_partition = self.as_ref().state().is_default_partition();
+        let permissive = self.as_ref().state().permissive();
+        let policy_command = QString::from(self.as_ref().state().policy_command());
+        let using_expression = QString::from(self.as_ref().state().using_expression());
+        let with_check_expression = QString::from(self.as_ref().state().with_check_expression());
+        let enum_value_count = count_i32(self.as_ref().state().enum_value_count());
+        let domain_check_count = count_i32(self.as_ref().state().domain_check_count());
+        let partition_key_count = count_i32(self.as_ref().state().partition_key_count());
+        let role_count = count_i32(self.as_ref().state().role_count());
         let diagnostics_revision = self.as_ref().diagnostics_revision().wrapping_add(1);
         let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
 
@@ -3244,6 +3892,37 @@ impl qobject::EditSessionBridge {
         self.as_mut()
             .set_update_of_column_count(update_of_column_count);
         self.as_mut().set_mat_view_index_count(mat_view_index_count);
+        self.as_mut().set_seq_start(seq_start);
+        self.as_mut().set_seq_increment(seq_increment);
+        self.as_mut().set_seq_min(seq_min);
+        self.as_mut().set_seq_max(seq_max);
+        self.as_mut().set_seq_cache(seq_cache);
+        self.as_mut().set_seq_cycle(seq_cycle);
+        self.as_mut().set_owned_by(owned_by);
+        self.as_mut().set_owned_by_external(owned_by_external);
+        self.as_mut().set_collation(collation);
+        self.as_mut().set_not_null(not_null);
+        self.as_mut().set_default_expression(default_expression);
+        self.as_mut().set_extension_version(extension_version);
+        self.as_mut().set_relocatable(relocatable);
+        self.as_mut().set_install_schema(install_schema);
+        self.as_mut()
+            .set_install_schema_external(install_schema_external);
+        self.as_mut().set_partition_strategy(partition_strategy);
+        self.as_mut().set_partition_of(partition_of);
+        self.as_mut()
+            .set_partition_of_external(partition_of_external);
+        self.as_mut().set_partition_bound(partition_bound);
+        self.as_mut().set_is_default_partition(is_default_partition);
+        self.as_mut().set_permissive(permissive);
+        self.as_mut().set_policy_command(policy_command);
+        self.as_mut().set_using_expression(using_expression);
+        self.as_mut()
+            .set_with_check_expression(with_check_expression);
+        self.as_mut().set_enum_value_count(enum_value_count);
+        self.as_mut().set_domain_check_count(domain_check_count);
+        self.as_mut().set_partition_key_count(partition_key_count);
+        self.as_mut().set_role_count(role_count);
         self.as_mut().set_diagnostics_revision(diagnostics_revision);
         self.as_mut().set_columns_revision(columns_revision);
     }
@@ -3966,5 +4645,94 @@ mod tests {
 
         assert!(bridge.mat_view_index_column_uses_expression(0, 0));
         assert_ne!(*bridge.columns_revision(), before);
+    }
+
+    #[test]
+    fn add_enum_value_after_typing_comment_keeps_the_comment() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(bridge.pin_mut().load_create_enum(&QString::from("sales")));
+        bridge
+            .pin_mut()
+            .set_comment(QString::from("order status labels"));
+        bridge.pin_mut().add_enum_value();
+
+        assert_eq!(bridge.comment().to_string(), "order status labels");
+        assert_eq!(*bridge.enum_value_count(), 2);
+    }
+
+    #[test]
+    fn add_domain_check_after_typing_comment_keeps_the_comment() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(bridge.pin_mut().load_create_domain(&QString::from("sales")));
+        bridge.pin_mut().set_comment(QString::from("email domain"));
+        bridge.pin_mut().add_domain_check();
+
+        assert_eq!(bridge.comment().to_string(), "email domain");
+        assert_eq!(*bridge.domain_check_count(), 1);
+    }
+
+    #[test]
+    fn apply_partition_strategy_injects_a_key_and_bumps_revision() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_partition(&QString::from("sales"), &QString::from("orders"))
+        );
+        assert_eq!(*bridge.partition_key_count(), 0);
+        let before = *bridge.columns_revision();
+
+        bridge
+            .pin_mut()
+            .apply_partition_strategy(&QString::from("range"));
+
+        assert_eq!(bridge.partition_strategy().to_string(), "range");
+        assert_eq!(*bridge.partition_key_count(), 1);
+        assert_ne!(*bridge.columns_revision(), before);
+    }
+
+    #[test]
+    fn load_create_sequence_then_confirm_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_sequence(&QString::from("sales"))
+        );
+        bridge.pin_mut().set_name(QString::from("order_seq"));
+
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
+    }
+
+    #[test]
+    fn load_create_extension_then_confirm_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        bridge.pin_mut().load_create_extension();
+        bridge.pin_mut().set_name(QString::from("citext"));
+        bridge.pin_mut().set_extension_version(QString::from("1.6"));
+
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
     }
 }

@@ -1,12 +1,15 @@
 //! Pure-Rust logic behind the edit-session `cxx-qt` bridge
 //! (`crate::edit_session_bridge`, `specs/model-editing/tasks.md` tasks 17,
-//! 18, 19, and 20): loads an entity or a create draft, pushes confirm through
+//! 18, 19, 20, and 21): loads an entity or a create draft, pushes confirm
+//! through
 //! [`pg_schema_core::editing::EditOperationService::apply`], and surfaces
 //! [`pg_schema_core::editing::Diagnostic`] values keyed by
 //! [`pg_schema_core::editing::FieldPath`] strings QML can bind. Table and
 //! column editors mutate column drafts here; constraint and index editors
 //! mutate kind-dependent drafts here; view, materialized-view, function,
-//! procedure, and trigger editors mutate those drafts here; the
+//! procedure, and trigger editors mutate those drafts here; sequence,
+//! enum, domain, composite, extension, partition, RLS-policy, and schema
+//! editors mutate those drafts here; the
 //! delete-impact dialog requests
 //! [`pg_schema_core::editing::analyze`] and confirms via
 //! [`EditOperation::Delete`]. Nothing here depends on `cxx-qt`/Qt — it is
@@ -29,12 +32,14 @@ use pg_schema_core::editing::{
 };
 use pg_schema_core::model::{
     AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, CheckOption, Column,
-    ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind, ConstraintTriggerDetails,
-    DataType, Deferrability, Definition, DeleteAction, EntityId, ExclusionElement, Function,
-    IdentityGeneration, IdentitySequence, Index, IndexColumn, Language, MatchType,
-    MaterializedView, NullsOrder, ObjectName, OperatorClass, ParallelSafety, Procedure, Reference,
-    ReferentialAction, RoutineSecurity, SortOrder, SourceCode, Table, Trigger, TriggerEvent,
-    TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+    ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType, Constraint,
+    ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction,
+    DomainCheckConstraint, DomainType, EntityId, EnumType, ExclusionElement, Extension,
+    ExtensionVersion, Function, IdentityGeneration, IdentitySequence, Index, IndexColumn, Language,
+    MatchType, MaterializedView, NullsOrder, ObjectName, OperatorClass, ParallelSafety,
+    PartitionMembership, PartitionStrategy, Partitioning, PolicyCommand, Procedure, Reference,
+    ReferentialAction, RlsPolicy, RoutineSecurity, Sequence, SortOrder, SourceCode, Table, Trigger,
+    TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
 
 /// Built-in PostgreSQL types the type picker offers. Owned here so QML
@@ -167,7 +172,15 @@ struct MatViewIndexDraft {
     predicate: String,
 }
 
-/// View / routine / trigger fields the five task-20 editors edit.
+/// One domain `CHECK` (model-files.md Domain type `checkConstraints[]`).
+#[derive(Debug, Clone)]
+struct DomainCheckDraft {
+    name: String,
+    expression: String,
+    not_valid: bool,
+}
+
+/// View / routine / trigger / task-21 fields the editors edit.
 #[derive(Debug, Clone)]
 struct ExtraFields {
     check_option: String,
@@ -205,6 +218,34 @@ struct ExtraFields {
     constraint_table: String,
     constraint_table_external: bool,
     matview_indexes: Vec<MatViewIndexDraft>,
+    seq_start: String,
+    seq_increment: String,
+    seq_min: String,
+    seq_max: String,
+    seq_cache: String,
+    seq_cycle: bool,
+    owned_by: String,
+    owned_by_external: bool,
+    enum_values: Vec<String>,
+    collation: String,
+    not_null: bool,
+    default_expression: String,
+    domain_checks: Vec<DomainCheckDraft>,
+    extension_version: String,
+    relocatable: bool,
+    install_schema: String,
+    install_schema_external: bool,
+    partition_strategy: String,
+    partition_keys: Vec<String>,
+    partition_of: String,
+    partition_of_external: bool,
+    partition_bound: String,
+    is_default_partition: bool,
+    permissive: bool,
+    policy_command: String,
+    roles: Vec<String>,
+    using_expression: String,
+    with_check_expression: String,
 }
 
 impl Default for ExtraFields {
@@ -245,6 +286,34 @@ impl Default for ExtraFields {
             constraint_table: String::new(),
             constraint_table_external: false,
             matview_indexes: Vec::new(),
+            seq_start: "1".to_string(),
+            seq_increment: "1".to_string(),
+            seq_min: "1".to_string(),
+            seq_max: i64::MAX.to_string(),
+            seq_cache: "1".to_string(),
+            seq_cycle: false,
+            owned_by: String::new(),
+            owned_by_external: false,
+            enum_values: Vec::new(),
+            collation: String::new(),
+            not_null: false,
+            default_expression: String::new(),
+            domain_checks: Vec::new(),
+            extension_version: "1.0".to_string(),
+            relocatable: true,
+            install_schema: "public".to_string(),
+            install_schema_external: false,
+            partition_strategy: String::new(),
+            partition_keys: Vec::new(),
+            partition_of: String::new(),
+            partition_of_external: false,
+            partition_bound: String::new(),
+            is_default_partition: false,
+            permissive: true,
+            policy_command: "all".to_string(),
+            roles: Vec::new(),
+            using_expression: String::new(),
+            with_check_expression: String::new(),
         }
     }
 }
@@ -363,6 +432,88 @@ impl ExtraFields {
             ..Self::default()
         }
     }
+
+    fn from_sequence(sequence: &Sequence) -> Self {
+        Self {
+            seq_start: sequence.start_value().to_string(),
+            seq_increment: sequence.increment_by().to_string(),
+            seq_min: sequence.min_value().to_string(),
+            seq_max: sequence.max_value().to_string(),
+            seq_cache: sequence.cache_size().to_string(),
+            seq_cycle: sequence.cycle(),
+            owned_by: sequence
+                .owned_by()
+                .map(Reference::qualified_name)
+                .unwrap_or("")
+                .to_string(),
+            owned_by_external: sequence.owned_by().is_some_and(Reference::external),
+            ..Self::default()
+        }
+    }
+
+    fn from_enum(enum_type: &EnumType) -> Self {
+        Self {
+            enum_values: enum_type.values().to_vec(),
+            ..Self::default()
+        }
+    }
+
+    fn from_domain(domain: &DomainType) -> Self {
+        Self {
+            collation: domain.collation().unwrap_or("").to_string(),
+            not_null: domain.not_null(),
+            default_expression: domain.default_expression().unwrap_or("").to_string(),
+            domain_checks: domain
+                .check_constraints()
+                .iter()
+                .map(DomainCheckDraft::from_check)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn from_extension(extension: &Extension) -> Self {
+        Self {
+            extension_version: extension.version().as_str().to_string(),
+            relocatable: extension.relocatable(),
+            install_schema: extension.install_schema().qualified_name().to_string(),
+            install_schema_external: extension.install_schema().external(),
+            ..Self::default()
+        }
+    }
+
+    fn from_partition(table: &Table) -> Self {
+        let partitioning = table.partitioning();
+        let membership = table.partition_membership();
+        Self {
+            partition_strategy: partitioning
+                .map(|part| partition_strategy_slug(part.strategy()).to_string())
+                .unwrap_or_default(),
+            partition_keys: partitioning
+                .map(|part| part.key().to_vec())
+                .unwrap_or_default(),
+            partition_of: membership
+                .map(|part| part.parent().qualified_name().to_string())
+                .unwrap_or_default(),
+            partition_of_external: membership.is_some_and(|part| part.parent().external()),
+            partition_bound: membership
+                .map(|part| part.bound().to_string())
+                .unwrap_or_default(),
+            is_default_partition: membership.is_some_and(PartitionMembership::is_default),
+            ..Self::default()
+        }
+    }
+
+    fn from_policy(policy: &RlsPolicy) -> Self {
+        Self {
+            permissive: policy.permissive(),
+            policy_command: policy_command_slug(policy.command()).to_string(),
+            roles: policy.roles().to_vec(),
+            using_expression: policy.using_expression().unwrap_or("").to_string(),
+            with_check_expression: policy.with_check_expression().unwrap_or("").to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 impl DependencyDraft {
@@ -394,6 +545,28 @@ impl ArgumentDraft {
             data_type: argument.data_type().as_str().to_string(),
             mode: argument_mode_slug(argument.mode()).to_string(),
             default_expression: argument.default_expression().unwrap_or("").to_string(),
+        }
+    }
+}
+
+impl DomainCheckDraft {
+    fn new_default() -> Self {
+        Self {
+            name: String::new(),
+            expression: String::new(),
+            not_valid: false,
+        }
+    }
+
+    fn from_check(check: &DomainCheckConstraint) -> Self {
+        Self {
+            name: check
+                .name()
+                .map(ObjectName::as_str)
+                .unwrap_or("")
+                .to_string(),
+            expression: check.expression().to_string(),
+            not_valid: check.not_valid(),
         }
     }
 }
@@ -1170,6 +1343,681 @@ impl EditSessionState {
         };
         self.open_trigger(Some(target), schema_name, table_name, trigger);
         true
+    }
+
+    /// Opens a sequence create draft in `schema`.
+    pub fn load_create_sequence(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_sequence(None, schema_name, default_new_sequence(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing sequence by schema and catalog name.
+    pub fn load_sequence(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, sequence)) = self.find_sequence(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            sequence.name().clone(),
+            EntityKind::Sequence,
+        ) else {
+            return false;
+        };
+        self.open_sequence(Some(target), schema_name, sequence);
+        true
+    }
+
+    /// Opens an enum create draft in `schema`.
+    pub fn load_create_enum(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_enum(None, schema_name, default_new_enum(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing enum by schema and catalog name.
+    pub fn load_enum(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, enum_type)) = self.find_enum(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            enum_type.name().clone(),
+            EntityKind::Enum,
+        ) else {
+            return false;
+        };
+        self.open_enum(Some(target), schema_name, enum_type);
+        true
+    }
+
+    /// Opens a domain create draft in `schema`.
+    pub fn load_create_domain(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_domain(None, schema_name, default_new_domain(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing domain by schema and catalog name.
+    pub fn load_domain(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, domain_type)) = self.find_domain(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            domain_type.name().clone(),
+            EntityKind::Domain,
+        ) else {
+            return false;
+        };
+        self.open_domain(Some(target), schema_name, domain_type);
+        true
+    }
+
+    /// Opens a composite-type create draft in `schema`.
+    pub fn load_create_composite(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_composite(None, schema_name, default_new_composite(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing composite type by schema and catalog name.
+    pub fn load_composite(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, composite_type)) = self.find_composite(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            composite_type.name().clone(),
+            EntityKind::Composite,
+        ) else {
+            return false;
+        };
+        self.open_composite(Some(target), schema_name, composite_type);
+        true
+    }
+
+    /// Opens an extension create draft (database-scoped).
+    pub fn load_create_extension(&mut self) {
+        self.draft_seq += 1;
+        self.open_extension(None, default_new_extension(self.draft_seq));
+    }
+
+    /// Loads an existing extension by catalog name.
+    pub fn load_extension(&mut self, name: &str) -> bool {
+        let Some(extension) = self
+            .service
+            .extensions()
+            .iter()
+            .find(|candidate| candidate.name().as_str() == name)
+            .cloned()
+        else {
+            return false;
+        };
+        let Ok(schema) = ObjectName::new(extension.install_schema().qualified_name()) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(schema, extension.name().clone(), EntityKind::Extension)
+        else {
+            return false;
+        };
+        self.open_extension(Some(target), extension);
+        true
+    }
+
+    /// Opens a partition create draft of `schema`.`table`.
+    pub fn load_create_partition(&mut self, schema: &str, table: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        let Ok(parent_table) = ObjectName::new(table) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        let columns = self
+            .table_columns_of(schema, table)
+            .unwrap_or_else(|| default_new_table(self.draft_seq).columns().to_vec());
+        self.open_partition(
+            None,
+            schema_name.clone(),
+            parent_table,
+            default_new_partition(self.draft_seq, &format!("{schema}.{table}"), columns),
+        );
+        true
+    }
+
+    /// Loads an existing partition by parent table and catalog name.
+    pub fn load_partition(&mut self, schema: &str, table: &str, name: &str) -> bool {
+        let Some((schema_name, parent_table, partition)) = self.find_partition(schema, table, name)
+        else {
+            return false;
+        };
+        let Ok(target) = EntityRef::with_parent_table(
+            schema_name.clone(),
+            parent_table.clone(),
+            partition.name().clone(),
+            EntityKind::Partition,
+        ) else {
+            return false;
+        };
+        self.open_partition(Some(target), schema_name, parent_table, partition);
+        true
+    }
+
+    /// Opens an RLS-policy create draft on `schema`.`table`.
+    pub fn load_create_rls_policy(&mut self, schema: &str, table: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        let Ok(table_name) = ObjectName::new(table) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_rls_policy(
+            None,
+            schema_name,
+            table_name,
+            default_new_policy(self.draft_seq),
+        );
+        true
+    }
+
+    /// Loads an existing RLS policy by parent table and catalog name.
+    pub fn load_rls_policy(&mut self, schema: &str, table: &str, name: &str) -> bool {
+        let Some((schema_name, table_name, policy)) = self.find_rls_policy(schema, table, name)
+        else {
+            return false;
+        };
+        let Ok(target) = EntityRef::with_parent_table(
+            schema_name.clone(),
+            table_name.clone(),
+            policy.name().clone(),
+            EntityKind::RlsPolicy,
+        ) else {
+            return false;
+        };
+        self.open_rls_policy(Some(target), schema_name, table_name, policy);
+        true
+    }
+
+    pub fn seq_start(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.seq_start.as_str())
+            .unwrap_or("1")
+    }
+
+    pub fn set_seq_start(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_start = value.into();
+        }
+    }
+
+    pub fn seq_increment(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.seq_increment.as_str())
+            .unwrap_or("1")
+    }
+
+    pub fn set_seq_increment(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_increment = value.into();
+        }
+    }
+
+    pub fn seq_min(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.seq_min.as_str())
+            .unwrap_or("1")
+    }
+
+    pub fn set_seq_min(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_min = value.into();
+        }
+    }
+
+    pub fn seq_max(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.seq_max.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_seq_max(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_max = value.into();
+        }
+    }
+
+    pub fn seq_cache(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.seq_cache.as_str())
+            .unwrap_or("1")
+    }
+
+    pub fn set_seq_cache(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_cache = value.into();
+        }
+    }
+
+    pub fn seq_cycle(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.seq_cycle)
+    }
+
+    pub fn set_seq_cycle(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.seq_cycle = value;
+        }
+    }
+
+    pub fn owned_by(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.owned_by.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_owned_by(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.owned_by = value.into();
+        }
+    }
+
+    pub fn owned_by_external(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.owned_by_external)
+    }
+
+    pub fn set_owned_by_external(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.owned_by_external = value;
+        }
+    }
+
+    pub fn enum_value_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.enum_values.len())
+            .unwrap_or(0)
+    }
+
+    pub fn enum_value(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.enum_values.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_enum_value(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(label) = self
+            .extra_mut()
+            .and_then(|extra| extra.enum_values.get_mut(index))
+        {
+            *label = value.into();
+        }
+    }
+
+    pub fn add_enum_value(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.enum_values.push(String::new());
+        }
+    }
+
+    pub fn remove_enum_value(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.enum_values.len()
+        {
+            extra.enum_values.remove(index);
+        }
+    }
+
+    pub fn collation(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.collation.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_collation(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.collation = value.into();
+        }
+    }
+
+    pub fn not_null(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.not_null)
+    }
+
+    pub fn set_not_null(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.not_null = value;
+        }
+    }
+
+    pub fn default_expression(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.default_expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_default_expression(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.default_expression = value.into();
+        }
+    }
+
+    pub fn domain_check_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.domain_checks.len())
+            .unwrap_or(0)
+    }
+
+    pub fn domain_check_name(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.domain_checks.get(index))
+            .map(|check| check.name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_domain_check_name(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(check) = self
+            .extra_mut()
+            .and_then(|extra| extra.domain_checks.get_mut(index))
+        {
+            check.name = value.into();
+        }
+    }
+
+    pub fn domain_check_expression(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.domain_checks.get(index))
+            .map(|check| check.expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_domain_check_expression(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(check) = self
+            .extra_mut()
+            .and_then(|extra| extra.domain_checks.get_mut(index))
+        {
+            check.expression = value.into();
+        }
+    }
+
+    pub fn domain_check_not_valid(&self, index: usize) -> bool {
+        self.extra()
+            .and_then(|extra| extra.domain_checks.get(index))
+            .is_some_and(|check| check.not_valid)
+    }
+
+    pub fn set_domain_check_not_valid(&mut self, index: usize, value: bool) {
+        if let Some(check) = self
+            .extra_mut()
+            .and_then(|extra| extra.domain_checks.get_mut(index))
+        {
+            check.not_valid = value;
+        }
+    }
+
+    pub fn add_domain_check(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.domain_checks.push(DomainCheckDraft::new_default());
+        }
+    }
+
+    pub fn remove_domain_check(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.domain_checks.len()
+        {
+            extra.domain_checks.remove(index);
+        }
+    }
+
+    pub fn extension_version(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.extension_version.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_extension_version(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.extension_version = value.into();
+        }
+    }
+
+    pub fn relocatable(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.relocatable)
+    }
+
+    pub fn set_relocatable(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.relocatable = value;
+        }
+    }
+
+    pub fn install_schema(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.install_schema.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_install_schema(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.install_schema = value.into();
+        }
+    }
+
+    pub fn install_schema_external(&self) -> bool {
+        self.extra()
+            .is_some_and(|extra| extra.install_schema_external)
+    }
+
+    pub fn set_install_schema_external(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.install_schema_external = value;
+        }
+    }
+
+    pub fn partition_strategy(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.partition_strategy.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_partition_strategy(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_strategy = value.into();
+        }
+    }
+
+    pub fn apply_partition_strategy(&mut self, value: impl Into<String>) {
+        let value = value.into();
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_strategy = value;
+            if !extra.partition_strategy.is_empty() && extra.partition_keys.is_empty() {
+                extra.partition_keys.push(String::new());
+            }
+        }
+    }
+
+    pub fn partition_key_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.partition_keys.len())
+            .unwrap_or(0)
+    }
+
+    pub fn partition_key(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.partition_keys.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_partition_key(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(key) = self
+            .extra_mut()
+            .and_then(|extra| extra.partition_keys.get_mut(index))
+        {
+            *key = value.into();
+        }
+    }
+
+    pub fn add_partition_key(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_keys.push(String::new());
+        }
+    }
+
+    pub fn remove_partition_key(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.partition_keys.len()
+        {
+            extra.partition_keys.remove(index);
+        }
+    }
+
+    pub fn partition_of(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.partition_of.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_partition_of(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_of = value.into();
+        }
+    }
+
+    pub fn partition_of_external(&self) -> bool {
+        self.extra()
+            .is_some_and(|extra| extra.partition_of_external)
+    }
+
+    pub fn set_partition_of_external(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_of_external = value;
+        }
+    }
+
+    pub fn partition_bound(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.partition_bound.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_partition_bound(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.partition_bound = value.into();
+        }
+    }
+
+    pub fn is_default_partition(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.is_default_partition)
+    }
+
+    pub fn set_is_default_partition(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.is_default_partition = value;
+        }
+    }
+
+    pub fn apply_is_default_partition(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.is_default_partition = value;
+            if value {
+                extra.partition_bound = "DEFAULT".to_string();
+            } else if extra.partition_bound == "DEFAULT" {
+                extra.partition_bound = "FOR VALUES FROM (0) TO (100)".to_string();
+            }
+        }
+    }
+
+    pub fn permissive(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.permissive)
+    }
+
+    pub fn set_permissive(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.permissive = value;
+        }
+    }
+
+    pub fn policy_command(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.policy_command.as_str())
+            .unwrap_or("all")
+    }
+
+    pub fn set_policy_command(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.policy_command = value.into();
+        }
+    }
+
+    pub fn role_count(&self) -> usize {
+        self.extra().map(|extra| extra.roles.len()).unwrap_or(0)
+    }
+
+    pub fn role(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.roles.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_role(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(role) = self
+            .extra_mut()
+            .and_then(|extra| extra.roles.get_mut(index))
+        {
+            *role = value.into();
+        }
+    }
+
+    pub fn add_role(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.roles.push(String::new());
+        }
+    }
+
+    pub fn remove_role(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.roles.len()
+        {
+            extra.roles.remove(index);
+        }
+    }
+
+    pub fn using_expression(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.using_expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_using_expression(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.using_expression = value.into();
+        }
+    }
+
+    pub fn with_check_expression(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.with_check_expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_with_check_expression(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.with_check_expression = value.into();
+        }
     }
 
     pub fn check_option(&self) -> &str {
@@ -3129,6 +3977,17 @@ impl EditSessionState {
         self.pending.as_mut().map(|pending| &mut pending.extra)
     }
 
+    fn table_columns_of(&self, schema: &str, table: &str) -> Option<Vec<Column>> {
+        self.service
+            .schemas()
+            .iter()
+            .find(|candidate| candidate.name().as_str() == schema)?
+            .tables()
+            .iter()
+            .find(|candidate| candidate.name().as_str() == table)
+            .map(|found| found.columns().to_vec())
+    }
+
     fn columns_of(&self, schema: &str, table: &str) -> Option<Vec<String>> {
         self.service
             .schemas()
@@ -3357,6 +4216,195 @@ impl EditSessionState {
         self.clear_confirm_surface();
     }
 
+    fn open_sequence(&mut self, target: Option<EntityRef>, schema: ObjectName, sequence: Sequence) {
+        let name = sequence.name().as_str().to_string();
+        let comment = sequence.comment().unwrap_or("").to_string();
+        let unlogged = sequence.unlogged();
+        let data_type = sequence.data_type().as_str().to_string();
+        let extra = ExtraFields::from_sequence(&sequence);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Sequence { schema, sequence },
+            name,
+            comment,
+            unlogged,
+            sql_body: String::new(),
+            data_type,
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_enum(&mut self, target: Option<EntityRef>, schema: ObjectName, enum_type: EnumType) {
+        let name = enum_type.name().as_str().to_string();
+        let comment = enum_type.comment().unwrap_or("").to_string();
+        let extra = ExtraFields::from_enum(&enum_type);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Enum { schema, enum_type },
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_domain(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        domain_type: DomainType,
+    ) {
+        let name = domain_type.name().as_str().to_string();
+        let comment = domain_type.comment().unwrap_or("").to_string();
+        let data_type = domain_type.base_type().as_str().to_string();
+        let extra = ExtraFields::from_domain(&domain_type);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Domain {
+                schema,
+                domain_type,
+            },
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type,
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_composite(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        composite_type: CompositeType,
+    ) {
+        let name = composite_type.name().as_str().to_string();
+        let comment = composite_type.comment().unwrap_or("").to_string();
+        let column_drafts = composite_type
+            .attributes()
+            .iter()
+            .map(ColumnDraft::from_composite_attribute)
+            .collect();
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Composite {
+                schema,
+                composite_type,
+            },
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
+            extra: ExtraFields::default(),
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_extension(&mut self, target: Option<EntityRef>, extension: Extension) {
+        let name = extension.name().as_str().to_string();
+        let comment = extension.comment().unwrap_or("").to_string();
+        let extra = ExtraFields::from_extension(&extension);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Extension(extension),
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_partition(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        parent_table: ObjectName,
+        partition: Table,
+    ) {
+        let name = partition.name().as_str().to_string();
+        let comment = partition.comment().unwrap_or("").to_string();
+        let unlogged = partition.unlogged();
+        let column_drafts = partition
+            .columns()
+            .iter()
+            .map(ColumnDraft::from_column)
+            .collect();
+        let extra = ExtraFields::from_partition(&partition);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Partition {
+                schema,
+                parent_table,
+                partition,
+            },
+            name,
+            comment,
+            unlogged,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_rls_policy(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        table: ObjectName,
+        policy: RlsPolicy,
+    ) {
+        let name = policy.name().as_str().to_string();
+        let comment = policy.comment().unwrap_or("").to_string();
+        let extra = ExtraFields::from_policy(&policy);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::RlsPolicy {
+                schema,
+                table,
+                policy,
+            },
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
     fn find_view(&self, schema: &str, name: &str) -> Option<(ObjectName, View)> {
         self.service.schemas().iter().find_map(|candidate| {
             if candidate.name().as_str() != schema {
@@ -3442,6 +4490,115 @@ impl EditSessionState {
         })
     }
 
+    fn find_sequence(&self, schema: &str, name: &str) -> Option<(ObjectName, Sequence)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .sequences()
+                .iter()
+                .find(|sequence| sequence.name().as_str() == name)
+                .map(|sequence| (candidate.name().clone(), sequence.clone()))
+        })
+    }
+
+    fn find_enum(&self, schema: &str, name: &str) -> Option<(ObjectName, EnumType)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .enum_types()
+                .iter()
+                .find(|enum_type| enum_type.name().as_str() == name)
+                .map(|enum_type| (candidate.name().clone(), enum_type.clone()))
+        })
+    }
+
+    fn find_domain(&self, schema: &str, name: &str) -> Option<(ObjectName, DomainType)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .domain_types()
+                .iter()
+                .find(|domain| domain.name().as_str() == name)
+                .map(|domain| (candidate.name().clone(), domain.clone()))
+        })
+    }
+
+    fn find_composite(&self, schema: &str, name: &str) -> Option<(ObjectName, CompositeType)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .composite_types()
+                .iter()
+                .find(|composite| composite.name().as_str() == name)
+                .map(|composite| (candidate.name().clone(), composite.clone()))
+        })
+    }
+
+    fn find_partition(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Option<(ObjectName, ObjectName, Table)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate.tables().iter().find_map(|found| {
+                if found.name().as_str() != name {
+                    return None;
+                }
+                let parent = found.partition_membership()?.parent().qualified_name();
+                let expected = format!("{schema}.{table}");
+                if parent != expected {
+                    return None;
+                }
+                Some((
+                    candidate.name().clone(),
+                    ObjectName::new(table).ok()?,
+                    found.clone(),
+                ))
+            })
+        })
+    }
+
+    fn find_rls_policy(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Option<(ObjectName, ObjectName, RlsPolicy)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate.tables().iter().find_map(|found| {
+                if found.name().as_str() != table {
+                    return None;
+                }
+                found
+                    .rls_policies()
+                    .iter()
+                    .find(|policy| policy.name().as_str() == name)
+                    .map(|policy| {
+                        (
+                            candidate.name().clone(),
+                            found.name().clone(),
+                            policy.clone(),
+                        )
+                    })
+            })
+        })
+    }
+
     fn element_count(&self) -> usize {
         self.pending
             .as_ref()
@@ -3506,7 +4663,7 @@ fn rewrite_draft(
         EntityDraft::Schema(schema) => Ok(EntityDraft::Schema(SchemaDraft::new(
             schema.id().clone(),
             name,
-            optional_text(&pending.comment).or_else(|| schema.comment().map(str::to_string)),
+            optional_text(&pending.comment),
         ))),
         EntityDraft::Table { schema, table } => {
             let columns = assemble_columns(&pending.column_drafts)?;
@@ -3560,6 +4717,53 @@ fn rewrite_draft(
             schema: schema.clone(),
             table: table.clone(),
             trigger: assemble_trigger(trigger, name, pending)?,
+        }),
+        EntityDraft::Sequence { schema, sequence } => Ok(EntityDraft::Sequence {
+            schema: schema.clone(),
+            sequence: assemble_sequence(sequence, name, pending)?,
+        }),
+        EntityDraft::Enum { schema, enum_type } => Ok(EntityDraft::Enum {
+            schema: schema.clone(),
+            enum_type: assemble_enum(enum_type, name, pending),
+        }),
+        EntityDraft::Domain {
+            schema,
+            domain_type,
+        } => Ok(EntityDraft::Domain {
+            schema: schema.clone(),
+            domain_type: assemble_domain(domain_type, name, pending)?,
+        }),
+        EntityDraft::Composite {
+            schema,
+            composite_type,
+        } => Ok(EntityDraft::Composite {
+            schema: schema.clone(),
+            composite_type: assemble_composite(composite_type, name, pending)?,
+        }),
+        EntityDraft::Extension(extension) => Ok(EntityDraft::Extension(assemble_extension(
+            extension, name, pending,
+        )?)),
+        EntityDraft::Partition {
+            schema,
+            parent_table,
+            partition,
+        } => {
+            let partition = assemble_partition(partition, name, pending)?;
+            let parent_table = parent_table_from_partition_of(pending, parent_table)?;
+            Ok(EntityDraft::Partition {
+                schema: schema.clone(),
+                parent_table,
+                partition,
+            })
+        }
+        EntityDraft::RlsPolicy {
+            schema,
+            table,
+            policy,
+        } => Ok(EntityDraft::RlsPolicy {
+            schema: schema.clone(),
+            table: table.clone(),
+            policy: assemble_rls_policy(policy, name, pending)?,
         }),
         other => Ok(other.clone()),
     }
@@ -3628,6 +4832,24 @@ fn table_from_draft(
         table.partitioning().cloned(),
         table.partition_membership().cloned(),
     )
+}
+
+fn parent_table_from_partition_of(
+    pending: &PendingSession,
+    fallback: &ObjectName,
+) -> Result<ObjectName, Vec<Diagnostic>> {
+    let qualified = pending.extra.partition_of.as_str();
+    if qualified.trim().is_empty() {
+        return Err(validate_identifier("partitionOf", qualified)
+            .diagnostics()
+            .to_vec());
+    }
+    let (_, table) = split_qualified_table(qualified, fallback.as_str());
+    ObjectName::new(&table).map_err(|_| {
+        validate_identifier("partitionOf", qualified)
+            .diagnostics()
+            .to_vec()
+    })
 }
 
 fn split_qualified_table(qualified: &str, default_schema: &str) -> (String, String) {
@@ -4088,6 +5310,368 @@ fn assemble_constraint_trigger(
     )))
 }
 
+fn assemble_sequence(
+    original: &Sequence,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Sequence, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let data_type = match DataType::new(&pending.data_type) {
+        Ok(data_type) => data_type,
+        Err(_) => {
+            return Err(validate_identifier("dataType", &pending.data_type)
+                .diagnostics()
+                .to_vec());
+        }
+    };
+    let owned_by = if extra.owned_by.is_empty() {
+        None
+    } else {
+        match Reference::new(&extra.owned_by, extra.owned_by_external) {
+            Ok(reference) => Some(reference),
+            Err(_) => {
+                return Err(validate_identifier("ownedBy", &extra.owned_by)
+                    .diagnostics()
+                    .to_vec());
+            }
+        }
+    };
+    Ok(Sequence::new(
+        original.id().clone(),
+        name,
+        data_type,
+        pending.unlogged,
+        parse_i64(&extra.seq_start, 1),
+        parse_i64(&extra.seq_increment, 1),
+        parse_i64(&extra.seq_min, 1),
+        parse_i64(&extra.seq_max, i64::MAX),
+        parse_i64(&extra.seq_cache, 1),
+        extra.seq_cycle,
+        owned_by,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_enum(original: &EnumType, name: ObjectName, pending: &PendingSession) -> EnumType {
+    EnumType::new(
+        original.id().clone(),
+        name,
+        pending.extra.enum_values.clone(),
+        optional_text(&pending.comment),
+    )
+}
+
+fn assemble_domain(
+    original: &DomainType,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<DomainType, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let mut diagnostics = Vec::new();
+    let base_type = match DataType::new(&pending.data_type) {
+        Ok(data_type) => Some(data_type),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("baseType", &pending.data_type)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let checks = match assemble_domain_checks(&extra.domain_checks) {
+        Ok(checks) => checks,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            Vec::new()
+        }
+    };
+    let Some(base_type) = base_type else {
+        return Err(diagnostics);
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(DomainType::new(
+        original.id().clone(),
+        name,
+        base_type,
+        optional_text(&extra.collation),
+        extra.not_null,
+        optional_text(&extra.default_expression),
+        checks,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_domain_checks(
+    drafts: &[DomainCheckDraft],
+) -> Result<Vec<DomainCheckConstraint>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut checks = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let name = if draft.name.is_empty() {
+            None
+        } else {
+            match ObjectName::new(&draft.name) {
+                Ok(name) => Some(name),
+                Err(_) => {
+                    diagnostics.extend(
+                        validate_identifier(
+                            &FieldPath::new("checkConstraints")
+                                .at(index)
+                                .field("name")
+                                .to_string(),
+                            &draft.name,
+                        )
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                    );
+                    None
+                }
+            }
+        };
+        if !diagnostics.is_empty() && name.is_none() && !draft.name.is_empty() {
+            continue;
+        }
+        checks.push(DomainCheckConstraint::new(
+            name,
+            draft.expression.clone(),
+            draft.not_valid,
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(checks)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn assemble_composite(
+    original: &CompositeType,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<CompositeType, Vec<Diagnostic>> {
+    Ok(CompositeType::new(
+        original.id().clone(),
+        name,
+        assemble_composite_attributes(&pending.column_drafts)?,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_composite_attributes(
+    drafts: &[ColumnDraft],
+) -> Result<Vec<CompositeAttribute>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut attributes = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let name_path = FieldPath::new("attributes").at(index).field("name");
+        let type_path = FieldPath::new("attributes").at(index).field("dataType");
+        let object_name = match ObjectName::new(&draft.name) {
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&name_path.to_string(), &draft.name)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+            Ok(name) => Some(name),
+        };
+        let data_type = match DataType::new(&draft.data_type) {
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&type_path.to_string(), &draft.data_type)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+            Ok(data_type) => Some(data_type),
+        };
+        let (Some(object_name), Some(data_type)) = (object_name, data_type) else {
+            continue;
+        };
+        attributes.push(CompositeAttribute::new(
+            object_name,
+            data_type,
+            optional_text(&draft.collation),
+            optional_text(&draft.comment),
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(attributes)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn assemble_extension(
+    original: &Extension,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Extension, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let mut diagnostics = Vec::new();
+    let version = match ExtensionVersion::new(&extra.extension_version) {
+        Ok(version) => Some(version),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("version", &extra.extension_version)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let install_schema = match Reference::new(&extra.install_schema, extra.install_schema_external)
+    {
+        Ok(reference) => Some(reference),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("installSchema", &extra.install_schema)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let (Some(version), Some(install_schema)) = (version, install_schema) else {
+        return Err(diagnostics);
+    };
+    Ok(Extension::new(
+        original.id().clone(),
+        name,
+        version,
+        extra.relocatable,
+        install_schema,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_partition(
+    original: &Table,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Table, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let mut diagnostics = Vec::new();
+    let columns = match assemble_columns(&pending.column_drafts) {
+        Ok(columns) => columns,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            Vec::new()
+        }
+    };
+    let partitioning = if extra.partition_strategy.is_empty() {
+        None
+    } else {
+        Some(Partitioning::new(
+            partition_strategy_from(&extra.partition_strategy),
+            extra.partition_keys.clone(),
+        ))
+    };
+    if extra.partition_of.trim().is_empty() {
+        diagnostics.extend(
+            validate_identifier("partitionOf", &extra.partition_of)
+                .diagnostics()
+                .iter()
+                .cloned(),
+        );
+    }
+    let membership = match Reference::new(&extra.partition_of, extra.partition_of_external) {
+        Ok(parent) => {
+            let is_default = extra.is_default_partition
+                || extra.partition_bound.trim().eq_ignore_ascii_case("DEFAULT");
+            if is_default {
+                Some(PartitionMembership::new(parent, "DEFAULT", true))
+            } else if extra.partition_bound.trim().is_empty() {
+                diagnostics.extend(
+                    validate_identifier("partitionBound", &extra.partition_bound)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            } else {
+                Some(PartitionMembership::new(
+                    parent,
+                    extra.partition_bound.clone(),
+                    false,
+                ))
+            }
+        }
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("partitionOf", &extra.partition_of)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(Table::new(
+        original.id().clone(),
+        name,
+        optional_text(&pending.comment),
+        pending.unlogged,
+        columns,
+        original.constraints().to_vec(),
+        original.indexes().to_vec(),
+        original.triggers().to_vec(),
+        original.row_security(),
+        original.rls_policies().to_vec(),
+        partitioning,
+        membership,
+    ))
+}
+
+fn assemble_rls_policy(
+    original: &RlsPolicy,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<RlsPolicy, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let mut diagnostics = Vec::new();
+    let mut roles = Vec::new();
+    for (index, role) in extra.roles.iter().enumerate() {
+        if ObjectName::new(role).is_err() {
+            diagnostics.extend(
+                validate_identifier(&FieldPath::new("roles").at(index).to_string(), role)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            continue;
+        }
+        roles.push(role.clone());
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(RlsPolicy::new(
+        original.id().clone(),
+        name,
+        extra.permissive,
+        policy_command_from(&extra.policy_command),
+        roles,
+        optional_text(&extra.using_expression),
+        optional_text(&extra.with_check_expression),
+        optional_text(&pending.comment),
+    ))
+}
+
 fn assemble_view_columns(drafts: &[ColumnDraft]) -> Result<Vec<ViewColumn>, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let mut columns = Vec::new();
@@ -4432,6 +6016,42 @@ fn trigger_level_slug(value: TriggerLevel) -> &'static str {
     }
 }
 
+fn partition_strategy_slug(value: PartitionStrategy) -> &'static str {
+    match value {
+        PartitionStrategy::Range => "range",
+        PartitionStrategy::List => "list",
+        PartitionStrategy::Hash => "hash",
+    }
+}
+
+fn partition_strategy_from(value: &str) -> PartitionStrategy {
+    match value {
+        "list" => PartitionStrategy::List,
+        "hash" => PartitionStrategy::Hash,
+        _ => PartitionStrategy::Range,
+    }
+}
+
+fn policy_command_slug(value: PolicyCommand) -> &'static str {
+    match value {
+        PolicyCommand::All => "all",
+        PolicyCommand::Select => "select",
+        PolicyCommand::Insert => "insert",
+        PolicyCommand::Update => "update",
+        PolicyCommand::Delete => "delete",
+    }
+}
+
+fn policy_command_from(value: &str) -> PolicyCommand {
+    match value {
+        "select" => PolicyCommand::Select,
+        "insert" => PolicyCommand::Insert,
+        "update" => PolicyCommand::Update,
+        "delete" => PolicyCommand::Delete,
+        _ => PolicyCommand::All,
+    }
+}
+
 fn deferrability_from(deferrable: bool, initially_deferred: bool) -> Deferrability {
     if deferrable {
         Deferrability::Deferrable { initially_deferred }
@@ -4690,6 +6310,104 @@ fn default_new_trigger(seq: u64, schema: &str) -> Trigger {
         None,
         None,
         true,
+        None,
+        None,
+    )
+}
+
+fn default_new_sequence(seq: u64) -> Sequence {
+    Sequence::new(
+        EntityId::new(format!("seq_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("sequence").expect("default sequence name is non-blank"),
+        DataType::new("bigint").expect("bigint is a non-blank type"),
+        false,
+        1,
+        1,
+        1,
+        i64::MAX,
+        1,
+        false,
+        None,
+        None,
+    )
+}
+
+fn default_new_enum(seq: u64) -> EnumType {
+    EnumType::new(
+        EntityId::new(format!("enm_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("enum").expect("default enum name is non-blank"),
+        vec!["value".to_string()],
+        None,
+    )
+}
+
+fn default_new_domain(seq: u64) -> DomainType {
+    DomainType::new(
+        EntityId::new(format!("dom_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("domain").expect("default domain name is non-blank"),
+        DataType::new("text").expect("text is a non-blank type"),
+        None,
+        false,
+        None,
+        Vec::new(),
+        None,
+    )
+}
+
+fn default_new_composite(seq: u64) -> CompositeType {
+    CompositeType::new(
+        EntityId::new(format!("cmp_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("composite").expect("default composite name is non-blank"),
+        vec![CompositeAttribute::new(
+            ObjectName::new("attr_1").expect("default attribute name is non-blank"),
+            DataType::new("text").expect("text is a non-blank type"),
+            None,
+            None,
+        )],
+        None,
+    )
+}
+
+fn default_new_extension(seq: u64) -> Extension {
+    Extension::new(
+        EntityId::new(format!("ext_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("extension").expect("default extension name is non-blank"),
+        ExtensionVersion::new("1.0").expect("default extension version is non-blank"),
+        true,
+        Reference::new("public", false).expect("default install schema is non-blank"),
+        None,
+    )
+}
+
+fn default_new_partition(seq: u64, parent_qualified: &str, columns: Vec<Column>) -> Table {
+    Table::new(
+        EntityId::new(format!("tbl_part_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("partition").expect("default partition name is non-blank"),
+        None,
+        false,
+        columns,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        pg_schema_core::model::RowSecurity::new(false, false),
+        Vec::new(),
+        None,
+        Some(PartitionMembership::new(
+            Reference::new(parent_qualified, false).expect("parent reference is non-blank"),
+            "FOR VALUES FROM (0) TO (100)",
+            false,
+        )),
+    )
+}
+
+fn default_new_policy(seq: u64) -> RlsPolicy {
+    RlsPolicy::new(
+        EntityId::new(format!("pol_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("policy").expect("default policy name is non-blank"),
+        true,
+        PolicyCommand::All,
+        Vec::new(),
+        None,
         None,
         None,
     )
@@ -5044,6 +6762,15 @@ impl ColumnDraft {
         draft
     }
 
+    fn from_composite_attribute(attribute: &CompositeAttribute) -> Self {
+        let mut draft = Self::new_default(1);
+        draft.name = attribute.name().as_str().to_string();
+        draft.data_type = attribute.data_type().as_str().to_string();
+        draft.collation = attribute.collation().unwrap_or("").to_string();
+        draft.comment = attribute.comment().unwrap_or("").to_string();
+        draft
+    }
+
     fn from_column(column: &Column) -> Self {
         let mut draft = Self {
             id: column.id().clone(),
@@ -5184,6 +6911,23 @@ fn identifier_warning_names(operation: &EditOperation) -> Vec<(String, String)> 
             EntityDraft::Trigger { trigger, .. } => {
                 vec![("name".into(), trigger.name().as_str().to_string())]
             }
+            EntityDraft::Sequence { sequence, .. } => {
+                vec![("name".into(), sequence.name().as_str().to_string())]
+            }
+            EntityDraft::Enum { enum_type, .. } => {
+                vec![("name".into(), enum_type.name().as_str().to_string())]
+            }
+            EntityDraft::Domain { domain_type, .. } => domain_identifier_warning_names(domain_type),
+            EntityDraft::Composite { composite_type, .. } => {
+                composite_identifier_warning_names(composite_type)
+            }
+            EntityDraft::Extension(extension) => {
+                vec![("name".into(), extension.name().as_str().to_string())]
+            }
+            EntityDraft::Partition { partition, .. } => table_identifier_warning_names(partition),
+            EntityDraft::RlsPolicy { policy, .. } => {
+                vec![("name".into(), policy.name().as_str().to_string())]
+            }
             _ => Vec::new(),
         },
         EditOperation::Delete(_) => Vec::new(),
@@ -5217,6 +6961,36 @@ fn table_identifier_warning_names(table: &Table) -> Vec<(String, String)> {
                 .field("name")
                 .to_string(),
             index_def.name().as_str().to_string(),
+        ));
+    }
+    names
+}
+
+fn domain_identifier_warning_names(domain: &DomainType) -> Vec<(String, String)> {
+    let mut names = vec![("name".into(), domain.name().as_str().to_string())];
+    for (index, check) in domain.check_constraints().iter().enumerate() {
+        if let Some(check_name) = check.name() {
+            names.push((
+                FieldPath::new("checkConstraints")
+                    .at(index)
+                    .field("name")
+                    .to_string(),
+                check_name.as_str().to_string(),
+            ));
+        }
+    }
+    names
+}
+
+fn composite_identifier_warning_names(composite: &CompositeType) -> Vec<(String, String)> {
+    let mut names = vec![("name".into(), composite.name().as_str().to_string())];
+    for (index, attribute) in composite.attributes().iter().enumerate() {
+        names.push((
+            FieldPath::new("attributes")
+                .at(index)
+                .field("name")
+                .to_string(),
+            attribute.name().as_str().to_string(),
         ));
     }
     names
@@ -5314,9 +7088,11 @@ mod tests {
     use super::*;
     use pg_schema_core::editing::{EntityKind, MAX_IDENTIFIER_BYTES};
     use pg_schema_core::model::{
-        AccessMethod, Column, ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind,
-        DataType, Deferrability, DeleteAction, EntityId, EnumType, IdentityGeneration, Index,
-        IndexColumn, MatchType, ObjectName, Reference, ReferentialAction, RowSecurity, SchemaModel,
+        AccessMethod, Column, ColumnGenerationRule, ColumnOrExpression, CompositeAttribute,
+        CompositeType, Constraint, ConstraintKind, DataType, Deferrability, DeleteAction,
+        DomainCheckConstraint, DomainType, EntityId, EnumType, Extension, ExtensionVersion,
+        IdentityGeneration, Index, IndexColumn, MatchType, ObjectName, PartitionMembership,
+        PolicyCommand, Reference, ReferentialAction, RlsPolicy, RowSecurity, SchemaModel, Sequence,
         SortOrder,
     };
 
@@ -7411,5 +9187,724 @@ mod tests {
                 column: "missing".into(),
             }
         );
+    }
+
+    fn schema_with_sequence(schema_id: &str, schema_name: &str, sequence: Sequence) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            vec![sequence],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_domain(schema_id: &str, schema_name: &str, domain: DomainType) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![domain],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_composite(
+        schema_id: &str,
+        schema_name: &str,
+        composite: CompositeType,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![composite],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn sample_sequence() -> Sequence {
+        Sequence::new(
+            id("seq_invoice"),
+            name("invoice_number_seq"),
+            data_type("bigint"),
+            false,
+            10_000,
+            1,
+            1,
+            i64::MAX,
+            20,
+            false,
+            None,
+            None,
+        )
+    }
+
+    fn sample_domain() -> DomainType {
+        DomainType::new(
+            id("dom_email"),
+            name("email_address"),
+            data_type("text"),
+            None,
+            false,
+            None,
+            vec![DomainCheckConstraint::new(
+                Some(name("email_check")),
+                "VALUE <> ''",
+                false,
+            )],
+            None,
+        )
+    }
+
+    fn sample_composite() -> CompositeType {
+        CompositeType::new(
+            id("cmp_address"),
+            name("address"),
+            vec![CompositeAttribute::new(
+                name("city"),
+                data_type("text"),
+                None,
+                None,
+            )],
+            None,
+        )
+    }
+
+    fn sample_extension() -> Extension {
+        Extension::new(
+            id("ext_pgcrypto"),
+            name("pgcrypto"),
+            ExtensionVersion::new("1.3").unwrap(),
+            true,
+            Reference::new("public", false).unwrap(),
+            Some("cryptographic functions".to_string()),
+        )
+    }
+
+    fn sample_policy() -> RlsPolicy {
+        RlsPolicy::new(
+            id("pol_orders_select"),
+            name("orders_select"),
+            true,
+            PolicyCommand::Select,
+            vec!["acme_sales".to_string()],
+            Some("true".to_string()),
+            None,
+            None,
+        )
+    }
+
+    fn table_with_policy() -> Table {
+        Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("col_id", "id", "integer")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(true, false),
+            vec![sample_policy()],
+            None,
+            None,
+        )
+    }
+
+    fn table_with_partition() -> Table {
+        Table::new(
+            id("tbl_orders_2024"),
+            name("orders_2024"),
+            None,
+            false,
+            vec![simple_column("col_id", "id", "integer")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            Some(PartitionMembership::new(
+                Reference::new("sales.orders", false).unwrap(),
+                "FOR VALUES FROM (0) TO (100)",
+                false,
+            )),
+        )
+    }
+
+    #[test]
+    fn load_create_sequence_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_sequence("sales"));
+        assert_eq!(session.name(), "sequence");
+        assert_eq!(session.data_type(), "bigint");
+        assert_eq!(session.seq_start(), "1");
+        assert!(session.service().schemas()[0].sequences().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_sequence_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_sequence(
+                "sch_sales",
+                "sales",
+                sample_sequence(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_sequence("sales", "invoice_number_seq"));
+        assert_eq!(session.name(), "invoice_number_seq");
+        assert_eq!(session.seq_start(), "10000");
+        assert_eq!(session.seq_cache(), "20");
+        assert!(!session.load_sequence("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_sequence_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_sequence("sales"));
+        session.set_name("order_seq");
+        session.set_seq_start("5");
+        session.set_seq_increment("2");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let sequence = &session.service().schemas()[0].sequences()[0];
+        assert_eq!(sequence.name().as_str(), "order_seq");
+        assert_eq!(sequence.start_value(), 5);
+        assert_eq!(sequence.increment_by(), 2);
+    }
+
+    #[test]
+    fn blank_sequence_name_on_confirm_surfaces_on_name() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_sequence("sales"));
+        session.set_name("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("name").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().schemas()[0].sequences().is_empty());
+    }
+
+    #[test]
+    fn load_create_enum_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_enum("sales"));
+        assert_eq!(session.name(), "enum");
+        assert_eq!(session.enum_value_count(), 1);
+        assert!(session.service().schemas()[0].enum_types().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_enum_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_enum("sch_sales", "sales", "order_status")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_enum("sales", "order_status"));
+        assert_eq!(session.name(), "order_status");
+        assert_eq!(session.enum_value_count(), 1);
+        assert_eq!(session.enum_value(0), "admin");
+        assert!(!session.load_enum("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_enum_commits_live_labels() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_enum("sales"));
+        session.set_name("order_status");
+        session.set_enum_value(0, "pending");
+        session.add_enum_value();
+        session.set_enum_value(1, "shipped");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(
+            session.service().schemas()[0].enum_types()[0].values(),
+            ["pending", "shipped"]
+        );
+    }
+
+    #[test]
+    fn load_create_domain_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_domain("sales"));
+        assert_eq!(session.name(), "domain");
+        assert_eq!(session.data_type(), "text");
+        assert_eq!(session.domain_check_count(), 0);
+        assert!(session.service().schemas()[0].domain_types().is_empty());
+    }
+
+    #[test]
+    fn load_domain_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_domain("sch_sales", "sales", sample_domain())],
+            Vec::new(),
+        ));
+
+        assert!(session.load_domain("sales", "email_address"));
+        assert_eq!(session.name(), "email_address");
+        assert_eq!(session.domain_check_count(), 1);
+        assert_eq!(session.domain_check_name(0), "email_check");
+        assert_eq!(session.domain_check_expression(0), "VALUE <> ''");
+        assert!(!session.load_domain("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_domain_commits_live_checks() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_domain("sales"));
+        session.set_name("positive_int");
+        session.set_data_type("integer");
+        session.add_domain_check();
+        session.set_domain_check_name(0, "positive_int_check");
+        session.set_domain_check_expression(0, "VALUE > 0");
+
+        assert!(session.confirm().is_committed());
+        let domain = &session.service().schemas()[0].domain_types()[0];
+        assert_eq!(domain.name().as_str(), "positive_int");
+        assert_eq!(domain.check_constraints().len(), 1);
+        assert_eq!(
+            domain.check_constraints()[0].name().map(ObjectName::as_str),
+            Some("positive_int_check")
+        );
+    }
+
+    #[test]
+    fn nested_reserved_word_domain_check_warning_surfaces_after_confirm() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_domain("sales"));
+        session.set_name("positive_int");
+        session.add_domain_check();
+        session.set_domain_check_name(0, "select");
+        session.set_domain_check_expression(0, "VALUE > 0");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("checkConstraints[0].name")
+            .expect("nested reserved-word warning");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn load_create_composite_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_composite("sales"));
+        assert_eq!(session.name(), "composite");
+        assert_eq!(session.column_count(), 1);
+        assert!(session.service().schemas()[0].composite_types().is_empty());
+    }
+
+    #[test]
+    fn load_composite_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_composite(
+                "sch_sales",
+                "sales",
+                sample_composite(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_composite("sales", "address"));
+        assert_eq!(session.name(), "address");
+        assert_eq!(session.column_name(0), "city");
+        assert!(!session.load_composite("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_composite_commits_live_attributes() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_composite("sales"));
+        session.set_name("address");
+        session.set_column_name(0, "city");
+        session.set_column_data_type(0, "text");
+        session.add_column();
+        session.set_column_name(1, "state");
+        session.set_column_data_type(1, "text");
+
+        assert!(session.confirm().is_committed());
+        let names: Vec<_> = session.service().schemas()[0].composite_types()[0]
+            .attributes()
+            .iter()
+            .map(|attribute| attribute.name().as_str())
+            .collect();
+        assert_eq!(names, ["city", "state"]);
+    }
+
+    #[test]
+    fn blank_composite_attribute_name_surfaces_on_the_field_path() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_composite("sales"));
+        session.set_name("address");
+        session.set_column_name(0, "");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("attributes[0].name")
+            .expect("nested identifier blank");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::IdentifierBlank);
+        assert!(session.service().schemas()[0].composite_types().is_empty());
+    }
+
+    #[test]
+    fn load_create_extension_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        session.load_create_extension();
+        assert_eq!(session.name(), "extension");
+        assert_eq!(session.extension_version(), "1.0");
+        assert_eq!(session.install_schema(), "public");
+        assert!(session.service().extensions().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_extension_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            vec![sample_extension()],
+        ));
+
+        assert!(session.load_extension("pgcrypto"));
+        assert_eq!(session.name(), "pgcrypto");
+        assert_eq!(session.extension_version(), "1.3");
+        assert!(session.relocatable());
+        assert!(!session.load_extension("missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_extension_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        session.load_create_extension();
+        session.set_name("citext");
+        session.set_extension_version("1.6");
+        session.set_install_schema("public");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        assert_eq!(session.service().extensions()[0].name().as_str(), "citext");
+    }
+
+    #[test]
+    fn blank_extension_version_on_confirm_surfaces_on_version() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        session.load_create_extension();
+        session.set_name("citext");
+        session.set_extension_version("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("version").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().extensions().is_empty());
+    }
+
+    #[test]
+    fn load_create_partition_does_not_commit() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_create_partition("sales", "orders"));
+        assert_eq!(session.name(), "partition");
+        assert_eq!(session.partition_of(), "sales.orders");
+        assert_eq!(session.partition_bound(), "FOR VALUES FROM (0) TO (100)");
+        assert_eq!(
+            session.service().schemas()[0]
+                .tables()
+                .iter()
+                .filter(|table| table.partition_membership().is_some())
+                .count(),
+            0
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_partition_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![
+                    simple_table(
+                        "tbl_orders",
+                        "orders",
+                        vec![simple_column("col_id", "id", "integer")],
+                    ),
+                    table_with_partition(),
+                ],
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_partition("sales", "orders", "orders_2024"));
+        assert_eq!(session.name(), "orders_2024");
+        assert_eq!(session.partition_bound(), "FOR VALUES FROM (0) TO (100)");
+        assert!(!session.load_partition("sales", "orders", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_partition_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_partition("sales", "orders"));
+        session.set_name("orders_2024");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let names: Vec<_> = session.service().schemas()[0]
+            .tables()
+            .iter()
+            .map(|table| table.name().as_str().to_string())
+            .collect();
+        assert!(names.contains(&"orders_2024".to_string()));
+    }
+
+    #[test]
+    fn load_create_rls_policy_does_not_commit() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_create_rls_policy("sales", "orders"));
+        assert_eq!(session.name(), "policy");
+        assert!(session.permissive());
+        assert_eq!(session.policy_command(), "all");
+        assert_eq!(
+            session.service().schemas()[0].tables()[0]
+                .rls_policies()
+                .len(),
+            0
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_rls_policy_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_policy()],
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_rls_policy("sales", "orders", "orders_select"));
+        assert_eq!(session.name(), "orders_select");
+        assert_eq!(session.policy_command(), "select");
+        assert_eq!(session.role_count(), 1);
+        assert_eq!(session.role(0), "acme_sales");
+        assert!(!session.load_rls_policy("sales", "orders", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_rls_policy_commits_live_roles() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_rls_policy("sales", "orders"));
+        session.set_name("orders_read");
+        session.set_policy_command("select");
+        session.add_role();
+        session.set_role(0, "acme_sales");
+        session.set_using_expression("true");
+
+        assert!(session.confirm().is_committed());
+        let policy = &session.service().schemas()[0].tables()[0].rls_policies()[0];
+        assert_eq!(policy.name().as_str(), "orders_read");
+        assert_eq!(policy.roles(), ["acme_sales".to_string()]);
+        assert_eq!(policy.using_expression(), Some("true"));
+    }
+
+    #[test]
+    fn blank_rls_role_surfaces_on_the_field_path() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_rls_policy("sales", "orders"));
+        session.set_name("orders_read");
+        session.add_role();
+        session.set_role(0, "");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("roles[0]")
+            .expect("nested identifier blank");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::IdentifierBlank);
+        assert!(
+            session.service().schemas()[0].tables()[0]
+                .rls_policies()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cancel_of_a_sequence_draft_is_not_a_history_step() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_sequence("sales"));
+        session.set_name("order_seq");
+
+        assert!(session.service().schemas()[0].sequences().is_empty());
+        assert!(!session.service().can_undo());
+        assert!(session.last_outcome().is_none());
+    }
+
+    #[test]
+    fn blank_partition_bound_on_confirm_surfaces_on_partition_bound() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_partition("sales", "orders"));
+        session.set_name("orders_2024");
+        session.set_partition_bound("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session
+                .diagnostic_for("partitionBound")
+                .map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert_eq!(session.service().schemas()[0].tables().len(), 1);
+    }
+
+    #[test]
+    fn blank_partition_of_on_confirm_surfaces_on_partition_of() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_partition("sales", "orders"));
+        session.set_name("orders_2024");
+        session.set_partition_of("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("partitionOf").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert_eq!(session.service().schemas()[0].tables().len(), 1);
+    }
+
+    #[test]
+    fn clearing_schema_comment_commits_none() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![SchemaModel::new(
+                id("sch_sales"),
+                name("sales"),
+                Some("note".into()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )],
+            Vec::new(),
+        ));
+        assert!(session.load_schema("sales"));
+        session.set_comment("");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().schemas()[0].comment(), None);
+    }
+
+    #[test]
+    fn load_create_partition_copies_the_parent_table_columns() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_partition("sales", "orders"));
+        assert_eq!(session.column_count(), 2);
+        assert_eq!(session.column_name(0), "id");
+        assert_eq!(session.column_name(1), "label");
+    }
+
+    #[test]
+    fn confirm_partition_uses_the_live_partition_of_parent() {
+        let mut session = session_with_orders_and_customers();
+        assert!(session.load_create_partition("sales", "orders"));
+        session.set_name("orders_2024");
+        session.set_partition_of("sales.customers");
+
+        assert!(session.confirm().is_committed());
+        assert!(session.load_partition("sales", "customers", "orders_2024"));
+        assert!(!session.load_partition("sales", "orders", "orders_2024"));
     }
 }

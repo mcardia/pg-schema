@@ -172,6 +172,16 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   bind live draft values from the edit-session bridge — catalog data
 ///   and SQL fragments, not app-authored chrome. Chrome in those files
 ///   still routes through `tr(...)`.
+/// - Task 21 editors (`SchemaEditor.qml`, `SequenceEditor.qml`,
+///   `EnumEditor.qml`, `DomainEditor.qml`, `DomainCheckEditor.qml`,
+///   `CompositeEditor.qml`, `CompositeAttributeEditor.qml`,
+///   `ExtensionEditor.qml`, `PartitionEditor.qml`, `RlsPolicyEditor.qml`):
+///   identifier, comment, sequence numeric fields, enum labels, domain
+///   checks, composite attributes, extension version/schema, partition
+///   keys/bounds, and RLS roles/expressions bind live draft values from
+///   the edit-session bridge — catalog data and SQL fragments, not
+///   app-authored chrome. Chrome in those files still routes through
+///   `tr(...)`.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
@@ -194,6 +204,16 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("ProcedureEditor.qml", "text"),
     ("ArgumentEditor.qml", "text"),
     ("TriggerEditor.qml", "text"),
+    ("SchemaEditor.qml", "text"),
+    ("SequenceEditor.qml", "text"),
+    ("EnumEditor.qml", "text"),
+    ("DomainEditor.qml", "text"),
+    ("DomainCheckEditor.qml", "text"),
+    ("CompositeEditor.qml", "text"),
+    ("CompositeAttributeEditor.qml", "text"),
+    ("ExtensionEditor.qml", "text"),
+    ("PartitionEditor.qml", "text"),
+    ("RlsPolicyEditor.qml", "text"),
 ];
 
 #[test]

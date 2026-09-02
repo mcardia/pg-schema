@@ -76,6 +76,16 @@ fn main() {
         "qml/ProcedureEditor.qml",
         "qml/ArgumentEditor.qml",
         "qml/TriggerEditor.qml",
+        "qml/SchemaEditor.qml",
+        "qml/SequenceEditor.qml",
+        "qml/EnumEditor.qml",
+        "qml/DomainEditor.qml",
+        "qml/DomainCheckEditor.qml",
+        "qml/CompositeEditor.qml",
+        "qml/CompositeAttributeEditor.qml",
+        "qml/ExtensionEditor.qml",
+        "qml/PartitionEditor.qml",
+        "qml/RlsPolicyEditor.qml",
         "qml/main.qml",
     ]);
 
