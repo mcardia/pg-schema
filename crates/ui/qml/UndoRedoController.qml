@@ -71,6 +71,7 @@ QtObject {
 
     required property UndoHistoryBridge bridge
     required property TranslationBridge translationBridge
+    property var editSession: null
 
     readonly property Action undoAction: Action {
         text: {
@@ -78,9 +79,18 @@ QtObject {
             return root.translationBridge.tr("undo-menu-undo-label");
         }
         shortcut: "Ctrl+Z"
-        enabled: root.bridge.canUndo
+        enabled: {
+            var locked = root.editSession && root.editSession.editingLocked;
+            if (locked)
+                return false;
+            return root.bridge.canUndo || (root.editSession ? root.editSession.canUndo : false);
+        }
         onTriggered: {
-            if (root.bridge.canUndo) {
+            if (root.editSession && root.editSession.editingLocked)
+                return;
+            if (root.editSession && root.editSession.canUndo) {
+                root.editSession.undo();
+            } else if (root.bridge.canUndo) {
                 root.bridge.undo();
             }
         }
@@ -92,9 +102,18 @@ QtObject {
             return root.translationBridge.tr("undo-menu-redo-label");
         }
         shortcut: "Ctrl+Shift+Z"
-        enabled: root.bridge.canRedo
+        enabled: {
+            var locked = root.editSession && root.editSession.editingLocked;
+            if (locked)
+                return false;
+            return root.bridge.canRedo || (root.editSession ? root.editSession.canRedo : false);
+        }
         onTriggered: {
-            if (root.bridge.canRedo) {
+            if (root.editSession && root.editSession.editingLocked)
+                return;
+            if (root.editSession && root.editSession.canRedo) {
+                root.editSession.redo();
+            } else if (root.bridge.canRedo) {
                 root.bridge.redo();
             }
         }

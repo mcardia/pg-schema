@@ -215,6 +215,7 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(bool, has_model, cxx_name = "hasModel")]
         #[qproperty(QList_QString, schema_names, cxx_name = "schemaNames")]
+        #[qproperty(bool, editing_locked, cxx_name = "editingLocked")]
         type WorkspaceModel = super::WorkspaceModelRust;
 
         /// Toggles the expanded/collapsed state of the schema at
@@ -433,6 +434,7 @@ mod role {
 /// tree rows' own "wholesale content replacement" policy this file's module
 /// doc otherwise establishes.
 struct DiagramTabResources {
+    schema_id: EntityId,
     controller: cxx::UniquePtr<DiagramLayoutController>,
     table_model: cxx::UniquePtr<DiagramTableModel>,
     connector_model: cxx::UniquePtr<DiagramConnectorModel>,
@@ -494,6 +496,7 @@ struct DiagramTabResources {
 pub struct WorkspaceModelRust {
     state: WorkspaceModelState,
     has_model: bool,
+    editing_locked: bool,
     schema_names: qobject::QList_QString,
     diagram_layout_submit: Option<LayoutJobSubmitter>,
     diagram_tabs: Vec<DiagramTabResources>,
@@ -719,42 +722,77 @@ impl qobject::WorkspaceModel {
         let pending_layout = self.pending_layout.clone();
         let mut tabs = Vec::new();
         for schema in self.state.schemas() {
-            let graph = LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
-                // A caller bug, not a real-data possibility (`LayoutGraph::
-                // from_schema_model`'s own doc: "schema's own entity ids are
-                // already unique... cannot actually occur here") — degraded,
-                // never a panic, per docs/standards/logging-errors.md's
-                // "no unwrap/expect/panic! on production paths".
-                tracing::warn!(
-                    %error,
-                    schema = %schema.name().as_str(),
-                    "diagram-layout: failed to build a LayoutGraph for a real imported schema; \
-                     that schema's own diagram tab renders empty",
-                );
-                LayoutGraph::new()
-            });
-
-            let mut controller = DiagramLayoutController::new();
-            let mut table_model = DiagramTableModel::new();
-            let mut connector_model = DiagramConnectorModel::new();
-            controller.pin_mut().configure(
+            tabs.push(build_diagram_tab(
+                schema,
                 submit.clone(),
-                table_model.pin_mut().qt_thread(),
-                connector_model.pin_mut().qt_thread(),
-            );
-            controller.pin_mut().load_graph(graph);
-            if let Some(snapshot) = pending_layout.clone() {
-                controller.pin_mut().restore_saved_layout(snapshot);
-            }
-
-            tabs.push(DiagramTabResources {
-                controller,
-                table_model,
-                connector_model,
-            });
+                pending_layout.clone(),
+            ));
         }
 
         retire_diagram_tabs(self.as_mut().rust_mut().get_mut(), tabs);
+    }
+
+    /// Incremental model-change refresh (task 23): updates the retained
+    /// schemas, tree, `schemaNames`, and extensions without wholesale
+    /// `rebuild_diagram_tabs`. Existing diagram tabs keep their
+    /// controllers (and in-memory `LayoutHistory`); new schema names get
+    /// a tab built the same way [`Self::rebuild_diagram_tabs`] builds one
+    /// schema; deleted schemas' tabs are retired. Does **not** rebind the
+    /// edit session — the session is the source of these schemas.
+    pub fn apply_model(
+        mut self: Pin<&mut Self>,
+        schemas: Vec<SchemaModel>,
+        extensions: Vec<Extension>,
+        added_ids: &[EntityId],
+    ) {
+        unsafe {
+            self.as_mut().begin_reset_model();
+        }
+        self.as_mut().rust_mut().extensions = extensions;
+        self.as_mut().rust_mut().state.set_model(schemas);
+        let names: qobject::QList_QString = self
+            .as_ref()
+            .state
+            .schema_names()
+            .map(QString::from)
+            .collect();
+        self.as_mut().set_schema_names(names);
+        self.as_mut().set_has_model(true);
+        unsafe {
+            self.as_mut().end_reset_model();
+        }
+        self.as_mut().sync_diagram_tabs_after_edit(added_ids);
+    }
+
+    fn sync_diagram_tabs_after_edit(mut self: Pin<&mut Self>, added_ids: &[EntityId]) {
+        let Some(submit) = self.diagram_layout_submit.clone() else {
+            return;
+        };
+        let schemas: Vec<SchemaModel> = self.state.schemas().to_vec();
+        let rust = self.as_mut().rust_mut().get_mut();
+        let mut previous = std::mem::take(&mut rust.diagram_tabs);
+        let mut next_tabs = Vec::with_capacity(schemas.len());
+        for schema in &schemas {
+            if let Some(index) = previous
+                .iter()
+                .position(|tab| tab.schema_id == *schema.id())
+            {
+                let mut tab = previous.remove(index);
+                let graph = layout_graph_for_schema(schema);
+                if added_ids.iter().any(|id| graph.node(id).is_some()) {
+                    tab.controller
+                        .pin_mut()
+                        .apply_incremental_placement(graph, added_ids);
+                }
+                next_tabs.push(tab);
+            } else {
+                next_tabs.push(build_diagram_tab(schema, submit.clone(), None));
+            }
+        }
+        if !previous.is_empty() {
+            rust.diagram_tabs_graveyard.push(previous);
+        }
+        rust.diagram_tabs = next_tabs;
     }
 
     /// Task 24: see the bridge's own `diagramLayoutControllerFor` doc.
@@ -921,6 +959,44 @@ impl qobject::WorkspaceModel {
             role::ENTITY_KIND => QVariant::from(&QString::from(row.entity_kind)),
             _ => QVariant::default(),
         }
+    }
+}
+
+fn layout_graph_for_schema(schema: &SchemaModel) -> LayoutGraph {
+    LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            schema = %schema.name().as_str(),
+            "diagram-layout: failed to build a LayoutGraph for a real imported schema; \
+             that schema's own diagram tab renders empty",
+        );
+        LayoutGraph::new()
+    })
+}
+
+fn build_diagram_tab(
+    schema: &SchemaModel,
+    submit: LayoutJobSubmitter,
+    pending_layout: Option<LayoutSnapshot>,
+) -> DiagramTabResources {
+    let graph = layout_graph_for_schema(schema);
+    let mut controller = DiagramLayoutController::new();
+    let mut table_model = DiagramTableModel::new();
+    let mut connector_model = DiagramConnectorModel::new();
+    controller.pin_mut().configure(
+        submit,
+        table_model.pin_mut().qt_thread(),
+        connector_model.pin_mut().qt_thread(),
+    );
+    controller.pin_mut().load_graph(graph);
+    if let Some(snapshot) = pending_layout {
+        controller.pin_mut().restore_saved_layout(snapshot);
+    }
+    DiagramTabResources {
+        schema_id: schema.id().clone(),
+        controller,
+        table_model,
+        connector_model,
     }
 }
 
@@ -1572,5 +1648,187 @@ mod tests {
             after_import + 1,
             "only the schema whose graph contains the added id must re-place"
         );
+    }
+
+    fn tree_entity_texts(model: &qobject::WorkspaceModel) -> Vec<String> {
+        (0..model.state.row_count())
+            .filter_map(|index| {
+                let row = model.state.row(index)?;
+                (row.kind == crate::workspace_model_state::RowKind::Entity)
+                    .then(|| row.text.clone())
+            })
+            .collect()
+    }
+
+    fn schema_name_strings(model: &qobject::WorkspaceModel) -> Vec<String> {
+        model
+            .schema_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn apply_model_after_a_new_table_includes_it_in_the_tree() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+        model.pin_mut().apply_model(
+            vec![schema_model("hr", &["employees", "contractors"])],
+            Vec::new(),
+            &[],
+        );
+
+        let entities = tree_entity_texts(&model);
+        assert!(
+            entities.contains(&"employees".to_string()),
+            "pre-edit table must remain, got {entities:?}"
+        );
+        assert!(
+            entities.contains(&"contractors".to_string()),
+            "confirmed table must appear in the tree, got {entities:?}"
+        );
+        assert_eq!(schema_name_strings(&model), vec!["hr".to_string()]);
+    }
+
+    #[test]
+    fn apply_model_after_a_new_schema_builds_a_diagram_tab() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+        assert!(model.has_diagram_tab(0));
+        assert!(!model.has_diagram_tab(1));
+
+        model.pin_mut().apply_model(
+            vec![
+                schema_model("hr", &["employees"]),
+                schema_model("analytics", &[]),
+            ],
+            Vec::new(),
+            &[],
+        );
+
+        assert_eq!(
+            schema_name_strings(&model),
+            vec!["hr".to_string(), "analytics".to_string()]
+        );
+        assert!(
+            model.has_diagram_tab(0),
+            "existing schema tab must survive apply_model"
+        );
+        assert!(
+            model.has_diagram_tab(1),
+            "a newly created schema must get a diagram tab"
+        );
+    }
+
+    #[test]
+    fn apply_model_drops_a_deleted_entity_from_the_tree() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees", "contractors"])]);
+        model
+            .pin_mut()
+            .apply_model(vec![schema_model("hr", &["employees"])], Vec::new(), &[]);
+
+        let entities = tree_entity_texts(&model);
+        assert!(entities.contains(&"employees".to_string()));
+        assert!(
+            !entities.contains(&"contractors".to_string()),
+            "deleted table must leave the tree, got {entities:?}"
+        );
+    }
+
+    #[test]
+    fn editing_locked_is_false_until_set_and_clears() {
+        let mut model = qobject::WorkspaceModel::new();
+        assert!(!*model.editing_locked(), "editing starts unlocked");
+        model.pin_mut().set_editing_locked(true);
+        assert!(*model.editing_locked());
+        model.pin_mut().set_editing_locked(false);
+        assert!(!*model.editing_locked());
+    }
+
+    #[test]
+    fn apply_model_only_places_graphs_that_contain_the_added_ids() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(counting_submitter(Arc::clone(&submits)));
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+        let after_import = submits.load(Ordering::SeqCst);
+
+        model.pin_mut().apply_model(
+            vec![
+                schema_model("hr", &["employees", "contractors"]),
+                schema_model("sales", &["orders"]),
+            ],
+            Vec::new(),
+            &[EntityId::new("tbl_hr_contractors").unwrap()],
+        );
+
+        assert_eq!(
+            submits.load(Ordering::SeqCst),
+            after_import + 1,
+            "only the schema whose graph contains the added id must re-place"
+        );
+    }
+
+    #[test]
+    fn apply_model_with_no_added_ids_does_not_re_place_existing_tabs() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(counting_submitter(Arc::clone(&submits)));
+        let schemas = vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ];
+        model.pin_mut().set_model(schemas.clone());
+        let after_import = submits.load(Ordering::SeqCst);
+
+        model.pin_mut().apply_model(schemas, Vec::new(), &[]);
+
+        assert_eq!(
+            submits.load(Ordering::SeqCst),
+            after_import,
+            "a confirm that adds no diagram nodes must not cancel in-flight layout"
+        );
+    }
+
+    #[test]
+    fn apply_model_retires_a_deleted_schema_tab() {
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model.pin_mut().set_model(vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ]);
+        assert!(model.has_diagram_tab(0));
+        assert!(model.has_diagram_tab(1));
+
+        model
+            .pin_mut()
+            .apply_model(vec![schema_model("hr", &["employees"])], Vec::new(), &[]);
+
+        assert!(model.has_diagram_tab(0));
+        assert!(
+            !model.has_diagram_tab(1),
+            "deleted schema must retire its diagram tab"
+        );
+        assert_eq!(schema_name_strings(&model), vec!["hr".to_string()]);
     }
 }

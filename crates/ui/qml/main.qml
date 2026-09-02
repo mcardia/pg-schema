@@ -323,6 +323,7 @@ ApplicationWindow {
 
         bridge: appWindow.undoHistoryBridge
         translationBridge: appWindow.translationBridge
+        editSession: appWindow.editSessionBridge
     }
 
     ProjectController {

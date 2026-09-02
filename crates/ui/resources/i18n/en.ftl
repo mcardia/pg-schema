@@ -562,4 +562,7 @@ edit-context-delete-extension = Delete extension
 edit-need-schema-title = Create a schema first
 edit-need-schema-message = This model has no schema. Create a schema before adding other objects.
 edit-need-schema-confirm = Create schema
+edit-locked-import = Editing is locked while an import is running.
+edit-editor-target-missing-title = Entity no longer exists
+edit-editor-target-missing-message = The entity being edited is no longer in the model. Unconfirmed changes were discarded.
 

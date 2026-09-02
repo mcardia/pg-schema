@@ -359,6 +359,7 @@ Item {
     required property DiagramLayoutController layoutController
     required property TranslationBridge translationBridge
     property string schemaName
+    property bool editingLocked: false
 
     signal createTableRequested
     signal createViewRequested
@@ -718,7 +719,7 @@ Item {
                 id: undoButton
 
                 text: root.tr("diagram-layout-undo-button")
-                enabled: root.layoutController.canUndoLayout
+                enabled: root.layoutController.canUndoLayout && !root.editingLocked
                 onClicked: root.layoutController.undoLayout()
             }
 
@@ -726,6 +727,7 @@ Item {
                 id: resetButton
 
                 text: root.tr("diagram-layout-reset-button")
+                enabled: !root.editingLocked
                 onClicked: {
                     if (root.layoutController.resetNeedsConfirmation()) {
                         resetConfirmDialog.open();
@@ -762,14 +764,17 @@ Item {
         }
 
         MenuItem {
+            enabled: !root.editingLocked
             text: canvasContextMenu.tr("edit-context-create-table")
             onTriggered: root.createTableRequested()
         }
         MenuItem {
+            enabled: !root.editingLocked
             text: canvasContextMenu.tr("edit-context-create-view")
             onTriggered: root.createViewRequested()
         }
         MenuItem {
+            enabled: !root.editingLocked
             text: canvasContextMenu.tr("edit-context-create-materialized-view")
             onTriggered: root.createMaterializedViewRequested()
         }
@@ -786,10 +791,12 @@ Item {
         }
 
         MenuItem {
+            enabled: !root.editingLocked
             text: nodeContextMenu.tr("edit-context-edit")
             onTriggered: root.editNodeRequested(nodeContextMenu.catalogName)
         }
         MenuItem {
+            enabled: !root.editingLocked
             text: nodeContextMenu.tr("edit-context-delete")
             onTriggered: root.deleteNodeRequested(nodeContextMenu.catalogName)
         }

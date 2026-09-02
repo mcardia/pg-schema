@@ -42,6 +42,8 @@ Item {
     }
 
     function openCreate(kind, schema, table) {
+        if (root.workspaceModel && root.workspaceModel.editingLocked)
+            return;
         if (kind !== "schema" && kind !== "extension" && !root.hasSchema()) {
             needSchemaDialog.open();
             return;
@@ -137,6 +139,8 @@ Item {
     }
 
     function openEdit(kind, schema, name, table) {
+        if (root.workspaceModel && root.workspaceModel.editingLocked)
+            return;
         let loaded = false;
         switch (kind) {
         case "schema":
@@ -223,6 +227,8 @@ Item {
     }
 
     function openDiagramEdit(schema, name) {
+        if (root.workspaceModel && root.workspaceModel.editingLocked)
+            return;
         if (root.session.loadTable(schema, name)) {
             tableEditor.open();
             return;
@@ -237,11 +243,15 @@ Item {
     }
 
     function openDelete(kind, schema, name, table) {
+        if (root.workspaceModel && root.workspaceModel.editingLocked)
+            return;
         if (root.session.analyzeDelete(kind, schema, name, table === undefined ? "" : table))
             deleteImpactDialog.open();
     }
 
     function openDiagramDelete(schema, name) {
+        if (root.workspaceModel && root.workspaceModel.editingLocked)
+            return;
         if (root.session.analyzeDelete("table", schema, name, "")) {
             deleteImpactDialog.open();
             return;
@@ -252,6 +262,27 @@ Item {
         }
         if (root.session.analyzeDelete("materializedView", schema, name, ""))
             deleteImpactDialog.open();
+    }
+
+    function closeOpenEditors() {
+        schemaEditor.reject();
+        tableEditor.reject();
+        constraintEditor.reject();
+        indexEditor.reject();
+        viewEditor.reject();
+        materializedViewEditor.reject();
+        functionEditor.reject();
+        procedureEditor.reject();
+        triggerEditor.reject();
+        sequenceEditor.reject();
+        enumEditor.reject();
+        domainEditor.reject();
+        compositeEditor.reject();
+        extensionEditor.reject();
+        partitionEditor.reject();
+        rlsPolicyEditor.reject();
+        deleteImpactDialog.reject();
+        needSchemaDialog.reject();
     }
 
     SchemaEditor {
@@ -382,5 +413,40 @@ Item {
         }
 
         onAccepted: root.openCreate("schema", "", "")
+    }
+
+    Dialog {
+        id: targetMissingNotice
+
+        modal: true
+        standardButtons: Dialog.Ok
+        title: {
+            root.translationBridge.revision;
+            return targetMissingNotice.tr("edit-editor-target-missing-title");
+        }
+
+        function tr(key) {
+            root.translationBridge.revision;
+            return root.translationBridge.tr(key);
+        }
+
+        Label {
+            wrapMode: Text.WordWrap
+            text: {
+                root.translationBridge.revision;
+                return targetMissingNotice.tr("edit-editor-target-missing-message");
+            }
+        }
+    }
+
+    Connections {
+        target: root.session
+
+        function onEditorDismissedChanged() {
+            if (!root.session.editorDismissed)
+                return;
+            root.closeOpenEditors();
+            targetMissingNotice.open();
+        }
     }
 }

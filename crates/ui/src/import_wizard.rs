@@ -80,6 +80,7 @@ pub mod qobject {
         /// the full contract.
         #[qobject]
         #[qml_element]
+        #[qproperty(bool, import_in_progress, cxx_name = "importInProgress")]
         type ImportWizardBridge = super::ImportWizardBridgeRust;
 
         /// Lists every non-system schema visible through the live session
@@ -265,6 +266,7 @@ pub struct ImportWizardBridgeRust {
     import_handle: Option<Box<dyn CancellationHandle>>,
     workspace_model_thread: Option<Box<CxxQtThread<WorkspaceModel>>>,
     imported_project_sink: Option<ImportedProjectSink>,
+    import_in_progress: bool,
 }
 
 /// Builds the "no live session" rejection's `(message_key, detail)` pair —
@@ -381,6 +383,15 @@ impl qobject::ImportWizardBridge {
         }
     }
 
+    fn publish_import_lock(mut self: Pin<&mut Self>, locked: bool) {
+        self.as_mut().set_import_in_progress(locked);
+        if let Some(thread) = self.workspace_model_thread.clone() {
+            let _ = thread.queue(move |mut workspace: Pin<&mut WorkspaceModel>| {
+                workspace.as_mut().set_editing_locked(locked);
+            });
+        }
+    }
+
     pub fn start_import(
         mut self: Pin<&mut Self>,
         connection_id: i64,
@@ -450,15 +461,12 @@ impl qobject::ImportWizardBridge {
                             let schema_count = outcome.schemas().len() as i32;
                             let notice_count = outcome.external_reference_notices().len() as i32;
                             let warnings = warning_count_for_complete.load(Ordering::SeqCst);
-                            // The hand-off (module doc's "The genuine gap
-                            // this task (22) closes" section): only on a
-                            // real success, and only when this bridge was
-                            // configured with a sibling `WorkspaceModel`
-                            // thread handle at all (defensive — every real
-                            // `configure` call always supplies one;
-                            // `crates/ui/src/import_wizard_state.rs`'s own
-                            // tests exercise `ImportWizardState` directly,
-                            // never through this bridge).
+                            // Unlock the workspace only after `set_model` so
+                            // editing cannot run against the pre-import
+                            // model. The wizard's own in-progress flag
+                            // clears here; `set_editing_locked(false)` is
+                            // inside the workspace queue below.
+                            bridge.as_mut().set_import_in_progress(false);
                             if let Some(sink) = &imported_project_sink {
                                 sink(outcome.schemas().to_vec(), outcome.extensions().to_vec());
                             }
@@ -469,13 +477,17 @@ impl qobject::ImportWizardBridge {
                                     thread.queue(move |mut workspace: Pin<&mut WorkspaceModel>| {
                                         workspace.as_mut().set_extensions(extensions);
                                         workspace.as_mut().set_model(schemas);
+                                        workspace.as_mut().set_editing_locked(false);
                                     });
+                            } else {
+                                bridge.as_mut().publish_import_lock(false);
                             }
                             bridge
                                 .as_mut()
                                 .import_succeeded(schema_count, notice_count, warnings);
                         }
                         Err(failure) => {
+                            bridge.as_mut().publish_import_lock(false);
                             let key = QString::from(introspection_failure_message_key(&failure));
                             let detail = QString::from(&failure.to_string());
                             bridge.as_mut().import_failed(&key, &detail);
@@ -496,6 +508,8 @@ impl qobject::ImportWizardBridge {
         match outcome {
             Ok(handle) => {
                 self.as_mut().rust_mut().import_handle = Some(handle);
+                let locked = self.as_ref().state().is_import_in_progress();
+                self.as_mut().publish_import_lock(locked);
                 true
             }
             Err(SessionLookupError::NoLiveSession) => {
@@ -512,5 +526,6 @@ impl qobject::ImportWizardBridge {
         if let Some(handle) = self.as_mut().rust_mut().import_handle.take() {
             handle.cancel();
         }
+        self.as_mut().publish_import_lock(false);
     }
 }

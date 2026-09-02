@@ -38,8 +38,8 @@ use pg_schema_core::model::{
     ExtensionVersion, Function, IdentityGeneration, IdentitySequence, Index, IndexColumn, Language,
     MatchType, MaterializedView, NullsOrder, ObjectName, OperatorClass, ParallelSafety,
     PartitionMembership, PartitionStrategy, Partitioning, PolicyCommand, Procedure, Reference,
-    ReferentialAction, RlsPolicy, RoutineSecurity, Sequence, SortOrder, SourceCode, Table, Trigger,
-    TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+    ReferentialAction, RlsPolicy, RoutineSecurity, SchemaModel, Sequence, SortOrder, SourceCode,
+    Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
 
 /// Built-in PostgreSQL types the type picker offers. Owned here so QML
@@ -648,6 +648,10 @@ pub struct EditSessionState {
     delete_target: Option<EntityRef>,
     impact_dependents: Vec<ImpactRow>,
     impact_external: Vec<ImpactRow>,
+    editing_locked: bool,
+    editor_dismissed: bool,
+    target_missing: bool,
+    dismiss_notice_key: Option<&'static str>,
 }
 
 impl Default for EditSessionState {
@@ -668,11 +672,99 @@ impl EditSessionState {
             delete_target: None,
             impact_dependents: Vec::new(),
             impact_external: Vec::new(),
+            editing_locked: false,
+            editor_dismissed: false,
+            target_missing: false,
+            dismiss_notice_key: None,
         }
     }
 
     pub fn service(&self) -> &EditOperationService {
         &self.service
+    }
+
+    /// Replaces the live service with `schemas` + `extensions` and
+    /// dismisses an open editor whose loaded target is gone (undo /
+    /// workspace restore). Create drafts (`target` is `None`) stay open.
+    pub fn apply_live_model(&mut self, schemas: Vec<SchemaModel>, extensions: Vec<Extension>) {
+        self.service = EditOperationService::new(schemas, extensions);
+        self.dismiss_if_target_missing();
+    }
+
+    pub fn editing_locked(&self) -> bool {
+        self.editing_locked
+    }
+
+    pub fn set_editing_locked(&mut self, locked: bool) {
+        self.editing_locked = locked;
+    }
+
+    pub fn editor_dismissed(&self) -> bool {
+        self.editor_dismissed
+    }
+
+    pub fn target_missing(&self) -> bool {
+        self.target_missing
+    }
+
+    pub fn dismiss_notice_key(&self) -> Option<&'static str> {
+        self.dismiss_notice_key
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.editing_locked {
+            self.apply_error_key = Some("edit-locked-import");
+            return false;
+        }
+        if !self.service.undo() {
+            return false;
+        }
+        self.dismiss_if_target_missing();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.editing_locked {
+            self.apply_error_key = Some("edit-locked-import");
+            return false;
+        }
+        if !self.service.redo() {
+            return false;
+        }
+        self.dismiss_if_target_missing();
+        true
+    }
+
+    fn dismiss_if_target_missing(&mut self) {
+        self.editor_dismissed = false;
+        self.target_missing = false;
+        self.dismiss_notice_key = None;
+        let Some(pending) = self.pending.as_ref() else {
+            if let Some(target) = self.delete_target.clone()
+                && !entity_present(self.service.schemas(), self.service.extensions(), &target)
+            {
+                self.delete_target = None;
+                self.impact_dependents.clear();
+                self.impact_external.clear();
+                self.target_missing = true;
+                self.editor_dismissed = true;
+                self.dismiss_notice_key = Some("edit-editor-target-missing-message");
+            }
+            return;
+        };
+        let Some(target) = pending.target.as_ref() else {
+            return;
+        };
+        if entity_present(self.service.schemas(), self.service.extensions(), target) {
+            return;
+        }
+        self.pending = None;
+        self.diagnostics.clear();
+        self.last_outcome = None;
+        self.apply_error_key = None;
+        self.target_missing = true;
+        self.editor_dismissed = true;
+        self.dismiss_notice_key = Some("edit-editor-target-missing-message");
     }
 
     pub fn name(&self) -> &str {
@@ -3910,6 +4002,10 @@ impl EditSessionState {
     /// Apply [`EditOperation::Delete`] for the target last loaded by
     /// [`Self::analyze_delete`]. Cancel is simply not calling this.
     pub fn confirm_delete(&mut self) -> ConfirmResult {
+        if self.editing_locked {
+            self.apply_error_key = Some("edit-locked-import");
+            return ConfirmResult::Rejected;
+        }
         let Some(target) = self.delete_target.clone() else {
             return ConfirmResult::Idle;
         };
@@ -3939,6 +4035,10 @@ impl EditSessionState {
     /// Validate → apply. Failed validation never mutates. Reserved-word
     /// warnings stay on the session after a successful commit.
     pub fn confirm(&mut self) -> ConfirmResult {
+        if self.editing_locked {
+            self.apply_error_key = Some("edit-locked-import");
+            return ConfirmResult::Rejected;
+        }
         let Some(pending) = self.pending.as_ref() else {
             return ConfirmResult::Idle;
         };
@@ -4004,6 +4104,9 @@ impl EditSessionState {
         self.diagnostics.clear();
         self.last_outcome = None;
         self.apply_error_key = None;
+        self.editor_dismissed = false;
+        self.target_missing = false;
+        self.dismiss_notice_key = None;
     }
 
     fn extra(&self) -> Option<&ExtraFields> {
@@ -6464,6 +6567,125 @@ fn data_type_path_for_generation_field(field: &str) -> Option<String> {
     None
 }
 
+fn entity_present(schemas: &[SchemaModel], extensions: &[Extension], target: &EntityRef) -> bool {
+    match target.kind() {
+        EntityKind::Schema => schemas.iter().any(|schema| schema.name() == target.name()),
+        EntityKind::Table | EntityKind::Partition => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .tables()
+                    .iter()
+                    .any(|table| table.name() == target.name())
+        }),
+        EntityKind::Column => nested_entity_present(schemas, target, |table| {
+            table
+                .columns()
+                .iter()
+                .any(|column| column.name() == target.name())
+        }),
+        EntityKind::Constraint => nested_entity_present(schemas, target, |table| {
+            table
+                .constraints()
+                .iter()
+                .any(|constraint| constraint.name() == target.name())
+        }),
+        EntityKind::Index => nested_entity_present(schemas, target, |table| {
+            table
+                .indexes()
+                .iter()
+                .any(|index| index.name() == target.name())
+        }),
+        EntityKind::Trigger => nested_entity_present(schemas, target, |table| {
+            table
+                .triggers()
+                .iter()
+                .any(|trigger| trigger.name() == target.name())
+        }),
+        EntityKind::RlsPolicy => nested_entity_present(schemas, target, |table| {
+            table
+                .rls_policies()
+                .iter()
+                .any(|policy| policy.name() == target.name())
+        }),
+        EntityKind::View => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .views()
+                    .iter()
+                    .any(|view| view.name() == target.name())
+        }),
+        EntityKind::MaterializedView => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .materialized_views()
+                    .iter()
+                    .any(|view| view.name() == target.name())
+        }),
+        EntityKind::Function => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .functions()
+                    .iter()
+                    .any(|function| function.name() == target.name())
+        }),
+        EntityKind::Procedure => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .procedures()
+                    .iter()
+                    .any(|procedure| procedure.name() == target.name())
+        }),
+        EntityKind::Sequence => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .sequences()
+                    .iter()
+                    .any(|sequence| sequence.name() == target.name())
+        }),
+        EntityKind::Enum => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .enum_types()
+                    .iter()
+                    .any(|enum_type| enum_type.name() == target.name())
+        }),
+        EntityKind::Domain => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .domain_types()
+                    .iter()
+                    .any(|domain| domain.name() == target.name())
+        }),
+        EntityKind::Composite => schemas.iter().any(|schema| {
+            schema.name() == target.schema()
+                && schema
+                    .composite_types()
+                    .iter()
+                    .any(|composite| composite.name() == target.name())
+        }),
+        EntityKind::Extension => extensions
+            .iter()
+            .any(|extension| extension.name() == target.name()),
+    }
+}
+
+fn nested_entity_present(
+    schemas: &[SchemaModel],
+    target: &EntityRef,
+    predicate: impl Fn(&Table) -> bool,
+) -> bool {
+    let Some(parent) = target.parent_table() else {
+        return false;
+    };
+    schemas.iter().any(|schema| {
+        schema.name() == target.schema()
+            && schema
+                .tables()
+                .iter()
+                .any(|table| table.name() == parent && predicate(table))
+    })
+}
+
 fn diagram_node_ids_for(
     schemas: &[pg_schema_core::model::SchemaModel],
     changed: &[EntityRef],
@@ -7737,6 +7959,114 @@ mod tests {
         assert!(!session.load_table("sales", "missing"));
         assert_eq!(session.service().history().len(), 1);
         assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn applying_a_model_that_drops_the_loaded_entity_dismisses_the_draft() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![Table::new(
+                    id("tbl_orders"),
+                    name("orders"),
+                    None,
+                    false,
+                    vec![simple_column("col_id", "id", "integer")],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    RowSecurity::new(false, false),
+                    Vec::new(),
+                    None,
+                    None,
+                )],
+            )],
+            Vec::new(),
+        ));
+        assert!(session.load_table("sales", "orders"));
+        session.set_name("renamed");
+
+        session.apply_live_model(vec![empty_schema("sch_sales", "sales")], Vec::new());
+
+        assert!(session.target_missing());
+        assert!(session.editor_dismissed());
+        assert_eq!(
+            session.dismiss_notice_key(),
+            Some("edit-editor-target-missing-message")
+        );
+        assert!(session.name().is_empty(), "unconfirmed input is discarded");
+        assert!(session.service().schemas()[0].tables().is_empty());
+    }
+
+    #[test]
+    fn a_create_draft_is_not_dismissed_when_the_model_is_replaced() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_table_in("sales"));
+        session.set_name("orders");
+
+        session.apply_live_model(vec![empty_schema("sch_hr", "hr")], Vec::new());
+
+        assert!(!session.target_missing());
+        assert!(!session.editor_dismissed());
+        assert_eq!(session.name(), "orders");
+        assert_eq!(session.service().schemas()[0].name().as_str(), "hr");
+    }
+
+    #[test]
+    fn confirm_is_rejected_while_editing_is_locked() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_table_in("sales"));
+        session.set_name("orders");
+        session.set_editing_locked(true);
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert!(session.service().schemas()[0].tables().is_empty());
+        assert_eq!(session.apply_error_key(), Some("edit-locked-import"));
+    }
+
+    #[test]
+    fn confirm_delete_is_rejected_while_editing_is_locked() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![simple_table(
+                    "tbl_orders",
+                    "orders",
+                    vec![simple_column("col_id", "id", "integer")],
+                )],
+            )],
+            Vec::new(),
+        ));
+        assert!(session.analyze_delete("table", "sales", "orders", ""));
+        session.set_editing_locked(true);
+
+        assert_eq!(session.confirm_delete(), ConfirmResult::Rejected);
+        assert_eq!(session.service().schemas()[0].tables().len(), 1);
+        assert_eq!(session.apply_error_key(), Some("edit-locked-import"));
+    }
+
+    #[test]
+    fn undo_is_rejected_while_editing_is_locked() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_table_in("sales"));
+        session.set_name("orders");
+        assert!(session.confirm().is_committed());
+        session.set_editing_locked(true);
+
+        assert!(!session.undo());
+        assert_eq!(session.service().schemas()[0].tables().len(), 1);
+        assert_eq!(session.apply_error_key(), Some("edit-locked-import"));
     }
 
     #[test]

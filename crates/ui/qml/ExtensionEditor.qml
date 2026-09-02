@@ -159,6 +159,7 @@ Dialog {
                 root.translationBridge.revision;
                 return root.tr("edit-editor-confirm");
             }
+            enabled: !root.session.editingLocked
             DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             onClicked: {
                 if (root.session.confirm())

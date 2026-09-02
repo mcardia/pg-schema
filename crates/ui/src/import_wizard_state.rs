@@ -77,7 +77,7 @@
 //! reachable per-object path might have justified.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use pg_schema_core::connection::DefinitionId;
 use pg_schema_core::model::ObjectName;
@@ -174,6 +174,7 @@ pub struct ImportWizardState {
     sessions: Arc<SessionRegistry>,
     discover_attempt: Arc<AtomicU64>,
     import_attempt: Arc<AtomicU64>,
+    import_in_progress: Arc<AtomicBool>,
 }
 
 impl ImportWizardState {
@@ -191,7 +192,15 @@ impl ImportWizardState {
             sessions,
             discover_attempt: Arc::new(AtomicU64::new(0)),
             import_attempt: Arc::new(AtomicU64::new(0)),
+            import_in_progress: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// True from a successfully started `start_import` until that attempt
+    /// completes, fails, or is cancelled — spec.md's "editing is locked
+    /// while an import/merge is running".
+    pub fn is_import_in_progress(&self) -> bool {
+        self.import_in_progress.load(Ordering::SeqCst)
     }
 
     /// Invalidates the current in-flight `discover_schemas` attempt's
@@ -209,6 +218,7 @@ impl ImportWizardState {
     /// `on_complete` uniformly, since all three share one token.
     pub fn invalidate_import_attempt(&self) {
         self.import_attempt.fetch_add(1, Ordering::SeqCst);
+        self.import_in_progress.store(false, Ordering::SeqCst);
     }
 
     /// Lists every non-system schema visible through the live session
@@ -337,6 +347,7 @@ impl ImportWizardState {
         let warning_total = Arc::new(AtomicU32::new(0));
         let warning_total_for_warning = Arc::clone(&warning_total);
         let warning_total_for_complete = Arc::clone(&warning_total);
+        let in_progress = Arc::clone(&self.import_in_progress);
 
         let callbacks = ImportCallbacks {
             on_progress: Box::new(move |progress| {
@@ -375,12 +386,14 @@ impl ImportWizardState {
                     );
                     return;
                 }
+                in_progress.store(false, Ordering::SeqCst);
                 on_complete(result);
             }),
         };
 
         self.sessions
             .with_session(connection_id, |session| {
+                self.import_in_progress.store(true, Ordering::SeqCst);
                 self.orchestrator.import(session, &schemas, callbacks)
             })
             .ok_or_else(|| {
@@ -999,6 +1012,107 @@ mod tests {
 
         assert_eq!(result.err(), Some(SessionLookupError::NoLiveSession));
         assert_eq!(introspector.extract_call_count(), 0);
+        assert!(
+            !state.is_import_in_progress(),
+            "a start that never left the Qt thread must not lock editing"
+        );
+    }
+
+    #[test]
+    fn import_in_progress_is_true_while_extract_is_in_flight_and_false_after_complete() {
+        let id = DefinitionId::new(1);
+        let introspector = Arc::new(FakeIntrospector::default());
+        introspector.script_extract(
+            vec![],
+            vec![],
+            Ok(ExtractionOutcome::default()),
+            Delivery::Deferred,
+        );
+        let state = state_with(
+            Arc::clone(&introspector),
+            registry_with_connected_session(id),
+        );
+
+        let _handle = state
+            .start_import(
+                id,
+                vec![name("hr")],
+                |_progress| {},
+                |_warning| {},
+                |_result| {},
+            )
+            .unwrap();
+
+        assert!(
+            state.is_import_in_progress(),
+            "editing must stay locked until the import completes"
+        );
+        introspector.drain_extract();
+        assert!(
+            !state.is_import_in_progress(),
+            "a successful complete must unlock editing"
+        );
+    }
+
+    #[test]
+    fn import_in_progress_is_false_after_a_failed_import() {
+        let id = DefinitionId::new(1);
+        let introspector = Arc::new(FakeIntrospector::default());
+        introspector.script_extract(
+            vec![],
+            vec![],
+            Err(IntrospectionFailure::ConnectionLost),
+            Delivery::Deferred,
+        );
+        let state = state_with(
+            Arc::clone(&introspector),
+            registry_with_connected_session(id),
+        );
+
+        let _handle = state
+            .start_import(
+                id,
+                vec![name("hr")],
+                |_progress| {},
+                |_warning| {},
+                |_result| {},
+            )
+            .unwrap();
+        assert!(state.is_import_in_progress());
+        introspector.drain_extract();
+        assert!(
+            !state.is_import_in_progress(),
+            "a failed import must unlock editing"
+        );
+    }
+
+    #[test]
+    fn cancelling_start_import_clears_import_in_progress() {
+        let id = DefinitionId::new(1);
+        let introspector = Arc::new(FakeIntrospector::default());
+        introspector.script_extract(
+            vec![],
+            vec![],
+            Ok(ExtractionOutcome::default()),
+            Delivery::Deferred,
+        );
+        let state = state_with(
+            Arc::clone(&introspector),
+            registry_with_connected_session(id),
+        );
+
+        let _handle = state
+            .start_import(
+                id,
+                vec![name("hr")],
+                |_progress| {},
+                |_warning| {},
+                |_result| {},
+            )
+            .unwrap();
+        assert!(state.is_import_in_progress());
+        state.invalidate_import_attempt();
+        assert!(!state.is_import_in_progress());
     }
 
     #[test]

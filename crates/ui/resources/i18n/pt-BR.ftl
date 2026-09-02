@@ -523,4 +523,7 @@ edit-context-delete-extension = Excluir extensão
 edit-need-schema-title = Crie um schema primeiro
 edit-need-schema-message = Este modelo não tem schema. Crie um schema antes de adicionar outros objetos.
 edit-need-schema-confirm = Criar schema
+edit-locked-import = A edição fica bloqueada enquanto uma importação está em andamento.
+edit-editor-target-missing-title = A entidade não existe mais
+edit-editor-target-missing-message = A entidade em edição não está mais no modelo. Alterações não confirmadas foram descartadas.
 

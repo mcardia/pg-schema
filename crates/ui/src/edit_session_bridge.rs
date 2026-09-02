@@ -144,6 +144,12 @@ pub mod qobject {
         #[qproperty(i32, domain_check_count, cxx_name = "domainCheckCount")]
         #[qproperty(i32, partition_key_count, cxx_name = "partitionKeyCount")]
         #[qproperty(i32, role_count, cxx_name = "roleCount")]
+        #[qproperty(bool, editing_locked, cxx_name = "editingLocked")]
+        #[qproperty(bool, editor_dismissed, cxx_name = "editorDismissed")]
+        #[qproperty(bool, target_missing, cxx_name = "targetMissing")]
+        #[qproperty(QString, dismiss_notice_key, cxx_name = "dismissNoticeKey")]
+        #[qproperty(bool, can_undo, cxx_name = "canUndo")]
+        #[qproperty(bool, can_redo, cxx_name = "canRedo")]
         type EditSessionBridge = super::EditSessionBridgeRust;
 
         /// Opens a schema create draft with a default name.
@@ -1327,6 +1333,17 @@ pub mod qobject {
         #[qinvokable]
         fn confirm(self: Pin<&mut EditSessionBridge>) -> bool;
 
+        /// Restore the previous committed snapshot into the session and
+        /// the workspace tree/tabs/diagram.
+        #[cxx_name = "undo"]
+        #[qinvokable]
+        fn undo(self: Pin<&mut EditSessionBridge>) -> bool;
+
+        /// Restore the next committed snapshot.
+        #[cxx_name = "redo"]
+        #[qinvokable]
+        fn redo(self: Pin<&mut EditSessionBridge>) -> bool;
+
         /// Catalog key for the diagnostic on `field_path`, or empty.
         #[cxx_name = "diagnosticKey"]
         #[qinvokable]
@@ -1476,6 +1493,12 @@ pub struct EditSessionBridgeRust {
     domain_check_count: i32,
     partition_key_count: i32,
     role_count: i32,
+    editing_locked: bool,
+    editor_dismissed: bool,
+    target_missing: bool,
+    dismiss_notice_key: QString,
+    can_undo: bool,
+    can_redo: bool,
     workspace_thread: Option<Box<CxxQtThread<WorkspaceModel>>>,
 }
 
@@ -1593,6 +1616,12 @@ impl Default for EditSessionBridgeRust {
             domain_check_count: 0,
             partition_key_count: 0,
             role_count: 0,
+            editing_locked: false,
+            editor_dismissed: false,
+            target_missing: false,
+            dismiss_notice_key: QString::default(),
+            can_undo: false,
+            can_redo: false,
             workspace_thread: None,
         }
     }
@@ -1606,7 +1635,9 @@ impl qobject::EditSessionBridge {
     /// Hands a live [`EditOperationService`] to this bridge. Plain Rust
     /// — the composition root wires it; QML never constructs a service.
     pub fn bind_service(mut self: Pin<&mut Self>, service: EditOperationService) {
-        self.as_mut().rust_mut().state = EditSessionState::new(service);
+        self.as_mut()
+            .state_mut()
+            .apply_live_model(service.schemas().to_vec(), service.extensions().to_vec());
         self.as_mut().sync_from_state();
     }
 
@@ -1618,18 +1649,29 @@ impl qobject::EditSessionBridge {
         self.as_mut().rust_mut().workspace_thread = Some(Box::new(thread));
     }
 
-    fn hand_off_new_node_placement(self: Pin<&mut Self>) {
+    fn hand_off_workspace_refresh(self: Pin<&mut Self>) {
         let Some(thread) = self.workspace_thread.clone() else {
             return;
         };
         let ids = self.as_ref().state().changed_diagram_node_ids();
-        if ids.is_empty() {
-            return;
-        }
         let schemas = self.as_ref().state().service().schemas().to_vec();
+        let extensions = self.as_ref().state().service().extensions().to_vec();
         let _ = thread.queue(move |mut workspace| {
-            workspace.as_mut().place_new_nodes(&schemas, &ids);
+            workspace.as_mut().apply_model(schemas, extensions, &ids);
         });
+    }
+
+    /// Restore path: keep an open create draft, dismiss a loaded entity
+    /// that disappeared.
+    pub fn apply_live_model(
+        mut self: Pin<&mut Self>,
+        schemas: Vec<pg_schema_core::model::SchemaModel>,
+        extensions: Vec<pg_schema_core::model::Extension>,
+    ) {
+        self.as_mut()
+            .state_mut()
+            .apply_live_model(schemas, extensions);
+        self.as_mut().sync_from_state();
     }
 
     pub fn load_create_schema(mut self: Pin<&mut Self>) {
@@ -3400,6 +3442,8 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn confirm_delete(mut self: Pin<&mut Self>) -> bool {
+        let locked = *self.as_ref().editing_locked();
+        self.as_mut().state_mut().set_editing_locked(locked);
         let result = self.as_mut().state_mut().confirm_delete();
         let committed = result.is_committed();
         match &result {
@@ -3421,11 +3465,16 @@ impl qobject::EditSessionBridge {
             ConfirmResult::Idle => {}
         }
         self.as_mut().sync_from_state();
+        if committed {
+            self.as_mut().hand_off_workspace_refresh();
+        }
         committed
     }
 
     pub fn confirm(mut self: Pin<&mut Self>) -> bool {
         self.as_mut().flush_editor_qproperties();
+        let locked = *self.as_ref().editing_locked();
+        self.as_mut().state_mut().set_editing_locked(locked);
         let result = self.as_mut().state_mut().confirm();
         let committed = result.is_committed();
         match &result {
@@ -3448,9 +3497,31 @@ impl qobject::EditSessionBridge {
         }
         self.as_mut().sync_from_state();
         if committed {
-            self.as_mut().hand_off_new_node_placement();
+            self.as_mut().hand_off_workspace_refresh();
         }
         committed
+    }
+
+    pub fn undo(mut self: Pin<&mut Self>) -> bool {
+        let locked = *self.as_ref().editing_locked();
+        self.as_mut().state_mut().set_editing_locked(locked);
+        let restored = self.as_mut().state_mut().undo();
+        self.as_mut().sync_from_state();
+        if restored {
+            self.as_mut().hand_off_workspace_refresh();
+        }
+        restored
+    }
+
+    pub fn redo(mut self: Pin<&mut Self>) -> bool {
+        let locked = *self.as_ref().editing_locked();
+        self.as_mut().state_mut().set_editing_locked(locked);
+        let restored = self.as_mut().state_mut().redo();
+        self.as_mut().sync_from_state();
+        if restored {
+            self.as_mut().hand_off_workspace_refresh();
+        }
+        restored
     }
 
     pub fn diagnostic_key(&self, field_path: &QString) -> QString {
@@ -3835,6 +3906,13 @@ impl qobject::EditSessionBridge {
         let domain_check_count = count_i32(self.as_ref().state().domain_check_count());
         let partition_key_count = count_i32(self.as_ref().state().partition_key_count());
         let role_count = count_i32(self.as_ref().state().role_count());
+        let editor_dismissed = self.as_ref().state().editor_dismissed();
+        let target_missing = self.as_ref().state().target_missing();
+        let dismiss_notice_key =
+            QString::from(self.as_ref().state().dismiss_notice_key().unwrap_or(""));
+        let locked = *self.as_ref().editing_locked() || self.as_ref().state().editing_locked();
+        let can_undo = !locked && self.as_ref().state().service().can_undo();
+        let can_redo = !locked && self.as_ref().state().service().can_redo();
         let diagnostics_revision = self.as_ref().diagnostics_revision().wrapping_add(1);
         let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
 
@@ -3956,6 +4034,11 @@ impl qobject::EditSessionBridge {
         self.as_mut().set_domain_check_count(domain_check_count);
         self.as_mut().set_partition_key_count(partition_key_count);
         self.as_mut().set_role_count(role_count);
+        self.as_mut().set_editor_dismissed(editor_dismissed);
+        self.as_mut().set_target_missing(target_missing);
+        self.as_mut().set_dismiss_notice_key(dismiss_notice_key);
+        self.as_mut().set_can_undo(can_undo);
+        self.as_mut().set_can_redo(can_redo);
         self.as_mut().set_diagnostics_revision(diagnostics_revision);
         self.as_mut().set_columns_revision(columns_revision);
     }
@@ -4107,6 +4190,31 @@ mod tests {
         assert!(bridge.pin_mut().load_schema(&QString::from("sales")));
         assert_eq!(bridge.name().to_string(), "sales");
         assert!(!bridge.pin_mut().load_schema(&QString::from("missing")));
+    }
+
+    #[test]
+    fn bind_service_dismisses_a_loaded_entity_that_the_new_model_does_not_contain() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_table(&QString::from("sales"), &QString::from("orders"))
+        );
+
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_hr", "hr")],
+            Vec::new(),
+        ));
+
+        assert!(*bridge.editor_dismissed());
+        assert_eq!(
+            bridge.dismiss_notice_key().to_string(),
+            "edit-editor-target-missing-message"
+        );
     }
 
     #[test]

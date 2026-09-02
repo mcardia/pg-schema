@@ -143,18 +143,31 @@ Item {
     }
 
     function openCreate(kind, schema, table) {
+        if (root.workspaceModel.editingLocked)
+            return;
         if (editorHostLoader.item)
             editorHostLoader.item.openCreate(kind, schema, table);
     }
 
     function openEdit(kind, schema, name, table) {
+        if (root.workspaceModel.editingLocked)
+            return;
         if (editorHostLoader.item)
             editorHostLoader.item.openEdit(kind, schema, name, table);
     }
 
     function openDelete(kind, schema, name, table) {
+        if (root.workspaceModel.editingLocked)
+            return;
         if (editorHostLoader.item)
             editorHostLoader.item.openDelete(kind, schema, name, table);
+    }
+
+    Binding {
+        target: root.editSession
+        property: "editingLocked"
+        value: root.workspaceModel.editingLocked
+        when: root.editSession !== null
     }
 
     Loader {
@@ -168,8 +181,25 @@ Item {
         }
     }
 
+    Label {
+        id: editingLockedBanner
+
+        z: 1
+        visible: root.workspaceModel.editingLocked
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        padding: 8
+        wrapMode: Text.WordWrap
+        text: {
+            root.translationBridge.revision;
+            return root.tr("edit-locked-import");
+        }
+    }
+
     RowLayout {
         anchors.fill: parent
+        anchors.topMargin: editingLockedBanner.visible ? editingLockedBanner.height : 0
         spacing: 0
 
         // --- The single entity tree, on the left -------------------------
@@ -329,6 +359,7 @@ Item {
                             layoutController: root.workspaceModel.diagramLayoutControllerFor(diagramLoader.index)
                             translationBridge: root.translationBridge
                             schemaName: root.schemaNameAt(diagramLoader.index)
+                            editingLocked: root.workspaceModel.editingLocked
                             onCreateTableRequested: root.openCreate("table", schemaName, "")
                             onCreateViewRequested: root.openCreate("view", schemaName, "")
                             onCreateMaterializedViewRequested: root.openCreate("materializedView", schemaName, "")
@@ -360,6 +391,7 @@ Item {
         property var nestedPartitionNames: []
         property var nestedRlsPolicyNames: []
         property var nestedExtensionNames: []
+        property bool editingAllowed: !root.workspaceModel.editingLocked
 
         function tr(key) {
             root.translationBridge.revision;
@@ -391,6 +423,7 @@ Item {
         }
 
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 || treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-edit")
             onTriggered: {
@@ -399,6 +432,7 @@ Item {
             }
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 || treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-delete")
             onTriggered: {
@@ -407,61 +441,73 @@ Item {
             }
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-schema")
             onTriggered: root.openCreate("schema", "", "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-table")
             onTriggered: root.openCreate("table", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-view")
             onTriggered: root.openCreate("view", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-materialized-view")
             onTriggered: root.openCreate("materializedView", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-function")
             onTriggered: root.openCreate("function", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-procedure")
             onTriggered: root.openCreate("procedure", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-sequence")
             onTriggered: root.openCreate("sequence", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-enum")
             onTriggered: root.openCreate("enum", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-domain")
             onTriggered: root.openCreate("domain", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-composite")
             onTriggered: root.openCreate("composite", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 0
             text: treeContextMenu.tr("edit-context-create-extension")
             onTriggered: root.openCreate("extension", treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 1
             text: {
                 switch (treeContextMenu.entityKind) {
@@ -488,31 +534,37 @@ Item {
             onTriggered: root.openCreate(treeContextMenu.entityKind, treeContextMenu.schemaName, "")
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-column")
             onTriggered: root.openCreate("column", treeContextMenu.schemaName, treeContextMenu.entityName)
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-constraint")
             onTriggered: root.openCreate("constraint", treeContextMenu.schemaName, treeContextMenu.entityName)
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-index")
             onTriggered: root.openCreate("index", treeContextMenu.schemaName, treeContextMenu.entityName)
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-trigger")
             onTriggered: root.openCreate("trigger", treeContextMenu.schemaName, treeContextMenu.entityName)
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-partition")
             onTriggered: root.openCreate("partition", treeContextMenu.schemaName, treeContextMenu.entityName)
         }
         MenuItem {
+            enabled: treeContextMenu.editingAllowed
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
             text: treeContextMenu.tr("edit-context-create-rls-policy")
             onTriggered: root.openCreate("rlsPolicy", treeContextMenu.schemaName, treeContextMenu.entityName)
@@ -520,12 +572,14 @@ Item {
         Menu {
             id: editConstraintMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-constraint")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedConstraintNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedConstraintNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("constraint", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -537,12 +591,14 @@ Item {
         Menu {
             id: deleteConstraintMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-constraint")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedConstraintNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedConstraintNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("constraint", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -554,12 +610,14 @@ Item {
         Menu {
             id: editIndexMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-index")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedIndexNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedIndexNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("index", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -571,12 +629,14 @@ Item {
         Menu {
             id: deleteIndexMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-index")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedIndexNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedIndexNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("index", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -588,12 +648,14 @@ Item {
         Menu {
             id: editTriggerMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-trigger")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedTriggerNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedTriggerNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("trigger", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -605,12 +667,14 @@ Item {
         Menu {
             id: deleteTriggerMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-trigger")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedTriggerNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedTriggerNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("trigger", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -622,12 +686,14 @@ Item {
         Menu {
             id: editPartitionMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-partition")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedPartitionNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedPartitionNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("partition", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -639,12 +705,14 @@ Item {
         Menu {
             id: deletePartitionMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-partition")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedPartitionNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedPartitionNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("partition", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -656,12 +724,14 @@ Item {
         Menu {
             id: editRlsPolicyMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-rls-policy")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedRlsPolicyNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedRlsPolicyNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("rlsPolicy", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -673,12 +743,14 @@ Item {
         Menu {
             id: deleteRlsPolicyMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-rls-policy")
             visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedRlsPolicyNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedRlsPolicyNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("rlsPolicy", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
@@ -690,12 +762,14 @@ Item {
         Menu {
             id: editExtensionMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-edit-extension")
             visible: treeContextMenu.rowKind === 0 && treeContextMenu.nestedExtensionNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedExtensionNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openEdit("extension", treeContextMenu.schemaName, modelData, "")
@@ -707,12 +781,14 @@ Item {
         Menu {
             id: deleteExtensionMenu
 
+            enabled: treeContextMenu.editingAllowed
             title: treeContextMenu.tr("edit-context-delete-extension")
             visible: treeContextMenu.rowKind === 0 && treeContextMenu.nestedExtensionNames.length > 0
 
             Instantiator {
                 model: treeContextMenu.nestedExtensionNames
                 delegate: MenuItem {
+                    enabled: treeContextMenu.editingAllowed
                     required property var modelData
                     text: modelData
                     onTriggered: root.openDelete("extension", treeContextMenu.schemaName, modelData, "")
