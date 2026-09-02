@@ -25,13 +25,18 @@
 //! [`commit::EditOperationService`] pipeline: validate → apply to a
 //! candidate → commit exactly one ADR-011 snapshot. Snapshot `T` is
 //! schemas + extensions ([`commit::ModelSnapshot`]); layout join is a
-//! later consumer (task 23 / the existing undo-history UI).
+//! later consumer (task 23 / the existing undo-history UI). This task
+//! (task 16) lands property tests that any successful edit sequence
+//! leaves a valid, saveable ADR-007 model.
 
 mod apply;
 mod catalog;
 mod commit;
 mod impact;
 mod validation;
+
+#[cfg(test)]
+mod proptest_validity;
 
 pub use apply::{
     ApplyCompositeError, ApplyConstraintError, ApplyDomainError, ApplyEnumError,
