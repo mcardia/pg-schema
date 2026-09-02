@@ -524,3 +524,42 @@ edit-field-role-label = Role
 edit-field-using-expression-label = USING expression
 edit-field-with-check-expression-label = WITH CHECK expression
 
+## edit-context-* / edit-need-schema-* — model-editing entry points
+## (specs/model-editing/tasks.md task 22): entity-tree and diagram
+## context menus, and the no-schema prompt before a create flow.
+
+edit-context-edit = Edit
+edit-context-delete = Delete
+edit-context-create-schema = Create schema
+edit-context-create-table = Create table
+edit-context-create-view = Create view
+edit-context-create-materialized-view = Create materialized view
+edit-context-create-function = Create function
+edit-context-create-procedure = Create procedure
+edit-context-create-sequence = Create sequence
+edit-context-create-enum = Create enum
+edit-context-create-domain = Create domain
+edit-context-create-composite = Create composite type
+edit-context-create-extension = Create extension
+edit-context-create-column = Create column
+edit-context-create-constraint = Create constraint
+edit-context-create-index = Create index
+edit-context-create-trigger = Create trigger
+edit-context-create-partition = Create partition
+edit-context-create-rls-policy = Create RLS policy
+edit-context-edit-constraint = Edit constraint
+edit-context-delete-constraint = Delete constraint
+edit-context-edit-index = Edit index
+edit-context-delete-index = Delete index
+edit-context-edit-trigger = Edit trigger
+edit-context-delete-trigger = Delete trigger
+edit-context-edit-partition = Edit partition
+edit-context-delete-partition = Delete partition
+edit-context-edit-rls-policy = Edit RLS policy
+edit-context-delete-rls-policy = Delete RLS policy
+edit-context-edit-extension = Edit extension
+edit-context-delete-extension = Delete extension
+edit-need-schema-title = Create a schema first
+edit-need-schema-message = This model has no schema. Create a schema before adding other objects.
+edit-need-schema-confirm = Create schema
+

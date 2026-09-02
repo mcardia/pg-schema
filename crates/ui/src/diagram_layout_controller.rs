@@ -388,8 +388,8 @@ use pg_schema_core::ports::CancellationHandle;
 
 use crate::diagram_canvas_state::{
     DiagramLayoutArrangement, DiagramLayoutOutcome, LayoutJobSubmitter, arrangement_from_outcome,
-    full_snapshot_for_reset, snapshot_after_reset, submit_drag_reroute_job, submit_layout_job,
-    submit_outcome_for_snapshot_job,
+    full_snapshot_for_reset, snapshot_after_model_edit, snapshot_after_reset,
+    submit_drag_reroute_job, submit_layout_job, submit_outcome_for_snapshot_job,
 };
 use crate::diagram_connector_model::qobject::DiagramConnectorModel;
 use crate::diagram_table_model::qobject::DiagramTableModel;
@@ -1148,6 +1148,80 @@ impl qobject::DiagramLayoutController {
             &submit,
             graph,
             snapshot,
+            Box::new(move |outcome: DiagramLayoutOutcome| {
+                let arrangement = arrangement_from_outcome(&outcome);
+                let DiagramLayoutOutcome { tables, connectors } = outcome;
+                let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
+                    model.as_mut().set_rows(tables);
+                });
+                let _ =
+                    connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
+                        model.as_mut().set_rows(connectors);
+                    });
+                let _ = controller_thread.queue(
+                    move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        let mut rust_mut = controller.as_mut().rust_mut();
+                        rust_mut.arrangement = Some(arrangement);
+                        rust_mut.layout_snapshot = snapshot_for_apply;
+                        controller.as_mut().sync_layout_properties();
+                    },
+                );
+            }),
+        );
+
+        self.as_mut().rust_mut().current_job = Some(handle);
+    }
+
+    /// FR-003 new-node handoff (`specs/model-editing/tasks.md` task 22):
+    /// replaces this controller's graph with `graph` (the schema after the
+    /// confirmed edit) and applies [`snapshot_after_model_edit`] under the
+    /// current layout mode. Seeds `layout_snapshot` synchronously so a
+    /// subsequent save or test can observe the new node without waiting
+    /// for the routing job; then submits the same
+    /// [`submit_outcome_for_snapshot_job`] path [`Self::restore_saved_layout`]
+    /// uses so the canvas rows catch up. Unconfigured controllers (no
+    /// `submit`) still update `graph`/`layout_snapshot` and return.
+    pub fn apply_incremental_placement(
+        mut self: Pin<&mut Self>,
+        graph: LayoutGraph,
+        added_ids: &[EntityId],
+    ) {
+        let baseline = match &self.arrangement {
+            Some(arrangement) => full_snapshot_for_reset(arrangement, &self.layout_snapshot),
+            None => self.layout_snapshot.clone(),
+        };
+        let next = snapshot_after_model_edit(&graph, &baseline, added_ids);
+        self.as_mut().rust_mut().graph = Some(graph.clone());
+        self.as_mut().rust_mut().layout_snapshot = next.clone();
+        self.as_mut().sync_layout_properties();
+
+        let Some(submit) = self.submit.clone() else {
+            return;
+        };
+        let Some(table_thread) = self.table_thread.as_deref().cloned() else {
+            return;
+        };
+        let Some(connector_thread) = self.connector_thread.as_deref().cloned() else {
+            return;
+        };
+
+        if let Some(previous) = self.as_mut().rust_mut().current_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().live_tick_job.take() {
+            previous.cancel();
+        }
+        if let Some(previous) = self.as_mut().rust_mut().commit_job.take() {
+            previous.cancel();
+        }
+
+        let controller_thread = self.as_mut().qt_thread();
+        let snapshot_for_apply = next.clone();
+
+        let handle = submit_outcome_for_snapshot_job(
+            &submit,
+            graph,
+            next,
             Box::new(move |outcome: DiagramLayoutOutcome| {
                 let arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;

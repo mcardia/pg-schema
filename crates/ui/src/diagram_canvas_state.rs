@@ -443,9 +443,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pg_schema_core::layout::{
-    ConnectorKey, ConnectorPath, LayoutGraph, LayoutMode, LayoutSnapshot, NodeChange, NodePosition,
-    NodeSize, Placement, Point, Position, RoutedConnector, RoutedConnectorSet,
-    build_visibility_graph, place_packed, reroute_incremental,
+    ConnectorKey, ConnectorPath, LayoutGraph, LayoutMode, LayoutSnapshot, ModelChange, NodeChange,
+    NodePosition, NodeSize, Placement, Point, Position, RoutedConnector, RoutedConnectorSet,
+    apply_layout_mode, build_visibility_graph, place_packed, reroute_incremental,
 };
 use pg_schema_core::model::EntityId;
 use pg_schema_core::ports::CancellationHandle;
@@ -945,6 +945,22 @@ pub fn snapshot_after_reset(
         ));
     }
     snapshot
+}
+
+/// FR-003 new-node handoff (`specs/model-editing/tasks.md` task 22): the
+/// next [`LayoutSnapshot`] after a confirmed create/update of diagram-
+/// visible nodes (tables, views, materialized views). Delegates to
+/// [`apply_layout_mode`] — *preserve* places only nodes absent from
+/// `snapshot` and leaves user-owned positions untouched; *automatic*
+/// re-places the whole graph. `added_ids` empty is a byte-identical
+/// no-op, matching [`apply_layout_mode`]'s own empty-`changes` contract.
+pub fn snapshot_after_model_edit(
+    graph: &LayoutGraph,
+    snapshot: &LayoutSnapshot,
+    added_ids: &[EntityId],
+) -> LayoutSnapshot {
+    let changes: Vec<ModelChange> = added_ids.iter().cloned().map(ModelChange::Added).collect();
+    apply_layout_mode(graph, snapshot, &changes)
 }
 
 /// The off-thread compute step behind a `LayoutHistory` undo/redo restore
@@ -2453,6 +2469,60 @@ mod tests {
 
             assert_eq!(outcome.tables.len(), 1);
             assert_eq!(outcome.tables[0].node_id, "a");
+        }
+    }
+
+    // --- Task 22 (model-editing): FR-003 new-node handoff -----------------
+
+    mod new_node_placement_tests {
+        use super::*;
+        use pg_schema_core::layout::{assign_layers, place, place_packed};
+
+        #[test]
+        fn preserve_mode_places_a_new_node_without_moving_user_owned_positions() {
+            let before = graph_with(&[("a", "s.a"), ("c", "s.c")], &[("a", "c")]);
+            let placed = place(&before, &assign_layers(&before));
+            let a_before = placed.position_of(&id("a")).unwrap();
+            let c_before = placed.position_of(&id("c")).unwrap();
+
+            let mut snapshot = LayoutSnapshot::new();
+            snapshot.set_position(NodePosition::new(id("a"), a_before, true));
+            snapshot.set_position(NodePosition::new(id("c"), c_before, false));
+
+            let after = graph_with(
+                &[("a", "s.a"), ("b", "s.b"), ("c", "s.c")],
+                &[("a", "b"), ("b", "c"), ("a", "c")],
+            );
+            let full = place_packed(&after);
+            assert_ne!(
+                full.position_of(&id("c")).unwrap().y,
+                c_before.y,
+                "precondition: a full re-layout is expected to move c"
+            );
+
+            let result = snapshot_after_model_edit(&after, &snapshot, &[id("b")]);
+
+            assert_eq!(result.layout_mode(), LayoutMode::Preserve);
+            assert_eq!(result.node_count(), 3);
+            let a = result.position_of(&id("a")).unwrap();
+            assert_eq!(a.position(), a_before);
+            assert!(a.user_owned());
+            let c = result.position_of(&id("c")).unwrap();
+            assert_eq!(c.position(), c_before);
+            assert!(!c.user_owned());
+            let b = result.position_of(&id("b")).unwrap();
+            assert!(!b.user_owned());
+        }
+
+        #[test]
+        fn empty_added_ids_leave_the_snapshot_byte_identical() {
+            let graph = graph_with(&[("a", "s.a")], &[]);
+            let mut snapshot = LayoutSnapshot::new();
+            snapshot.set_position(NodePosition::new(id("a"), Position::new(10.0, 20.0), true));
+
+            let result = snapshot_after_model_edit(&graph, &snapshot, &[]);
+
+            assert_eq!(result, snapshot);
         }
     }
 }

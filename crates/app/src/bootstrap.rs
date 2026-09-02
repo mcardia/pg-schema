@@ -176,10 +176,12 @@ use cxx_qt_lib::{
 use tracing_appender::non_blocking::WorkerGuard;
 
 use adapter_config::{JsonDefinitionStore, JsonLanguageOverrideStore};
+use pg_schema_core::editing::EditOperationService;
 use pg_schema_core::layout::LayoutSnapshot;
 use pg_schema_core::workspace_state::WorkspaceState;
 use ui::connection_manager::qobject::ConnectionManagerBridge;
 use ui::definitions_model::qobject::DefinitionsModel;
+use ui::edit_session_bridge::qobject::EditSessionBridge;
 use ui::i18n::bridge_state::LanguageOverridePersister;
 use ui::i18n::catalog::CatalogRegistry;
 use ui::i18n::resolver::Resolver;
@@ -216,6 +218,7 @@ pub struct Bootstrap {
     pub definitions_model: cxx::UniquePtr<DefinitionsModel>,
     pub connection_manager_bridge: cxx::UniquePtr<ConnectionManagerBridge>,
     pub workspace_model: cxx::UniquePtr<WorkspaceModel>,
+    pub edit_session_bridge: cxx::UniquePtr<EditSessionBridge>,
     pub import_wizard_bridge: cxx::UniquePtr<ImportWizardBridge>,
     pub undo_history_bridge: cxx::UniquePtr<UndoHistoryBridge>,
     pub project_bridge: cxx::UniquePtr<ProjectBridge>,
@@ -352,6 +355,30 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
             .configure_diagram_layout(diagram_layout_submitter);
     }
 
+    // The edit-session bridge (`specs/model-editing/tasks.md` task 22):
+    // constructed after `workspace_model` so both `qt_thread()` handles
+    // exist to cross-wire. `configure_workspace` lets a confirmed create
+    // of a diagram-visible node call `WorkspaceModel::place_new_nodes`
+    // (FR-003). The binder on `workspace_model` rebinds this session to
+    // whatever schemas and extensions `set_model` just retained (import
+    // and project load), without `workspace_model` depending on this type.
+    let mut edit_session_bridge = EditSessionBridge::new();
+    {
+        let session_thread = edit_session_bridge.pin_mut().qt_thread();
+        workspace_model
+            .pin_mut()
+            .configure_edit_session_binder(Arc::new(move |schemas, extensions| {
+                let _ = session_thread.queue(move |mut session| {
+                    session
+                        .as_mut()
+                        .bind_service(EditOperationService::new(schemas, extensions));
+                });
+            }));
+    }
+    edit_session_bridge
+        .pin_mut()
+        .configure_workspace(workspace_model.pin_mut().qt_thread());
+
     // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
     // 21): reuses the exact `SessionRegistry` instance
     // `connection_manager_bridge` itself connects sessions into
@@ -457,6 +484,10 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
         qobject_variant::qobject_to_qvariant(workspace_model.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
+        QString::from("editSessionBridge"),
+        qobject_variant::qobject_to_qvariant(edit_session_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
         QString::from("projectBridge"),
         qobject_variant::qobject_to_qvariant(project_bridge.pin_mut().upcast_pin()),
     );
@@ -498,6 +529,7 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
         definitions_model,
         connection_manager_bridge,
         workspace_model,
+        edit_session_bridge,
         import_wizard_bridge,
         undo_history_bridge,
         project_bridge,

@@ -89,6 +89,7 @@ use pg_schema_core::workspace_state::{
 };
 use ui::connection_manager::qobject::ConnectionManagerBridge;
 use ui::definitions_model::qobject::DefinitionsModel;
+use ui::edit_session_bridge::qobject::EditSessionBridge;
 use ui::i18n::bridge_state::LanguageOverridePersister;
 use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
 use ui::i18n::resolver::Resolver;
@@ -164,6 +165,7 @@ Item {
     required property ImportWizardBridge importWizardBridge
     required property WorkspaceModel workspaceModel
     required property ProjectBridge projectBridge
+    required property EditSessionBridge editSessionBridge
     required property QmlSmokeProbe probe
 
     Loader {
@@ -247,7 +249,8 @@ Item {
             "undoHistoryBridge": root.undoHistoryBridge,
             "importWizardBridge": root.importWizardBridge,
             "workspaceModel": root.workspaceModel,
-            "projectBridge": root.projectBridge
+            "projectBridge": root.projectBridge,
+            "editSessionBridge": root.editSessionBridge
         });
     }
 }
@@ -289,6 +292,7 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     // how it already mutates `undo_bridge` directly further down.
     let mut workspace_model = WorkspaceModel::new();
     let mut project_bridge = ProjectBridge::new();
+    let mut edit_session_bridge = EditSessionBridge::new();
     let mut probe = QmlSmokeProbe::new();
 
     let mut app = QGuiApplication::new();
@@ -330,6 +334,10 @@ fn the_real_main_qml_carries_the_project_edit_and_database_menus_with_only_lande
     initial_properties.insert(
         QString::from("projectBridge"),
         qobject_to_qvariant(project_bridge.pin_mut().upcast_pin()),
+    );
+    initial_properties.insert(
+        QString::from("editSessionBridge"),
+        qobject_to_qvariant(edit_session_bridge.pin_mut().upcast_pin()),
     );
     initial_properties.insert(
         QString::from("probe"),

@@ -467,7 +467,7 @@ fn apply_load_outcome(
     match outcome {
         ProjectLoadOutcome::Loaded {
             schemas,
-            extensions: _,
+            extensions,
             layout,
         } => {
             if let Some(cell) = bridge.layout_cell.clone()
@@ -477,6 +477,7 @@ fn apply_load_outcome(
             }
             if let Some(thread) = bridge.workspace_model_thread.clone() {
                 let _ = thread.queue(move |mut workspace: Pin<&mut WorkspaceModel>| {
+                    workspace.as_mut().set_extensions(extensions);
                     workspace.as_mut().set_model_with_layout(schemas, layout);
                 });
             }

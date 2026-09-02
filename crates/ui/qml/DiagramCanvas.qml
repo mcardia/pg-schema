@@ -358,6 +358,13 @@ Item {
     required property DiagramConnectorModel connectorModel
     required property DiagramLayoutController layoutController
     required property TranslationBridge translationBridge
+    property string schemaName
+
+    signal createTableRequested
+    signal createViewRequested
+    signal createMaterializedViewRequested
+    signal editNodeRequested(string catalogName)
+    signal deleteNodeRequested(string catalogName)
 
     // Zoom bounds shared by pinchHandler's own scaleAxis and wheelHandler's
     // own manual clamp — module doc's own "Zoom" section.
@@ -383,6 +390,8 @@ Item {
     readonly property alias undoButton: undoButton
     readonly property alias resetConfirmDialog: resetConfirmDialog
     readonly property alias recoveryWarningLabel: recoveryWarningLabel
+    readonly property alias canvasContextMenu: canvasContextMenu
+    readonly property alias nodeContextMenu: nodeContextMenu
 
     // Mirrors `crates/ui/qml/SchemaWorkspace.qml`'s own identical helper —
     // module doc's own "Task 22" section: every new user-facing string this
@@ -390,6 +399,14 @@ Item {
     function tr(key, args) {
         root.translationBridge.revision;
         return args === undefined ? root.translationBridge.tr(key) : root.translationBridge.trWithArgs(key, args);
+    }
+
+    function catalogNameFromLabel(label) {
+        const prefix = root.schemaName.length > 0 ? root.schemaName + "." : "";
+        if (prefix.length > 0 && label.startsWith(prefix))
+            return label.substring(prefix.length);
+        const dot = label.lastIndexOf(".");
+        return dot === -1 ? label : label.substring(dot + 1);
     }
 
     // Task 21's own viewport-culling test (module doc's own "Task 21"
@@ -464,6 +481,11 @@ Item {
     DragHandler {
         id: panHandler
         target: contentArea
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        onTapped: canvasContextMenu.popup()
     }
 
     // --- Zoom: pinch (touch/trackpad) ---------------------------------------
@@ -599,6 +621,14 @@ Item {
                     }
                 }
 
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: {
+                        nodeContextMenu.catalogName = root.catalogNameFromLabel(tableDelegate.model.label);
+                        nodeContextMenu.popup();
+                    }
+                }
+
                 Timer {
                     id: dragThrottle
                     interval: 80
@@ -720,6 +750,48 @@ Item {
         contentItem: Label {
             text: root.tr("diagram-layout-reset-confirm-message")
             wrapMode: Text.WordWrap
+        }
+    }
+
+    Menu {
+        id: canvasContextMenu
+
+        function tr(key) {
+            root.translationBridge.revision;
+            return root.translationBridge.tr(key);
+        }
+
+        MenuItem {
+            text: canvasContextMenu.tr("edit-context-create-table")
+            onTriggered: root.createTableRequested()
+        }
+        MenuItem {
+            text: canvasContextMenu.tr("edit-context-create-view")
+            onTriggered: root.createViewRequested()
+        }
+        MenuItem {
+            text: canvasContextMenu.tr("edit-context-create-materialized-view")
+            onTriggered: root.createMaterializedViewRequested()
+        }
+    }
+
+    Menu {
+        id: nodeContextMenu
+
+        property string catalogName: ""
+
+        function tr(key) {
+            root.translationBridge.revision;
+            return root.translationBridge.tr(key);
+        }
+
+        MenuItem {
+            text: nodeContextMenu.tr("edit-context-edit")
+            onTriggered: root.editNodeRequested(nodeContextMenu.catalogName)
+        }
+        MenuItem {
+            text: nodeContextMenu.tr("edit-context-delete")
+            onTriggered: root.deleteNodeRequested(nodeContextMenu.catalogName)
         }
     }
 }

@@ -136,6 +136,12 @@ pub struct TreeRow {
     /// index [`WorkspaceModelState::toggle_schema`] takes) this row
     /// belongs to, regardless of its own `kind`.
     pub schema_index: i32,
+    /// Entity-kind slug for context menus (`"table"`, `"view"`, …,
+    /// `"schema"` on a schema row) — empty only if a future row kind
+    /// has no create/edit target. Matches
+    /// `crate::edit_session_state`'s `entity_kind_slug` strings so QML
+    /// can pass the value straight into `loadCreate*` / `analyzeDelete`.
+    pub entity_kind: &'static str,
 }
 
 /// Maps one [`ExtractionPhase`] to the entity tree's own static group-label
@@ -155,6 +161,24 @@ pub fn group_message_key(phase: ExtractionPhase) -> &'static str {
         ExtractionPhase::MaterializedViews => "workspace-tree-group-materialized-views",
         ExtractionPhase::Functions => "workspace-tree-group-functions",
         ExtractionPhase::Procedures => "workspace-tree-group-procedures",
+    }
+}
+
+/// Context-menu entity-kind slug for one [`ExtractionPhase`] — the same
+/// strings `crate::edit_session_state` uses for `loadCreate*` /
+/// `analyzeDelete`. Exhaustive over [`ExtractionPhase`] for the same
+/// reason [`group_message_key`] is.
+pub fn entity_kind_slug_for_phase(phase: ExtractionPhase) -> &'static str {
+    match phase {
+        ExtractionPhase::Sequences => "sequence",
+        ExtractionPhase::EnumTypes => "enum",
+        ExtractionPhase::DomainTypes => "domain",
+        ExtractionPhase::CompositeTypes => "composite",
+        ExtractionPhase::Tables => "table",
+        ExtractionPhase::Views => "view",
+        ExtractionPhase::MaterializedViews => "materializedView",
+        ExtractionPhase::Functions => "function",
+        ExtractionPhase::Procedures => "procedure",
     }
 }
 
@@ -301,6 +325,7 @@ impl WorkspaceModelState {
                 count: 0,
                 expanded,
                 schema_index: schema_index as i32,
+                entity_kind: "schema",
             });
             if !expanded {
                 continue;
@@ -396,6 +421,7 @@ fn push_group<T>(
         count: items.len() as i32,
         expanded: false,
         schema_index: schema_index as i32,
+        entity_kind: entity_kind_slug_for_phase(phase),
     });
     for item in items {
         rows.push(TreeRow {
@@ -406,6 +432,7 @@ fn push_group<T>(
             count: 0,
             expanded: false,
             schema_index: schema_index as i32,
+            entity_kind: entity_kind_slug_for_phase(phase),
         });
     }
 }
@@ -676,6 +703,42 @@ mod tests {
         assert_eq!(row.text, "hr");
         assert!(row.expanded, "a freshly imported schema starts expanded");
         assert_eq!(row.schema_index, 0);
+        assert_eq!(row.entity_kind, "schema");
+    }
+
+    #[test]
+    fn entity_and_group_rows_carry_an_entity_kind_slug() {
+        let mut state = WorkspaceModelState::new();
+        state.set_model(vec![schema(
+            "hr",
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table("t1")],
+            vec![view("v1")],
+            vec![],
+            vec![],
+            vec![],
+        )]);
+
+        let kinds: Vec<(&str, RowKind, &str)> = (0..state.row_count())
+            .map(|i| {
+                let row = state.row(i).unwrap();
+                (row.entity_kind, row.kind, row.text.as_str())
+            })
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![
+                ("schema", RowKind::Schema, "hr"),
+                ("table", RowKind::Group, ""),
+                ("table", RowKind::Entity, "t1"),
+                ("view", RowKind::Group, ""),
+                ("view", RowKind::Entity, "v1"),
+            ]
+        );
     }
 
     #[test]

@@ -1345,6 +1345,11 @@ pub mod qobject {
         -> QMap_QString_QVariant;
     }
 
+    // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` so
+    // `WorkspaceModel::set_model` can rebind this session without a
+    // crate-internal type cycle (`specs/model-editing/tasks.md` task 22).
+    impl cxx_qt::Threading for EditSessionBridge {}
+
     #[namespace = "rust::cxxqtlib1"]
     unsafe extern "C++" {
         include!("cxx-qt-lib/common.h");
@@ -1356,12 +1361,13 @@ pub mod qobject {
 
 use std::pin::Pin;
 
-use cxx_qt::CxxQtType;
+use cxx_qt::{CxxQtThread, CxxQtType};
 use cxx_qt_lib::{QString, QVariant};
 
 use pg_schema_core::editing::{EditOperationService, Severity};
 
 use crate::edit_session_state::{ConfirmResult, EditSessionState};
+use crate::workspace_model::qobject::WorkspaceModel;
 
 /// The backing Rust struct for [`qobject::EditSessionBridge`].
 pub struct EditSessionBridgeRust {
@@ -1470,6 +1476,7 @@ pub struct EditSessionBridgeRust {
     domain_check_count: i32,
     partition_key_count: i32,
     role_count: i32,
+    workspace_thread: Option<Box<CxxQtThread<WorkspaceModel>>>,
 }
 
 impl Default for EditSessionBridgeRust {
@@ -1586,6 +1593,7 @@ impl Default for EditSessionBridgeRust {
             domain_check_count: 0,
             partition_key_count: 0,
             role_count: 0,
+            workspace_thread: None,
         }
     }
 }
@@ -1600,6 +1608,28 @@ impl qobject::EditSessionBridge {
     pub fn bind_service(mut self: Pin<&mut Self>, service: EditOperationService) {
         self.as_mut().rust_mut().state = EditSessionState::new(service);
         self.as_mut().sync_from_state();
+    }
+
+    /// Hands this session a `CxxQtThread` for the workspace so a confirmed
+    /// create of a diagram-visible node can call
+    /// [`crate::workspace_model::qobject::WorkspaceModel::place_new_nodes`]
+    /// (FR-003). Plain Rust — the composition root wires it.
+    pub fn configure_workspace(mut self: Pin<&mut Self>, thread: CxxQtThread<WorkspaceModel>) {
+        self.as_mut().rust_mut().workspace_thread = Some(Box::new(thread));
+    }
+
+    fn hand_off_new_node_placement(self: Pin<&mut Self>) {
+        let Some(thread) = self.workspace_thread.clone() else {
+            return;
+        };
+        let ids = self.as_ref().state().changed_diagram_node_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let schemas = self.as_ref().state().service().schemas().to_vec();
+        let _ = thread.queue(move |mut workspace| {
+            workspace.as_mut().place_new_nodes(&schemas, &ids);
+        });
     }
 
     pub fn load_create_schema(mut self: Pin<&mut Self>) {
@@ -3417,6 +3447,9 @@ impl qobject::EditSessionBridge {
             ConfirmResult::Idle => {}
         }
         self.as_mut().sync_from_state();
+        if committed {
+            self.as_mut().hand_off_new_node_placement();
+        }
         committed
     }
 

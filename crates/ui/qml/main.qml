@@ -97,6 +97,7 @@ ApplicationWindow {
     required property ImportWizardBridge importWizardBridge
     required property WorkspaceModel workspaceModel
     required property ProjectBridge projectBridge
+    required property EditSessionBridge editSessionBridge
 
     // Exposes the re-hosted Connections dialog's open state as a plain,
     // public property, so `crates/ui/tests/` can observe whether the
@@ -416,6 +417,7 @@ ApplicationWindow {
         visible: appWindow.workspaceModel.hasModel
         workspaceModel: appWindow.workspaceModel
         translationBridge: appWindow.translationBridge
+        editSession: appWindow.editSessionBridge
     }
 
     ConnectionsDialog {

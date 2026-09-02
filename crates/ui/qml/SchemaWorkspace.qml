@@ -125,22 +125,47 @@ Item {
 
     required property WorkspaceModel workspaceModel
     required property TranslationBridge translationBridge
+    property EditSessionBridge editSession
 
-    // Test-observability aliases — the same idiom `main.qml`'s own
-    // `connectionsDialogVisible`/`importWizardDialogVisible` and
-    // `ImportWizard.qml`'s own `step0FallbackMessageVisible`/
-    // `step0OpenConnectionsButtonVisible` already establish: `entityTreeView`/
-    // `schemaTabBar`/`diagramTabRepeater` are otherwise unreachable from
-    // outside this file (a QML `id` is scoped to its own document), so
-    // `crates/ui/tests/*_qml.rs` read the real, rendered `ListView`/`TabBar`/
-    // per-tab `Loader`s through these rather than any `objectName` lookup.
     readonly property alias entityTreeView: entityTreeView
     readonly property alias schemaTabBar: schemaTabBar
     readonly property alias diagramTabRepeater: diagramTabRepeater
+    readonly property alias treeContextMenu: treeContextMenu
+    readonly property alias editorHost: editorHostLoader.item
 
     function tr(key, args) {
         root.translationBridge.revision;
         return args === undefined ? root.translationBridge.tr(key) : root.translationBridge.trWithArgs(key, args);
+    }
+
+    function schemaNameAt(index) {
+        return root.workspaceModel.schemaNames[index];
+    }
+
+    function openCreate(kind, schema, table) {
+        if (editorHostLoader.item)
+            editorHostLoader.item.openCreate(kind, schema, table);
+    }
+
+    function openEdit(kind, schema, name, table) {
+        if (editorHostLoader.item)
+            editorHostLoader.item.openEdit(kind, schema, name, table);
+    }
+
+    function openDelete(kind, schema, name, table) {
+        if (editorHostLoader.item)
+            editorHostLoader.item.openDelete(kind, schema, name, table);
+    }
+
+    Loader {
+        id: editorHostLoader
+
+        active: root.editSession !== null
+        sourceComponent: EntityEditorHost {
+            translationBridge: root.translationBridge
+            session: root.editSession
+            workspaceModel: root.workspaceModel
+        }
     }
 
     RowLayout {
@@ -167,7 +192,6 @@ Item {
 
                 width: entityTreeView.width
                 leftPadding: 12 + treeDelegateRoot.model.depth * 16
-                enabled: treeDelegateRoot.model.rowKind !== 1
                 text: {
                     if (treeDelegateRoot.model.rowKind === 1) {
                         return root.tr(treeDelegateRoot.model.groupKey) + " (" + treeDelegateRoot.model.entityCount + ")";
@@ -180,6 +204,31 @@ Item {
                 onClicked: {
                     if (treeDelegateRoot.model.rowKind === 0) {
                         root.workspaceModel.toggleSchema(treeDelegateRoot.model.schemaIndex);
+                    }
+                }
+
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: {
+                        treeContextMenu.rowKind = treeDelegateRoot.model.rowKind;
+                        treeContextMenu.entityKind = treeDelegateRoot.model.entityKind;
+                        treeContextMenu.schemaName = root.schemaNameAt(treeDelegateRoot.model.schemaIndex);
+                        treeContextMenu.entityName = treeDelegateRoot.model.displayText;
+                        treeContextMenu.popup();
+                    }
+                }
+
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    exclusiveSignals: TapHandler.DoubleTap
+                    onDoubleTapped: {
+                        const kind = treeDelegateRoot.model.entityKind;
+                        const schema = root.schemaNameAt(treeDelegateRoot.model.schemaIndex);
+                        const name = treeDelegateRoot.model.displayText;
+                        if (treeDelegateRoot.model.rowKind === 0)
+                            root.openEdit("schema", schema, name, "");
+                        else if (treeDelegateRoot.model.rowKind === 2)
+                            root.openEdit(kind, schema, name, "");
                     }
                 }
             }
@@ -279,9 +328,397 @@ Item {
                             connectorModel: root.workspaceModel.diagramConnectorModelFor(diagramLoader.index)
                             layoutController: root.workspaceModel.diagramLayoutControllerFor(diagramLoader.index)
                             translationBridge: root.translationBridge
+                            schemaName: root.schemaNameAt(diagramLoader.index)
+                            onCreateTableRequested: root.openCreate("table", schemaName, "")
+                            onCreateViewRequested: root.openCreate("view", schemaName, "")
+                            onCreateMaterializedViewRequested: root.openCreate("materializedView", schemaName, "")
+                            onEditNodeRequested: name => {
+                                if (editorHostLoader.item)
+                                    editorHostLoader.item.openDiagramEdit(schemaName, name);
+                            }
+                            onDeleteNodeRequested: name => {
+                                if (editorHostLoader.item)
+                                    editorHostLoader.item.openDiagramDelete(schemaName, name);
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Menu {
+        id: treeContextMenu
+
+        property int rowKind: 0
+        property string entityKind: ""
+        property string schemaName: ""
+        property string entityName: ""
+        property var nestedConstraintNames: []
+        property var nestedIndexNames: []
+        property var nestedTriggerNames: []
+        property var nestedPartitionNames: []
+        property var nestedRlsPolicyNames: []
+        property var nestedExtensionNames: []
+
+        function tr(key) {
+            root.translationBridge.revision;
+            return root.translationBridge.tr(key);
+        }
+
+        onAboutToShow: {
+            const wm = root.workspaceModel;
+            const tableRow = treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table";
+            if (wm && tableRow) {
+                const schema = treeContextMenu.schemaName;
+                const table = treeContextMenu.entityName;
+                treeContextMenu.nestedConstraintNames = wm.nestedEntityNames(schema, table, "constraint");
+                treeContextMenu.nestedIndexNames = wm.nestedEntityNames(schema, table, "index");
+                treeContextMenu.nestedTriggerNames = wm.nestedEntityNames(schema, table, "trigger");
+                treeContextMenu.nestedPartitionNames = wm.nestedEntityNames(schema, table, "partition");
+                treeContextMenu.nestedRlsPolicyNames = wm.nestedEntityNames(schema, table, "rlsPolicy");
+            } else {
+                treeContextMenu.nestedConstraintNames = [];
+                treeContextMenu.nestedIndexNames = [];
+                treeContextMenu.nestedTriggerNames = [];
+                treeContextMenu.nestedPartitionNames = [];
+                treeContextMenu.nestedRlsPolicyNames = [];
+            }
+            if (wm && treeContextMenu.rowKind === 0)
+                treeContextMenu.nestedExtensionNames = wm.extensionNames();
+            else
+                treeContextMenu.nestedExtensionNames = [];
+        }
+
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 || treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-edit")
+            onTriggered: {
+                const kind = treeContextMenu.rowKind === 0 ? "schema" : treeContextMenu.entityKind;
+                root.openEdit(kind, treeContextMenu.schemaName, treeContextMenu.entityName, "");
+            }
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 || treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-delete")
+            onTriggered: {
+                const kind = treeContextMenu.rowKind === 0 ? "schema" : treeContextMenu.entityKind;
+                root.openDelete(kind, treeContextMenu.schemaName, treeContextMenu.entityName, "");
+            }
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-schema")
+            onTriggered: root.openCreate("schema", "", "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-table")
+            onTriggered: root.openCreate("table", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-view")
+            onTriggered: root.openCreate("view", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-materialized-view")
+            onTriggered: root.openCreate("materializedView", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-function")
+            onTriggered: root.openCreate("function", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-procedure")
+            onTriggered: root.openCreate("procedure", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-sequence")
+            onTriggered: root.openCreate("sequence", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-enum")
+            onTriggered: root.openCreate("enum", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-domain")
+            onTriggered: root.openCreate("domain", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-composite")
+            onTriggered: root.openCreate("composite", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 0
+            text: treeContextMenu.tr("edit-context-create-extension")
+            onTriggered: root.openCreate("extension", treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 1
+            text: {
+                switch (treeContextMenu.entityKind) {
+                case "view":
+                    return treeContextMenu.tr("edit-context-create-view");
+                case "materializedView":
+                    return treeContextMenu.tr("edit-context-create-materialized-view");
+                case "function":
+                    return treeContextMenu.tr("edit-context-create-function");
+                case "procedure":
+                    return treeContextMenu.tr("edit-context-create-procedure");
+                case "sequence":
+                    return treeContextMenu.tr("edit-context-create-sequence");
+                case "enum":
+                    return treeContextMenu.tr("edit-context-create-enum");
+                case "domain":
+                    return treeContextMenu.tr("edit-context-create-domain");
+                case "composite":
+                    return treeContextMenu.tr("edit-context-create-composite");
+                default:
+                    return treeContextMenu.tr("edit-context-create-table");
+                }
+            }
+            onTriggered: root.openCreate(treeContextMenu.entityKind, treeContextMenu.schemaName, "")
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-column")
+            onTriggered: root.openCreate("column", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-constraint")
+            onTriggered: root.openCreate("constraint", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-index")
+            onTriggered: root.openCreate("index", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-trigger")
+            onTriggered: root.openCreate("trigger", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-partition")
+            onTriggered: root.openCreate("partition", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        MenuItem {
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table"
+            text: treeContextMenu.tr("edit-context-create-rls-policy")
+            onTriggered: root.openCreate("rlsPolicy", treeContextMenu.schemaName, treeContextMenu.entityName)
+        }
+        Menu {
+            id: editConstraintMenu
+
+            title: treeContextMenu.tr("edit-context-edit-constraint")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedConstraintNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedConstraintNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("constraint", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => editConstraintMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editConstraintMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deleteConstraintMenu
+
+            title: treeContextMenu.tr("edit-context-delete-constraint")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedConstraintNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedConstraintNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("constraint", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => deleteConstraintMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deleteConstraintMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: editIndexMenu
+
+            title: treeContextMenu.tr("edit-context-edit-index")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedIndexNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedIndexNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("index", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => editIndexMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editIndexMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deleteIndexMenu
+
+            title: treeContextMenu.tr("edit-context-delete-index")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedIndexNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedIndexNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("index", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => deleteIndexMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deleteIndexMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: editTriggerMenu
+
+            title: treeContextMenu.tr("edit-context-edit-trigger")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedTriggerNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedTriggerNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("trigger", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => editTriggerMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editTriggerMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deleteTriggerMenu
+
+            title: treeContextMenu.tr("edit-context-delete-trigger")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedTriggerNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedTriggerNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("trigger", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => deleteTriggerMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deleteTriggerMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: editPartitionMenu
+
+            title: treeContextMenu.tr("edit-context-edit-partition")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedPartitionNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedPartitionNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("partition", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => editPartitionMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editPartitionMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deletePartitionMenu
+
+            title: treeContextMenu.tr("edit-context-delete-partition")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedPartitionNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedPartitionNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("partition", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => deletePartitionMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deletePartitionMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: editRlsPolicyMenu
+
+            title: treeContextMenu.tr("edit-context-edit-rls-policy")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedRlsPolicyNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedRlsPolicyNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("rlsPolicy", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => editRlsPolicyMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editRlsPolicyMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deleteRlsPolicyMenu
+
+            title: treeContextMenu.tr("edit-context-delete-rls-policy")
+            visible: treeContextMenu.rowKind === 2 && treeContextMenu.entityKind === "table" && treeContextMenu.nestedRlsPolicyNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedRlsPolicyNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("rlsPolicy", treeContextMenu.schemaName, modelData, treeContextMenu.entityName)
+                }
+                onObjectAdded: (index, object) => deleteRlsPolicyMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deleteRlsPolicyMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: editExtensionMenu
+
+            title: treeContextMenu.tr("edit-context-edit-extension")
+            visible: treeContextMenu.rowKind === 0 && treeContextMenu.nestedExtensionNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedExtensionNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openEdit("extension", treeContextMenu.schemaName, modelData, "")
+                }
+                onObjectAdded: (index, object) => editExtensionMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => editExtensionMenu.removeItem(object)
+            }
+        }
+        Menu {
+            id: deleteExtensionMenu
+
+            title: treeContextMenu.tr("edit-context-delete-extension")
+            visible: treeContextMenu.rowKind === 0 && treeContextMenu.nestedExtensionNames.length > 0
+
+            Instantiator {
+                model: treeContextMenu.nestedExtensionNames
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData
+                    onTriggered: root.openDelete("extension", treeContextMenu.schemaName, modelData, "")
+                }
+                onObjectAdded: (index, object) => deleteExtensionMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => deleteExtensionMenu.removeItem(object)
             }
         }
     }

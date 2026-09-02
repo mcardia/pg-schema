@@ -852,6 +852,17 @@ impl EditSessionState {
         self.last_outcome.as_ref()
     }
 
+    /// Entity ids of tables, views, materialized views, and partitions
+    /// named in the last successful confirm — the FR-003 placement
+    /// handoff's input. Empty when nothing diagram-visible changed, or
+    /// confirm never succeeded.
+    pub fn changed_diagram_node_ids(&self) -> Vec<EntityId> {
+        let Some(outcome) = self.last_outcome.as_ref() else {
+            return Vec::new();
+        };
+        diagram_node_ids_for(self.service.schemas(), outcome.changed())
+    }
+
     /// Catalog key for a non-validation apply failure (`CommitError`
     /// other than [`CommitError::Invalid`]), or `None` when confirm did
     /// not fail that way.
@@ -3813,6 +3824,32 @@ impl EditSessionState {
         }
     }
 
+    /// Resolves the delete `EntityRef`. Extensions are database-scoped:
+    /// the tree row's schema is ignored and identity uses the install
+    /// schema, matching [`Self::load_extension`].
+    fn resolve_delete_target(
+        &self,
+        kind: &str,
+        schema: &str,
+        name: &str,
+        parent_table: &str,
+    ) -> Option<EntityRef> {
+        if kind == "extension" {
+            return self.extension_ref_by_name(name);
+        }
+        entity_ref_from_parts(kind, schema, name, parent_table)
+    }
+
+    fn extension_ref_by_name(&self, name: &str) -> Option<EntityRef> {
+        let extension = self
+            .service
+            .extensions()
+            .iter()
+            .find(|candidate| candidate.name().as_str() == name)?;
+        let schema = ObjectName::new(extension.install_schema().qualified_name()).ok()?;
+        EntityRef::new(schema, extension.name().clone(), EntityKind::Extension).ok()
+    }
+
     /// Requests [`analyze`] for a pending delete. Dependents and
     /// informational externals are then readable via
     /// [`Self::delete_dependent_names`] / [`Self::delete_external_names`].
@@ -3823,7 +3860,7 @@ impl EditSessionState {
         name: &str,
         parent_table: &str,
     ) -> bool {
-        let Some(target) = entity_ref_from_parts(kind, schema, name, parent_table) else {
+        let Some(target) = self.resolve_delete_target(kind, schema, name, parent_table) else {
             return false;
         };
         let report = analyze(self.service.schemas(), &target);
@@ -6427,6 +6464,61 @@ fn data_type_path_for_generation_field(field: &str) -> Option<String> {
     None
 }
 
+fn diagram_node_ids_for(
+    schemas: &[pg_schema_core::model::SchemaModel],
+    changed: &[EntityRef],
+) -> Vec<EntityId> {
+    let mut ids = Vec::new();
+    for entity in changed {
+        let Some(schema) = schemas
+            .iter()
+            .find(|candidate| candidate.name() == entity.schema())
+        else {
+            continue;
+        };
+        match entity.kind() {
+            EntityKind::Table => {
+                if let Some(table) = schema
+                    .tables()
+                    .iter()
+                    .find(|table| table.name() == entity.name())
+                {
+                    ids.push(table.id().clone());
+                }
+            }
+            EntityKind::View => {
+                if let Some(view) = schema
+                    .views()
+                    .iter()
+                    .find(|view| view.name() == entity.name())
+                {
+                    ids.push(view.id().clone());
+                }
+            }
+            EntityKind::MaterializedView => {
+                if let Some(mat_view) = schema
+                    .materialized_views()
+                    .iter()
+                    .find(|mat_view| mat_view.name() == entity.name())
+                {
+                    ids.push(mat_view.id().clone());
+                }
+            }
+            EntityKind::Partition => {
+                if let Some(table) = schema
+                    .tables()
+                    .iter()
+                    .find(|table| table.name() == entity.name())
+                {
+                    ids.push(table.id().clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
 fn entity_ref_from_parts(
     kind: &str,
     schema: &str,
@@ -7569,6 +7661,50 @@ mod tests {
     }
 
     #[test]
+    fn confirming_a_new_table_exposes_its_id_for_fr003_placement() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_table_in("sales"));
+        session.set_name("orders");
+
+        assert!(session.confirm().is_committed());
+        let ids = session.changed_diagram_node_ids();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            ids[0],
+            session.service().schemas()[0].tables()[0].id().clone()
+        );
+    }
+
+    #[test]
+    fn confirming_a_schema_does_not_expose_diagram_node_ids() {
+        let mut session = EditSessionState::default();
+        session.load_create_schema();
+        session.set_name("hr");
+
+        assert!(session.confirm().is_committed());
+        assert!(session.changed_diagram_node_ids().is_empty());
+    }
+
+    #[test]
+    fn confirming_a_new_partition_exposes_its_id_for_fr003_placement() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_partition("sales", "orders"));
+        session.set_name("orders_2024");
+
+        assert!(session.confirm().is_committed());
+        let ids = session.changed_diagram_node_ids();
+        let partition = session.service().schemas()[0]
+            .tables()
+            .iter()
+            .find(|table| table.name().as_str() == "orders_2024")
+            .expect("partition table");
+        assert_eq!(ids, vec![partition.id().clone()]);
+    }
+
+    #[test]
     fn load_table_copies_existing_fields_without_committing() {
         let mut session = EditSessionState::new(EditOperationService::new(
             vec![schema_with_tables(
@@ -7795,6 +7931,18 @@ mod tests {
         );
         assert!(session.delete_external_names().is_empty());
         assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn analyze_delete_of_an_extension_uses_install_schema_not_the_tree_schema() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_hr", "hr")],
+            vec![sample_extension()],
+        ));
+
+        assert!(session.analyze_delete("extension", "hr", "pgcrypto", ""));
+        assert!(session.confirm_delete().is_committed());
+        assert!(session.service().extensions().is_empty());
     }
 
     #[test]

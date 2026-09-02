@@ -53,6 +53,7 @@ use pg_schema_core::connection::{DefinitionId, DefinitionsCollection};
 use pg_schema_core::ports::{DefinitionStore, Secret, SecretStore, SecretStoreError};
 use ui::connection_manager::qobject::ConnectionManagerBridge;
 use ui::definitions_model::qobject::DefinitionsModel;
+use ui::edit_session_bridge::qobject::EditSessionBridge;
 use ui::i18n::bridge_state::LanguageOverridePersister;
 use ui::i18n::catalog::{CatalogRegistry, shipped_catalogs};
 use ui::i18n::resolver::Resolver;
@@ -159,6 +160,7 @@ Item {
     required property ImportWizardBridge importWizardBridge
     required property WorkspaceModel workspaceModel
     required property ProjectBridge projectBridge
+    required property EditSessionBridge editSessionBridge
     required property QmlSmokeProbe probe
 
     Loader {
@@ -181,7 +183,8 @@ Item {
             "undoHistoryBridge": root.undoHistoryBridge,
             "importWizardBridge": root.importWizardBridge,
             "workspaceModel": root.workspaceModel,
-            "projectBridge": root.projectBridge
+            "projectBridge": root.projectBridge,
+            "editSessionBridge": root.editSessionBridge
         });
     }
 }
@@ -231,6 +234,7 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     let mut import_wizard_bridge_1 = ImportWizardBridge::new();
     let mut workspace_model_1 = WorkspaceModel::new();
     let mut project_bridge_1 = ProjectBridge::new();
+    let mut edit_session_bridge_1 = EditSessionBridge::new();
     let mut probe_1 = QmlSmokeProbe::new();
 
     let mut engine_1 = QQmlApplicationEngine::new();
@@ -266,6 +270,10 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     initial_properties_1.insert(
         QString::from("projectBridge"),
         qobject_to_qvariant(project_bridge_1.pin_mut().upcast_pin()),
+    );
+    initial_properties_1.insert(
+        QString::from("editSessionBridge"),
+        qobject_to_qvariant(edit_session_bridge_1.pin_mut().upcast_pin()),
     );
     initial_properties_1.insert(
         QString::from("probe"),
@@ -325,6 +333,7 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     let mut import_wizard_bridge_2 = ImportWizardBridge::new();
     let mut workspace_model_2 = WorkspaceModel::new();
     let mut project_bridge_2 = ProjectBridge::new();
+    let mut edit_session_bridge_2 = EditSessionBridge::new();
     let mut probe_2 = QmlSmokeProbe::new();
 
     let mut engine_2 = QQmlApplicationEngine::new();
@@ -360,6 +369,10 @@ fn a_pending_recovery_warning_auto_opens_the_connections_dialog_and_a_clean_load
     initial_properties_2.insert(
         QString::from("projectBridge"),
         qobject_to_qvariant(project_bridge_2.pin_mut().upcast_pin()),
+    );
+    initial_properties_2.insert(
+        QString::from("editSessionBridge"),
+        qobject_to_qvariant(edit_session_bridge_2.pin_mut().upcast_pin()),
     );
     initial_properties_2.insert(
         QString::from("probe"),

@@ -77,7 +77,8 @@
 //!   `EnumEditor.qml`, `DomainEditor.qml`, `DomainCheckEditor.qml`,
 //!   `CompositeEditor.qml`, `CompositeAttributeEditor.qml`,
 //!   `ExtensionEditor.qml`, `PartitionEditor.qml`, `RlsPolicyEditor.qml`;
-//!   task 21).
+//!   task 21) and the workspace host that mounts them from entity-tree
+//!   and diagram context menus (`EntityEditorHost.qml`; task 22).
 //!   Declarative only, per-field validation feedback presentational
 //!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD

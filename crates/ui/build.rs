@@ -86,6 +86,7 @@ fn main() {
         "qml/ExtensionEditor.qml",
         "qml/PartitionEditor.qml",
         "qml/RlsPolicyEditor.qml",
+        "qml/EntityEditorHost.qml",
         "qml/main.qml",
     ]);
 

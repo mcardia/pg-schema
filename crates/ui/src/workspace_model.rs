@@ -291,6 +291,22 @@ pub mod qobject {
         #[cxx_name = "captureLayoutSnapshot"]
         #[qinvokable]
         fn capture_layout_snapshot(self: Pin<&mut WorkspaceModel>);
+
+        /// Nested table-scoped names (constraint, index, trigger,
+        /// rlsPolicy, partition) for context-menu edit/delete.
+        #[cxx_name = "nestedEntityNames"]
+        #[qinvokable]
+        fn nested_entity_names(
+            self: &WorkspaceModel,
+            schema: &QString,
+            table: &QString,
+            kind: &QString,
+        ) -> QList_QString;
+
+        /// Database-scoped extension names for context-menu edit/delete.
+        #[cxx_name = "extensionNames"]
+        #[qinvokable]
+        fn extension_names(self: &WorkspaceModel) -> QList_QString;
     }
 
     // Enables `self.qt_thread()` / `CxxQtThread::queue(...)` — the module
@@ -363,7 +379,7 @@ use cxx_qt_lib::{QByteArray, QHash, QModelIndex, QString, QVariant};
 use std::sync::{Arc, Mutex};
 
 use pg_schema_core::layout::{LayoutGraph, LayoutSnapshot};
-use pg_schema_core::model::SchemaModel;
+use pg_schema_core::model::{EntityId, Extension, SchemaModel};
 
 use crate::diagram_canvas_state::LayoutJobSubmitter;
 use crate::diagram_connector_model::qobject::DiagramConnectorModel;
@@ -371,6 +387,14 @@ use crate::diagram_layout_controller::qobject::DiagramLayoutController;
 use crate::diagram_table_model::qobject::DiagramTableModel;
 use crate::qobject_variant;
 use crate::workspace_model_state::WorkspaceModelState;
+
+/// Called from [`qobject::WorkspaceModel::set_model`] so the edit-session
+/// bridge can bind the same schemas the workspace just retained — a
+/// callback rather than a direct `EditSessionBridge` dependency, to keep
+/// this module from forming a crate-internal cycle with
+/// `crate::edit_session_bridge` (that file holds a `CxxQtThread` back
+/// here for the FR-003 placement handoff).
+pub type EditSessionBinder = Arc<dyn Fn(Vec<SchemaModel>, Vec<Extension>) + Send + Sync>;
 
 // `WorkspaceModel`'s declared `#[base = QAbstractListModel]` only gets
 // cxx-qt-gen's auto-generated `Upcast<QAbstractListModel>` — reaching the
@@ -396,6 +420,7 @@ mod role {
     pub(super) const ENTITY_COUNT: i32 = 260;
     pub(super) const EXPANDED: i32 = 261;
     pub(super) const SCHEMA_INDEX: i32 = 262;
+    pub(super) const ENTITY_KIND: i32 = 263;
 }
 
 /// One schema tab's own real diagram resources — module doc's own "Task 24"
@@ -475,6 +500,8 @@ pub struct WorkspaceModelRust {
     diagram_tabs_graveyard: Vec<Vec<DiagramTabResources>>,
     pending_layout: Option<LayoutSnapshot>,
     layout_cell: Option<Arc<Mutex<LayoutSnapshot>>>,
+    edit_session_binder: Option<EditSessionBinder>,
+    extensions: Vec<Extension>,
 }
 
 /// Shared bounds-checked lookup for the three `diagramLayoutControllerFor`/
@@ -538,6 +565,16 @@ impl qobject::WorkspaceModel {
         }
         self.as_mut().rebuild_diagram_tabs();
         self.as_mut().rust_mut().pending_layout = None;
+        if let Some(binder) = self.edit_session_binder.clone() {
+            binder(self.state.schemas().to_vec(), self.extensions.clone());
+        }
+    }
+
+    /// Retains database-scoped extensions so the edit-session binder can
+    /// reconstruct [`pg_schema_core::editing::EditOperationService`] with
+    /// the imported list, not an empty `Vec`.
+    pub fn set_extensions(mut self: Pin<&mut Self>, extensions: Vec<Extension>) {
+        self.as_mut().rust_mut().extensions = extensions;
     }
 
     /// Load path: [`Self::set_model`] plus a saved [`LayoutSnapshot`]
@@ -571,6 +608,7 @@ impl qobject::WorkspaceModel {
         }
         self.as_mut().rebuild_diagram_tabs();
         self.as_mut().rust_mut().pending_layout = None;
+        self.as_mut().rust_mut().extensions.clear();
     }
 
     /// Shared cell [`crate::project_bridge`] reads at save time. Plain
@@ -591,6 +629,79 @@ impl qobject::WorkspaceModel {
     /// panic.
     pub fn configure_diagram_layout(mut self: Pin<&mut Self>, submit: LayoutJobSubmitter) {
         self.as_mut().rust_mut().diagram_layout_submit = Some(submit);
+    }
+
+    /// Wires the edit-session bind callback invoked from [`Self::set_model`].
+    /// Plain Rust method — the composition root supplies a closure that
+    /// queues `EditSessionBridge::bind_service` onto the Qt thread.
+    pub fn configure_edit_session_binder(mut self: Pin<&mut Self>, binder: EditSessionBinder) {
+        self.as_mut().rust_mut().edit_session_binder = Some(binder);
+    }
+
+    pub fn nested_entity_names(
+        &self,
+        schema: &QString,
+        table: &QString,
+        kind: &QString,
+    ) -> qobject::QList_QString {
+        qlist_from_strs(&nested_names(
+            self.state.schemas(),
+            &schema.to_string(),
+            &table.to_string(),
+            &kind.to_string(),
+        ))
+    }
+
+    pub fn extension_names(&self) -> qobject::QList_QString {
+        qlist_from_strs(
+            &self
+                .extensions
+                .iter()
+                .map(|extension| extension.name().as_str().to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// FR-003 new-node handoff: for each `schemas` entry that already has
+    /// a diagram tab (matched by schema name) **and** whose rebuilt graph
+    /// contains at least one of `added_ids`, rebuilds that tab's graph
+    /// and applies incremental placement. Tabs whose graphs do not
+    /// contain the new ids are left alone so in-flight layout on
+    /// unrelated schemas is not cancelled. A newly created schema has no
+    /// tab yet — task 23 owns that refresh.
+    pub fn place_new_nodes(
+        mut self: Pin<&mut Self>,
+        schemas: &[SchemaModel],
+        added_ids: &[EntityId],
+    ) {
+        if added_ids.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.state.schema_names().map(ToString::to_string).collect();
+        for schema in schemas {
+            let Some(index) = names.iter().position(|name| name == schema.name().as_str()) else {
+                continue;
+            };
+            let Ok(index_i32) = i32::try_from(index) else {
+                continue;
+            };
+            let graph = LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
+                tracing::warn!(
+                    %error,
+                    schema = %schema.name().as_str(),
+                    "place_new_nodes: LayoutGraph::from_schema_model failed"
+                );
+                LayoutGraph::new()
+            });
+            if added_ids.iter().all(|id| graph.node(id).is_none()) {
+                continue;
+            }
+            if let Some(tab) = diagram_tab_at(self.as_mut().rust_mut().get_mut(), index_i32) {
+                tab.controller
+                    .pin_mut()
+                    .apply_incremental_placement(graph, added_ids);
+            }
+        }
     }
 
     /// (Re)builds `diagram_tabs` from scratch, one real, `configure`d,
@@ -787,6 +898,7 @@ impl qobject::WorkspaceModel {
         roles.insert(role::ENTITY_COUNT, QByteArray::from("entityCount"));
         roles.insert(role::EXPANDED, QByteArray::from("expanded"));
         roles.insert(role::SCHEMA_INDEX, QByteArray::from("schemaIndex"));
+        roles.insert(role::ENTITY_KIND, QByteArray::from("entityKind"));
         roles
     }
 
@@ -806,8 +918,64 @@ impl qobject::WorkspaceModel {
             role::ENTITY_COUNT => QVariant::from(&row.count),
             role::EXPANDED => QVariant::from(&row.expanded),
             role::SCHEMA_INDEX => QVariant::from(&row.schema_index),
+            role::ENTITY_KIND => QVariant::from(&QString::from(row.entity_kind)),
             _ => QVariant::default(),
         }
+    }
+}
+
+fn qlist_from_strs(names: &[String]) -> qobject::QList_QString {
+    names
+        .iter()
+        .map(|name| QString::from(name.as_str()))
+        .collect()
+}
+
+fn nested_names(schemas: &[SchemaModel], schema: &str, table: &str, kind: &str) -> Vec<String> {
+    let Some(schema_model) = schemas.iter().find(|item| item.name().as_str() == schema) else {
+        return Vec::new();
+    };
+    if kind == "partition" {
+        let parent = format!("{schema}.{table}");
+        return schema_model
+            .tables()
+            .iter()
+            .filter(|item| {
+                item.partition_membership()
+                    .is_some_and(|membership| membership.parent().qualified_name() == parent)
+            })
+            .map(|item| item.name().as_str().to_string())
+            .collect();
+    }
+    let Some(table_model) = schema_model
+        .tables()
+        .iter()
+        .find(|item| item.name().as_str() == table)
+    else {
+        return Vec::new();
+    };
+    match kind {
+        "constraint" => table_model
+            .constraints()
+            .iter()
+            .map(|item| item.name().as_str().to_string())
+            .collect(),
+        "index" => table_model
+            .indexes()
+            .iter()
+            .map(|item| item.name().as_str().to_string())
+            .collect(),
+        "trigger" => table_model
+            .triggers()
+            .iter()
+            .map(|item| item.name().as_str().to_string())
+            .collect(),
+        "rlsPolicy" => table_model
+            .rls_policies()
+            .iter()
+            .map(|item| item.name().as_str().to_string())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -832,10 +1000,16 @@ impl qobject::WorkspaceModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use pg_schema_core::layout::{LayoutSnapshot, LayoutStore, LayoutStoreError};
-    use pg_schema_core::model::{EntityId, ObjectName, RowSecurity, Table};
+    use pg_schema_core::model::{
+        AccessMethod, ColumnOrExpression, Constraint, ConstraintKind, Deferrability, EntityId,
+        Extension, ExtensionVersion, Index, IndexColumn, ObjectName, PartitionMembership,
+        PolicyCommand, Reference, RlsPolicy, RowSecurity, SchemaModel, Table, Trigger,
+        TriggerEvent, TriggerLevel, TriggerTiming,
+    };
     use pg_schema_core::ports::CancellationHandle;
 
     /// A schema with one table per name in `table_names`, no FKs, no other
@@ -900,6 +1074,14 @@ mod tests {
     /// own module doc).
     fn synchronous_submitter() -> LayoutJobSubmitter {
         Arc::new(|compute, on_complete| {
+            on_complete(compute());
+            Box::new(NoopHandle)
+        })
+    }
+
+    fn counting_submitter(count: Arc<AtomicUsize>) -> LayoutJobSubmitter {
+        Arc::new(move |compute, on_complete| {
+            count.fetch_add(1, Ordering::SeqCst);
             on_complete(compute());
             Box::new(NoopHandle)
         })
@@ -1171,5 +1353,224 @@ mod tests {
 
         assert!(!model.diagram_layout_controller_has_recovery_warning(5));
         assert!(!model.diagram_layout_controller_has_recovery_warning(-1));
+    }
+
+    fn nested_schema() -> SchemaModel {
+        let parent = Table::new(
+            EntityId::new("tbl_employees").unwrap(),
+            ObjectName::new("employees").unwrap(),
+            None,
+            false,
+            vec![],
+            vec![Constraint::new(
+                EntityId::new("con_employees_pkey").unwrap(),
+                ObjectName::new("employees_pkey").unwrap(),
+                ConstraintKind::PrimaryKey {
+                    columns: vec!["id".to_string()],
+                    include: vec![],
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![Index::new(
+                EntityId::new("idx_employees_name").unwrap(),
+                ObjectName::new("employees_name_idx").unwrap(),
+                false,
+                AccessMethod::new("btree").unwrap(),
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Column("name".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )],
+                vec![],
+                false,
+                None,
+            )],
+            vec![Trigger::new(
+                EntityId::new("trg_employees_audit").unwrap(),
+                ObjectName::new("employees_audit").unwrap(),
+                TriggerTiming::After,
+                vec![TriggerEvent::Insert],
+                TriggerLevel::Row,
+                Reference::new("hr.audit_fn", false).unwrap(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+                None,
+            )],
+            RowSecurity::new(false, false),
+            vec![RlsPolicy::new(
+                EntityId::new("rls_employees_self").unwrap(),
+                ObjectName::new("employees_self").unwrap(),
+                true,
+                PolicyCommand::Select,
+                vec![],
+                Some("true".to_string()),
+                None,
+                None,
+            )],
+            None,
+            None,
+        );
+        let partition = Table::new(
+            EntityId::new("tbl_employees_p0").unwrap(),
+            ObjectName::new("employees_p0").unwrap(),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            Some(PartitionMembership::new(
+                Reference::new("hr.employees", false).unwrap(),
+                "FOR VALUES FROM (0) TO (100)",
+                false,
+            )),
+        );
+        SchemaModel::new(
+            EntityId::new("sch_hr").unwrap(),
+            ObjectName::new("hr").unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![parent, partition],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    fn sample_extension() -> Extension {
+        Extension::new(
+            EntityId::new("ext_pgcrypto").unwrap(),
+            ObjectName::new("pgcrypto").unwrap(),
+            ExtensionVersion::new("1.3").unwrap(),
+            true,
+            Reference::new("public", false).unwrap(),
+            None,
+        )
+    }
+
+    #[test]
+    fn nested_entity_names_lists_table_scoped_and_partition_occupants() {
+        let schema = nested_schema();
+        assert_eq!(
+            nested_names(
+                std::slice::from_ref(&schema),
+                "hr",
+                "employees",
+                "constraint"
+            ),
+            vec!["employees_pkey".to_string()]
+        );
+        assert_eq!(
+            nested_names(std::slice::from_ref(&schema), "hr", "employees", "index"),
+            vec!["employees_name_idx".to_string()]
+        );
+        assert_eq!(
+            nested_names(std::slice::from_ref(&schema), "hr", "employees", "trigger"),
+            vec!["employees_audit".to_string()]
+        );
+        assert_eq!(
+            nested_names(
+                std::slice::from_ref(&schema),
+                "hr",
+                "employees",
+                "rlsPolicy"
+            ),
+            vec!["employees_self".to_string()]
+        );
+        assert_eq!(
+            nested_names(
+                std::slice::from_ref(&schema),
+                "hr",
+                "employees",
+                "partition"
+            ),
+            vec!["employees_p0".to_string()]
+        );
+        assert!(
+            nested_names(std::slice::from_ref(&schema), "hr", "missing", "constraint").is_empty()
+        );
+    }
+
+    #[test]
+    fn nested_entity_names_invokable_matches_the_listing_helper() {
+        let mut model = qobject::WorkspaceModel::new();
+        model.pin_mut().set_model(vec![nested_schema()]);
+        let names = model.nested_entity_names(
+            &QString::from("hr"),
+            &QString::from("employees"),
+            &QString::from("constraint"),
+        );
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn set_model_passes_retained_extensions_to_the_edit_session_binder() {
+        let mut model = qobject::WorkspaceModel::new();
+        let captured = Arc::new(Mutex::new(None));
+        let captured_for_binder = Arc::clone(&captured);
+        model
+            .pin_mut()
+            .configure_edit_session_binder(Arc::new(move |_schemas, extensions| {
+                *captured_for_binder.lock().unwrap() = Some(extensions);
+            }));
+        model.pin_mut().set_extensions(vec![sample_extension()]);
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+
+        let extensions = captured.lock().unwrap().take().expect("binder ran");
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].name().as_str(), "pgcrypto");
+        assert_eq!(model.extension_names().len(), 1);
+    }
+
+    #[test]
+    fn clear_model_drops_retained_extensions() {
+        let mut model = qobject::WorkspaceModel::new();
+        model.pin_mut().set_extensions(vec![sample_extension()]);
+        model
+            .pin_mut()
+            .set_model(vec![schema_model("hr", &["employees"])]);
+        model.pin_mut().clear_model();
+        assert_eq!(model.extension_names().len(), 0);
+    }
+
+    #[test]
+    fn place_new_nodes_only_touches_graphs_that_contain_the_added_ids() {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(counting_submitter(Arc::clone(&submits)));
+        let schemas = vec![
+            schema_model("hr", &["employees"]),
+            schema_model("sales", &["orders"]),
+        ];
+        model.pin_mut().set_model(schemas.clone());
+        let after_import = submits.load(Ordering::SeqCst);
+
+        model
+            .pin_mut()
+            .place_new_nodes(&schemas, &[EntityId::new("tbl_hr_employees").unwrap()]);
+
+        assert_eq!(
+            submits.load(Ordering::SeqCst),
+            after_import + 1,
+            "only the schema whose graph contains the added id must re-place"
+        );
     }
 }

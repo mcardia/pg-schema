@@ -464,8 +464,10 @@ impl qobject::ImportWizardBridge {
                             }
                             if let Some(thread) = &workspace_model_thread {
                                 let schemas = outcome.schemas().to_vec();
+                                let extensions = outcome.extensions().to_vec();
                                 let _ =
                                     thread.queue(move |mut workspace: Pin<&mut WorkspaceModel>| {
+                                        workspace.as_mut().set_extensions(extensions);
                                         workspace.as_mut().set_model(schemas);
                                     });
                             }

@@ -486,3 +486,41 @@ edit-field-role-label = Papel
 edit-field-using-expression-label = Expressão USING
 edit-field-with-check-expression-label = Expressão WITH CHECK
 
+## edit-context-* / edit-need-schema-* — mirrors en.ftl's model-editing
+## entry points (specs/model-editing/tasks.md task 22).
+
+edit-context-edit = Editar
+edit-context-delete = Excluir
+edit-context-create-schema = Criar schema
+edit-context-create-table = Criar tabela
+edit-context-create-view = Criar view
+edit-context-create-materialized-view = Criar materialized view
+edit-context-create-function = Criar função
+edit-context-create-procedure = Criar procedure
+edit-context-create-sequence = Criar sequence
+edit-context-create-enum = Criar enum
+edit-context-create-domain = Criar domínio
+edit-context-create-composite = Criar tipo composto
+edit-context-create-extension = Criar extensão
+edit-context-create-column = Criar coluna
+edit-context-create-constraint = Criar constraint
+edit-context-create-index = Criar índice
+edit-context-create-trigger = Criar trigger
+edit-context-create-partition = Criar partição
+edit-context-create-rls-policy = Criar política RLS
+edit-context-edit-constraint = Editar constraint
+edit-context-delete-constraint = Excluir constraint
+edit-context-edit-index = Editar índice
+edit-context-delete-index = Excluir índice
+edit-context-edit-trigger = Editar trigger
+edit-context-delete-trigger = Excluir trigger
+edit-context-edit-partition = Editar partição
+edit-context-delete-partition = Excluir partição
+edit-context-edit-rls-policy = Editar política RLS
+edit-context-delete-rls-policy = Excluir política RLS
+edit-context-edit-extension = Editar extensão
+edit-context-delete-extension = Excluir extensão
+edit-need-schema-title = Crie um schema primeiro
+edit-need-schema-message = Este modelo não tem schema. Crie um schema antes de adicionar outros objetos.
+edit-need-schema-confirm = Criar schema
+
