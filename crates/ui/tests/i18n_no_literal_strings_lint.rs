@@ -158,6 +158,12 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   (the same "raw catalog data + structural separator" category as
 ///   `ConnectionList.qml`). The heading, note, title, and buttons route
 ///   through `tr(...)`.
+/// - `ConstraintEditor.qml` / `IndexEditor.qml` / `IndexElementEditor.qml`
+///   (`specs/model-editing/tasks.md` task 19): identifier, table-name,
+///   SQL-expression, operator-class, collation, and method `TextField`s
+///   bind live draft values from the edit-session bridge — catalog data
+///   and SQL fragments, not app-authored chrome. Chrome in those files
+///   still routes through `tr(...)`.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
@@ -169,6 +175,9 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("TableEditor.qml", "text"),
     ("ColumnEditor.qml", "text"),
     ("DeleteImpactDialog.qml", "text"),
+    ("ConstraintEditor.qml", "text"),
+    ("IndexEditor.qml", "text"),
+    ("IndexElementEditor.qml", "text"),
 ];
 
 #[test]

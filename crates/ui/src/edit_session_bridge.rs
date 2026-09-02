@@ -1,6 +1,6 @@
 //! The `cxx-qt` bridge for the model-editing edit session
-//! (`specs/model-editing/tasks.md` tasks 17 and 18): loads an entity or a
-//! create draft into QML properties, exposes confirm / confirm-delete
+//! (`specs/model-editing/tasks.md` tasks 17, 18, and 19): loads an entity
+//! or a create draft into QML properties, exposes confirm / confirm-delete
 //! invokables, and surfaces per-field diagnostics keyed by C4
 //! `FieldPath` strings. See [`crate::edit_session_state`] for the actual
 //! logic — this file converts boundary types and emits the Qt-visible
@@ -51,6 +51,28 @@ pub mod qobject {
         #[qproperty(QList_QString, dependent_kinds, cxx_name = "dependentKinds")]
         #[qproperty(QList_QString, external_names, cxx_name = "externalNames")]
         #[qproperty(QList_QString, external_kinds, cxx_name = "externalKinds")]
+        #[qproperty(QString, constraint_kind, cxx_name = "constraintKind")]
+        #[qproperty(bool, deferrable, cxx_name = "deferrable")]
+        #[qproperty(bool, initially_deferred, cxx_name = "initiallyDeferred")]
+        #[qproperty(bool, nulls_not_distinct, cxx_name = "nullsNotDistinct")]
+        #[qproperty(QString, referenced_table, cxx_name = "referencedTable")]
+        #[qproperty(bool, referenced_external, cxx_name = "referencedExternal")]
+        #[qproperty(QString, on_delete, cxx_name = "onDelete")]
+        #[qproperty(QString, on_update, cxx_name = "onUpdate")]
+        #[qproperty(QString, match_type, cxx_name = "matchType")]
+        #[qproperty(bool, not_valid, cxx_name = "notValid")]
+        #[qproperty(QString, check_expression, cxx_name = "checkExpression")]
+        #[qproperty(bool, no_inherit, cxx_name = "noInherit")]
+        #[qproperty(QString, access_method, cxx_name = "accessMethod")]
+        #[qproperty(QString, predicate, cxx_name = "predicate")]
+        #[qproperty(bool, index_unique, cxx_name = "indexUnique")]
+        #[qproperty(i32, constraint_column_count, cxx_name = "constraintColumnCount")]
+        #[qproperty(i32, constraint_include_count, cxx_name = "constraintIncludeCount")]
+        #[qproperty(i32, referenced_column_count, cxx_name = "referencedColumnCount")]
+        #[qproperty(i32, on_delete_set_column_count, cxx_name = "onDeleteSetColumnCount")]
+        #[qproperty(i32, exclusion_element_count, cxx_name = "exclusionElementCount")]
+        #[qproperty(i32, index_column_count, cxx_name = "indexColumnCount")]
+        #[qproperty(i32, index_include_count, cxx_name = "indexIncludeCount")]
         type EditSessionBridge = super::EditSessionBridgeRust;
 
         /// Opens a schema create draft with a default name.
@@ -73,6 +95,51 @@ pub mod qobject {
         #[cxx_name = "loadTable"]
         #[qinvokable]
         fn load_table(self: Pin<&mut EditSessionBridge>, schema: &QString, name: &QString) -> bool;
+
+        #[cxx_name = "loadCreateConstraint"]
+        #[qinvokable]
+        fn load_create_constraint(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadConstraint"]
+        #[qinvokable]
+        fn load_constraint(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+            name: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadCreateIndex"]
+        #[qinvokable]
+        fn load_create_index(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+        ) -> bool;
+
+        #[cxx_name = "loadIndex"]
+        #[qinvokable]
+        fn load_index(
+            self: Pin<&mut EditSessionBridge>,
+            schema: &QString,
+            table: &QString,
+            name: &QString,
+        ) -> bool;
+
+        /// Applies a constraint kind, injecting kind-dependent list
+        /// defaults and refreshing count qproperties.
+        #[cxx_name = "applyConstraintKind"]
+        #[qinvokable]
+        fn apply_constraint_kind(self: Pin<&mut EditSessionBridge>, kind: &QString);
+
+        /// Column names of the currently typed referenced table (FK).
+        #[cxx_name = "referencedColumnNames"]
+        #[qinvokable]
+        fn referenced_column_names(self: &EditSessionBridge) -> QList_QString;
 
         /// Appends a default column draft.
         #[cxx_name = "addColumn"]
@@ -268,6 +335,305 @@ pub mod qobject {
             cycle: bool,
         );
 
+        #[cxx_name = "constraintColumn"]
+        #[qinvokable]
+        fn constraint_column(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setConstraintColumn"]
+        #[qinvokable]
+        fn set_constraint_column(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "addConstraintColumn"]
+        #[qinvokable]
+        fn add_constraint_column(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeConstraintColumn"]
+        #[qinvokable]
+        fn remove_constraint_column(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "constraintInclude"]
+        #[qinvokable]
+        fn constraint_include(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setConstraintInclude"]
+        #[qinvokable]
+        fn set_constraint_include(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "addConstraintInclude"]
+        #[qinvokable]
+        fn add_constraint_include(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeConstraintInclude"]
+        #[qinvokable]
+        fn remove_constraint_include(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "referencedColumn"]
+        #[qinvokable]
+        fn referenced_column(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setReferencedColumn"]
+        #[qinvokable]
+        fn set_referenced_column(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "addReferencedColumn"]
+        #[qinvokable]
+        fn add_referenced_column(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeReferencedColumn"]
+        #[qinvokable]
+        fn remove_referenced_column(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "onDeleteSetColumn"]
+        #[qinvokable]
+        fn on_delete_set_column(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setOnDeleteSetColumn"]
+        #[qinvokable]
+        fn set_on_delete_set_column(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "addOnDeleteSetColumn"]
+        #[qinvokable]
+        fn add_on_delete_set_column(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeOnDeleteSetColumn"]
+        #[qinvokable]
+        fn remove_on_delete_set_column(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "addExclusionElement"]
+        #[qinvokable]
+        fn add_exclusion_element(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeExclusionElement"]
+        #[qinvokable]
+        fn remove_exclusion_element(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "addIndexColumn"]
+        #[qinvokable]
+        fn add_index_column(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeIndexColumn"]
+        #[qinvokable]
+        fn remove_index_column(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "indexInclude"]
+        #[qinvokable]
+        fn index_include(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexInclude"]
+        #[qinvokable]
+        fn set_index_include(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "addIndexInclude"]
+        #[qinvokable]
+        fn add_index_include(self: Pin<&mut EditSessionBridge>);
+
+        #[cxx_name = "removeIndexInclude"]
+        #[qinvokable]
+        fn remove_index_include(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "indexColumnUsesExpression"]
+        #[qinvokable]
+        fn index_column_uses_expression(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setIndexColumnUsesExpression"]
+        #[qinvokable]
+        fn set_index_column_uses_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            uses_expression: bool,
+        );
+
+        #[cxx_name = "indexColumnName"]
+        #[qinvokable]
+        fn index_column_name(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnName"]
+        #[qinvokable]
+        fn set_index_column_name(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "indexColumnExpression"]
+        #[qinvokable]
+        fn index_column_expression(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnExpression"]
+        #[qinvokable]
+        fn set_index_column_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "indexColumnOperatorClass"]
+        #[qinvokable]
+        fn index_column_operator_class(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnOperatorClass"]
+        #[qinvokable]
+        fn set_index_column_operator_class(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "indexColumnOperatorClassParameters"]
+        #[qinvokable]
+        fn index_column_operator_class_parameters(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnOperatorClassParameters"]
+        #[qinvokable]
+        fn set_index_column_operator_class_parameters(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "indexColumnSortOrder"]
+        #[qinvokable]
+        fn index_column_sort_order(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnSortOrder"]
+        #[qinvokable]
+        fn set_index_column_sort_order(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "indexColumnNullsOrder"]
+        #[qinvokable]
+        fn index_column_nulls_order(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnNullsOrder"]
+        #[qinvokable]
+        fn set_index_column_nulls_order(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "indexColumnCollation"]
+        #[qinvokable]
+        fn index_column_collation(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setIndexColumnCollation"]
+        #[qinvokable]
+        fn set_index_column_collation(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementUsesExpression"]
+        #[qinvokable]
+        fn exclusion_element_uses_expression(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setExclusionElementUsesExpression"]
+        #[qinvokable]
+        fn set_exclusion_element_uses_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            uses_expression: bool,
+        );
+
+        #[cxx_name = "exclusionElementColumn"]
+        #[qinvokable]
+        fn exclusion_element_column(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementColumn"]
+        #[qinvokable]
+        fn set_exclusion_element_column(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            name: &QString,
+        );
+
+        #[cxx_name = "exclusionElementExpression"]
+        #[qinvokable]
+        fn exclusion_element_expression(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementExpression"]
+        #[qinvokable]
+        fn set_exclusion_element_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementOperatorClass"]
+        #[qinvokable]
+        fn exclusion_element_operator_class(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementOperatorClass"]
+        #[qinvokable]
+        fn set_exclusion_element_operator_class(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementOperatorClassParameters"]
+        #[qinvokable]
+        fn exclusion_element_operator_class_parameters(
+            self: &EditSessionBridge,
+            index: i32,
+        ) -> QString;
+
+        #[cxx_name = "setExclusionElementOperatorClassParameters"]
+        #[qinvokable]
+        fn set_exclusion_element_operator_class_parameters(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementSortOrder"]
+        #[qinvokable]
+        fn exclusion_element_sort_order(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementSortOrder"]
+        #[qinvokable]
+        fn set_exclusion_element_sort_order(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementNullsOrder"]
+        #[qinvokable]
+        fn exclusion_element_nulls_order(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementNullsOrder"]
+        #[qinvokable]
+        fn set_exclusion_element_nulls_order(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementCollation"]
+        #[qinvokable]
+        fn exclusion_element_collation(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementCollation"]
+        #[qinvokable]
+        fn set_exclusion_element_collation(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "exclusionElementOperator"]
+        #[qinvokable]
+        fn exclusion_element_operator(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setExclusionElementOperator"]
+        #[qinvokable]
+        fn set_exclusion_element_operator(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
         /// Populate the delete-impact lists from [`analyze`].
         #[cxx_name = "analyzeDelete"]
         #[qinvokable]
@@ -349,6 +715,28 @@ pub struct EditSessionBridgeRust {
     dependent_kinds: qobject::QList_QString,
     external_names: qobject::QList_QString,
     external_kinds: qobject::QList_QString,
+    constraint_kind: QString,
+    deferrable: bool,
+    initially_deferred: bool,
+    nulls_not_distinct: bool,
+    referenced_table: QString,
+    referenced_external: bool,
+    on_delete: QString,
+    on_update: QString,
+    match_type: QString,
+    not_valid: bool,
+    check_expression: QString,
+    no_inherit: bool,
+    access_method: QString,
+    predicate: QString,
+    index_unique: bool,
+    constraint_column_count: i32,
+    constraint_include_count: i32,
+    referenced_column_count: i32,
+    on_delete_set_column_count: i32,
+    exclusion_element_count: i32,
+    index_column_count: i32,
+    index_include_count: i32,
 }
 
 impl Default for EditSessionBridgeRust {
@@ -380,6 +768,28 @@ impl Default for EditSessionBridgeRust {
             dependent_kinds: qobject::QList_QString::default(),
             external_names: qobject::QList_QString::default(),
             external_kinds: qobject::QList_QString::default(),
+            constraint_kind: QString::from("primaryKey"),
+            deferrable: false,
+            initially_deferred: false,
+            nulls_not_distinct: false,
+            referenced_table: QString::default(),
+            referenced_external: false,
+            on_delete: QString::from("noAction"),
+            on_update: QString::from("noAction"),
+            match_type: QString::from("simple"),
+            not_valid: false,
+            check_expression: QString::default(),
+            no_inherit: false,
+            access_method: QString::from("btree"),
+            predicate: QString::default(),
+            index_unique: false,
+            constraint_column_count: 0,
+            constraint_include_count: 0,
+            referenced_column_count: 0,
+            on_delete_set_column_count: 0,
+            exclusion_element_count: 0,
+            index_column_count: 0,
+            index_include_count: 0,
         }
     }
 }
@@ -425,15 +835,82 @@ impl qobject::EditSessionBridge {
         found
     }
 
+    pub fn load_create_constraint(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+    ) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_constraint(&schema.to_string(), &table.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_constraint(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+        name: &QString,
+    ) -> bool {
+        let found = self.as_mut().state_mut().load_constraint(
+            &schema.to_string(),
+            &table.to_string(),
+            &name.to_string(),
+        );
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn load_create_index(mut self: Pin<&mut Self>, schema: &QString, table: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_index(&schema.to_string(), &table.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_index(
+        mut self: Pin<&mut Self>,
+        schema: &QString,
+        table: &QString,
+        name: &QString,
+    ) -> bool {
+        let found = self.as_mut().state_mut().load_index(
+            &schema.to_string(),
+            &table.to_string(),
+            &name.to_string(),
+        );
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn apply_constraint_kind(mut self: Pin<&mut Self>, kind: &QString) {
+        self.as_mut().flush_scalar_qproperties();
+        self.as_mut()
+            .state_mut()
+            .set_constraint_kind(&kind.to_string());
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn referenced_column_names(&self) -> qobject::QList_QString {
+        qlist_from_strings(&self.state.column_names_for_qualified_table(
+            &self.referenced_table().to_string(),
+            *self.referenced_external(),
+        ))
+    }
+
     pub fn add_column(mut self: Pin<&mut Self>) {
-        self.as_mut().flush_table_qproperties();
+        self.as_mut().flush_editor_qproperties();
         self.as_mut().state_mut().add_column();
         self.as_mut().sync_from_state();
     }
 
     pub fn remove_column(mut self: Pin<&mut Self>, index: i32) {
         if let Some(index) = to_index(index) {
-            self.as_mut().flush_table_qproperties();
+            self.as_mut().flush_editor_qproperties();
             self.as_mut().state_mut().remove_column(index);
             self.as_mut().sync_from_state();
         }
@@ -698,6 +1175,443 @@ impl qobject::EditSessionBridge {
         }
     }
 
+    pub fn constraint_column(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.constraint_column(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_constraint_column(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_constraint_column(index, name.to_string());
+        }
+    }
+
+    pub fn add_constraint_column(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_constraint_column();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_constraint_column(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_constraint_column(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn constraint_include(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.constraint_include(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_constraint_include(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_constraint_include(index, name.to_string());
+        }
+    }
+
+    pub fn add_constraint_include(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_constraint_include();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_constraint_include(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_constraint_include(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn referenced_column(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.referenced_column(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_referenced_column(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_referenced_column(index, name.to_string());
+        }
+    }
+
+    pub fn add_referenced_column(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_referenced_column();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_referenced_column(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_referenced_column(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn on_delete_set_column(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.on_delete_set_column(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_on_delete_set_column(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_on_delete_set_column(index, name.to_string());
+        }
+    }
+
+    pub fn add_on_delete_set_column(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_on_delete_set_column();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_on_delete_set_column(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_on_delete_set_column(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn add_exclusion_element(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_exclusion_element();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_exclusion_element(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_exclusion_element(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn add_index_column(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_index_column();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_index_column(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_index_column(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn index_include(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_include(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_include(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_include(index, name.to_string());
+        }
+    }
+
+    pub fn add_index_include(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_editor_qproperties();
+        self.as_mut().state_mut().add_index_include();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_index_include(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_editor_qproperties();
+            self.as_mut().state_mut().remove_index_include(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn index_column_uses_expression(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.index_column_uses_expression(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_index_column_uses_expression(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        uses_expression: bool,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_uses_expression(index, uses_expression);
+            self.as_mut().notify_columns();
+        }
+    }
+
+    pub fn index_column_name(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_name(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_name(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_name(index, name.to_string());
+        }
+    }
+
+    pub fn index_column_expression(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_expression(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_expression(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_expression(index, value.to_string());
+        }
+    }
+
+    pub fn index_column_operator_class(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_operator_class(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_operator_class(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_operator_class(index, value.to_string());
+        }
+    }
+
+    pub fn index_column_operator_class_parameters(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_operator_class_parameters(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_operator_class_parameters(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_operator_class_parameters(index, value.to_string());
+        }
+    }
+
+    pub fn index_column_sort_order(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_sort_order(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_sort_order(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_sort_order(index, value.to_string());
+        }
+    }
+
+    pub fn index_column_nulls_order(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_nulls_order(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_nulls_order(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_nulls_order(index, value.to_string());
+        }
+    }
+
+    pub fn index_column_collation(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.index_column_collation(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_index_column_collation(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_index_column_collation(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_uses_expression(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.exclusion_element_uses_expression(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_exclusion_element_uses_expression(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        uses_expression: bool,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_uses_expression(index, uses_expression);
+            self.as_mut().notify_columns();
+        }
+    }
+
+    pub fn exclusion_element_column(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_column(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_column(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_column(index, name.to_string());
+        }
+    }
+
+    pub fn exclusion_element_expression(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_expression(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_expression(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_expression(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_operator_class(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_operator_class(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_operator_class(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_operator_class(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_operator_class_parameters(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| {
+                QString::from(
+                    self.state
+                        .exclusion_element_operator_class_parameters(index),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_operator_class_parameters(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_operator_class_parameters(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_sort_order(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_sort_order(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_sort_order(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_sort_order(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_nulls_order(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_nulls_order(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_nulls_order(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_nulls_order(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_collation(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_collation(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_collation(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_collation(index, value.to_string());
+        }
+    }
+
+    pub fn exclusion_element_operator(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.exclusion_element_operator(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_exclusion_element_operator(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_exclusion_element_operator(index, value.to_string());
+        }
+    }
+
     pub fn analyze_delete(
         mut self: Pin<&mut Self>,
         kind: &QString,
@@ -741,7 +1655,7 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn confirm(mut self: Pin<&mut Self>) -> bool {
-        self.as_mut().flush_table_qproperties();
+        self.as_mut().flush_editor_qproperties();
         let sql_body = self.sql_body().to_string();
         let data_type = self.data_type().to_string();
         let selected_column = self.selected_column().to_string();
@@ -809,16 +1723,63 @@ impl qobject::EditSessionBridge {
         &mut self.rust_mut().get_mut().state
     }
 
-    /// Copies live table-level qproperties into state so a later
-    /// `sync_from_state` (column-list notify) cannot restore stale
-    /// loaded values over in-progress editor input.
-    fn flush_table_qproperties(mut self: Pin<&mut Self>) {
+    /// Copies live editor qproperties into state so a later
+    /// `sync_from_state` cannot restore stale loaded values over
+    /// in-progress editor input. Kind is applied last so kind-switch
+    /// defaults see the flushed scalars.
+    fn flush_editor_qproperties(mut self: Pin<&mut Self>) {
+        let constraint_kind = self.constraint_kind().to_string();
+        self.as_mut().flush_scalar_qproperties();
+        self.as_mut()
+            .state_mut()
+            .set_constraint_kind(&constraint_kind);
+    }
+
+    fn flush_scalar_qproperties(mut self: Pin<&mut Self>) {
         let name = self.name().to_string();
         let comment = self.comment().to_string();
         let unlogged = *self.unlogged();
+        let deferrable = *self.deferrable();
+        let initially_deferred = *self.initially_deferred();
+        let nulls_not_distinct = *self.nulls_not_distinct();
+        let referenced_table = self.referenced_table().to_string();
+        let referenced_external = *self.referenced_external();
+        let on_delete = self.on_delete().to_string();
+        let on_update = self.on_update().to_string();
+        let match_type = self.match_type().to_string();
+        let not_valid = *self.not_valid();
+        let check_expression = self.check_expression().to_string();
+        let no_inherit = *self.no_inherit();
+        let access_method = self.access_method().to_string();
+        let predicate = self.predicate().to_string();
+        let index_unique = *self.index_unique();
         self.as_mut().state_mut().set_name(name);
         self.as_mut().state_mut().set_comment(comment);
         self.as_mut().state_mut().set_unlogged(unlogged);
+        self.as_mut().state_mut().set_deferrable(deferrable);
+        self.as_mut()
+            .state_mut()
+            .set_initially_deferred(initially_deferred);
+        self.as_mut()
+            .state_mut()
+            .set_nulls_not_distinct(nulls_not_distinct);
+        self.as_mut()
+            .state_mut()
+            .set_referenced_table(referenced_table);
+        self.as_mut()
+            .state_mut()
+            .set_referenced_external(referenced_external);
+        self.as_mut().state_mut().set_on_delete(on_delete);
+        self.as_mut().state_mut().set_on_update(on_update);
+        self.as_mut().state_mut().set_match_type(match_type);
+        self.as_mut().state_mut().set_not_valid(not_valid);
+        self.as_mut()
+            .state_mut()
+            .set_check_expression(check_expression);
+        self.as_mut().state_mut().set_no_inherit(no_inherit);
+        self.as_mut().state_mut().set_access_method(access_method);
+        self.as_mut().state_mut().set_predicate(predicate);
+        self.as_mut().state_mut().set_index_unique(index_unique);
     }
 
     fn notify_columns(mut self: Pin<&mut Self>) {
@@ -864,6 +1825,29 @@ impl qobject::EditSessionBridge {
         let dependent_kinds = qlist_from_strings(&self.as_ref().state().delete_dependent_kinds());
         let external_names = qlist_from_strings(&self.as_ref().state().delete_external_names());
         let external_kinds = qlist_from_strings(&self.as_ref().state().delete_external_kinds());
+        let constraint_kind = QString::from(self.as_ref().state().constraint_kind());
+        let deferrable = self.as_ref().state().deferrable();
+        let initially_deferred = self.as_ref().state().initially_deferred();
+        let nulls_not_distinct = self.as_ref().state().nulls_not_distinct();
+        let referenced_table = QString::from(self.as_ref().state().referenced_table());
+        let referenced_external = self.as_ref().state().referenced_external();
+        let on_delete = QString::from(self.as_ref().state().on_delete());
+        let on_update = QString::from(self.as_ref().state().on_update());
+        let match_type = QString::from(self.as_ref().state().match_type());
+        let not_valid = self.as_ref().state().not_valid();
+        let check_expression = QString::from(self.as_ref().state().check_expression());
+        let no_inherit = self.as_ref().state().no_inherit();
+        let access_method = QString::from(self.as_ref().state().access_method());
+        let predicate = QString::from(self.as_ref().state().predicate());
+        let index_unique = self.as_ref().state().index_unique();
+        let constraint_column_count = count_i32(self.as_ref().state().constraint_column_count());
+        let constraint_include_count = count_i32(self.as_ref().state().constraint_include_count());
+        let referenced_column_count = count_i32(self.as_ref().state().referenced_column_count());
+        let on_delete_set_column_count =
+            count_i32(self.as_ref().state().on_delete_set_column_count());
+        let exclusion_element_count = count_i32(self.as_ref().state().exclusion_element_count());
+        let index_column_count = count_i32(self.as_ref().state().index_column_count());
+        let index_include_count = count_i32(self.as_ref().state().index_include_count());
         let diagnostics_revision = self.as_ref().diagnostics_revision().wrapping_add(1);
         let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
 
@@ -884,6 +1868,33 @@ impl qobject::EditSessionBridge {
         self.as_mut().set_dependent_kinds(dependent_kinds);
         self.as_mut().set_external_names(external_names);
         self.as_mut().set_external_kinds(external_kinds);
+        self.as_mut().set_constraint_kind(constraint_kind);
+        self.as_mut().set_deferrable(deferrable);
+        self.as_mut().set_initially_deferred(initially_deferred);
+        self.as_mut().set_nulls_not_distinct(nulls_not_distinct);
+        self.as_mut().set_referenced_table(referenced_table);
+        self.as_mut().set_referenced_external(referenced_external);
+        self.as_mut().set_on_delete(on_delete);
+        self.as_mut().set_on_update(on_update);
+        self.as_mut().set_match_type(match_type);
+        self.as_mut().set_not_valid(not_valid);
+        self.as_mut().set_check_expression(check_expression);
+        self.as_mut().set_no_inherit(no_inherit);
+        self.as_mut().set_access_method(access_method);
+        self.as_mut().set_predicate(predicate);
+        self.as_mut().set_index_unique(index_unique);
+        self.as_mut()
+            .set_constraint_column_count(constraint_column_count);
+        self.as_mut()
+            .set_constraint_include_count(constraint_include_count);
+        self.as_mut()
+            .set_referenced_column_count(referenced_column_count);
+        self.as_mut()
+            .set_on_delete_set_column_count(on_delete_set_column_count);
+        self.as_mut()
+            .set_exclusion_element_count(exclusion_element_count);
+        self.as_mut().set_index_column_count(index_column_count);
+        self.as_mut().set_index_include_count(index_include_count);
         self.as_mut().set_diagnostics_revision(diagnostics_revision);
         self.as_mut().set_columns_revision(columns_revision);
     }
@@ -891,6 +1902,10 @@ impl qobject::EditSessionBridge {
 
 fn to_index(index: i32) -> Option<usize> {
     usize::try_from(index).ok()
+}
+
+fn count_i32(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
 }
 
 fn qlist_from_strings(values: &[String]) -> qobject::QList_QString {
@@ -905,8 +1920,9 @@ mod tests {
     use super::*;
     use pg_schema_core::editing::EditOperationService;
     use pg_schema_core::model::{
-        Column, ColumnGenerationRule, DataType, EntityId, ObjectName, RowSecurity, SchemaModel,
-        Table,
+        AccessMethod, Column, ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind,
+        DataType, Deferrability, EntityId, Index, IndexColumn, ObjectName, RowSecurity,
+        SchemaModel, SortOrder, Table,
     };
 
     fn empty_schema(schema_id: &str, schema_name: &str) -> SchemaModel {
@@ -1159,5 +2175,228 @@ mod tests {
             bridge.apply_error_key().to_string(),
             "error-edit-apply-failed"
         );
+    }
+
+    fn table_with_pk_and_index() -> Table {
+        Table::new(
+            EntityId::new("tbl_orders").unwrap(),
+            ObjectName::new("orders").unwrap(),
+            None,
+            false,
+            vec![Column::new(
+                EntityId::new("col_id").unwrap(),
+                ObjectName::new("id").unwrap(),
+                DataType::new("integer").unwrap(),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            )],
+            vec![Constraint::new(
+                EntityId::new("con_pk").unwrap(),
+                ObjectName::new("orders_pk").unwrap(),
+                ConstraintKind::PrimaryKey {
+                    columns: vec!["id".into()],
+                    include: Vec::new(),
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![Index::new(
+                EntityId::new("idx_id").unwrap(),
+                ObjectName::new("orders_id_idx").unwrap(),
+                false,
+                AccessMethod::new("btree").unwrap(),
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Column("id".into()),
+                    None,
+                    Some(SortOrder::Asc),
+                    None,
+                    None,
+                )],
+                Vec::new(),
+                false,
+                None,
+            )],
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn load_create_constraint_then_confirm_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_constraint(&QString::from("sales"), &QString::from("orders"))
+        );
+        assert_eq!(bridge.name().to_string(), "constraint");
+        assert_eq!(bridge.constraint_kind().to_string(), "primaryKey");
+        bridge.pin_mut().set_name(QString::from("orders_id_pk"));
+
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
+    }
+
+    #[test]
+    fn load_constraint_copies_the_existing_name() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table(
+                "sch_sales",
+                "sales",
+                table_with_pk_and_index(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().load_constraint(
+            &QString::from("sales"),
+            &QString::from("orders"),
+            &QString::from("orders_pk")
+        ));
+        assert_eq!(bridge.name().to_string(), "orders_pk");
+        assert_eq!(bridge.constraint_column(0).to_string(), "id");
+        assert!(!bridge.pin_mut().load_constraint(
+            &QString::from("sales"),
+            &QString::from("orders"),
+            &QString::from("missing")
+        ));
+    }
+
+    #[test]
+    fn apply_constraint_kind_foreign_key_refreshes_referenced_column_count() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table(
+                "sch_sales",
+                "sales",
+                table_with_pk_and_index(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_constraint(&QString::from("sales"), &QString::from("orders"))
+        );
+        bridge
+            .pin_mut()
+            .apply_constraint_kind(&QString::from("foreignKey"));
+        assert_eq!(bridge.constraint_kind().to_string(), "foreignKey");
+        assert_eq!(*bridge.referenced_column_count(), 1);
+        bridge.pin_mut().add_referenced_column();
+        assert_eq!(*bridge.referenced_column_count(), 2);
+    }
+
+    #[test]
+    fn load_create_index_then_confirm_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_index(&QString::from("sales"), &QString::from("orders"))
+        );
+        bridge.pin_mut().set_name(QString::from("orders_id_idx"));
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
+    }
+
+    #[test]
+    fn load_index_copies_the_existing_name() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table(
+                "sch_sales",
+                "sales",
+                table_with_pk_and_index(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().load_index(
+            &QString::from("sales"),
+            &QString::from("orders"),
+            &QString::from("orders_id_idx")
+        ));
+        assert_eq!(bridge.name().to_string(), "orders_id_idx");
+        assert_eq!(bridge.index_column_name(0).to_string(), "id");
+    }
+
+    #[test]
+    fn missing_parent_column_confirm_surfaces_on_columns_path() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_constraint(&QString::from("sales"), &QString::from("orders"))
+        );
+        bridge
+            .pin_mut()
+            .set_constraint_column(0, &QString::from("missing_col"));
+
+        assert!(!bridge.pin_mut().confirm());
+        assert_eq!(
+            bridge
+                .diagnostic_key(&QString::from("columns[0]"))
+                .to_string(),
+            "error-edit-missing-parent-column"
+        );
+    }
+
+    #[test]
+    fn constraint_apply_failure_sets_apply_error_key() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_constraint(&QString::from("sales"), &QString::from("orders"))
+        );
+
+        assert!(!bridge.pin_mut().confirm());
+        assert_eq!(
+            bridge.apply_error_key().to_string(),
+            "error-edit-apply-failed"
+        );
+    }
+
+    #[test]
+    fn cancel_of_constraint_draft_does_not_call_confirm() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+        assert!(
+            bridge
+                .pin_mut()
+                .load_create_constraint(&QString::from("sales"), &QString::from("orders"))
+        );
+        bridge.pin_mut().set_name(QString::from("orders_extra_pk"));
+
+        assert!(!bridge.confirm_succeeded());
+        assert_eq!(*bridge.last_snapshot_id(), 0);
     }
 }

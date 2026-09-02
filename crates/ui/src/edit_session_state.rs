@@ -1,11 +1,12 @@
 //! Pure-Rust logic behind the edit-session `cxx-qt` bridge
-//! (`crate::edit_session_bridge`, `specs/model-editing/tasks.md` tasks 17
-//! and 18): loads an entity or a create draft, pushes confirm through
+//! (`crate::edit_session_bridge`, `specs/model-editing/tasks.md` tasks 17,
+//! 18, and 19): loads an entity or a create draft, pushes confirm through
 //! [`pg_schema_core::editing::EditOperationService::apply`], and surfaces
 //! [`pg_schema_core::editing::Diagnostic`] values keyed by
 //! [`pg_schema_core::editing::FieldPath`] strings QML can bind. Table and
-//! column editors mutate column drafts here; the delete-impact dialog
-//! requests [`pg_schema_core::editing::analyze`] and confirms via
+//! column editors mutate column drafts here; constraint and index editors
+//! mutate kind-dependent drafts here; the delete-impact dialog requests
+//! [`pg_schema_core::editing::analyze`] and confirms via
 //! [`EditOperation::Delete`]. Nothing here depends on `cxx-qt`/Qt — it is
 //! unit-testable exactly like [`crate::undo_state`]
 //! (docs/standards/TESTING.md).
@@ -25,8 +26,10 @@ use pg_schema_core::editing::{
     validate_identifier,
 };
 use pg_schema_core::model::{
-    Column, ColumnGenerationRule, DataType, EntityId, IdentityGeneration, IdentitySequence,
-    ObjectName, Table,
+    AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
+    Constraint, ConstraintKind, DataType, Deferrability, DeleteAction, EntityId, ExclusionElement,
+    IdentityGeneration, IdentitySequence, Index, IndexColumn, MatchType, NullsOrder, ObjectName,
+    OperatorClass, Reference, ReferentialAction, SortOrder, Table,
 };
 
 /// Built-in PostgreSQL types the type picker offers. Owned here so QML
@@ -111,6 +114,47 @@ struct ColumnDraft {
     identity_cycle: bool,
 }
 
+/// One index `columns[]` entry or exclusion `elements[]` entry. Strings
+/// stay raw so confirm can assemble [`ColumnOrExpression`] without QML
+/// validating column-vs-expression.
+#[derive(Debug, Clone)]
+struct IndexElementDraft {
+    uses_expression: bool,
+    column: String,
+    expression: String,
+    operator_class: String,
+    operator_class_parameters: String,
+    sort_order: String,
+    nulls_order: String,
+    collation: String,
+    operator: String,
+}
+
+/// Live constraint / index fields the editors edit (model-files.md).
+#[derive(Debug, Clone)]
+struct ConstraintIndexFields {
+    kind: String,
+    columns: Vec<String>,
+    include: Vec<String>,
+    deferrable: bool,
+    initially_deferred: bool,
+    nulls_not_distinct: bool,
+    referenced_table: String,
+    referenced_external: bool,
+    referenced_columns: Vec<String>,
+    on_delete: String,
+    on_delete_set_columns: Vec<String>,
+    on_update: String,
+    match_type: String,
+    not_valid: bool,
+    expression: String,
+    no_inherit: bool,
+    using: String,
+    elements: Vec<IndexElementDraft>,
+    predicate: String,
+    unique: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImpactRow {
     qualified_name: String,
@@ -129,6 +173,7 @@ struct PendingSession {
     data_type: String,
     selected_column: String,
     column_drafts: Vec<ColumnDraft>,
+    constraint_index: ConstraintIndexFields,
 }
 
 /// Backs [`crate::edit_session_bridge::EditSessionBridgeRust`].
@@ -272,6 +317,44 @@ impl EditSessionState {
         types
     }
 
+    /// Column names of the FK referenced table when it is in-model.
+    /// Empty when the reference is external or the table is missing —
+    /// the picker then stays editable free text.
+    pub fn referenced_table_column_names(&self) -> Vec<String> {
+        self.column_names_for_qualified_table(self.referenced_table(), self.referenced_external())
+    }
+
+    pub fn column_names_for_qualified_table(&self, qualified: &str, external: bool) -> Vec<String> {
+        if external || qualified.is_empty() {
+            return Vec::new();
+        }
+        let default_schema = self.pending_schema().unwrap_or("");
+        let (schema, table) = split_qualified_table(qualified, default_schema);
+        self.columns_of(&schema, &table).unwrap_or_default()
+    }
+
+    fn pending_schema(&self) -> Option<&str> {
+        match &self.pending.as_ref()?.draft {
+            EntityDraft::Schema(schema) => Some(schema.name().as_str()),
+            EntityDraft::Table { schema, .. }
+            | EntityDraft::Column { schema, .. }
+            | EntityDraft::Constraint { schema, .. }
+            | EntityDraft::Index { schema, .. }
+            | EntityDraft::View { schema, .. }
+            | EntityDraft::MaterializedView { schema, .. }
+            | EntityDraft::Function { schema, .. }
+            | EntityDraft::Procedure { schema, .. }
+            | EntityDraft::Trigger { schema, .. }
+            | EntityDraft::Sequence { schema, .. }
+            | EntityDraft::Enum { schema, .. }
+            | EntityDraft::Domain { schema, .. }
+            | EntityDraft::Composite { schema, .. }
+            | EntityDraft::Partition { schema, .. }
+            | EntityDraft::RlsPolicy { schema, .. } => Some(schema.as_str()),
+            EntityDraft::Extension(_) => None,
+        }
+    }
+
     /// Column names of the parent table currently in session, if any.
     pub fn column_names(&self) -> Vec<String> {
         let Some(pending) = self.pending.as_ref() else {
@@ -368,6 +451,7 @@ impl EditSessionState {
             data_type: String::new(),
             selected_column: String::new(),
             column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
         });
         self.clear_confirm_surface();
     }
@@ -397,6 +481,7 @@ impl EditSessionState {
             data_type: String::new(),
             selected_column: String::new(),
             column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -434,6 +519,7 @@ impl EditSessionState {
             data_type,
             selected_column,
             column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
         });
         self.clear_confirm_surface();
     }
@@ -503,9 +589,776 @@ impl EditSessionState {
             data_type,
             selected_column,
             column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
         });
         self.clear_confirm_surface();
         true
+    }
+
+    /// Opens a constraint create draft on `schema`.`table`. Returns
+    /// whether both names are non-blank identifiers. Does not require
+    /// the parent table to exist — confirm surfaces apply errors.
+    pub fn load_create_constraint(&mut self, schema: &str, table: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        let Ok(table_name) = ObjectName::new(table) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        let first_column = self.first_parent_column(schema, table);
+        let constraint = default_primary_key(self.draft_seq, &first_column);
+        let mut constraint_index = ConstraintIndexFields::from_constraint(&constraint);
+        if constraint_index.columns.is_empty() {
+            constraint_index.columns.push(first_column);
+        }
+        self.pending = Some(PendingSession {
+            target: None,
+            draft: EntityDraft::Constraint {
+                schema: schema_name,
+                table: table_name,
+                constraint,
+            },
+            name: "constraint".to_string(),
+            comment: String::new(),
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index,
+        });
+        self.clear_confirm_surface();
+        true
+    }
+
+    /// Loads an existing constraint by parent table and catalog name.
+    pub fn load_constraint(&mut self, schema: &str, table: &str, name: &str) -> bool {
+        let Some((schema_name, table_name, constraint)) = self.find_constraint(schema, table, name)
+        else {
+            return false;
+        };
+        let Ok(target) = EntityRef::with_parent_table(
+            schema_name.clone(),
+            table_name.clone(),
+            constraint.name().clone(),
+            EntityKind::Constraint,
+        ) else {
+            return false;
+        };
+        let constraint_name = constraint.name().as_str().to_string();
+        let constraint_index = ConstraintIndexFields::from_constraint(&constraint);
+        self.pending = Some(PendingSession {
+            target: Some(target),
+            draft: EntityDraft::Constraint {
+                schema: schema_name,
+                table: table_name,
+                constraint,
+            },
+            name: constraint_name,
+            comment: String::new(),
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index,
+        });
+        self.clear_confirm_surface();
+        true
+    }
+
+    /// Opens an index create draft on `schema`.`table`.
+    pub fn load_create_index(&mut self, schema: &str, table: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        let Ok(table_name) = ObjectName::new(table) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        let first_column = self.first_parent_column(schema, table);
+        let index = default_btree_index(self.draft_seq, &first_column);
+        let constraint_index = ConstraintIndexFields::from_index(&index);
+        self.pending = Some(PendingSession {
+            target: None,
+            draft: EntityDraft::Index {
+                schema: schema_name,
+                table: table_name,
+                index,
+            },
+            name: "index".to_string(),
+            comment: String::new(),
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index,
+        });
+        self.clear_confirm_surface();
+        true
+    }
+
+    /// Loads an existing index by parent table and catalog name.
+    pub fn load_index(&mut self, schema: &str, table: &str, name: &str) -> bool {
+        let Some((schema_name, table_name, index)) = self.find_index(schema, table, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::with_parent_table(
+            schema_name.clone(),
+            table_name.clone(),
+            index.name().clone(),
+            EntityKind::Index,
+        ) else {
+            return false;
+        };
+        let index_name = index.name().as_str().to_string();
+        let constraint_index = ConstraintIndexFields::from_index(&index);
+        self.pending = Some(PendingSession {
+            target: Some(target),
+            draft: EntityDraft::Index {
+                schema: schema_name,
+                table: table_name,
+                index,
+            },
+            name: index_name,
+            comment: String::new(),
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index,
+        });
+        self.clear_confirm_surface();
+        true
+    }
+
+    pub fn constraint_kind(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.kind.as_str())
+            .unwrap_or("primaryKey")
+    }
+
+    pub fn set_constraint_kind(&mut self, kind: &str) {
+        let normalized = match kind {
+            "unique" | "foreignKey" | "check" | "exclusion" => kind.to_string(),
+            _ => "primaryKey".to_string(),
+        };
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let kind_changed = pending.constraint_index.kind != normalized;
+        pending.constraint_index.kind = normalized;
+        if !kind_changed {
+            return;
+        }
+        match pending.constraint_index.kind.as_str() {
+            "foreignKey" => {
+                if pending.constraint_index.referenced_columns.is_empty() {
+                    pending.constraint_index.referenced_columns =
+                        pending.constraint_index.columns.clone();
+                    if pending.constraint_index.referenced_columns.is_empty() {
+                        pending
+                            .constraint_index
+                            .referenced_columns
+                            .push(String::new());
+                    }
+                }
+            }
+            "check" => {}
+            "exclusion" => {
+                if pending.constraint_index.using.is_empty()
+                    || pending.constraint_index.using == "btree"
+                {
+                    pending.constraint_index.using = "gist".to_string();
+                }
+                if pending.constraint_index.elements.is_empty() {
+                    let column = pending
+                        .constraint_index
+                        .columns
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    pending
+                        .constraint_index
+                        .elements
+                        .push(IndexElementDraft::new_column(column));
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            pending.constraint_index.kind.as_str(),
+            "primaryKey" | "unique" | "foreignKey"
+        ) && pending.constraint_index.columns.is_empty()
+        {
+            pending.constraint_index.columns.push(String::new());
+        }
+    }
+
+    pub fn constraint_column_count(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.columns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn constraint_column(&self, index: usize) -> &str {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.constraint_index.columns.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_constraint_column(&mut self, index: usize, name: impl Into<String>) {
+        if let Some(column) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.constraint_index.columns.get_mut(index))
+        {
+            *column = name.into();
+        }
+    }
+
+    pub fn add_constraint_column(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.columns.push(column);
+        }
+    }
+
+    pub fn remove_constraint_column(&mut self, index: usize) {
+        if let Some(pending) = self.pending.as_mut()
+            && index < pending.constraint_index.columns.len()
+        {
+            pending.constraint_index.columns.remove(index);
+        }
+    }
+
+    pub fn constraint_include_count(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.include.len())
+            .unwrap_or(0)
+    }
+
+    pub fn constraint_include(&self, index: usize) -> &str {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.constraint_index.include.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_constraint_include(&mut self, index: usize, name: impl Into<String>) {
+        if let Some(column) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.constraint_index.include.get_mut(index))
+        {
+            *column = name.into();
+        }
+    }
+
+    pub fn add_constraint_include(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.include.push(column);
+        }
+    }
+
+    pub fn remove_constraint_include(&mut self, index: usize) {
+        if let Some(pending) = self.pending.as_mut()
+            && index < pending.constraint_index.include.len()
+        {
+            pending.constraint_index.include.remove(index);
+        }
+    }
+
+    pub fn deferrable(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.deferrable)
+    }
+
+    pub fn set_deferrable(&mut self, deferrable: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.deferrable = deferrable;
+            if !deferrable {
+                pending.constraint_index.initially_deferred = false;
+            }
+        }
+    }
+
+    pub fn initially_deferred(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.initially_deferred)
+    }
+
+    pub fn set_initially_deferred(&mut self, initially_deferred: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.initially_deferred = initially_deferred;
+        }
+    }
+
+    pub fn nulls_not_distinct(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.nulls_not_distinct)
+    }
+
+    pub fn set_nulls_not_distinct(&mut self, value: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.nulls_not_distinct = value;
+        }
+    }
+
+    pub fn referenced_table(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.referenced_table.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_referenced_table(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.referenced_table = value.into();
+        }
+    }
+
+    pub fn referenced_external(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.referenced_external)
+    }
+
+    pub fn set_referenced_external(&mut self, value: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.referenced_external = value;
+        }
+    }
+
+    pub fn referenced_column_count(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.referenced_columns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn referenced_column(&self, index: usize) -> &str {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.constraint_index.referenced_columns.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_referenced_column(&mut self, index: usize, name: impl Into<String>) {
+        if let Some(column) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.constraint_index.referenced_columns.get_mut(index))
+        {
+            *column = name.into();
+        }
+    }
+
+    pub fn add_referenced_column(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.referenced_columns.push(column);
+        }
+    }
+
+    pub fn remove_referenced_column(&mut self, index: usize) {
+        if let Some(pending) = self.pending.as_mut()
+            && index < pending.constraint_index.referenced_columns.len()
+        {
+            pending.constraint_index.referenced_columns.remove(index);
+        }
+    }
+
+    pub fn on_delete(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.on_delete.as_str())
+            .unwrap_or("noAction")
+    }
+
+    pub fn set_on_delete(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.on_delete = value.into();
+        }
+    }
+
+    pub fn on_delete_set_column_count(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.on_delete_set_columns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn on_delete_set_column(&self, index: usize) -> &str {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.constraint_index.on_delete_set_columns.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_on_delete_set_column(&mut self, index: usize, name: impl Into<String>) {
+        if let Some(column) = self.pending.as_mut().and_then(|pending| {
+            pending
+                .constraint_index
+                .on_delete_set_columns
+                .get_mut(index)
+        }) {
+            *column = name.into();
+        }
+    }
+
+    pub fn add_on_delete_set_column(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.on_delete_set_columns.push(column);
+        }
+    }
+
+    pub fn remove_on_delete_set_column(&mut self, index: usize) {
+        if let Some(pending) = self.pending.as_mut()
+            && index < pending.constraint_index.on_delete_set_columns.len()
+        {
+            pending.constraint_index.on_delete_set_columns.remove(index);
+        }
+    }
+
+    pub fn on_update(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.on_update.as_str())
+            .unwrap_or("noAction")
+    }
+
+    pub fn set_on_update(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.on_update = value.into();
+        }
+    }
+
+    pub fn match_type(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.match_type.as_str())
+            .unwrap_or("simple")
+    }
+
+    pub fn set_match_type(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.match_type = value.into();
+        }
+    }
+
+    pub fn not_valid(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.not_valid)
+    }
+
+    pub fn set_not_valid(&mut self, value: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.not_valid = value;
+        }
+    }
+
+    pub fn check_expression(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_check_expression(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.expression = value.into();
+        }
+    }
+
+    pub fn no_inherit(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.no_inherit)
+    }
+
+    pub fn set_no_inherit(&mut self, value: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.no_inherit = value;
+        }
+    }
+
+    pub fn access_method(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.using.as_str())
+            .unwrap_or("btree")
+    }
+
+    pub fn set_access_method(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.using = value.into();
+        }
+    }
+
+    pub fn predicate(&self) -> &str {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.predicate.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_predicate(&mut self, value: impl Into<String>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.predicate = value.into();
+        }
+    }
+
+    pub fn index_unique(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.constraint_index.unique)
+    }
+
+    pub fn set_index_unique(&mut self, value: bool) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.constraint_index.unique = value;
+        }
+    }
+
+    pub fn exclusion_element_count(&self) -> usize {
+        self.element_count()
+    }
+
+    pub fn index_column_count(&self) -> usize {
+        self.element_count()
+    }
+
+    pub fn add_exclusion_element(&mut self) {
+        self.add_element();
+    }
+
+    pub fn remove_exclusion_element(&mut self, index: usize) {
+        self.remove_element(index);
+    }
+
+    pub fn add_index_column(&mut self) {
+        self.add_element();
+    }
+
+    pub fn remove_index_column(&mut self, index: usize) {
+        self.remove_element(index);
+    }
+
+    pub fn index_include_count(&self) -> usize {
+        self.constraint_include_count()
+    }
+
+    pub fn index_include(&self, index: usize) -> &str {
+        self.constraint_include(index)
+    }
+
+    pub fn set_index_include(&mut self, index: usize, name: impl Into<String>) {
+        self.set_constraint_include(index, name);
+    }
+
+    pub fn add_index_include(&mut self) {
+        self.add_constraint_include();
+    }
+
+    pub fn remove_index_include(&mut self, index: usize) {
+        self.remove_constraint_include(index);
+    }
+
+    pub fn index_column_uses_expression(&self, index: usize) -> bool {
+        self.element(index)
+            .is_some_and(|element| element.uses_expression)
+    }
+
+    pub fn set_index_column_uses_expression(&mut self, index: usize, uses_expression: bool) {
+        if let Some(element) = self.element_mut(index) {
+            element.uses_expression = uses_expression;
+        }
+    }
+
+    pub fn exclusion_element_uses_expression(&self, index: usize) -> bool {
+        self.index_column_uses_expression(index)
+    }
+
+    pub fn set_exclusion_element_uses_expression(&mut self, index: usize, uses_expression: bool) {
+        self.set_index_column_uses_expression(index, uses_expression);
+    }
+
+    pub fn index_column_name(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.column.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_name(&mut self, index: usize, name: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.column = name.into();
+        }
+    }
+
+    pub fn exclusion_element_column(&self, index: usize) -> &str {
+        self.index_column_name(index)
+    }
+
+    pub fn set_exclusion_element_column(&mut self, index: usize, name: impl Into<String>) {
+        self.set_index_column_name(index, name);
+    }
+
+    pub fn index_column_expression(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_expression(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.expression = value.into();
+        }
+    }
+
+    pub fn exclusion_element_expression(&self, index: usize) -> &str {
+        self.index_column_expression(index)
+    }
+
+    pub fn set_exclusion_element_expression(&mut self, index: usize, value: impl Into<String>) {
+        self.set_index_column_expression(index, value);
+    }
+
+    pub fn index_column_operator_class(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.operator_class.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_operator_class(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.operator_class = value.into();
+        }
+    }
+
+    pub fn exclusion_element_operator_class(&self, index: usize) -> &str {
+        self.index_column_operator_class(index)
+    }
+
+    pub fn set_exclusion_element_operator_class(&mut self, index: usize, value: impl Into<String>) {
+        self.set_index_column_operator_class(index, value);
+    }
+
+    pub fn index_column_operator_class_parameters(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.operator_class_parameters.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_operator_class_parameters(
+        &mut self,
+        index: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.element_mut(index) {
+            element.operator_class_parameters = value.into();
+        }
+    }
+
+    pub fn exclusion_element_operator_class_parameters(&self, index: usize) -> &str {
+        self.index_column_operator_class_parameters(index)
+    }
+
+    pub fn set_exclusion_element_operator_class_parameters(
+        &mut self,
+        index: usize,
+        value: impl Into<String>,
+    ) {
+        self.set_index_column_operator_class_parameters(index, value);
+    }
+
+    pub fn index_column_sort_order(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.sort_order.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_sort_order(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.sort_order = value.into();
+        }
+    }
+
+    pub fn exclusion_element_sort_order(&self, index: usize) -> &str {
+        self.index_column_sort_order(index)
+    }
+
+    pub fn set_exclusion_element_sort_order(&mut self, index: usize, value: impl Into<String>) {
+        self.set_index_column_sort_order(index, value);
+    }
+
+    pub fn index_column_nulls_order(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.nulls_order.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_nulls_order(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.nulls_order = value.into();
+        }
+    }
+
+    pub fn exclusion_element_nulls_order(&self, index: usize) -> &str {
+        self.index_column_nulls_order(index)
+    }
+
+    pub fn set_exclusion_element_nulls_order(&mut self, index: usize, value: impl Into<String>) {
+        self.set_index_column_nulls_order(index, value);
+    }
+
+    pub fn index_column_collation(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.collation.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_index_column_collation(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.collation = value.into();
+        }
+    }
+
+    pub fn exclusion_element_collation(&self, index: usize) -> &str {
+        self.index_column_collation(index)
+    }
+
+    pub fn set_exclusion_element_collation(&mut self, index: usize, value: impl Into<String>) {
+        self.set_index_column_collation(index, value);
+    }
+
+    pub fn exclusion_element_operator(&self, index: usize) -> &str {
+        self.element(index)
+            .map(|element| element.operator.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_exclusion_element_operator(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(element) = self.element_mut(index) {
+            element.operator = value.into();
+        }
     }
 
     /// Loads a view-like SQL body into the session without applying.
@@ -950,6 +1803,111 @@ impl EditSessionState {
                     .collect()
             })
     }
+
+    fn first_parent_column(&self, schema: &str, table: &str) -> String {
+        self.columns_of(schema, table)
+            .and_then(|columns| columns.into_iter().next())
+            .unwrap_or_default()
+    }
+
+    fn default_picker_column(&self) -> String {
+        self.column_names().into_iter().next().unwrap_or_default()
+    }
+
+    fn find_constraint(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Option<(ObjectName, ObjectName, Constraint)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate.tables().iter().find_map(|found| {
+                if found.name().as_str() != table {
+                    return None;
+                }
+                found
+                    .constraints()
+                    .iter()
+                    .find(|constraint| constraint.name().as_str() == name)
+                    .map(|constraint| {
+                        (
+                            candidate.name().clone(),
+                            found.name().clone(),
+                            constraint.clone(),
+                        )
+                    })
+            })
+        })
+    }
+
+    fn find_index(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Option<(ObjectName, ObjectName, Index)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate.tables().iter().find_map(|found| {
+                if found.name().as_str() != table {
+                    return None;
+                }
+                found
+                    .indexes()
+                    .iter()
+                    .find(|index| index.name().as_str() == name)
+                    .map(|index| {
+                        (
+                            candidate.name().clone(),
+                            found.name().clone(),
+                            index.clone(),
+                        )
+                    })
+            })
+        })
+    }
+
+    fn element_count(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.constraint_index.elements.len())
+            .unwrap_or(0)
+    }
+
+    fn element(&self, index: usize) -> Option<&IndexElementDraft> {
+        self.pending.as_ref()?.constraint_index.elements.get(index)
+    }
+
+    fn element_mut(&mut self, index: usize) -> Option<&mut IndexElementDraft> {
+        self.pending
+            .as_mut()?
+            .constraint_index
+            .elements
+            .get_mut(index)
+    }
+
+    fn add_element(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(pending) = self.pending.as_mut() {
+            pending
+                .constraint_index
+                .elements
+                .push(IndexElementDraft::new_column(column));
+        }
+    }
+
+    fn remove_element(&mut self, index: usize) {
+        if let Some(pending) = self.pending.as_mut()
+            && index < pending.constraint_index.elements.len()
+        {
+            pending.constraint_index.elements.remove(index);
+        }
+    }
 }
 
 fn assemble_operation(pending: &PendingSession) -> Result<EditOperation, Vec<Diagnostic>> {
@@ -987,6 +1945,24 @@ fn rewrite_draft(
                 table: table_from_draft(table, name, &pending.comment, pending.unlogged, columns),
             })
         }
+        EntityDraft::Constraint {
+            schema,
+            table,
+            constraint,
+        } => Ok(EntityDraft::Constraint {
+            schema: schema.clone(),
+            table: table.clone(),
+            constraint: assemble_constraint(constraint, name, &pending.constraint_index)?,
+        }),
+        EntityDraft::Index {
+            schema,
+            table,
+            index,
+        } => Ok(EntityDraft::Index {
+            schema: schema.clone(),
+            table: table.clone(),
+            index: assemble_index(index, name, &pending.constraint_index)?,
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -1056,11 +2032,317 @@ fn table_from_draft(
     )
 }
 
+fn split_qualified_table(qualified: &str, default_schema: &str) -> (String, String) {
+    match qualified.split_once('.') {
+        Some((schema, table)) => (schema.to_string(), table.to_string()),
+        None => (default_schema.to_string(), qualified.to_string()),
+    }
+}
+
 fn optional_text(value: &str) -> Option<String> {
     if value.is_empty() {
         None
     } else {
         Some(value.to_string())
+    }
+}
+
+fn default_primary_key(seq: u64, column: &str) -> Constraint {
+    Constraint::new(
+        EntityId::new(format!("con_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("constraint").expect("default constraint name is non-blank"),
+        ConstraintKind::PrimaryKey {
+            columns: if column.is_empty() {
+                Vec::new()
+            } else {
+                vec![column.to_string()]
+            },
+            include: Vec::new(),
+            deferrability: Deferrability::NotDeferrable,
+        },
+    )
+}
+
+fn default_btree_index(seq: u64, column: &str) -> Index {
+    Index::new(
+        EntityId::new(format!("idx_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("index").expect("default index name is non-blank"),
+        false,
+        AccessMethod::new("btree").expect("btree is a non-blank access method"),
+        vec![IndexColumn::new(
+            ColumnOrExpression::Column(column.to_string()),
+            None,
+            Some(SortOrder::Asc),
+            None,
+            None,
+        )],
+        Vec::new(),
+        false,
+        None,
+    )
+}
+
+fn assemble_constraint(
+    original: &Constraint,
+    name: ObjectName,
+    fields: &ConstraintIndexFields,
+) -> Result<Constraint, Vec<Diagnostic>> {
+    let kind = assemble_constraint_kind(fields)?;
+    Ok(Constraint::new(original.id().clone(), name, kind))
+}
+
+fn assemble_constraint_kind(
+    fields: &ConstraintIndexFields,
+) -> Result<ConstraintKind, Vec<Diagnostic>> {
+    let deferrability = deferrability_from(fields.deferrable, fields.initially_deferred);
+    match fields.kind.as_str() {
+        "unique" => Ok(ConstraintKind::Unique {
+            columns: fields.columns.clone(),
+            include: fields.include.clone(),
+            nulls_not_distinct: fields.nulls_not_distinct,
+            deferrability,
+        }),
+        "foreignKey" => {
+            let referenced_table =
+                match Reference::new(&fields.referenced_table, fields.referenced_external) {
+                    Ok(referenced) => referenced,
+                    Err(_) => {
+                        return Err(validate_identifier(
+                            "referencedTable",
+                            &fields.referenced_table,
+                        )
+                        .diagnostics()
+                        .to_vec());
+                    }
+                };
+            Ok(ConstraintKind::ForeignKey {
+                columns: fields.columns.clone(),
+                referenced_table,
+                referenced_columns: fields.referenced_columns.clone(),
+                on_delete: delete_action_from(&fields.on_delete, &fields.on_delete_set_columns),
+                on_update: referential_action_from(&fields.on_update),
+                match_type: match_type_from(&fields.match_type),
+                deferrability,
+                not_valid: fields.not_valid,
+            })
+        }
+        "check" => {
+            let details = CheckConstraintDetails::new(
+                fields.expression.clone(),
+                fields.not_valid,
+                fields.no_inherit,
+            )
+            .map_err(|_| {
+                validate_identifier("expression", &fields.expression)
+                    .diagnostics()
+                    .to_vec()
+            })?;
+            Ok(ConstraintKind::Check(details))
+        }
+        "exclusion" => {
+            let using = match AccessMethod::new(&fields.using) {
+                Ok(using) => using,
+                Err(_) => {
+                    return Err(validate_identifier("using", &fields.using)
+                        .diagnostics()
+                        .to_vec());
+                }
+            };
+            Ok(ConstraintKind::Exclusion {
+                using,
+                elements: fields
+                    .elements
+                    .iter()
+                    .map(IndexElementDraft::to_exclusion)
+                    .collect(),
+                predicate: optional_text(&fields.predicate),
+                include: fields.include.clone(),
+                deferrability,
+            })
+        }
+        _ => Ok(ConstraintKind::PrimaryKey {
+            columns: fields.columns.clone(),
+            include: fields.include.clone(),
+            deferrability,
+        }),
+    }
+}
+
+fn assemble_index(
+    original: &Index,
+    name: ObjectName,
+    fields: &ConstraintIndexFields,
+) -> Result<Index, Vec<Diagnostic>> {
+    let method = match AccessMethod::new(&fields.using) {
+        Ok(method) => method,
+        Err(_) => {
+            return Err(validate_identifier("method", &fields.using)
+                .diagnostics()
+                .to_vec());
+        }
+    };
+    Ok(Index::new(
+        original.id().clone(),
+        name,
+        fields.unique,
+        method,
+        fields
+            .elements
+            .iter()
+            .map(IndexElementDraft::to_index_column)
+            .collect(),
+        fields.include.clone(),
+        fields.nulls_not_distinct,
+        optional_text(&fields.predicate),
+    ))
+}
+
+fn deferrability_from(deferrable: bool, initially_deferred: bool) -> Deferrability {
+    if deferrable {
+        Deferrability::Deferrable { initially_deferred }
+    } else {
+        Deferrability::NotDeferrable
+    }
+}
+
+fn delete_action_from(value: &str, set_columns: &[String]) -> DeleteAction {
+    let columns = if set_columns.is_empty() {
+        None
+    } else {
+        Some(set_columns.to_vec())
+    };
+    match value {
+        "restrict" => DeleteAction::Restrict,
+        "cascade" => DeleteAction::Cascade,
+        "setNull" => DeleteAction::SetNull { columns },
+        "setDefault" => DeleteAction::SetDefault { columns },
+        _ => DeleteAction::NoAction,
+    }
+}
+
+fn referential_action_from(value: &str) -> ReferentialAction {
+    match value {
+        "restrict" => ReferentialAction::Restrict,
+        "cascade" => ReferentialAction::Cascade,
+        "setNull" => ReferentialAction::SetNull,
+        "setDefault" => ReferentialAction::SetDefault,
+        _ => ReferentialAction::NoAction,
+    }
+}
+
+fn match_type_from(value: &str) -> MatchType {
+    match value {
+        "full" => MatchType::Full,
+        "partial" => MatchType::Partial,
+        _ => MatchType::Simple,
+    }
+}
+
+fn delete_action_slug(action: &DeleteAction) -> &'static str {
+    match action.action() {
+        ReferentialAction::Restrict => "restrict",
+        ReferentialAction::Cascade => "cascade",
+        ReferentialAction::SetNull => "setNull",
+        ReferentialAction::SetDefault => "setDefault",
+        ReferentialAction::NoAction => "noAction",
+    }
+}
+
+fn referential_action_slug(action: ReferentialAction) -> &'static str {
+    match action {
+        ReferentialAction::Restrict => "restrict",
+        ReferentialAction::Cascade => "cascade",
+        ReferentialAction::SetNull => "setNull",
+        ReferentialAction::SetDefault => "setDefault",
+        ReferentialAction::NoAction => "noAction",
+    }
+}
+
+fn match_type_slug(value: MatchType) -> &'static str {
+    match value {
+        MatchType::Full => "full",
+        MatchType::Partial => "partial",
+        MatchType::Simple => "simple",
+    }
+}
+
+fn constraint_kind_slug(kind: &ConstraintKind) -> &'static str {
+    match kind {
+        ConstraintKind::PrimaryKey { .. } => "primaryKey",
+        ConstraintKind::Unique { .. } => "unique",
+        ConstraintKind::ForeignKey { .. } => "foreignKey",
+        ConstraintKind::Check(_) => "check",
+        ConstraintKind::Exclusion { .. } => "exclusion",
+    }
+}
+
+fn sort_order_slug(value: Option<SortOrder>) -> String {
+    match value {
+        Some(SortOrder::Asc) => "asc".to_string(),
+        Some(SortOrder::Desc) => "desc".to_string(),
+        None => String::new(),
+    }
+}
+
+fn nulls_order_slug(value: Option<NullsOrder>) -> String {
+    match value {
+        Some(NullsOrder::First) => "first".to_string(),
+        Some(NullsOrder::Last) => "last".to_string(),
+        None => String::new(),
+    }
+}
+
+fn sort_order_from(value: &str) -> Option<SortOrder> {
+    match value {
+        "asc" => Some(SortOrder::Asc),
+        "desc" => Some(SortOrder::Desc),
+        _ => None,
+    }
+}
+
+fn nulls_order_from(value: &str) -> Option<NullsOrder> {
+    match value {
+        "first" => Some(NullsOrder::First),
+        "last" => Some(NullsOrder::Last),
+        _ => None,
+    }
+}
+
+fn format_operator_class_parameters(parameters: Option<&BTreeMap<String, String>>) -> String {
+    let Some(parameters) = parameters else {
+        return String::new();
+    };
+    parameters
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_operator_class_parameters(value: &str) -> BTreeMap<String, String> {
+    let mut parameters = BTreeMap::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = part.split_once('=')
+            && !key.trim().is_empty()
+        {
+            parameters.insert(key.trim().to_string(), val.trim().to_string());
+        }
+    }
+    parameters
+}
+
+fn operator_class_from(name: &str, parameters: &str) -> Option<OperatorClass> {
+    if name.is_empty() {
+        None
+    } else {
+        Some(OperatorClass::new(
+            name,
+            parse_operator_class_parameters(parameters),
+        ))
     }
 }
 
@@ -1180,6 +2462,220 @@ fn qualified_name(entity: &EntityRef) -> String {
             entity.name().as_str()
         ),
         None => format!("{}.{}", entity.schema().as_str(), entity.name().as_str()),
+    }
+}
+
+impl IndexElementDraft {
+    fn new_column(column: impl Into<String>) -> Self {
+        Self {
+            uses_expression: false,
+            column: column.into(),
+            expression: String::new(),
+            operator_class: String::new(),
+            operator_class_parameters: String::new(),
+            sort_order: "asc".to_string(),
+            nulls_order: String::new(),
+            collation: String::new(),
+            operator: "=".to_string(),
+        }
+    }
+
+    fn from_index_column(column: &IndexColumn) -> Self {
+        Self {
+            uses_expression: column.target().expression().is_some(),
+            column: column.target().column().unwrap_or("").to_string(),
+            expression: column.target().expression().unwrap_or("").to_string(),
+            operator_class: column.operator_class().unwrap_or("").to_string(),
+            operator_class_parameters: format_operator_class_parameters(
+                column.operator_class_parameters(),
+            ),
+            sort_order: sort_order_slug(column.sort_order()),
+            nulls_order: nulls_order_slug(column.nulls_order()),
+            collation: column.collation().unwrap_or("").to_string(),
+            operator: "=".to_string(),
+        }
+    }
+
+    fn from_exclusion(element: &ExclusionElement) -> Self {
+        Self {
+            uses_expression: element.target().expression().is_some(),
+            column: element.target().column().unwrap_or("").to_string(),
+            expression: element.target().expression().unwrap_or("").to_string(),
+            operator_class: element.operator_class().unwrap_or("").to_string(),
+            operator_class_parameters: format_operator_class_parameters(
+                element.operator_class_parameters(),
+            ),
+            sort_order: sort_order_slug(element.sort_order()),
+            nulls_order: nulls_order_slug(element.nulls_order()),
+            collation: element.collation().unwrap_or("").to_string(),
+            operator: element.operator().to_string(),
+        }
+    }
+
+    fn target(&self) -> ColumnOrExpression {
+        if self.uses_expression {
+            ColumnOrExpression::Expression(self.expression.clone())
+        } else {
+            ColumnOrExpression::Column(self.column.clone())
+        }
+    }
+
+    fn to_index_column(&self) -> IndexColumn {
+        IndexColumn::new(
+            self.target(),
+            operator_class_from(&self.operator_class, &self.operator_class_parameters),
+            sort_order_from(&self.sort_order),
+            nulls_order_from(&self.nulls_order),
+            optional_text(&self.collation),
+        )
+    }
+
+    fn to_exclusion(&self) -> ExclusionElement {
+        ExclusionElement::new(
+            self.target(),
+            operator_class_from(&self.operator_class, &self.operator_class_parameters),
+            sort_order_from(&self.sort_order),
+            nulls_order_from(&self.nulls_order),
+            optional_text(&self.collation),
+            self.operator.clone(),
+        )
+    }
+}
+
+impl Default for ConstraintIndexFields {
+    fn default() -> Self {
+        Self {
+            kind: "primaryKey".to_string(),
+            columns: Vec::new(),
+            include: Vec::new(),
+            deferrable: false,
+            initially_deferred: false,
+            nulls_not_distinct: false,
+            referenced_table: String::new(),
+            referenced_external: false,
+            referenced_columns: Vec::new(),
+            on_delete: "noAction".to_string(),
+            on_delete_set_columns: Vec::new(),
+            on_update: "noAction".to_string(),
+            match_type: "simple".to_string(),
+            not_valid: false,
+            expression: String::new(),
+            no_inherit: false,
+            using: "btree".to_string(),
+            elements: Vec::new(),
+            predicate: String::new(),
+            unique: false,
+        }
+    }
+}
+
+impl ConstraintIndexFields {
+    fn from_constraint(constraint: &Constraint) -> Self {
+        let mut fields = Self {
+            kind: constraint_kind_slug(constraint.kind()).to_string(),
+            ..Self::default()
+        };
+        match constraint.kind() {
+            ConstraintKind::PrimaryKey {
+                columns,
+                include,
+                deferrability,
+            } => {
+                fields.columns = columns.clone();
+                fields.include = include.clone();
+                fields.deferrable = deferrability.deferrable();
+                fields.initially_deferred = deferrability.initially_deferred();
+            }
+            ConstraintKind::Unique {
+                columns,
+                include,
+                nulls_not_distinct,
+                deferrability,
+            } => {
+                fields.columns = columns.clone();
+                fields.include = include.clone();
+                fields.nulls_not_distinct = *nulls_not_distinct;
+                fields.deferrable = deferrability.deferrable();
+                fields.initially_deferred = deferrability.initially_deferred();
+            }
+            ConstraintKind::ForeignKey {
+                columns,
+                referenced_table,
+                referenced_columns,
+                on_delete,
+                on_update,
+                match_type,
+                deferrability,
+                not_valid,
+            } => {
+                fields.columns = columns.clone();
+                fields.referenced_table = referenced_table.qualified_name().to_string();
+                fields.referenced_external = referenced_table.external();
+                fields.referenced_columns = referenced_columns.clone();
+                fields.on_delete = delete_action_slug(on_delete).to_string();
+                fields.on_delete_set_columns = on_delete
+                    .set_columns()
+                    .map(|columns| columns.to_vec())
+                    .unwrap_or_default();
+                fields.on_update = referential_action_slug(*on_update).to_string();
+                fields.match_type = match_type_slug(*match_type).to_string();
+                fields.deferrable = deferrability.deferrable();
+                fields.initially_deferred = deferrability.initially_deferred();
+                fields.not_valid = *not_valid;
+            }
+            ConstraintKind::Check(details) => {
+                fields.expression = details.expression().to_string();
+                fields.not_valid = details.not_valid();
+                fields.no_inherit = details.no_inherit();
+            }
+            ConstraintKind::Exclusion {
+                using,
+                elements,
+                predicate,
+                include,
+                deferrability,
+            } => {
+                fields.using = using.as_str().to_string();
+                fields.elements = elements
+                    .iter()
+                    .map(IndexElementDraft::from_exclusion)
+                    .collect();
+                fields.predicate = predicate.clone().unwrap_or_default();
+                fields.include = include.clone();
+                fields.deferrable = deferrability.deferrable();
+                fields.initially_deferred = deferrability.initially_deferred();
+            }
+        }
+        fields
+    }
+
+    fn from_index(index: &Index) -> Self {
+        Self {
+            kind: String::new(),
+            columns: Vec::new(),
+            include: index.include().to_vec(),
+            deferrable: false,
+            initially_deferred: false,
+            nulls_not_distinct: index.nulls_not_distinct(),
+            referenced_table: String::new(),
+            referenced_external: false,
+            referenced_columns: Vec::new(),
+            on_delete: "noAction".to_string(),
+            on_delete_set_columns: Vec::new(),
+            on_update: "noAction".to_string(),
+            match_type: "simple".to_string(),
+            not_valid: false,
+            expression: String::new(),
+            no_inherit: false,
+            using: index.method().as_str().to_string(),
+            elements: index
+                .columns()
+                .iter()
+                .map(IndexElementDraft::from_index_column)
+                .collect(),
+            predicate: index.predicate().unwrap_or("").to_string(),
+            unique: index.unique(),
+        }
     }
 }
 
@@ -1337,6 +2833,12 @@ fn identifier_warning_names(operation: &EditOperation) -> Vec<(String, String)> 
                 vec![("name".into(), schema.name().as_str().to_string())]
             }
             EntityDraft::Table { table, .. } => table_identifier_warning_names(table),
+            EntityDraft::Constraint { constraint, .. } => {
+                vec![("name".into(), constraint.name().as_str().to_string())]
+            }
+            EntityDraft::Index { index, .. } => {
+                vec![("name".into(), index.name().as_str().to_string())]
+            }
             _ => Vec::new(),
         },
         EditOperation::Delete(_) => Vec::new(),
@@ -1413,9 +2915,10 @@ mod tests {
     use super::*;
     use pg_schema_core::editing::{EntityKind, MAX_IDENTIFIER_BYTES};
     use pg_schema_core::model::{
-        Column, ColumnGenerationRule, Constraint, ConstraintKind, DataType, Deferrability,
-        DeleteAction, EntityId, EnumType, IdentityGeneration, MatchType, ObjectName, Reference,
-        ReferentialAction, RowSecurity, SchemaModel,
+        AccessMethod, Column, ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind,
+        DataType, Deferrability, DeleteAction, EntityId, EnumType, IdentityGeneration, Index,
+        IndexColumn, MatchType, ObjectName, Reference, ReferentialAction, RowSecurity, SchemaModel,
+        SortOrder,
     };
 
     fn id(value: &str) -> EntityId {
@@ -2261,5 +3764,518 @@ mod tests {
         assert_eq!(session.confirm_delete(), ConfirmResult::Rejected);
         assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
         assert_eq!(session.service().history().len(), 1);
+    }
+
+    fn primary_key(constraint_id: &str, constraint_name: &str, columns: &[&str]) -> Constraint {
+        Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::PrimaryKey {
+                columns: columns.iter().map(|column| (*column).to_string()).collect(),
+                include: Vec::new(),
+                deferrability: Deferrability::NotDeferrable,
+            },
+        )
+    }
+
+    fn btree_index(index_id: &str, index_name: &str, column: &str) -> Index {
+        Index::new(
+            id(index_id),
+            name(index_name),
+            false,
+            AccessMethod::new("btree").unwrap(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Column(column.to_string()),
+                None,
+                Some(SortOrder::Asc),
+                None,
+                None,
+            )],
+            Vec::new(),
+            false,
+            None,
+        )
+    }
+
+    fn table_with_constraint_and_index() -> Table {
+        Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![
+                simple_column("col_id", "id", "integer"),
+                simple_column("col_label", "label", "text"),
+            ],
+            vec![primary_key("con_pk", "orders_pk", &["id"])],
+            vec![btree_index("idx_label", "orders_label_idx", "label")],
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn session_with_orders() -> EditSessionState {
+        EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_constraint_and_index()],
+            )],
+            Vec::new(),
+        ))
+    }
+
+    fn session_with_orders_and_customers() -> EditSessionState {
+        EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![
+                    simple_table(
+                        "tbl_customers",
+                        "customers",
+                        vec![simple_column("col_cid", "id", "integer")],
+                    ),
+                    table_with_constraint_and_index(),
+                ],
+            )],
+            Vec::new(),
+        ))
+    }
+
+    #[test]
+    fn load_create_constraint_does_not_commit() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_create_constraint("sales", "orders"));
+        assert_eq!(session.name(), "constraint");
+        assert_eq!(session.constraint_kind(), "primaryKey");
+        assert_eq!(session.constraint_column_count(), 1);
+        assert_eq!(session.constraint_column(0), "id");
+        assert_eq!(
+            session.service().schemas()[0].tables()[0]
+                .constraints()
+                .len(),
+            1
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_constraint_copies_existing_fields_without_committing() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_constraint("sales", "orders", "orders_pk"));
+        assert_eq!(session.name(), "orders_pk");
+        assert_eq!(session.constraint_kind(), "primaryKey");
+        assert_eq!(session.constraint_column(0), "id");
+        assert!(!session.load_constraint("sales", "orders", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_create_index_does_not_commit() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_create_index("sales", "orders"));
+        assert_eq!(session.name(), "index");
+        assert_eq!(session.access_method(), "btree");
+        assert_eq!(session.index_column_count(), 1);
+        assert_eq!(session.index_column_name(0), "id");
+        assert!(!session.index_column_uses_expression(0));
+        assert_eq!(
+            session.service().schemas()[0].tables()[0].indexes().len(),
+            1
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_index_copies_existing_fields_without_committing() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_index("sales", "orders", "orders_label_idx"));
+        assert_eq!(session.name(), "orders_label_idx");
+        assert_eq!(session.index_column_name(0), "label");
+        assert!(!session.load_index("sales", "orders", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn missing_parent_column_surfaces_on_the_column_field_path() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_constraint_column(0, "missing_col");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("columns[0]")
+            .expect("MissingParentColumn on the column FieldPath");
+        assert_eq!(
+            diagnostic.kind(),
+            &DiagnosticKind::MissingParentColumn {
+                column: "missing_col".into(),
+            }
+        );
+        assert_eq!(
+            session.diagnostic_key("columns[0]"),
+            Some("error-edit-missing-parent-column")
+        );
+        assert_eq!(
+            session.service().schemas()[0].tables()[0]
+                .constraints()
+                .len(),
+            1
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn fk_missing_referenced_table_surfaces_on_referenced_table() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_missing_fk");
+        session.set_constraint_kind("foreignKey");
+        session.set_constraint_column(0, "id");
+        session.set_referenced_table("sales.missing");
+        session.set_referenced_column(0, "id");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("referencedTable")
+            .expect("MissingReferencedTable");
+        assert!(matches!(
+            diagnostic.kind(),
+            DiagnosticKind::MissingReferencedTable { .. }
+        ));
+        assert_eq!(
+            session.diagnostic_key("referencedTable"),
+            Some("error-edit-missing-referenced-table")
+        );
+    }
+
+    #[test]
+    fn fk_missing_referenced_column_surfaces_on_referenced_columns() {
+        let mut session = session_with_orders_and_customers();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_customers_fk");
+        session.set_constraint_kind("foreignKey");
+        session.set_constraint_column(0, "id");
+        session.set_referenced_table("sales.customers");
+        session.set_referenced_column(0, "missing_id");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("referencedColumns[0]")
+            .expect("MissingReferencedColumn");
+        assert!(matches!(
+            diagnostic.kind(),
+            DiagnosticKind::MissingReferencedColumn { .. }
+        ));
+        assert_eq!(
+            session.diagnostic_key("referencedColumns[0]"),
+            Some("error-edit-missing-referenced-column")
+        );
+    }
+
+    #[test]
+    fn confirm_primary_key_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_id_pk");
+        session.set_constraint_kind("primaryKey");
+        session.set_constraint_column(0, "id");
+
+        let result = session.confirm();
+        assert!(result.is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let names: Vec<_> = session.service().schemas()[0].tables()[0]
+            .constraints()
+            .iter()
+            .map(|constraint| constraint.name().as_str().to_string())
+            .collect();
+        assert!(names.contains(&"orders_id_pk".to_string()));
+    }
+
+    #[test]
+    fn confirm_unique_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_label_uq");
+        session.set_constraint_kind("unique");
+        session.set_constraint_column(0, "label");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        match session.service().schemas()[0].tables()[0]
+            .constraints()
+            .iter()
+            .find(|constraint| constraint.name().as_str() == "orders_label_uq")
+            .map(Constraint::kind)
+        {
+            Some(ConstraintKind::Unique { columns, .. }) => {
+                assert_eq!(columns, &["label".to_string()]);
+            }
+            other => panic!("expected unique, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_foreign_key_commits_one_snapshot() {
+        let mut session = session_with_orders_and_customers();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_customers_fk");
+        session.set_constraint_kind("foreignKey");
+        session.set_constraint_column(0, "id");
+        session.set_referenced_table("sales.customers");
+        session.set_referenced_column(0, "id");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        match session.service().schemas()[0].tables()[1]
+            .constraints()
+            .iter()
+            .find(|constraint| constraint.name().as_str() == "orders_customers_fk")
+            .map(Constraint::kind)
+        {
+            Some(ConstraintKind::ForeignKey {
+                referenced_table, ..
+            }) => {
+                assert_eq!(referenced_table.qualified_name(), "sales.customers");
+            }
+            other => panic!("expected foreign key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_check_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_id_positive");
+        session.set_constraint_kind("check");
+        session.set_check_expression("id > 0");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        match session.service().schemas()[0].tables()[0]
+            .constraints()
+            .iter()
+            .find(|constraint| constraint.name().as_str() == "orders_id_positive")
+            .map(Constraint::kind)
+        {
+            Some(ConstraintKind::Check(details)) => {
+                assert_eq!(details.expression(), "id > 0");
+            }
+            other => panic!("expected check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switching_to_foreign_key_populates_referenced_columns_from_key_columns() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_constraint_kind("foreignKey");
+        assert_eq!(session.referenced_column_count(), 1);
+        session.add_referenced_column();
+        assert_eq!(session.referenced_column_count(), 2);
+    }
+
+    #[test]
+    fn referenced_table_column_names_come_from_the_target_table() {
+        let mut session = session_with_orders_and_customers();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_constraint_kind("foreignKey");
+        session.set_referenced_table("sales.customers");
+        assert_eq!(
+            session.referenced_table_column_names(),
+            vec!["id".to_string()]
+        );
+    }
+
+    #[test]
+    fn blank_check_expression_surfaces_on_expression() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_blank_check");
+        session.set_constraint_kind("check");
+        session.set_check_expression("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_key("expression"),
+            Some("error-edit-identifier-blank")
+        );
+    }
+
+    #[test]
+    fn switching_to_exclusion_sets_gist_and_one_element() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_constraint_kind("exclusion");
+        assert_eq!(session.access_method(), "gist");
+        assert_eq!(session.exclusion_element_count(), 1);
+        session.add_exclusion_element();
+        assert_eq!(session.exclusion_element_count(), 2);
+    }
+
+    #[test]
+    fn confirm_exclusion_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_id_excl");
+        session.set_constraint_kind("exclusion");
+        session.set_exclusion_element_column(0, "id");
+        session.set_exclusion_element_operator(0, "=");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        match session.service().schemas()[0].tables()[0]
+            .constraints()
+            .iter()
+            .find(|constraint| constraint.name().as_str() == "orders_id_excl")
+            .map(Constraint::kind)
+        {
+            Some(ConstraintKind::Exclusion {
+                using, elements, ..
+            }) => {
+                assert_eq!(using.as_str(), "gist");
+                assert_eq!(elements[0].target().column(), Some("id"));
+            }
+            other => panic!("expected exclusion, got {other:?}"),
+        }
+        assert!(session.load_constraint("sales", "orders", "orders_id_excl"));
+        assert_eq!(session.constraint_kind(), "exclusion");
+        assert_eq!(session.access_method(), "gist");
+        assert_eq!(session.exclusion_element_count(), 1);
+    }
+
+    #[test]
+    fn confirm_index_with_a_column_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_index("sales", "orders"));
+        session.set_name("orders_id_idx");
+        session.set_index_column_uses_expression(0, false);
+        session.set_index_column_name(0, "id");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let index = session.service().schemas()[0].tables()[0]
+            .indexes()
+            .iter()
+            .find(|index| index.name().as_str() == "orders_id_idx")
+            .expect("created index");
+        assert_eq!(index.columns()[0].target().column(), Some("id"));
+    }
+
+    #[test]
+    fn confirm_index_with_an_expression_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_index("sales", "orders"));
+        session.set_name("orders_label_lower_idx");
+        session.set_index_column_uses_expression(0, true);
+        session.set_index_column_expression(0, "lower(label)");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let index = session.service().schemas()[0].tables()[0]
+            .indexes()
+            .iter()
+            .find(|index| index.name().as_str() == "orders_label_lower_idx")
+            .expect("created index");
+        assert_eq!(
+            index.columns()[0].target().expression(),
+            Some("lower(label)")
+        );
+    }
+
+    #[test]
+    fn nested_reserved_word_constraint_name_warning_surfaces_after_confirm() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("select");
+        session.set_constraint_column(0, "id");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("name")
+            .expect("reserved-word warning on the constraint name");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn nested_reserved_word_index_name_warning_surfaces_after_confirm() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_index("sales", "orders"));
+        session.set_name("select");
+        session.set_index_column_name(0, "id");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("name")
+            .expect("reserved-word warning on the index name");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn cancel_of_a_constraint_draft_is_not_a_history_step() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_constraint("sales", "orders"));
+        session.set_name("orders_extra_pk");
+
+        assert_eq!(
+            session.service().schemas()[0].tables()[0]
+                .constraints()
+                .len(),
+            1
+        );
+        assert!(!session.service().can_undo());
+        assert!(session.last_outcome().is_none());
+    }
+
+    #[test]
+    fn cancel_of_an_index_draft_is_not_a_history_step() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_index("sales", "orders"));
+        session.set_name("orders_extra_idx");
+
+        assert_eq!(
+            session.service().schemas()[0].tables()[0].indexes().len(),
+            1
+        );
+        assert!(!session.service().can_undo());
+        assert!(session.last_outcome().is_none());
+    }
+
+    #[test]
+    fn constraint_apply_failure_other_than_invalid_sets_apply_error_key() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_constraint("sales", "orders"));
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
+        assert!(session.diagnostic_for("name").is_none());
+        assert!(session.service().schemas()[0].tables().is_empty());
+    }
+
+    #[test]
+    fn index_apply_failure_other_than_invalid_sets_apply_error_key() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_index("sales", "orders"));
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
+        assert!(session.service().schemas()[0].tables().is_empty());
     }
 }

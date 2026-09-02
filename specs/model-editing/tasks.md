@@ -25,7 +25,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 16. Core: property tests — arbitrary valid edit sequences always yield a valid, saveable ADR-007 model
 - [x] 17. UI: shared field components (identifier field, type picker, column picker, SQL body editor) + edit-session bridge QObject base
 - [x] 18. UI: table and column editors + delete-impact dialog
-- [ ] 19. UI: constraint and index editors
+- [x] 19. UI: constraint and index editors
 - [ ] 20. UI: view, materialized-view, function, procedure, and trigger editors
 - [ ] 21. UI: sequence, enum, domain, composite, extension, partition, and RLS-policy editors + schema editor
 - [ ] 22. UI: context menus on entity tree and diagram; create flows; new-node handoff to FR-003 placement per layout mode

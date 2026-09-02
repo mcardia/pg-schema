@@ -65,6 +65,9 @@ fn main() {
         "qml/TableEditor.qml",
         "qml/ColumnEditor.qml",
         "qml/DeleteImpactDialog.qml",
+        "qml/ConstraintEditor.qml",
+        "qml/IndexEditor.qml",
+        "qml/IndexElementEditor.qml",
         "qml/main.qml",
     ]);
 
