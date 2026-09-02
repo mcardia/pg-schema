@@ -3,9 +3,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import PgSchema.ConnectionManagement 1.0
 
-// One index `columns[]` entry or exclusion `elements[]` entry
-// (specs/model-editing/tasks.md task 19). Column vs expression is a
-// view-only toggle; confirm still owns validation.
+// One index `columns[]` entry, exclusion `elements[]` entry, or nested
+// materialized-view index column (specs/model-editing/tasks.md tasks 19
+// and 20). Column vs expression is a view-only toggle; confirm still
+// owns validation.
 ColumnLayout {
     id: root
 
@@ -13,6 +14,7 @@ ColumnLayout {
     required property EditSessionBridge session
     required property int elementIndex
     property bool showOperator: false
+    property int matViewIndex: -1
 
     spacing: 8
 
@@ -21,21 +23,146 @@ ColumnLayout {
         return args === undefined ? root.translationBridge.tr(key) : root.translationBridge.trWithArgs(key, args);
     }
 
+    function isMatView() {
+        return root.matViewIndex >= 0;
+    }
+
     function usesExpression() {
         root.session.columnsRevision;
+        if (root.isMatView())
+            return root.session.matViewIndexColumnUsesExpression(root.matViewIndex, root.elementIndex);
         if (root.showOperator)
             return root.session.exclusionElementUsesExpression(root.elementIndex);
         return root.session.indexColumnUsesExpression(root.elementIndex);
     }
 
+    function setUsesExpression(uses) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnUsesExpression(root.matViewIndex, root.elementIndex, uses);
+        else if (root.showOperator)
+            root.session.setExclusionElementUsesExpression(root.elementIndex, uses);
+        else
+            root.session.setIndexColumnUsesExpression(root.elementIndex, uses);
+    }
+
+    function currentExpression() {
+        root.session.columnsRevision;
+        if (root.isMatView())
+            return root.session.matViewIndexColumnExpression(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementExpression(root.elementIndex);
+        return root.session.indexColumnExpression(root.elementIndex);
+    }
+
+    function setExpression(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnExpression(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementExpression(root.elementIndex, value);
+        else
+            root.session.setIndexColumnExpression(root.elementIndex, value);
+    }
+
+    function currentOperatorClass() {
+        root.session.columnsRevision;
+        if (root.isMatView())
+            return root.session.matViewIndexColumnOperatorClass(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementOperatorClass(root.elementIndex);
+        return root.session.indexColumnOperatorClass(root.elementIndex);
+    }
+
+    function setOperatorClass(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnOperatorClass(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementOperatorClass(root.elementIndex, value);
+        else
+            root.session.setIndexColumnOperatorClass(root.elementIndex, value);
+    }
+
+    function currentOperatorClassParameters() {
+        root.session.columnsRevision;
+        if (root.isMatView())
+            return root.session.matViewIndexColumnOperatorClassParameters(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementOperatorClassParameters(root.elementIndex);
+        return root.session.indexColumnOperatorClassParameters(root.elementIndex);
+    }
+
+    function setOperatorClassParameters(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnOperatorClassParameters(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementOperatorClassParameters(root.elementIndex, value);
+        else
+            root.session.setIndexColumnOperatorClassParameters(root.elementIndex, value);
+    }
+
     function currentSortOrder() {
         root.session.columnsRevision;
-        return root.showOperator ? root.session.exclusionElementSortOrder(root.elementIndex) : root.session.indexColumnSortOrder(root.elementIndex);
+        if (root.isMatView())
+            return root.session.matViewIndexColumnSortOrder(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementSortOrder(root.elementIndex);
+        return root.session.indexColumnSortOrder(root.elementIndex);
+    }
+
+    function setSortOrder(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnSortOrder(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementSortOrder(root.elementIndex, value);
+        else
+            root.session.setIndexColumnSortOrder(root.elementIndex, value);
     }
 
     function currentNullsOrder() {
         root.session.columnsRevision;
-        return root.showOperator ? root.session.exclusionElementNullsOrder(root.elementIndex) : root.session.indexColumnNullsOrder(root.elementIndex);
+        if (root.isMatView())
+            return root.session.matViewIndexColumnNullsOrder(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementNullsOrder(root.elementIndex);
+        return root.session.indexColumnNullsOrder(root.elementIndex);
+    }
+
+    function setNullsOrder(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnNullsOrder(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementNullsOrder(root.elementIndex, value);
+        else
+            root.session.setIndexColumnNullsOrder(root.elementIndex, value);
+    }
+
+    function currentCollation() {
+        root.session.columnsRevision;
+        if (root.isMatView())
+            return root.session.matViewIndexColumnCollation(root.matViewIndex, root.elementIndex);
+        if (root.showOperator)
+            return root.session.exclusionElementCollation(root.elementIndex);
+        return root.session.indexColumnCollation(root.elementIndex);
+    }
+
+    function setCollation(value) {
+        if (root.isMatView())
+            root.session.setMatViewIndexColumnCollation(root.matViewIndex, root.elementIndex, value);
+        else if (root.showOperator)
+            root.session.setExclusionElementCollation(root.elementIndex, value);
+        else
+            root.session.setIndexColumnCollation(root.elementIndex, value);
+    }
+
+    function pickerRole() {
+        if (root.isMatView())
+            return "matViewIndexColumn";
+        return root.showOperator ? "exclusionElement" : "indexColumn";
+    }
+
+    function pickerFieldPath() {
+        if (root.isMatView())
+            return "indexes[" + root.matViewIndex + "].columns[" + root.elementIndex + "]";
+        return "columns[" + root.elementIndex + "]";
     }
 
     Label {
@@ -64,13 +191,7 @@ ColumnLayout {
                 }
             ];
         }
-        onActivated: {
-            const uses = targetCombo.currentValue === "expression";
-            if (root.showOperator)
-                root.session.setExclusionElementUsesExpression(root.elementIndex, uses);
-            else
-                root.session.setIndexColumnUsesExpression(root.elementIndex, uses);
-        }
+        onActivated: root.setUsesExpression(targetCombo.currentValue === "expression")
 
         Component.onCompleted: targetCombo.currentIndex = targetCombo.indexOfValue(root.usesExpression() ? "expression" : "column")
 
@@ -89,8 +210,9 @@ ColumnLayout {
         translationBridge: root.translationBridge
         session: root.session
         itemIndex: root.elementIndex
-        role: root.showOperator ? "exclusionElement" : "indexColumn"
-        fieldPath: "columns[" + root.elementIndex + "]"
+        parentIndex: root.matViewIndex
+        role: root.pickerRole()
+        fieldPath: root.pickerFieldPath()
     }
 
     Label {
@@ -106,16 +228,8 @@ ColumnLayout {
 
         Layout.fillWidth: true
         visible: root.usesExpression()
-        text: {
-            root.session.columnsRevision;
-            return root.showOperator ? root.session.exclusionElementExpression(root.elementIndex) : root.session.indexColumnExpression(root.elementIndex);
-        }
-        onTextEdited: {
-            if (root.showOperator)
-                root.session.setExclusionElementExpression(root.elementIndex, expressionField.text);
-            else
-                root.session.setIndexColumnExpression(root.elementIndex, expressionField.text);
-        }
+        text: root.currentExpression()
+        onTextEdited: root.setExpression(expressionField.text)
     }
 
     Label {
@@ -129,16 +243,8 @@ ColumnLayout {
         id: operatorClassField
 
         Layout.fillWidth: true
-        text: {
-            root.session.columnsRevision;
-            return root.showOperator ? root.session.exclusionElementOperatorClass(root.elementIndex) : root.session.indexColumnOperatorClass(root.elementIndex);
-        }
-        onTextEdited: {
-            if (root.showOperator)
-                root.session.setExclusionElementOperatorClass(root.elementIndex, operatorClassField.text);
-            else
-                root.session.setIndexColumnOperatorClass(root.elementIndex, operatorClassField.text);
-        }
+        text: root.currentOperatorClass()
+        onTextEdited: root.setOperatorClass(operatorClassField.text)
     }
 
     Label {
@@ -152,16 +258,8 @@ ColumnLayout {
         id: operatorClassParametersField
 
         Layout.fillWidth: true
-        text: {
-            root.session.columnsRevision;
-            return root.showOperator ? root.session.exclusionElementOperatorClassParameters(root.elementIndex) : root.session.indexColumnOperatorClassParameters(root.elementIndex);
-        }
-        onTextEdited: {
-            if (root.showOperator)
-                root.session.setExclusionElementOperatorClassParameters(root.elementIndex, operatorClassParametersField.text);
-            else
-                root.session.setIndexColumnOperatorClassParameters(root.elementIndex, operatorClassParametersField.text);
-        }
+        text: root.currentOperatorClassParameters()
+        onTextEdited: root.setOperatorClassParameters(operatorClassParametersField.text)
     }
 
     Label {
@@ -194,13 +292,7 @@ ColumnLayout {
                 }
             ];
         }
-        onActivated: {
-            const value = sortCombo.currentValue;
-            if (root.showOperator)
-                root.session.setExclusionElementSortOrder(root.elementIndex, value);
-            else
-                root.session.setIndexColumnSortOrder(root.elementIndex, value);
-        }
+        onActivated: root.setSortOrder(sortCombo.currentValue)
 
         Component.onCompleted: sortCombo.currentIndex = sortCombo.indexOfValue(root.currentSortOrder())
 
@@ -243,13 +335,7 @@ ColumnLayout {
                 }
             ];
         }
-        onActivated: {
-            const value = nullsCombo.currentValue;
-            if (root.showOperator)
-                root.session.setExclusionElementNullsOrder(root.elementIndex, value);
-            else
-                root.session.setIndexColumnNullsOrder(root.elementIndex, value);
-        }
+        onActivated: root.setNullsOrder(nullsCombo.currentValue)
 
         Component.onCompleted: nullsCombo.currentIndex = nullsCombo.indexOfValue(root.currentNullsOrder())
 
@@ -273,16 +359,8 @@ ColumnLayout {
         id: collationField
 
         Layout.fillWidth: true
-        text: {
-            root.session.columnsRevision;
-            return root.showOperator ? root.session.exclusionElementCollation(root.elementIndex) : root.session.indexColumnCollation(root.elementIndex);
-        }
-        onTextEdited: {
-            if (root.showOperator)
-                root.session.setExclusionElementCollation(root.elementIndex, collationField.text);
-            else
-                root.session.setIndexColumnCollation(root.elementIndex, collationField.text);
-        }
+        text: root.currentCollation()
+        onTextEdited: root.setCollation(collationField.text)
     }
 
     Label {

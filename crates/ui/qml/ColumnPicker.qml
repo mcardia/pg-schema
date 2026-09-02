@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import PgSchema.ConnectionManagement 1.0
 
-// Shared column picker (specs/model-editing/tasks.md tasks 17 and 19).
+// Shared column picker (specs/model-editing/tasks.md tasks 17, 19, and 20).
 // The column list is the parent table's columns as exposed by the
 // edit-session bridge — QML does not walk the model itself. Indexed
 // `role` bindings cover constraint/index column lists; the default
@@ -14,6 +14,7 @@ ColumnLayout {
     required property TranslationBridge translationBridge
     required property EditSessionBridge session
     property int itemIndex: -1
+    property int parentIndex: -1
     property string role: ""
     property string fieldPath: ""
 
@@ -106,6 +107,12 @@ ColumnLayout {
             return root.session.indexColumnName(root.itemIndex);
         case "exclusionElement":
             return root.session.exclusionElementColumn(root.itemIndex);
+        case "updateOfColumn":
+            return root.session.updateOfColumn(root.itemIndex);
+        case "matViewIndexColumn":
+            return root.session.matViewIndexColumnName(root.parentIndex, root.itemIndex);
+        case "matViewIndexInclude":
+            return root.session.matViewIndexInclude(root.parentIndex, root.itemIndex);
         default:
             return root.session.selectedColumn;
         }
@@ -134,6 +141,15 @@ ColumnLayout {
             break;
         case "exclusionElement":
             root.session.setExclusionElementColumn(root.itemIndex, value);
+            break;
+        case "updateOfColumn":
+            root.session.setUpdateOfColumn(root.itemIndex, value);
+            break;
+        case "matViewIndexColumn":
+            root.session.setMatViewIndexColumnName(root.parentIndex, root.itemIndex, value);
+            break;
+        case "matViewIndexInclude":
+            root.session.setMatViewIndexInclude(root.parentIndex, root.itemIndex, value);
             break;
         default:
             root.session.selectedColumn = value;

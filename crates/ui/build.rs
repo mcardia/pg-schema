@@ -68,6 +68,14 @@ fn main() {
         "qml/ConstraintEditor.qml",
         "qml/IndexEditor.qml",
         "qml/IndexElementEditor.qml",
+        "qml/ViewEditor.qml",
+        "qml/ViewColumnEditor.qml",
+        "qml/MaterializedViewEditor.qml",
+        "qml/MatViewIndexEditor.qml",
+        "qml/FunctionEditor.qml",
+        "qml/ProcedureEditor.qml",
+        "qml/ArgumentEditor.qml",
+        "qml/TriggerEditor.qml",
         "qml/main.qml",
     ]);
 

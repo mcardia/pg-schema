@@ -67,7 +67,11 @@
 //!   table/column editors plus delete-impact dialog (`TableEditor.qml`,
 //!   `ColumnEditor.qml`, `DeleteImpactDialog.qml`; task 18) and the
 //!   constraint/index editors (`ConstraintEditor.qml`, `IndexEditor.qml`,
-//!   `IndexElementEditor.qml`; task 19).
+//!   `IndexElementEditor.qml`; task 19) and the view, materialized-view,
+//!   function, procedure, and trigger editors (`ViewEditor.qml`,
+//!   `ViewColumnEditor.qml`, `MaterializedViewEditor.qml`,
+//!   `MatViewIndexEditor.qml`, `FunctionEditor.qml`, `ProcedureEditor.qml`,
+//!   `ArgumentEditor.qml`, `TriggerEditor.qml`; task 20).
 //!   Declarative only, per-field validation feedback presentational
 //!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD

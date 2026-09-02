@@ -164,6 +164,14 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   bind live draft values from the edit-session bridge — catalog data
 ///   and SQL fragments, not app-authored chrome. Chrome in those files
 ///   still routes through `tr(...)`.
+/// - Task 20 editors (`ViewEditor.qml`, `ViewColumnEditor.qml`,
+///   `MaterializedViewEditor.qml`, `MatViewIndexEditor.qml`,
+///   `FunctionEditor.qml`, `ProcedureEditor.qml`, `ArgumentEditor.qml`,
+///   `TriggerEditor.qml`): identifier, SQL/PL body, comment, language,
+///   expression, cost/rows, config-parameter, and nested-list `TextField`s
+///   bind live draft values from the edit-session bridge — catalog data
+///   and SQL fragments, not app-authored chrome. Chrome in those files
+///   still routes through `tr(...)`.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
@@ -178,6 +186,14 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("ConstraintEditor.qml", "text"),
     ("IndexEditor.qml", "text"),
     ("IndexElementEditor.qml", "text"),
+    ("ViewEditor.qml", "text"),
+    ("ViewColumnEditor.qml", "text"),
+    ("MaterializedViewEditor.qml", "text"),
+    ("MatViewIndexEditor.qml", "text"),
+    ("FunctionEditor.qml", "text"),
+    ("ProcedureEditor.qml", "text"),
+    ("ArgumentEditor.qml", "text"),
+    ("TriggerEditor.qml", "text"),
 ];
 
 #[test]

@@ -1,11 +1,13 @@
 //! Pure-Rust logic behind the edit-session `cxx-qt` bridge
 //! (`crate::edit_session_bridge`, `specs/model-editing/tasks.md` tasks 17,
-//! 18, and 19): loads an entity or a create draft, pushes confirm through
+//! 18, 19, and 20): loads an entity or a create draft, pushes confirm through
 //! [`pg_schema_core::editing::EditOperationService::apply`], and surfaces
 //! [`pg_schema_core::editing::Diagnostic`] values keyed by
 //! [`pg_schema_core::editing::FieldPath`] strings QML can bind. Table and
 //! column editors mutate column drafts here; constraint and index editors
-//! mutate kind-dependent drafts here; the delete-impact dialog requests
+//! mutate kind-dependent drafts here; view, materialized-view, function,
+//! procedure, and trigger editors mutate those drafts here; the
+//! delete-impact dialog requests
 //! [`pg_schema_core::editing::analyze`] and confirms via
 //! [`EditOperation::Delete`]. Nothing here depends on `cxx-qt`/Qt — it is
 //! unit-testable exactly like [`crate::undo_state`]
@@ -26,10 +28,13 @@ use pg_schema_core::editing::{
     validate_identifier,
 };
 use pg_schema_core::model::{
-    AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
-    Constraint, ConstraintKind, DataType, Deferrability, DeleteAction, EntityId, ExclusionElement,
-    IdentityGeneration, IdentitySequence, Index, IndexColumn, MatchType, NullsOrder, ObjectName,
-    OperatorClass, Reference, ReferentialAction, SortOrder, Table,
+    AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, CheckOption, Column,
+    ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind, ConstraintTriggerDetails,
+    DataType, Deferrability, Definition, DeleteAction, EntityId, ExclusionElement, Function,
+    IdentityGeneration, IdentitySequence, Index, IndexColumn, Language, MatchType,
+    MaterializedView, NullsOrder, ObjectName, OperatorClass, ParallelSafety, Procedure, Reference,
+    ReferentialAction, RoutineSecurity, SortOrder, SourceCode, Table, Trigger, TriggerEvent,
+    TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
 
 /// Built-in PostgreSQL types the type picker offers. Owned here so QML
@@ -130,6 +135,288 @@ struct IndexElementDraft {
     operator: String,
 }
 
+/// One view / materialized-view `dependencies[]` entry.
+#[derive(Debug, Clone)]
+struct DependencyDraft {
+    qualified_name: String,
+    external: bool,
+}
+
+/// One function / procedure `arguments[]` entry. `name` stays raw so a
+/// blank value means an unnamed positional argument, not an identifier
+/// error.
+#[derive(Debug, Clone)]
+struct ArgumentDraft {
+    name: String,
+    data_type: String,
+    mode: String,
+    default_expression: String,
+}
+
+/// Nested materialized-view index. All Index fields are live so confirm
+/// assembles from the draft, not a frozen original.
+#[derive(Debug, Clone)]
+struct MatViewIndexDraft {
+    id: EntityId,
+    name: String,
+    unique: bool,
+    method: String,
+    columns: Vec<IndexElementDraft>,
+    include: Vec<String>,
+    nulls_not_distinct: bool,
+    predicate: String,
+}
+
+/// View / routine / trigger fields the five task-20 editors edit.
+#[derive(Debug, Clone)]
+struct ExtraFields {
+    check_option: String,
+    security_barrier: bool,
+    security_invoker: bool,
+    populated: bool,
+    dependencies: Vec<DependencyDraft>,
+    arguments: Vec<ArgumentDraft>,
+    language: String,
+    volatility: String,
+    routine_security: String,
+    config_parameters: Vec<String>,
+    returns_set: bool,
+    strict: bool,
+    parallel_safety: String,
+    leakproof: bool,
+    estimated_cost: String,
+    estimated_rows: String,
+    timing: String,
+    event_insert: bool,
+    event_update: bool,
+    event_delete: bool,
+    event_truncate: bool,
+    level: String,
+    trigger_function: String,
+    trigger_function_external: bool,
+    trigger_arguments: Vec<String>,
+    update_of_enabled: bool,
+    update_of_columns: Vec<String>,
+    when_expression: String,
+    old_transition: String,
+    new_transition: String,
+    enabled: bool,
+    is_constraint_trigger: bool,
+    constraint_table: String,
+    constraint_table_external: bool,
+    matview_indexes: Vec<MatViewIndexDraft>,
+}
+
+impl Default for ExtraFields {
+    fn default() -> Self {
+        Self {
+            check_option: String::new(),
+            security_barrier: false,
+            security_invoker: false,
+            populated: true,
+            dependencies: Vec::new(),
+            arguments: Vec::new(),
+            language: "sql".to_string(),
+            volatility: "volatile".to_string(),
+            routine_security: "invoker".to_string(),
+            config_parameters: Vec::new(),
+            returns_set: false,
+            strict: false,
+            parallel_safety: "unsafe".to_string(),
+            leakproof: false,
+            estimated_cost: "100".to_string(),
+            estimated_rows: "0".to_string(),
+            timing: "after".to_string(),
+            event_insert: true,
+            event_update: false,
+            event_delete: false,
+            event_truncate: false,
+            level: "row".to_string(),
+            trigger_function: String::new(),
+            trigger_function_external: false,
+            trigger_arguments: Vec::new(),
+            update_of_enabled: false,
+            update_of_columns: Vec::new(),
+            when_expression: String::new(),
+            old_transition: String::new(),
+            new_transition: String::new(),
+            enabled: true,
+            is_constraint_trigger: false,
+            constraint_table: String::new(),
+            constraint_table_external: false,
+            matview_indexes: Vec::new(),
+        }
+    }
+}
+
+impl ExtraFields {
+    fn from_view(view: &View) -> Self {
+        Self {
+            check_option: match view.check_option() {
+                Some(CheckOption::Cascaded) => "cascaded".to_string(),
+                Some(CheckOption::Local) => "local".to_string(),
+                None => String::new(),
+            },
+            security_barrier: view.security_barrier(),
+            security_invoker: view.security_invoker(),
+            dependencies: view
+                .dependencies()
+                .iter()
+                .map(DependencyDraft::from_reference)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn from_materialized_view(view: &MaterializedView) -> Self {
+        Self {
+            populated: view.populated(),
+            matview_indexes: view
+                .indexes()
+                .iter()
+                .map(MatViewIndexDraft::from_index)
+                .collect(),
+            ..Self::from_view_like(view.dependencies())
+        }
+    }
+
+    fn from_view_like(dependencies: &[Reference]) -> Self {
+        Self {
+            dependencies: dependencies
+                .iter()
+                .map(DependencyDraft::from_reference)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn from_function(function: &Function) -> Self {
+        Self {
+            arguments: function
+                .arguments()
+                .iter()
+                .map(ArgumentDraft::from_argument)
+                .collect(),
+            language: function.language().as_str().to_string(),
+            volatility: volatility_slug(function.volatility()).to_string(),
+            routine_security: routine_security_slug(function.security()).to_string(),
+            config_parameters: function.config_parameters().to_vec(),
+            returns_set: function.returns_set(),
+            strict: function.strict(),
+            parallel_safety: parallel_safety_slug(function.parallel_safety()).to_string(),
+            leakproof: function.leakproof(),
+            estimated_cost: function.estimated_cost().to_string(),
+            estimated_rows: function.estimated_rows().to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn from_procedure(procedure: &Procedure) -> Self {
+        Self {
+            arguments: procedure
+                .arguments()
+                .iter()
+                .map(ArgumentDraft::from_argument)
+                .collect(),
+            language: procedure.language().as_str().to_string(),
+            routine_security: routine_security_slug(procedure.security()).to_string(),
+            config_parameters: procedure.config_parameters().to_vec(),
+            ..Self::default()
+        }
+    }
+
+    fn from_trigger(trigger: &Trigger) -> Self {
+        Self {
+            timing: trigger_timing_slug(trigger.timing()).to_string(),
+            event_insert: trigger.events().contains(&TriggerEvent::Insert),
+            event_update: trigger.events().contains(&TriggerEvent::Update),
+            event_delete: trigger.events().contains(&TriggerEvent::Delete),
+            event_truncate: trigger.events().contains(&TriggerEvent::Truncate),
+            level: trigger_level_slug(trigger.level()).to_string(),
+            trigger_function: trigger.function().qualified_name().to_string(),
+            trigger_function_external: trigger.function().external(),
+            trigger_arguments: trigger.arguments().to_vec(),
+            update_of_enabled: trigger.columns().is_some(),
+            update_of_columns: trigger
+                .columns()
+                .map(|columns| columns.to_vec())
+                .unwrap_or_default(),
+            when_expression: trigger.when_expression().unwrap_or("").to_string(),
+            old_transition: trigger
+                .old_transition_table_name()
+                .map(ObjectName::as_str)
+                .unwrap_or("")
+                .to_string(),
+            new_transition: trigger
+                .new_transition_table_name()
+                .map(ObjectName::as_str)
+                .unwrap_or("")
+                .to_string(),
+            enabled: trigger.enabled(),
+            is_constraint_trigger: trigger.is_constraint_trigger(),
+            constraint_table: trigger
+                .constraint_table()
+                .map(Reference::qualified_name)
+                .unwrap_or("")
+                .to_string(),
+            constraint_table_external: trigger.constraint_table().is_some_and(Reference::external),
+            ..Self::default()
+        }
+    }
+}
+
+impl DependencyDraft {
+    fn from_reference(reference: &Reference) -> Self {
+        Self {
+            qualified_name: reference.qualified_name().to_string(),
+            external: reference.external(),
+        }
+    }
+}
+
+impl ArgumentDraft {
+    fn new_default() -> Self {
+        Self {
+            name: String::new(),
+            data_type: "integer".to_string(),
+            mode: "in".to_string(),
+            default_expression: String::new(),
+        }
+    }
+
+    fn from_argument(argument: &Argument) -> Self {
+        Self {
+            name: argument
+                .name()
+                .map(ObjectName::as_str)
+                .unwrap_or("")
+                .to_string(),
+            data_type: argument.data_type().as_str().to_string(),
+            mode: argument_mode_slug(argument.mode()).to_string(),
+            default_expression: argument.default_expression().unwrap_or("").to_string(),
+        }
+    }
+}
+
+impl MatViewIndexDraft {
+    fn from_index(index: &Index) -> Self {
+        Self {
+            id: index.id().clone(),
+            name: index.name().as_str().to_string(),
+            unique: index.unique(),
+            method: index.method().as_str().to_string(),
+            columns: index
+                .columns()
+                .iter()
+                .map(IndexElementDraft::from_index_column)
+                .collect(),
+            include: index.include().to_vec(),
+            nulls_not_distinct: index.nulls_not_distinct(),
+            predicate: index.predicate().unwrap_or("").to_string(),
+        }
+    }
+}
+
 /// Live constraint / index fields the editors edit (model-files.md).
 #[derive(Debug, Clone)]
 struct ConstraintIndexFields {
@@ -174,6 +461,7 @@ struct PendingSession {
     selected_column: String,
     column_drafts: Vec<ColumnDraft>,
     constraint_index: ConstraintIndexFields,
+    extra: ExtraFields,
 }
 
 /// Backs [`crate::edit_session_bridge::EditSessionBridgeRust`].
@@ -452,6 +740,7 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index: ConstraintIndexFields::default(),
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
     }
@@ -482,6 +771,7 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index: ConstraintIndexFields::default(),
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -520,6 +810,7 @@ impl EditSessionState {
             selected_column,
             column_drafts,
             constraint_index: ConstraintIndexFields::default(),
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
     }
@@ -590,6 +881,7 @@ impl EditSessionState {
             selected_column,
             column_drafts,
             constraint_index: ConstraintIndexFields::default(),
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -627,6 +919,7 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index,
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -663,6 +956,7 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index,
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -695,6 +989,7 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index,
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
@@ -730,9 +1025,1048 @@ impl EditSessionState {
             selected_column: String::new(),
             column_drafts: Vec::new(),
             constraint_index,
+            extra: ExtraFields::default(),
         });
         self.clear_confirm_surface();
         true
+    }
+
+    /// Opens a view create draft in `schema`. Returns whether `schema` is
+    /// a non-blank identifier. Does not require the schema to exist —
+    /// confirm surfaces apply errors.
+    pub fn load_create_view(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_view(None, schema_name, default_new_view(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing view by schema and catalog name.
+    pub fn load_view(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, view)) = self.find_view(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(schema_name.clone(), view.name().clone(), EntityKind::View)
+        else {
+            return false;
+        };
+        self.open_view(Some(target), schema_name, view);
+        true
+    }
+
+    /// Opens a materialized-view create draft in `schema`.
+    pub fn load_create_materialized_view(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_materialized_view(None, schema_name, default_new_matview(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing materialized view by schema and catalog name.
+    pub fn load_materialized_view(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, materialized_view)) = self.find_materialized_view(schema, name)
+        else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            materialized_view.name().clone(),
+            EntityKind::MaterializedView,
+        ) else {
+            return false;
+        };
+        self.open_materialized_view(Some(target), schema_name, materialized_view);
+        true
+    }
+
+    /// Opens a function create draft in `schema`.
+    pub fn load_create_function(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_function(None, schema_name, default_new_function(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing function by schema and catalog name.
+    pub fn load_function(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, function)) = self.find_function(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            function.name().clone(),
+            EntityKind::Function,
+        ) else {
+            return false;
+        };
+        self.open_function(Some(target), schema_name, function);
+        true
+    }
+
+    /// Opens a procedure create draft in `schema`.
+    pub fn load_create_procedure(&mut self, schema: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_procedure(None, schema_name, default_new_procedure(self.draft_seq));
+        true
+    }
+
+    /// Loads an existing procedure by schema and catalog name.
+    pub fn load_procedure(&mut self, schema: &str, name: &str) -> bool {
+        let Some((schema_name, procedure)) = self.find_procedure(schema, name) else {
+            return false;
+        };
+        let Ok(target) = EntityRef::new(
+            schema_name.clone(),
+            procedure.name().clone(),
+            EntityKind::Procedure,
+        ) else {
+            return false;
+        };
+        self.open_procedure(Some(target), schema_name, procedure);
+        true
+    }
+
+    /// Opens a trigger create draft on `schema`.`table`. Does not require
+    /// the parent table to exist — confirm surfaces apply errors.
+    pub fn load_create_trigger(&mut self, schema: &str, table: &str) -> bool {
+        let Ok(schema_name) = ObjectName::new(schema) else {
+            return false;
+        };
+        let Ok(table_name) = ObjectName::new(table) else {
+            return false;
+        };
+        self.draft_seq += 1;
+        self.open_trigger(
+            None,
+            schema_name,
+            table_name,
+            default_new_trigger(self.draft_seq, schema),
+        );
+        true
+    }
+
+    /// Loads an existing trigger by parent table and catalog name.
+    pub fn load_trigger(&mut self, schema: &str, table: &str, name: &str) -> bool {
+        let Some((schema_name, table_name, trigger)) = self.find_trigger(schema, table, name)
+        else {
+            return false;
+        };
+        let Ok(target) = EntityRef::with_parent_table(
+            schema_name.clone(),
+            table_name.clone(),
+            trigger.name().clone(),
+            EntityKind::Trigger,
+        ) else {
+            return false;
+        };
+        self.open_trigger(Some(target), schema_name, table_name, trigger);
+        true
+    }
+
+    pub fn check_option(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.check_option.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_check_option(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.check_option = value.into();
+        }
+    }
+
+    pub fn security_barrier(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.security_barrier)
+    }
+
+    pub fn set_security_barrier(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.security_barrier = value;
+        }
+    }
+
+    pub fn security_invoker(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.security_invoker)
+    }
+
+    pub fn set_security_invoker(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.security_invoker = value;
+        }
+    }
+
+    pub fn populated(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.populated)
+    }
+
+    pub fn set_populated(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.populated = value;
+        }
+    }
+
+    pub fn language(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.language.as_str())
+            .unwrap_or("sql")
+    }
+
+    pub fn set_language(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.language = value.into();
+        }
+    }
+
+    pub fn volatility(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.volatility.as_str())
+            .unwrap_or("volatile")
+    }
+
+    pub fn set_volatility(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.volatility = value.into();
+        }
+    }
+
+    pub fn routine_security(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.routine_security.as_str())
+            .unwrap_or("invoker")
+    }
+
+    pub fn set_routine_security(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.routine_security = value.into();
+        }
+    }
+
+    pub fn returns_set(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.returns_set)
+    }
+
+    pub fn set_returns_set(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.returns_set = value;
+        }
+    }
+
+    pub fn strict(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.strict)
+    }
+
+    pub fn set_strict(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.strict = value;
+        }
+    }
+
+    pub fn parallel_safety(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.parallel_safety.as_str())
+            .unwrap_or("unsafe")
+    }
+
+    pub fn set_parallel_safety(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.parallel_safety = value.into();
+        }
+    }
+
+    pub fn leakproof(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.leakproof)
+    }
+
+    pub fn set_leakproof(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.leakproof = value;
+        }
+    }
+
+    pub fn estimated_cost(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.estimated_cost.as_str())
+            .unwrap_or("100")
+    }
+
+    pub fn set_estimated_cost(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.estimated_cost = value.into();
+        }
+    }
+
+    pub fn estimated_rows(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.estimated_rows.as_str())
+            .unwrap_or("0")
+    }
+
+    pub fn set_estimated_rows(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.estimated_rows = value.into();
+        }
+    }
+
+    pub fn trigger_timing(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.timing.as_str())
+            .unwrap_or("after")
+    }
+
+    pub fn set_trigger_timing(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.timing = value.into();
+        }
+    }
+
+    pub fn trigger_level(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.level.as_str())
+            .unwrap_or("row")
+    }
+
+    pub fn set_trigger_level(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.level = value.into();
+        }
+    }
+
+    pub fn trigger_function(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.trigger_function.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_trigger_function(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.trigger_function = value.into();
+        }
+    }
+
+    pub fn trigger_function_external(&self) -> bool {
+        self.extra()
+            .is_some_and(|extra| extra.trigger_function_external)
+    }
+
+    pub fn set_trigger_function_external(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.trigger_function_external = value;
+        }
+    }
+
+    pub fn when_expression(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.when_expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_when_expression(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.when_expression = value.into();
+        }
+    }
+
+    pub fn old_transition_table_name(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.old_transition.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_old_transition_table_name(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.old_transition = value.into();
+        }
+    }
+
+    pub fn new_transition_table_name(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.new_transition.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_new_transition_table_name(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.new_transition = value.into();
+        }
+    }
+
+    pub fn trigger_enabled(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.enabled)
+    }
+
+    pub fn set_trigger_enabled(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.enabled = value;
+        }
+    }
+
+    pub fn is_constraint_trigger(&self) -> bool {
+        self.extra()
+            .is_some_and(|extra| extra.is_constraint_trigger)
+    }
+
+    pub fn set_is_constraint_trigger(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.is_constraint_trigger = value;
+        }
+    }
+
+    pub fn constraint_table(&self) -> &str {
+        self.extra()
+            .map(|extra| extra.constraint_table.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_constraint_table(&mut self, value: impl Into<String>) {
+        if let Some(extra) = self.extra_mut() {
+            extra.constraint_table = value.into();
+        }
+    }
+
+    pub fn constraint_table_external(&self) -> bool {
+        self.extra()
+            .is_some_and(|extra| extra.constraint_table_external)
+    }
+
+    pub fn set_constraint_table_external(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.constraint_table_external = value;
+        }
+    }
+
+    pub fn event_insert(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.event_insert)
+    }
+
+    pub fn set_event_insert(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.event_insert = value;
+        }
+    }
+
+    pub fn event_update(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.event_update)
+    }
+
+    pub fn set_event_update(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.event_update = value;
+        }
+    }
+
+    pub fn event_delete(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.event_delete)
+    }
+
+    pub fn set_event_delete(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.event_delete = value;
+        }
+    }
+
+    pub fn event_truncate(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.event_truncate)
+    }
+
+    pub fn set_event_truncate(&mut self, value: bool) {
+        if let Some(extra) = self.extra_mut() {
+            extra.event_truncate = value;
+        }
+    }
+
+    pub fn dependency_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.dependencies.len())
+            .unwrap_or(0)
+    }
+
+    pub fn dependency_qualified_name(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.dependencies.get(index))
+            .map(|dependency| dependency.qualified_name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_dependency_qualified_name(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(dependency) = self
+            .extra_mut()
+            .and_then(|extra| extra.dependencies.get_mut(index))
+        {
+            dependency.qualified_name = value.into();
+        }
+    }
+
+    pub fn dependency_external(&self, index: usize) -> bool {
+        self.extra()
+            .and_then(|extra| extra.dependencies.get(index))
+            .is_some_and(|dependency| dependency.external)
+    }
+
+    pub fn set_dependency_external(&mut self, index: usize, value: bool) {
+        if let Some(dependency) = self
+            .extra_mut()
+            .and_then(|extra| extra.dependencies.get_mut(index))
+        {
+            dependency.external = value;
+        }
+    }
+
+    pub fn add_dependency(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.dependencies.push(DependencyDraft {
+                qualified_name: String::new(),
+                external: false,
+            });
+        }
+    }
+
+    pub fn remove_dependency(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.dependencies.len()
+        {
+            extra.dependencies.remove(index);
+        }
+    }
+
+    pub fn argument_count(&self) -> usize {
+        self.extra().map(|extra| extra.arguments.len()).unwrap_or(0)
+    }
+
+    pub fn argument_name(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.arguments.get(index))
+            .map(|argument| argument.name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_argument_name(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(argument) = self
+            .extra_mut()
+            .and_then(|extra| extra.arguments.get_mut(index))
+        {
+            argument.name = value.into();
+        }
+    }
+
+    pub fn argument_data_type(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.arguments.get(index))
+            .map(|argument| argument.data_type.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_argument_data_type(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(argument) = self
+            .extra_mut()
+            .and_then(|extra| extra.arguments.get_mut(index))
+        {
+            argument.data_type = value.into();
+        }
+    }
+
+    pub fn argument_mode(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.arguments.get(index))
+            .map(|argument| argument.mode.as_str())
+            .unwrap_or("in")
+    }
+
+    pub fn set_argument_mode(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(argument) = self
+            .extra_mut()
+            .and_then(|extra| extra.arguments.get_mut(index))
+        {
+            argument.mode = value.into();
+        }
+    }
+
+    pub fn argument_default_expression(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.arguments.get(index))
+            .map(|argument| argument.default_expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_argument_default_expression(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(argument) = self
+            .extra_mut()
+            .and_then(|extra| extra.arguments.get_mut(index))
+        {
+            argument.default_expression = value.into();
+        }
+    }
+
+    pub fn add_argument(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.arguments.push(ArgumentDraft::new_default());
+        }
+    }
+
+    pub fn remove_argument(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.arguments.len()
+        {
+            extra.arguments.remove(index);
+        }
+    }
+
+    pub fn config_parameter_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.config_parameters.len())
+            .unwrap_or(0)
+    }
+
+    pub fn config_parameter(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.config_parameters.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_config_parameter(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(parameter) = self
+            .extra_mut()
+            .and_then(|extra| extra.config_parameters.get_mut(index))
+        {
+            *parameter = value.into();
+        }
+    }
+
+    pub fn add_config_parameter(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.config_parameters.push(String::new());
+        }
+    }
+
+    pub fn remove_config_parameter(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.config_parameters.len()
+        {
+            extra.config_parameters.remove(index);
+        }
+    }
+
+    pub fn trigger_argument_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.trigger_arguments.len())
+            .unwrap_or(0)
+    }
+
+    pub fn trigger_argument(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.trigger_arguments.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_trigger_argument(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(argument) = self
+            .extra_mut()
+            .and_then(|extra| extra.trigger_arguments.get_mut(index))
+        {
+            *argument = value.into();
+        }
+    }
+
+    pub fn add_trigger_argument(&mut self) {
+        if let Some(extra) = self.extra_mut() {
+            extra.trigger_arguments.push(String::new());
+        }
+    }
+
+    pub fn remove_trigger_argument(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.trigger_arguments.len()
+        {
+            extra.trigger_arguments.remove(index);
+        }
+    }
+
+    pub fn update_of_enabled(&self) -> bool {
+        self.extra().is_some_and(|extra| extra.update_of_enabled)
+    }
+
+    /// Kind-switch for trigger `UPDATE OF` columns: injects a default
+    /// parent column when enabling an empty list.
+    pub fn apply_update_of_enabled(&mut self, enabled: bool) {
+        let column = self.default_picker_column();
+        let Some(extra) = self.extra_mut() else {
+            return;
+        };
+        extra.update_of_enabled = enabled;
+        if enabled && extra.update_of_columns.is_empty() {
+            extra.update_of_columns.push(column);
+        }
+    }
+
+    pub fn update_of_column_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.update_of_columns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn update_of_column(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.update_of_columns.get(index))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_update_of_column(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(column) = self
+            .extra_mut()
+            .and_then(|extra| extra.update_of_columns.get_mut(index))
+        {
+            *column = value.into();
+        }
+    }
+
+    pub fn add_update_of_column(&mut self) {
+        let column = self.default_picker_column();
+        if let Some(extra) = self.extra_mut() {
+            extra.update_of_columns.push(column);
+            extra.update_of_enabled = true;
+        }
+    }
+
+    pub fn remove_update_of_column(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.update_of_columns.len()
+        {
+            extra.update_of_columns.remove(index);
+        }
+    }
+
+    pub fn mat_view_index_count(&self) -> usize {
+        self.extra()
+            .map(|extra| extra.matview_indexes.len())
+            .unwrap_or(0)
+    }
+
+    pub fn mat_view_index_name(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.matview_indexes.get(index))
+            .map(|draft| draft.name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_name(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(draft) = self
+            .extra_mut()
+            .and_then(|extra| extra.matview_indexes.get_mut(index))
+        {
+            draft.name = value.into();
+        }
+    }
+
+    pub fn mat_view_index_unique(&self, index: usize) -> bool {
+        self.extra()
+            .and_then(|extra| extra.matview_indexes.get(index))
+            .is_some_and(|draft| draft.unique)
+    }
+
+    pub fn set_mat_view_index_unique(&mut self, index: usize, value: bool) {
+        if let Some(draft) = self
+            .extra_mut()
+            .and_then(|extra| extra.matview_indexes.get_mut(index))
+        {
+            draft.unique = value;
+        }
+    }
+
+    pub fn mat_view_index_method(&self, index: usize) -> &str {
+        self.extra()
+            .and_then(|extra| extra.matview_indexes.get(index))
+            .map(|draft| draft.method.as_str())
+            .unwrap_or("btree")
+    }
+
+    pub fn set_mat_view_index_method(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(draft) = self
+            .extra_mut()
+            .and_then(|extra| extra.matview_indexes.get_mut(index))
+        {
+            draft.method = value.into();
+        }
+    }
+
+    pub fn add_mat_view_index(&mut self) {
+        self.draft_seq += 1;
+        let seq = self.draft_seq;
+        let column = self.default_picker_column();
+        if let Some(extra) = self.extra_mut() {
+            extra
+                .matview_indexes
+                .push(MatViewIndexDraft::from_index(&default_btree_index(
+                    seq, &column,
+                )));
+        }
+    }
+
+    pub fn remove_mat_view_index(&mut self, index: usize) {
+        if let Some(extra) = self.extra_mut()
+            && index < extra.matview_indexes.len()
+        {
+            extra.matview_indexes.remove(index);
+        }
+    }
+
+    pub fn mat_view_index_column_count(&self, index: usize) -> usize {
+        self.mat_view_index(index)
+            .map(|draft| draft.columns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn add_mat_view_index_column(&mut self, index: usize) {
+        let column = self.default_picker_column();
+        if let Some(draft) = self.mat_view_index_mut(index) {
+            draft.columns.push(IndexElementDraft::new_column(column));
+        }
+    }
+
+    pub fn remove_mat_view_index_column(&mut self, index: usize, column: usize) {
+        if let Some(draft) = self.mat_view_index_mut(index)
+            && column < draft.columns.len()
+        {
+            draft.columns.remove(column);
+        }
+    }
+
+    pub fn mat_view_index_column_uses_expression(&self, index: usize, column: usize) -> bool {
+        self.mat_view_index_element(index, column)
+            .is_some_and(|element| element.uses_expression)
+    }
+
+    pub fn set_mat_view_index_column_uses_expression(
+        &mut self,
+        index: usize,
+        column: usize,
+        uses_expression: bool,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.uses_expression = uses_expression;
+        }
+    }
+
+    pub fn mat_view_index_column_name(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.column.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_name(
+        &mut self,
+        index: usize,
+        column: usize,
+        name: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.column = name.into();
+        }
+    }
+
+    pub fn mat_view_index_column_expression(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.expression.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_expression(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.expression = value.into();
+        }
+    }
+
+    pub fn mat_view_index_column_operator_class(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.operator_class.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_operator_class(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.operator_class = value.into();
+        }
+    }
+
+    pub fn mat_view_index_column_operator_class_parameters(
+        &self,
+        index: usize,
+        column: usize,
+    ) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.operator_class_parameters.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_operator_class_parameters(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.operator_class_parameters = value.into();
+        }
+    }
+
+    pub fn mat_view_index_column_sort_order(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.sort_order.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_sort_order(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.sort_order = value.into();
+        }
+    }
+
+    pub fn mat_view_index_column_nulls_order(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.nulls_order.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_nulls_order(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.nulls_order = value.into();
+        }
+    }
+
+    pub fn mat_view_index_column_collation(&self, index: usize, column: usize) -> &str {
+        self.mat_view_index_element(index, column)
+            .map(|element| element.collation.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_column_collation(
+        &mut self,
+        index: usize,
+        column: usize,
+        value: impl Into<String>,
+    ) {
+        if let Some(element) = self.mat_view_index_element_mut(index, column) {
+            element.collation = value.into();
+        }
+    }
+
+    pub fn mat_view_index_include_count(&self, index: usize) -> usize {
+        self.mat_view_index(index)
+            .map(|draft| draft.include.len())
+            .unwrap_or(0)
+    }
+
+    pub fn mat_view_index_include(&self, index: usize, include: usize) -> &str {
+        self.mat_view_index(index)
+            .and_then(|draft| draft.include.get(include))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_include(
+        &mut self,
+        index: usize,
+        include: usize,
+        name: impl Into<String>,
+    ) {
+        if let Some(slot) = self
+            .mat_view_index_mut(index)
+            .and_then(|draft| draft.include.get_mut(include))
+        {
+            *slot = name.into();
+        }
+    }
+
+    pub fn add_mat_view_index_include(&mut self, index: usize) {
+        let column = self.default_picker_column();
+        if let Some(draft) = self.mat_view_index_mut(index) {
+            draft.include.push(column);
+        }
+    }
+
+    pub fn remove_mat_view_index_include(&mut self, index: usize, include: usize) {
+        if let Some(draft) = self.mat_view_index_mut(index)
+            && include < draft.include.len()
+        {
+            draft.include.remove(include);
+        }
+    }
+
+    pub fn mat_view_index_nulls_not_distinct(&self, index: usize) -> bool {
+        self.mat_view_index(index)
+            .is_some_and(|draft| draft.nulls_not_distinct)
+    }
+
+    pub fn set_mat_view_index_nulls_not_distinct(&mut self, index: usize, value: bool) {
+        if let Some(draft) = self.mat_view_index_mut(index) {
+            draft.nulls_not_distinct = value;
+        }
+    }
+
+    pub fn mat_view_index_predicate(&self, index: usize) -> &str {
+        self.mat_view_index(index)
+            .map(|draft| draft.predicate.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_mat_view_index_predicate(&mut self, index: usize, value: impl Into<String>) {
+        if let Some(draft) = self.mat_view_index_mut(index) {
+            draft.predicate = value.into();
+        }
+    }
+
+    fn mat_view_index(&self, index: usize) -> Option<&MatViewIndexDraft> {
+        self.extra()
+            .and_then(|extra| extra.matview_indexes.get(index))
+    }
+
+    fn mat_view_index_mut(&mut self, index: usize) -> Option<&mut MatViewIndexDraft> {
+        self.extra_mut()
+            .and_then(|extra| extra.matview_indexes.get_mut(index))
+    }
+
+    fn mat_view_index_element(&self, index: usize, column: usize) -> Option<&IndexElementDraft> {
+        self.mat_view_index(index)
+            .and_then(|draft| draft.columns.get(column))
+    }
+
+    fn mat_view_index_element_mut(
+        &mut self,
+        index: usize,
+        column: usize,
+    ) -> Option<&mut IndexElementDraft> {
+        self.mat_view_index_mut(index)
+            .and_then(|draft| draft.columns.get_mut(column))
     }
 
     pub fn constraint_kind(&self) -> &str {
@@ -1787,6 +3121,14 @@ impl EditSessionState {
         self.apply_error_key = None;
     }
 
+    fn extra(&self) -> Option<&ExtraFields> {
+        self.pending.as_ref().map(|pending| &pending.extra)
+    }
+
+    fn extra_mut(&mut self) -> Option<&mut ExtraFields> {
+        self.pending.as_mut().map(|pending| &mut pending.extra)
+    }
+
     fn columns_of(&self, schema: &str, table: &str) -> Option<Vec<String>> {
         self.service
             .schemas()
@@ -1866,6 +3208,234 @@ impl EditSessionState {
                             candidate.name().clone(),
                             found.name().clone(),
                             index.clone(),
+                        )
+                    })
+            })
+        })
+    }
+
+    fn open_view(&mut self, target: Option<EntityRef>, schema: ObjectName, view: View) {
+        let name = view.name().as_str().to_string();
+        let comment = view.comment().unwrap_or("").to_string();
+        let sql_body = view.definition().as_str().to_string();
+        let column_drafts = view
+            .columns()
+            .iter()
+            .map(ColumnDraft::from_view_column)
+            .collect();
+        let extra = ExtraFields::from_view(&view);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::View { schema, view },
+            name,
+            comment,
+            unlogged: false,
+            sql_body,
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_materialized_view(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        materialized_view: MaterializedView,
+    ) {
+        let name = materialized_view.name().as_str().to_string();
+        let comment = materialized_view.comment().unwrap_or("").to_string();
+        let sql_body = materialized_view.definition().as_str().to_string();
+        let column_drafts = materialized_view
+            .columns()
+            .iter()
+            .map(ColumnDraft::from_view_column)
+            .collect();
+        let extra = ExtraFields::from_materialized_view(&materialized_view);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::MaterializedView {
+                schema,
+                materialized_view,
+            },
+            name,
+            comment,
+            unlogged: false,
+            sql_body,
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts,
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_function(&mut self, target: Option<EntityRef>, schema: ObjectName, function: Function) {
+        let name = function.name().as_str().to_string();
+        let comment = function.comment().unwrap_or("").to_string();
+        let sql_body = function.source_code().as_str().to_string();
+        let data_type = function.return_type().as_str().to_string();
+        let extra = ExtraFields::from_function(&function);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Function { schema, function },
+            name,
+            comment,
+            unlogged: false,
+            sql_body,
+            data_type,
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_procedure(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        procedure: Procedure,
+    ) {
+        let name = procedure.name().as_str().to_string();
+        let comment = procedure.comment().unwrap_or("").to_string();
+        let sql_body = procedure.source_code().as_str().to_string();
+        let extra = ExtraFields::from_procedure(&procedure);
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Procedure { schema, procedure },
+            name,
+            comment,
+            unlogged: false,
+            sql_body,
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index: ConstraintIndexFields::default(),
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn open_trigger(
+        &mut self,
+        target: Option<EntityRef>,
+        schema: ObjectName,
+        table: ObjectName,
+        trigger: Trigger,
+    ) {
+        let name = trigger.name().as_str().to_string();
+        let comment = trigger.comment().unwrap_or("").to_string();
+        let extra = ExtraFields::from_trigger(&trigger);
+        let constraint_index = ConstraintIndexFields {
+            deferrable: trigger.deferrable(),
+            initially_deferred: trigger.initially_deferred(),
+            ..ConstraintIndexFields::default()
+        };
+        self.pending = Some(PendingSession {
+            target,
+            draft: EntityDraft::Trigger {
+                schema,
+                table,
+                trigger,
+            },
+            name,
+            comment,
+            unlogged: false,
+            sql_body: String::new(),
+            data_type: String::new(),
+            selected_column: String::new(),
+            column_drafts: Vec::new(),
+            constraint_index,
+            extra,
+        });
+        self.clear_confirm_surface();
+    }
+
+    fn find_view(&self, schema: &str, name: &str) -> Option<(ObjectName, View)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .views()
+                .iter()
+                .find(|view| view.name().as_str() == name)
+                .map(|view| (candidate.name().clone(), view.clone()))
+        })
+    }
+
+    fn find_materialized_view(
+        &self,
+        schema: &str,
+        name: &str,
+    ) -> Option<(ObjectName, MaterializedView)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .materialized_views()
+                .iter()
+                .find(|view| view.name().as_str() == name)
+                .map(|view| (candidate.name().clone(), view.clone()))
+        })
+    }
+
+    fn find_function(&self, schema: &str, name: &str) -> Option<(ObjectName, Function)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .functions()
+                .iter()
+                .find(|function| function.name().as_str() == name)
+                .map(|function| (candidate.name().clone(), function.clone()))
+        })
+    }
+
+    fn find_procedure(&self, schema: &str, name: &str) -> Option<(ObjectName, Procedure)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate
+                .procedures()
+                .iter()
+                .find(|procedure| procedure.name().as_str() == name)
+                .map(|procedure| (candidate.name().clone(), procedure.clone()))
+        })
+    }
+
+    fn find_trigger(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Option<(ObjectName, ObjectName, Trigger)> {
+        self.service.schemas().iter().find_map(|candidate| {
+            if candidate.name().as_str() != schema {
+                return None;
+            }
+            candidate.tables().iter().find_map(|found| {
+                if found.name().as_str() != table {
+                    return None;
+                }
+                found
+                    .triggers()
+                    .iter()
+                    .find(|trigger| trigger.name().as_str() == name)
+                    .map(|trigger| {
+                        (
+                            candidate.name().clone(),
+                            found.name().clone(),
+                            trigger.clone(),
                         )
                     })
             })
@@ -1962,6 +3532,34 @@ fn rewrite_draft(
             schema: schema.clone(),
             table: table.clone(),
             index: assemble_index(index, name, &pending.constraint_index)?,
+        }),
+        EntityDraft::View { schema, view } => Ok(EntityDraft::View {
+            schema: schema.clone(),
+            view: assemble_view(view, name, pending)?,
+        }),
+        EntityDraft::MaterializedView {
+            schema,
+            materialized_view,
+        } => Ok(EntityDraft::MaterializedView {
+            schema: schema.clone(),
+            materialized_view: assemble_materialized_view(materialized_view, name, pending)?,
+        }),
+        EntityDraft::Function { schema, function } => Ok(EntityDraft::Function {
+            schema: schema.clone(),
+            function: assemble_function(function, name, pending)?,
+        }),
+        EntityDraft::Procedure { schema, procedure } => Ok(EntityDraft::Procedure {
+            schema: schema.clone(),
+            procedure: assemble_procedure(procedure, name, pending)?,
+        }),
+        EntityDraft::Trigger {
+            schema,
+            table,
+            trigger,
+        } => Ok(EntityDraft::Trigger {
+            schema: schema.clone(),
+            table: table.clone(),
+            trigger: assemble_trigger(trigger, name, pending)?,
         }),
         other => Ok(other.clone()),
     }
@@ -2197,6 +3795,643 @@ fn assemble_index(
     ))
 }
 
+fn assemble_view(
+    original: &View,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<View, Vec<Diagnostic>> {
+    let columns = assemble_view_columns(&pending.column_drafts)?;
+    let definition = definition_from_body(&pending.sql_body)?;
+    let dependencies = assemble_dependencies(&pending.extra.dependencies)?;
+    Ok(View::new(
+        original.id().clone(),
+        name,
+        columns,
+        definition,
+        dependencies,
+        check_option_from(&pending.extra.check_option),
+        pending.extra.security_barrier,
+        pending.extra.security_invoker,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_materialized_view(
+    original: &MaterializedView,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<MaterializedView, Vec<Diagnostic>> {
+    let columns = assemble_view_columns(&pending.column_drafts)?;
+    let definition = definition_from_body(&pending.sql_body)?;
+    let dependencies = assemble_dependencies(&pending.extra.dependencies)?;
+    let indexes = assemble_matview_indexes(&pending.extra.matview_indexes)?;
+    Ok(MaterializedView::new(
+        original.id().clone(),
+        name,
+        columns,
+        definition,
+        dependencies,
+        pending.extra.populated,
+        indexes,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_function(
+    original: &Function,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Function, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let arguments = match assemble_arguments(&pending.extra.arguments) {
+        Ok(arguments) => arguments,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            Vec::new()
+        }
+    };
+    let return_type = match DataType::new(&pending.data_type) {
+        Ok(data_type) => Some(data_type),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("returnType", &pending.data_type)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let language = match Language::new(&pending.extra.language) {
+        Ok(language) => Some(language),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("language", &pending.extra.language)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let source_code = match source_code_from_body(&pending.sql_body) {
+        Ok(source_code) => Some(source_code),
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    diagnostics.extend(config_parameter_diagnostics(
+        &pending.extra.config_parameters,
+    ));
+    let estimated_cost = match parse_f64(&pending.extra.estimated_cost) {
+        Some(value) => value,
+        None => {
+            diagnostics.extend(
+                validate_identifier("estimatedCost", "")
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            100.0
+        }
+    };
+    let estimated_rows = match parse_f64(&pending.extra.estimated_rows) {
+        Some(value) => value,
+        None => {
+            diagnostics.extend(
+                validate_identifier("estimatedRows", "")
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            0.0
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(Function::new(
+        original.id().clone(),
+        name,
+        arguments,
+        return_type.expect("return type assembled"),
+        pending.extra.returns_set,
+        language.expect("language assembled"),
+        volatility_from(&pending.extra.volatility),
+        routine_security_from(&pending.extra.routine_security),
+        pending.extra.config_parameters.clone(),
+        pending.extra.strict,
+        parallel_safety_from(&pending.extra.parallel_safety),
+        pending.extra.leakproof,
+        estimated_cost,
+        estimated_rows,
+        source_code.expect("source code assembled"),
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_procedure(
+    original: &Procedure,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Procedure, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let arguments = match assemble_arguments(&pending.extra.arguments) {
+        Ok(arguments) => arguments,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            Vec::new()
+        }
+    };
+    let language = match Language::new(&pending.extra.language) {
+        Ok(language) => Some(language),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("language", &pending.extra.language)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let source_code = match source_code_from_body(&pending.sql_body) {
+        Ok(source_code) => Some(source_code),
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    diagnostics.extend(config_parameter_diagnostics(
+        &pending.extra.config_parameters,
+    ));
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(Procedure::new(
+        original.id().clone(),
+        name,
+        arguments,
+        language.expect("language assembled"),
+        routine_security_from(&pending.extra.routine_security),
+        pending.extra.config_parameters.clone(),
+        source_code.expect("source code assembled"),
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_trigger(
+    original: &Trigger,
+    name: ObjectName,
+    pending: &PendingSession,
+) -> Result<Trigger, Vec<Diagnostic>> {
+    let extra = &pending.extra;
+    let mut diagnostics = Vec::new();
+    let function = match Reference::new(&extra.trigger_function, extra.trigger_function_external) {
+        Ok(function) => Some(function),
+        Err(_) => {
+            diagnostics.extend(
+                validate_identifier("function", &extra.trigger_function)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+            None
+        }
+    };
+    let old_transition = match optional_object_name(&extra.old_transition, "oldTransitionTableName")
+    {
+        Ok(name) => name,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    let new_transition = match optional_object_name(&extra.new_transition, "newTransitionTableName")
+    {
+        Ok(name) => name,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    let constraint_trigger = match assemble_constraint_trigger(extra, pending) {
+        Ok(details) => details,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    let events = trigger_events(extra);
+    if events.is_empty() {
+        diagnostics.extend(
+            validate_identifier("events", "")
+                .diagnostics()
+                .iter()
+                .cloned(),
+        );
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    let columns = if extra.update_of_enabled {
+        Some(extra.update_of_columns.clone())
+    } else {
+        None
+    };
+    Ok(Trigger::new(
+        original.id().clone(),
+        name,
+        trigger_timing_from(&extra.timing),
+        events,
+        trigger_level_from(&extra.level),
+        function.expect("function assembled"),
+        extra.trigger_arguments.clone(),
+        columns,
+        optional_text(&extra.when_expression),
+        old_transition,
+        new_transition,
+        extra.enabled,
+        constraint_trigger,
+        optional_text(&pending.comment),
+    ))
+}
+
+fn assemble_constraint_trigger(
+    extra: &ExtraFields,
+    pending: &PendingSession,
+) -> Result<Option<ConstraintTriggerDetails>, Vec<Diagnostic>> {
+    if !extra.is_constraint_trigger {
+        return Ok(None);
+    }
+    let constraint_table = if extra.constraint_table.is_empty() {
+        None
+    } else {
+        match Reference::new(&extra.constraint_table, extra.constraint_table_external) {
+            Ok(reference) => Some(reference),
+            Err(_) => {
+                return Err(
+                    validate_identifier("constraintTable", &extra.constraint_table)
+                        .diagnostics()
+                        .to_vec(),
+                );
+            }
+        }
+    };
+    Ok(Some(ConstraintTriggerDetails::new(
+        deferrability_from(
+            pending.constraint_index.deferrable,
+            pending.constraint_index.initially_deferred,
+        ),
+        constraint_table,
+    )))
+}
+
+fn assemble_view_columns(drafts: &[ColumnDraft]) -> Result<Vec<ViewColumn>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut columns = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let name_path = FieldPath::new("columns").at(index).field("name");
+        let type_path = FieldPath::new("columns").at(index).field("dataType");
+        let object_name = match ObjectName::new(&draft.name) {
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&name_path.to_string(), &draft.name)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+            Ok(name) => Some(name),
+        };
+        let data_type = match DataType::new(&draft.data_type) {
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&type_path.to_string(), &draft.data_type)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+            Ok(data_type) => Some(data_type),
+        };
+        let (Some(object_name), Some(data_type)) = (object_name, data_type) else {
+            continue;
+        };
+        columns.push(ViewColumn::new(
+            object_name,
+            data_type,
+            optional_text(&draft.comment),
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(columns)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn assemble_dependencies(drafts: &[DependencyDraft]) -> Result<Vec<Reference>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut dependencies = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let path = FieldPath::new("dependencies").at(index).to_string();
+        match Reference::new(&draft.qualified_name, draft.external) {
+            Ok(reference) => dependencies.push(reference),
+            Err(_) => diagnostics.extend(
+                validate_identifier(&path, &draft.qualified_name)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            ),
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(dependencies)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn assemble_arguments(drafts: &[ArgumentDraft]) -> Result<Vec<Argument>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut arguments = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let type_path = FieldPath::new("arguments").at(index).field("dataType");
+        let data_type = match DataType::new(&draft.data_type) {
+            Ok(data_type) => Some(data_type),
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&type_path.to_string(), &draft.data_type)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+        };
+        let argument_name = if draft.name.is_empty() {
+            None
+        } else {
+            let name_path = FieldPath::new("arguments").at(index).field("name");
+            match ObjectName::new(&draft.name) {
+                Ok(name) => Some(name),
+                Err(_) => {
+                    diagnostics.extend(
+                        validate_identifier(&name_path.to_string(), &draft.name)
+                            .diagnostics()
+                            .iter()
+                            .cloned(),
+                    );
+                    None
+                }
+            }
+        };
+        let Some(data_type) = data_type else {
+            continue;
+        };
+        if !draft.name.is_empty() && argument_name.is_none() {
+            continue;
+        }
+        arguments.push(Argument::new(
+            argument_name,
+            data_type,
+            argument_mode_from(&draft.mode),
+            optional_text(&draft.default_expression),
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(arguments)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn assemble_matview_indexes(drafts: &[MatViewIndexDraft]) -> Result<Vec<Index>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut indexes = Vec::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        let name_path = FieldPath::new("indexes").at(index).field("name");
+        let method_path = FieldPath::new("indexes").at(index).field("method");
+        let object_name = match ObjectName::new(&draft.name) {
+            Ok(name) => Some(name),
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&name_path.to_string(), &draft.name)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+        };
+        let method = match AccessMethod::new(&draft.method) {
+            Ok(method) => Some(method),
+            Err(_) => {
+                diagnostics.extend(
+                    validate_identifier(&method_path.to_string(), &draft.method)
+                        .diagnostics()
+                        .iter()
+                        .cloned(),
+                );
+                None
+            }
+        };
+        let (Some(object_name), Some(method)) = (object_name, method) else {
+            continue;
+        };
+        indexes.push(Index::new(
+            draft.id.clone(),
+            object_name,
+            draft.unique,
+            method,
+            draft
+                .columns
+                .iter()
+                .map(IndexElementDraft::to_index_column)
+                .collect(),
+            draft.include.clone(),
+            draft.nulls_not_distinct,
+            optional_text(&draft.predicate),
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(indexes)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+fn definition_from_body(sql_body: &str) -> Result<Definition, Vec<Diagnostic>> {
+    Definition::new(sql_body).map_err(|_| {
+        validate_identifier("definition", sql_body)
+            .diagnostics()
+            .to_vec()
+    })
+}
+
+fn source_code_from_body(sql_body: &str) -> Result<SourceCode, Vec<Diagnostic>> {
+    SourceCode::new(sql_body).map_err(|_| {
+        validate_identifier("sourceCode", sql_body)
+            .diagnostics()
+            .to_vec()
+    })
+}
+
+fn config_parameter_diagnostics(parameters: &[String]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for (index, parameter) in parameters.iter().enumerate() {
+        if parameter.trim().is_empty() {
+            let path = FieldPath::new("configParameters").at(index).to_string();
+            diagnostics.extend(
+                validate_identifier(&path, parameter)
+                    .diagnostics()
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    diagnostics
+}
+
+fn optional_object_name(value: &str, field: &str) -> Result<Option<ObjectName>, Vec<Diagnostic>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match ObjectName::new(value) {
+        Ok(name) => Ok(Some(name)),
+        Err(_) => Err(validate_identifier(field, value).diagnostics().to_vec()),
+    }
+}
+
+fn check_option_from(value: &str) -> Option<CheckOption> {
+    match value {
+        "cascaded" => Some(CheckOption::Cascaded),
+        "local" => Some(CheckOption::Local),
+        _ => None,
+    }
+}
+
+fn volatility_from(value: &str) -> Volatility {
+    match value {
+        "immutable" => Volatility::Immutable,
+        "stable" => Volatility::Stable,
+        _ => Volatility::Volatile,
+    }
+}
+
+fn parallel_safety_from(value: &str) -> ParallelSafety {
+    match value {
+        "safe" => ParallelSafety::Safe,
+        "restricted" => ParallelSafety::Restricted,
+        _ => ParallelSafety::Unsafe,
+    }
+}
+
+fn routine_security_from(value: &str) -> RoutineSecurity {
+    match value {
+        "definer" => RoutineSecurity::Definer,
+        _ => RoutineSecurity::Invoker,
+    }
+}
+
+fn argument_mode_from(value: &str) -> ArgumentMode {
+    match value {
+        "out" => ArgumentMode::Out,
+        "inout" => ArgumentMode::InOut,
+        "variadic" => ArgumentMode::Variadic,
+        "table" => ArgumentMode::Table,
+        _ => ArgumentMode::In,
+    }
+}
+
+fn trigger_timing_from(value: &str) -> TriggerTiming {
+    match value {
+        "before" => TriggerTiming::Before,
+        "insteadOf" => TriggerTiming::InsteadOf,
+        _ => TriggerTiming::After,
+    }
+}
+
+fn trigger_level_from(value: &str) -> TriggerLevel {
+    match value {
+        "statement" => TriggerLevel::Statement,
+        _ => TriggerLevel::Row,
+    }
+}
+
+fn trigger_events(extra: &ExtraFields) -> Vec<TriggerEvent> {
+    let mut events = Vec::new();
+    if extra.event_insert {
+        events.push(TriggerEvent::Insert);
+    }
+    if extra.event_update {
+        events.push(TriggerEvent::Update);
+    }
+    if extra.event_delete {
+        events.push(TriggerEvent::Delete);
+    }
+    if extra.event_truncate {
+        events.push(TriggerEvent::Truncate);
+    }
+    events
+}
+
+fn parse_f64(value: &str) -> Option<f64> {
+    value.parse().ok()
+}
+
+fn volatility_slug(value: Volatility) -> &'static str {
+    match value {
+        Volatility::Immutable => "immutable",
+        Volatility::Stable => "stable",
+        Volatility::Volatile => "volatile",
+    }
+}
+
+fn parallel_safety_slug(value: ParallelSafety) -> &'static str {
+    match value {
+        ParallelSafety::Safe => "safe",
+        ParallelSafety::Restricted => "restricted",
+        ParallelSafety::Unsafe => "unsafe",
+    }
+}
+
+fn routine_security_slug(value: RoutineSecurity) -> &'static str {
+    match value {
+        RoutineSecurity::Invoker => "invoker",
+        RoutineSecurity::Definer => "definer",
+    }
+}
+
+fn argument_mode_slug(value: ArgumentMode) -> &'static str {
+    match value {
+        ArgumentMode::In => "in",
+        ArgumentMode::Out => "out",
+        ArgumentMode::InOut => "inout",
+        ArgumentMode::Variadic => "variadic",
+        ArgumentMode::Table => "table",
+    }
+}
+
+fn trigger_timing_slug(value: TriggerTiming) -> &'static str {
+    match value {
+        TriggerTiming::Before => "before",
+        TriggerTiming::After => "after",
+        TriggerTiming::InsteadOf => "insteadOf",
+    }
+}
+
+fn trigger_level_slug(value: TriggerLevel) -> &'static str {
+    match value {
+        TriggerLevel::Row => "row",
+        TriggerLevel::Statement => "statement",
+    }
+}
+
 fn deferrability_from(deferrable: bool, initially_deferred: bool) -> Deferrability {
     if deferrable {
         Deferrability::Deferrable { initially_deferred }
@@ -2366,6 +4601,95 @@ fn default_new_table(seq: u64) -> Table {
         Vec::new(),
         pg_schema_core::model::RowSecurity::new(false, false),
         Vec::new(),
+        None,
+        None,
+    )
+}
+
+fn default_new_view(seq: u64) -> View {
+    View::new(
+        EntityId::new(format!("vw_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("view").expect("default view name is non-blank"),
+        vec![ViewColumn::new(
+            ObjectName::new("column_1").expect("default column name is non-blank"),
+            DataType::new("integer").expect("integer is a non-blank type"),
+            None,
+        )],
+        Definition::new("SELECT 1").expect("default view body is non-blank"),
+        Vec::new(),
+        None,
+        false,
+        false,
+        None,
+    )
+}
+
+fn default_new_matview(seq: u64) -> MaterializedView {
+    MaterializedView::new(
+        EntityId::new(format!("mvw_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("matview").expect("default matview name is non-blank"),
+        vec![ViewColumn::new(
+            ObjectName::new("column_1").expect("default column name is non-blank"),
+            DataType::new("integer").expect("integer is a non-blank type"),
+            None,
+        )],
+        Definition::new("SELECT 1").expect("default matview body is non-blank"),
+        Vec::new(),
+        true,
+        Vec::new(),
+        None,
+    )
+}
+
+fn default_new_function(seq: u64) -> Function {
+    Function::new(
+        EntityId::new(format!("fn_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("function").expect("default function name is non-blank"),
+        Vec::new(),
+        DataType::new("integer").expect("integer is a non-blank type"),
+        false,
+        Language::new("sql").expect("sql is a non-blank language"),
+        Volatility::Volatile,
+        RoutineSecurity::Invoker,
+        Vec::new(),
+        false,
+        ParallelSafety::Unsafe,
+        false,
+        100.0,
+        0.0,
+        SourceCode::new("SELECT 1").expect("default function body is non-blank"),
+        None,
+    )
+}
+
+fn default_new_procedure(seq: u64) -> Procedure {
+    Procedure::new(
+        EntityId::new(format!("prc_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("procedure").expect("default procedure name is non-blank"),
+        Vec::new(),
+        Language::new("sql").expect("sql is a non-blank language"),
+        RoutineSecurity::Invoker,
+        Vec::new(),
+        SourceCode::new("SELECT 1").expect("default procedure body is non-blank"),
+        None,
+    )
+}
+
+fn default_new_trigger(seq: u64, schema: &str) -> Trigger {
+    Trigger::new(
+        EntityId::new(format!("trg_draft_{seq}")).expect("draft id is non-blank"),
+        ObjectName::new("trigger").expect("default trigger name is non-blank"),
+        TriggerTiming::After,
+        vec![TriggerEvent::Insert],
+        TriggerLevel::Row,
+        Reference::new(format!("{schema}.fn"), false)
+            .expect("default trigger function is non-blank"),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        true,
         None,
         None,
     )
@@ -2712,6 +5036,14 @@ impl ColumnDraft {
         }
     }
 
+    fn from_view_column(column: &ViewColumn) -> Self {
+        let mut draft = Self::new_default(1);
+        draft.name = column.name().as_str().to_string();
+        draft.data_type = column.data_type().as_str().to_string();
+        draft.comment = column.comment().unwrap_or("").to_string();
+        draft
+    }
+
     fn from_column(column: &Column) -> Self {
         let mut draft = Self {
             id: column.id().clone(),
@@ -2839,6 +5171,19 @@ fn identifier_warning_names(operation: &EditOperation) -> Vec<(String, String)> 
             EntityDraft::Index { index, .. } => {
                 vec![("name".into(), index.name().as_str().to_string())]
             }
+            EntityDraft::View { view, .. } => view_identifier_warning_names(view),
+            EntityDraft::MaterializedView {
+                materialized_view, ..
+            } => materialized_view_identifier_warning_names(materialized_view),
+            EntityDraft::Function { function, .. } => {
+                routine_identifier_warning_names(function.name(), function.arguments())
+            }
+            EntityDraft::Procedure { procedure, .. } => {
+                routine_identifier_warning_names(procedure.name(), procedure.arguments())
+            }
+            EntityDraft::Trigger { trigger, .. } => {
+                vec![("name".into(), trigger.name().as_str().to_string())]
+            }
             _ => Vec::new(),
         },
         EditOperation::Delete(_) => Vec::new(),
@@ -2873,6 +5218,60 @@ fn table_identifier_warning_names(table: &Table) -> Vec<(String, String)> {
                 .to_string(),
             index_def.name().as_str().to_string(),
         ));
+    }
+    names
+}
+
+fn view_identifier_warning_names(view: &View) -> Vec<(String, String)> {
+    view_like_column_warning_names(view.name(), view.columns())
+}
+
+fn materialized_view_identifier_warning_names(view: &MaterializedView) -> Vec<(String, String)> {
+    let mut names = view_like_column_warning_names(view.name(), view.columns());
+    for (index, index_def) in view.indexes().iter().enumerate() {
+        names.push((
+            FieldPath::new("indexes")
+                .at(index)
+                .field("name")
+                .to_string(),
+            index_def.name().as_str().to_string(),
+        ));
+    }
+    names
+}
+
+fn view_like_column_warning_names(
+    name: &ObjectName,
+    columns: &[ViewColumn],
+) -> Vec<(String, String)> {
+    let mut names = vec![("name".into(), name.as_str().to_string())];
+    for (index, column) in columns.iter().enumerate() {
+        names.push((
+            FieldPath::new("columns")
+                .at(index)
+                .field("name")
+                .to_string(),
+            column.name().as_str().to_string(),
+        ));
+    }
+    names
+}
+
+fn routine_identifier_warning_names(
+    name: &ObjectName,
+    arguments: &[Argument],
+) -> Vec<(String, String)> {
+    let mut names = vec![("name".into(), name.as_str().to_string())];
+    for (index, argument) in arguments.iter().enumerate() {
+        if let Some(argument_name) = argument.name() {
+            names.push((
+                FieldPath::new("arguments")
+                    .at(index)
+                    .field("name")
+                    .to_string(),
+                argument_name.as_str().to_string(),
+            ));
+        }
     }
     names
 }
@@ -3828,6 +6227,184 @@ mod tests {
         ))
     }
 
+    fn schema_with_view(schema_id: &str, schema_name: &str, view: View) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![view],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_matview(
+        schema_id: &str,
+        schema_name: &str,
+        view: MaterializedView,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![view],
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_function(schema_id: &str, schema_name: &str, function: Function) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![function],
+            Vec::new(),
+        )
+    }
+
+    fn schema_with_procedure(
+        schema_id: &str,
+        schema_name: &str,
+        procedure: Procedure,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![procedure],
+        )
+    }
+
+    fn sample_view() -> View {
+        View::new(
+            id("vw_totals"),
+            name("order_totals"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT count(*) AS total FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn sample_matview() -> MaterializedView {
+        MaterializedView::new(
+            id("mvw_totals"),
+            name("order_totals_mv"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT count(*) AS total FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn sample_function() -> Function {
+        Function::new(
+            id("fn_add_one"),
+            name("add_one"),
+            vec![Argument::new(
+                Some(name("p_value")),
+                data_type("integer"),
+                ArgumentMode::In,
+                None,
+            )],
+            data_type("integer"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            true,
+            ParallelSafety::Safe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("SELECT p_value + 1").unwrap(),
+            None,
+        )
+    }
+
+    fn sample_procedure() -> Procedure {
+        Procedure::new(
+            id("prc_archive"),
+            name("archive_orders"),
+            Vec::new(),
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        )
+    }
+
+    fn sample_trigger() -> Trigger {
+        Trigger::new(
+            id("trg_orders_audit"),
+            name("orders_audit"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new("sales.fn", false).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+    }
+
+    fn table_with_trigger() -> Table {
+        Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("col_id", "id", "integer")],
+            Vec::new(),
+            Vec::new(),
+            vec![sample_trigger()],
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
     fn session_with_orders_and_customers() -> EditSessionState {
         EditSessionState::new(EditOperationService::new(
             vec![schema_with_tables(
@@ -4277,5 +6854,562 @@ mod tests {
         assert_eq!(session.confirm(), ConfirmResult::Rejected);
         assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
         assert!(session.service().schemas()[0].tables().is_empty());
+    }
+
+    #[test]
+    fn load_create_view_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_view("sales"));
+        assert_eq!(session.name(), "view");
+        assert_eq!(session.sql_body(), "SELECT 1");
+        assert_eq!(session.column_count(), 1);
+        assert!(session.service().schemas()[0].views().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_view_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_view("sch_sales", "sales", sample_view())],
+            Vec::new(),
+        ));
+
+        assert!(session.load_view("sales", "order_totals"));
+        assert_eq!(session.name(), "order_totals");
+        assert!(session.sql_body().contains("count(*)"));
+        assert_eq!(session.column_name(0), "total");
+        assert_eq!(session.dependency_count(), 1);
+        assert!(!session.load_view("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn load_create_materialized_view_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_materialized_view("sales"));
+        assert_eq!(session.name(), "matview");
+        assert!(session.populated());
+        assert!(
+            session.service().schemas()[0]
+                .materialized_views()
+                .is_empty()
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_materialized_view_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_matview("sch_sales", "sales", sample_matview())],
+            Vec::new(),
+        ));
+
+        assert!(session.load_materialized_view("sales", "order_totals_mv"));
+        assert_eq!(session.name(), "order_totals_mv");
+        assert!(session.populated());
+        assert!(!session.load_materialized_view("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn load_create_function_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_function("sales"));
+        assert_eq!(session.name(), "function");
+        assert_eq!(session.sql_body(), "SELECT 1");
+        assert_eq!(session.data_type(), "integer");
+        assert_eq!(session.language(), "sql");
+        assert!(session.service().schemas()[0].functions().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_function_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_function(
+                "sch_sales",
+                "sales",
+                sample_function(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_function("sales", "add_one"));
+        assert_eq!(session.name(), "add_one");
+        assert_eq!(session.argument_count(), 1);
+        assert_eq!(session.argument_name(0), "p_value");
+        assert_eq!(session.volatility(), "immutable");
+        assert!(!session.load_function("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn load_create_procedure_does_not_commit() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(session.load_create_procedure("sales"));
+        assert_eq!(session.name(), "procedure");
+        assert_eq!(session.sql_body(), "SELECT 1");
+        assert!(session.service().schemas()[0].procedures().is_empty());
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_procedure_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_procedure(
+                "sch_sales",
+                "sales",
+                sample_procedure(),
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_procedure("sales", "archive_orders"));
+        assert_eq!(session.name(), "archive_orders");
+        assert!(!session.load_procedure("sales", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn load_create_trigger_does_not_commit() {
+        let mut session = session_with_orders();
+
+        assert!(session.load_create_trigger("sales", "orders"));
+        assert_eq!(session.name(), "trigger");
+        assert_eq!(session.trigger_timing(), "after");
+        assert!(session.event_insert());
+        assert_eq!(session.trigger_function(), "sales.fn");
+        assert_eq!(
+            session.service().schemas()[0].tables()[0].triggers().len(),
+            0
+        );
+        assert!(!session.service().can_undo());
+    }
+
+    #[test]
+    fn load_trigger_copies_existing_fields_without_committing() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_trigger()],
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_trigger("sales", "orders", "orders_audit"));
+        assert_eq!(session.name(), "orders_audit");
+        assert_eq!(session.trigger_function(), "sales.fn");
+        assert!(!session.load_trigger("sales", "orders", "missing"));
+        assert_eq!(session.service().history().len(), 1);
+    }
+
+    #[test]
+    fn confirm_view_with_body_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_name("v_totals");
+        session.set_sql_body("SELECT 1 AS column_1");
+        session.set_column_name(0, "column_1");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let view = &session.service().schemas()[0].views()[0];
+        assert_eq!(view.name().as_str(), "v_totals");
+        assert_eq!(view.definition().as_str(), "SELECT 1 AS column_1");
+    }
+
+    #[test]
+    fn confirm_materialized_view_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_materialized_view("sales"));
+        session.set_name("mv_totals");
+        session.set_sql_body("SELECT 1 AS column_1");
+        session.set_populated(false);
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let view = &session.service().schemas()[0].materialized_views()[0];
+        assert_eq!(view.name().as_str(), "mv_totals");
+        assert!(!view.populated());
+    }
+
+    #[test]
+    fn confirm_function_with_body_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("add_one");
+        session.set_sql_body("SELECT 1");
+        session.set_data_type("integer");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let function = &session.service().schemas()[0].functions()[0];
+        assert_eq!(function.name().as_str(), "add_one");
+        assert_eq!(function.source_code().as_str(), "SELECT 1");
+    }
+
+    #[test]
+    fn confirm_procedure_with_body_commits_one_snapshot() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_procedure("sales"));
+        session.set_name("archive_orders");
+        session.set_sql_body("SELECT 1");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        assert_eq!(
+            session.service().schemas()[0].procedures()[0]
+                .name()
+                .as_str(),
+            "archive_orders"
+        );
+    }
+
+    #[test]
+    fn confirm_trigger_commits_one_snapshot() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_trigger("sales", "orders"));
+        session.set_name("orders_touch");
+        session.set_trigger_function("sales.fn");
+
+        assert!(session.confirm().is_committed());
+        assert_eq!(session.service().history().len(), 2);
+        let names: Vec<_> = session.service().schemas()[0].tables()[0]
+            .triggers()
+            .iter()
+            .map(|trigger| trigger.name().as_str().to_string())
+            .collect();
+        assert!(names.contains(&"orders_touch".to_string()));
+    }
+
+    #[test]
+    fn nested_reserved_word_view_column_warning_surfaces_after_confirm() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_name("v_select");
+        session.set_column_name(0, "select");
+        session.set_sql_body("SELECT 1");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("columns[0].name")
+            .expect("nested reserved-word warning");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn nested_reserved_word_function_argument_warning_surfaces_after_confirm() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("fn_select");
+        session.add_argument();
+        session.set_argument_name(0, "select");
+        session.set_argument_data_type(0, "integer");
+        session.set_sql_body("SELECT 1");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("arguments[0].name")
+            .expect("nested reserved-word warning on the argument");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn nested_reserved_word_trigger_name_warning_surfaces_after_confirm() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_trigger("sales", "orders"));
+        session.set_name("select");
+        session.set_trigger_function("sales.fn");
+
+        assert!(session.confirm().is_committed());
+        let diagnostic = session
+            .diagnostic_for("name")
+            .expect("reserved-word warning on the trigger name");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(diagnostic.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn blank_view_name_on_confirm_surfaces_on_name() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_name("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session.diagnostic_for("name").expect("name diagnostic");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::IdentifierBlank);
+        assert!(session.service().schemas()[0].views().is_empty());
+    }
+
+    #[test]
+    fn blank_view_column_name_surfaces_on_the_field_path() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_column_name(0, "");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("columns[0].name")
+            .expect("nested identifier blank");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::IdentifierBlank);
+        assert!(session.service().schemas()[0].views().is_empty());
+    }
+
+    #[test]
+    fn blank_function_name_on_confirm_surfaces_on_name() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("name").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().schemas()[0].functions().is_empty());
+    }
+
+    #[test]
+    fn cancel_of_a_view_draft_is_not_a_history_step() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_name("v_totals");
+
+        assert!(session.service().schemas()[0].views().is_empty());
+        assert!(!session.service().can_undo());
+        assert!(session.last_outcome().is_none());
+    }
+
+    #[test]
+    fn view_apply_failure_other_than_invalid_sets_apply_error_key() {
+        let mut session = EditSessionState::default();
+        assert!(session.load_create_view("sales"));
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
+        assert!(session.diagnostic_for("name").is_none());
+    }
+
+    #[test]
+    fn trigger_apply_failure_other_than_invalid_sets_apply_error_key() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_trigger("sales", "orders"));
+        session.set_trigger_function("sales.fn");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
+        assert!(session.service().schemas()[0].tables().is_empty());
+    }
+
+    #[test]
+    fn apply_update_of_enabled_injects_a_parent_column() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_trigger("sales", "orders"));
+        assert_eq!(session.update_of_column_count(), 0);
+
+        session.apply_update_of_enabled(true);
+
+        assert!(session.update_of_enabled());
+        assert_eq!(session.update_of_column_count(), 1);
+        assert_eq!(session.update_of_column(0), "id");
+    }
+
+    #[test]
+    fn blank_view_body_on_confirm_surfaces_on_definition() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_view("sales"));
+        session.set_name("v_totals");
+        session.set_sql_body("");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("definition")
+            .expect("blank body diagnostic");
+        assert_eq!(diagnostic.kind(), &DiagnosticKind::IdentifierBlank);
+        assert!(session.service().schemas()[0].views().is_empty());
+    }
+
+    #[test]
+    fn blank_function_body_on_confirm_surfaces_on_source_code() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("add_one");
+        session.set_sql_body("   ");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("sourceCode").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().schemas()[0].functions().is_empty());
+    }
+
+    #[test]
+    fn invalid_estimated_cost_on_confirm_surfaces_on_the_field() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("add_one");
+        session.set_sql_body("SELECT 1");
+        session.set_estimated_cost("not-a-number");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session
+                .diagnostic_for("estimatedCost")
+                .map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().schemas()[0].functions().is_empty());
+    }
+
+    #[test]
+    fn blank_config_parameter_on_confirm_surfaces_on_the_field_path() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_function("sales"));
+        session.set_name("add_one");
+        session.set_sql_body("SELECT 1");
+        session.add_config_parameter();
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session
+                .diagnostic_for("configParameters[0]")
+                .map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(session.service().schemas()[0].functions().is_empty());
+    }
+
+    #[test]
+    fn empty_trigger_events_on_confirm_surfaces_on_events() {
+        let mut session = session_with_orders();
+        assert!(session.load_create_trigger("sales", "orders"));
+        session.set_name("orders_touch");
+        session.set_trigger_function("sales.fn");
+        session.set_event_insert(false);
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_for("events").map(Diagnostic::kind),
+            Some(&DiagnosticKind::IdentifierBlank)
+        );
+        assert!(
+            session.service().schemas()[0].tables()[0]
+                .triggers()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn confirm_materialized_view_index_uses_live_columns_and_predicate() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_materialized_view("sales"));
+        session.set_name("mv_totals");
+        session.set_sql_body("SELECT 1 AS column_1");
+        session.add_mat_view_index();
+        session.set_mat_view_index_name(0, "mv_totals_idx");
+        session.set_mat_view_index_unique(0, true);
+        session.set_mat_view_index_nulls_not_distinct(0, true);
+        session.set_mat_view_index_predicate(0, "column_1 IS NOT NULL");
+
+        assert!(session.confirm().is_committed());
+        let index = &session.service().schemas()[0].materialized_views()[0].indexes()[0];
+        assert_eq!(index.name().as_str(), "mv_totals_idx");
+        assert!(index.unique());
+        assert!(index.nulls_not_distinct());
+        assert_eq!(index.predicate(), Some("column_1 IS NOT NULL"));
+        assert_eq!(index.columns()[0].target().column(), Some("column_1"));
+    }
+
+    #[test]
+    fn matview_index_column_not_on_the_view_surfaces_on_the_field_path() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_materialized_view("sales"));
+        session.set_name("mv_totals");
+        session.set_sql_body("SELECT 1 AS column_1");
+        session.add_mat_view_index();
+        session.set_mat_view_index_name(0, "mv_totals_idx");
+        session.set_mat_view_index_column_name(0, 0, "missing");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("indexes[0].columns[0]")
+            .expect("missing parent column");
+        assert_eq!(
+            diagnostic.kind(),
+            &DiagnosticKind::MissingParentColumn {
+                column: "missing".into(),
+            }
+        );
     }
 }
