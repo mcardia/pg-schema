@@ -62,6 +62,9 @@ fn main() {
         "qml/TypePicker.qml",
         "qml/ColumnPicker.qml",
         "qml/SqlBodyEditor.qml",
+        "qml/TableEditor.qml",
+        "qml/ColumnEditor.qml",
+        "qml/DeleteImpactDialog.qml",
         "qml/main.qml",
     ]);
 

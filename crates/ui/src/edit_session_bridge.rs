@@ -1,15 +1,15 @@
 //! The `cxx-qt` bridge for the model-editing edit session
-//! (`specs/model-editing/tasks.md` task 17): loads an entity or a create
-//! draft into QML properties, exposes a `confirm` invokable, and surfaces
-//! per-field diagnostics keyed by C4 `FieldPath` strings. See
-//! [`crate::edit_session_state`] for the actual logic — this file
-//! converts boundary types and emits the Qt-visible property changes; it
-//! makes no validation or apply decision of its own (mirrors
-//! [`crate::undo_bridge`]).
+//! (`specs/model-editing/tasks.md` tasks 17 and 18): loads an entity or a
+//! create draft into QML properties, exposes confirm / confirm-delete
+//! invokables, and surfaces per-field diagnostics keyed by C4
+//! `FieldPath` strings. See [`crate::edit_session_state`] for the actual
+//! logic — this file converts boundary types and emits the Qt-visible
+//! property changes; it makes no validation or apply decision of its
+//! own (mirrors [`crate::undo_bridge`]).
 //!
 //! Confirm is a synchronous call on the Qt thread (plan.md: editing is
 //! not a background job). Failed validation never mutates the model.
-//! Cancel is just not calling confirm.
+//! Cancel is just not calling confirm / confirmDelete.
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -33,16 +33,24 @@ pub mod qobject {
         #[qobject]
         #[qml_element]
         #[qproperty(QString, name, cxx_name = "name")]
+        #[qproperty(QString, comment, cxx_name = "comment")]
+        #[qproperty(bool, unlogged, cxx_name = "unlogged")]
         #[qproperty(QString, sql_body, cxx_name = "sqlBody")]
         #[qproperty(QString, data_type, cxx_name = "dataType")]
         #[qproperty(QString, selected_column, cxx_name = "selectedColumn")]
         #[qproperty(QList_QString, data_types, cxx_name = "dataTypes")]
         #[qproperty(QList_QString, column_names, cxx_name = "columnNames")]
+        #[qproperty(i32, column_count, cxx_name = "columnCount")]
+        #[qproperty(i32, columns_revision, cxx_name = "columnsRevision")]
         #[qproperty(i32, diagnostics_revision, cxx_name = "diagnosticsRevision")]
         #[qproperty(bool, confirm_succeeded, cxx_name = "confirmSucceeded")]
         #[qproperty(i32, last_snapshot_id, cxx_name = "lastSnapshotId")]
         #[qproperty(QList_QString, last_changed_names, cxx_name = "lastChangedNames")]
         #[qproperty(QString, apply_error_key, cxx_name = "applyErrorKey")]
+        #[qproperty(QList_QString, dependent_names, cxx_name = "dependentNames")]
+        #[qproperty(QList_QString, dependent_kinds, cxx_name = "dependentKinds")]
+        #[qproperty(QList_QString, external_names, cxx_name = "externalNames")]
+        #[qproperty(QList_QString, external_kinds, cxx_name = "externalKinds")]
         type EditSessionBridge = super::EditSessionBridgeRust;
 
         /// Opens a schema create draft with a default name.
@@ -55,6 +63,226 @@ pub mod qobject {
         #[cxx_name = "loadSchema"]
         #[qinvokable]
         fn load_schema(self: Pin<&mut EditSessionBridge>, name: &QString) -> bool;
+
+        /// Opens a table create draft in `schema`.
+        #[cxx_name = "loadCreateTable"]
+        #[qinvokable]
+        fn load_create_table(self: Pin<&mut EditSessionBridge>, schema: &QString) -> bool;
+
+        /// Loads an existing table. Returns whether it was found.
+        #[cxx_name = "loadTable"]
+        #[qinvokable]
+        fn load_table(self: Pin<&mut EditSessionBridge>, schema: &QString, name: &QString) -> bool;
+
+        /// Appends a default column draft.
+        #[cxx_name = "addColumn"]
+        #[qinvokable]
+        fn add_column(self: Pin<&mut EditSessionBridge>);
+
+        /// Removes the column draft at `index`.
+        #[cxx_name = "removeColumn"]
+        #[qinvokable]
+        fn remove_column(self: Pin<&mut EditSessionBridge>, index: i32);
+
+        #[cxx_name = "columnName"]
+        #[qinvokable]
+        fn column_name(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnName"]
+        #[qinvokable]
+        fn set_column_name(self: Pin<&mut EditSessionBridge>, index: i32, name: &QString);
+
+        #[cxx_name = "columnDataType"]
+        #[qinvokable]
+        fn column_data_type(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnDataType"]
+        #[qinvokable]
+        fn set_column_data_type(self: Pin<&mut EditSessionBridge>, index: i32, data_type: &QString);
+
+        #[cxx_name = "columnCollation"]
+        #[qinvokable]
+        fn column_collation(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnCollation"]
+        #[qinvokable]
+        fn set_column_collation(self: Pin<&mut EditSessionBridge>, index: i32, collation: &QString);
+
+        #[cxx_name = "columnNotNull"]
+        #[qinvokable]
+        fn column_not_null(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setColumnNotNull"]
+        #[qinvokable]
+        fn set_column_not_null(self: Pin<&mut EditSessionBridge>, index: i32, not_null: bool);
+
+        #[cxx_name = "columnComment"]
+        #[qinvokable]
+        fn column_comment(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnComment"]
+        #[qinvokable]
+        fn set_column_comment(self: Pin<&mut EditSessionBridge>, index: i32, comment: &QString);
+
+        #[cxx_name = "columnDefaultExpression"]
+        #[qinvokable]
+        fn column_default_expression(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnDefaultExpression"]
+        #[qinvokable]
+        fn set_column_default_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentityGeneration"]
+        #[qinvokable]
+        fn column_identity_generation(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentityGeneration"]
+        #[qinvokable]
+        fn set_column_identity_generation(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnGeneratedExpression"]
+        #[qinvokable]
+        fn column_generated_expression(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnGeneratedExpression"]
+        #[qinvokable]
+        fn set_column_generated_expression(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnGenerationKind"]
+        #[qinvokable]
+        fn column_generation_kind(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnGenerationKind"]
+        #[qinvokable]
+        fn set_column_generation_kind(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            kind: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceDataType"]
+        #[qinvokable]
+        fn column_identity_sequence_data_type(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceDataType"]
+        #[qinvokable]
+        fn set_column_identity_sequence_data_type(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceUnlogged"]
+        #[qinvokable]
+        fn column_identity_sequence_unlogged(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setColumnIdentitySequenceUnlogged"]
+        #[qinvokable]
+        fn set_column_identity_sequence_unlogged(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            unlogged: bool,
+        );
+
+        #[cxx_name = "columnIdentitySequenceStart"]
+        #[qinvokable]
+        fn column_identity_sequence_start(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceStart"]
+        #[qinvokable]
+        fn set_column_identity_sequence_start(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceIncrement"]
+        #[qinvokable]
+        fn column_identity_sequence_increment(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceIncrement"]
+        #[qinvokable]
+        fn set_column_identity_sequence_increment(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceMin"]
+        #[qinvokable]
+        fn column_identity_sequence_min(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceMin"]
+        #[qinvokable]
+        fn set_column_identity_sequence_min(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceMax"]
+        #[qinvokable]
+        fn column_identity_sequence_max(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceMax"]
+        #[qinvokable]
+        fn set_column_identity_sequence_max(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceCache"]
+        #[qinvokable]
+        fn column_identity_sequence_cache(self: &EditSessionBridge, index: i32) -> QString;
+
+        #[cxx_name = "setColumnIdentitySequenceCache"]
+        #[qinvokable]
+        fn set_column_identity_sequence_cache(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            value: &QString,
+        );
+
+        #[cxx_name = "columnIdentitySequenceCycle"]
+        #[qinvokable]
+        fn column_identity_sequence_cycle(self: &EditSessionBridge, index: i32) -> bool;
+
+        #[cxx_name = "setColumnIdentitySequenceCycle"]
+        #[qinvokable]
+        fn set_column_identity_sequence_cycle(
+            self: Pin<&mut EditSessionBridge>,
+            index: i32,
+            cycle: bool,
+        );
+
+        /// Populate the delete-impact lists from [`analyze`].
+        #[cxx_name = "analyzeDelete"]
+        #[qinvokable]
+        fn analyze_delete(
+            self: Pin<&mut EditSessionBridge>,
+            kind: &QString,
+            schema: &QString,
+            name: &QString,
+            parent_table: &QString,
+        ) -> bool;
+
+        /// Apply the pending delete. Cancel is not calling this.
+        #[cxx_name = "confirmDelete"]
+        #[qinvokable]
+        fn confirm_delete(self: Pin<&mut EditSessionBridge>) -> bool;
 
         /// Validate → apply synchronously. `true` when a snapshot was
         /// committed. Diagnostics for the rejected fields are then
@@ -103,16 +331,24 @@ use crate::edit_session_state::{ConfirmResult, EditSessionState};
 pub struct EditSessionBridgeRust {
     state: EditSessionState,
     name: QString,
+    comment: QString,
+    unlogged: bool,
     sql_body: QString,
     data_type: QString,
     selected_column: QString,
     data_types: qobject::QList_QString,
     column_names: qobject::QList_QString,
+    column_count: i32,
+    columns_revision: i32,
     diagnostics_revision: i32,
     confirm_succeeded: bool,
     last_snapshot_id: i32,
     last_changed_names: qobject::QList_QString,
     apply_error_key: QString,
+    dependent_names: qobject::QList_QString,
+    dependent_kinds: qobject::QList_QString,
+    external_names: qobject::QList_QString,
+    external_kinds: qobject::QList_QString,
 }
 
 impl Default for EditSessionBridgeRust {
@@ -126,16 +362,24 @@ impl Default for EditSessionBridgeRust {
         Self {
             state,
             name: QString::default(),
+            comment: QString::default(),
+            unlogged: false,
             sql_body: QString::default(),
             data_type: QString::default(),
             selected_column: QString::default(),
             data_types,
             column_names: qobject::QList_QString::default(),
+            column_count: 0,
+            columns_revision: 0,
             diagnostics_revision: 0,
             confirm_succeeded: false,
             last_snapshot_id: 0,
             last_changed_names: qobject::QList_QString::default(),
             apply_error_key: QString::default(),
+            dependent_names: qobject::QList_QString::default(),
+            dependent_kinds: qobject::QList_QString::default(),
+            external_names: qobject::QList_QString::default(),
+            external_kinds: qobject::QList_QString::default(),
         }
     }
 }
@@ -163,12 +407,344 @@ impl qobject::EditSessionBridge {
         found
     }
 
+    pub fn load_create_table(mut self: Pin<&mut Self>, schema: &QString) -> bool {
+        let loaded = self
+            .as_mut()
+            .state_mut()
+            .load_create_table_in(&schema.to_string());
+        self.as_mut().sync_from_state();
+        loaded
+    }
+
+    pub fn load_table(mut self: Pin<&mut Self>, schema: &QString, name: &QString) -> bool {
+        let found = self
+            .as_mut()
+            .state_mut()
+            .load_table(&schema.to_string(), &name.to_string());
+        self.as_mut().sync_from_state();
+        found
+    }
+
+    pub fn add_column(mut self: Pin<&mut Self>) {
+        self.as_mut().flush_table_qproperties();
+        self.as_mut().state_mut().add_column();
+        self.as_mut().sync_from_state();
+    }
+
+    pub fn remove_column(mut self: Pin<&mut Self>, index: i32) {
+        if let Some(index) = to_index(index) {
+            self.as_mut().flush_table_qproperties();
+            self.as_mut().state_mut().remove_column(index);
+            self.as_mut().sync_from_state();
+        }
+    }
+
+    pub fn column_name(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_name(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_name(mut self: Pin<&mut Self>, index: i32, name: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_name(index, name.to_string());
+        }
+    }
+
+    pub fn column_data_type(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_data_type(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_data_type(mut self: Pin<&mut Self>, index: i32, data_type: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_data_type(index, data_type.to_string());
+        }
+    }
+
+    pub fn column_collation(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_collation(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_collation(mut self: Pin<&mut Self>, index: i32, collation: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_collation(index, collation.to_string());
+        }
+    }
+
+    pub fn column_not_null(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.column_not_null(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_column_not_null(mut self: Pin<&mut Self>, index: i32, not_null: bool) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_not_null(index, not_null);
+        }
+    }
+
+    pub fn column_comment(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_comment(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_comment(mut self: Pin<&mut Self>, index: i32, comment: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_comment(index, comment.to_string());
+        }
+    }
+
+    pub fn column_default_expression(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_default_expression(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_default_expression(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_default_expression(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_generation(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_generation(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_generation(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_generation(index, value.to_string());
+        }
+    }
+
+    pub fn column_generated_expression(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_generated_expression(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_generated_expression(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_generated_expression(index, value.to_string());
+        }
+    }
+
+    pub fn column_generation_kind(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_generation_kind(index)))
+            .unwrap_or_else(|| QString::from("none"))
+    }
+
+    pub fn set_column_generation_kind(mut self: Pin<&mut Self>, index: i32, kind: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_generation_kind(index, &kind.to_string());
+            self.as_mut().notify_columns();
+        }
+    }
+
+    pub fn column_identity_sequence_data_type(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_data_type(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_data_type(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_data_type(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_unlogged(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.column_identity_sequence_unlogged(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_column_identity_sequence_unlogged(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        unlogged: bool,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_unlogged(index, unlogged);
+        }
+    }
+
+    pub fn column_identity_sequence_start(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_start(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_start(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_start(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_increment(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_increment(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_increment(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_increment(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_min(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_min(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_min(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_min(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_max(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_max(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_max(mut self: Pin<&mut Self>, index: i32, value: &QString) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_max(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_cache(&self, index: i32) -> QString {
+        to_index(index)
+            .map(|index| QString::from(self.state.column_identity_sequence_cache(index)))
+            .unwrap_or_default()
+    }
+
+    pub fn set_column_identity_sequence_cache(
+        mut self: Pin<&mut Self>,
+        index: i32,
+        value: &QString,
+    ) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_cache(index, value.to_string());
+        }
+    }
+
+    pub fn column_identity_sequence_cycle(&self, index: i32) -> bool {
+        to_index(index)
+            .map(|index| self.state.column_identity_sequence_cycle(index))
+            .unwrap_or(false)
+    }
+
+    pub fn set_column_identity_sequence_cycle(mut self: Pin<&mut Self>, index: i32, cycle: bool) {
+        if let Some(index) = to_index(index) {
+            self.as_mut()
+                .state_mut()
+                .set_column_identity_sequence_cycle(index, cycle);
+        }
+    }
+
+    pub fn analyze_delete(
+        mut self: Pin<&mut Self>,
+        kind: &QString,
+        schema: &QString,
+        name: &QString,
+        parent_table: &QString,
+    ) -> bool {
+        let analyzed = self.as_mut().state_mut().analyze_delete(
+            &kind.to_string(),
+            &schema.to_string(),
+            &name.to_string(),
+            &parent_table.to_string(),
+        );
+        self.as_mut().sync_from_state();
+        analyzed
+    }
+
+    pub fn confirm_delete(mut self: Pin<&mut Self>) -> bool {
+        let result = self.as_mut().state_mut().confirm_delete();
+        let committed = result.is_committed();
+        match &result {
+            ConfirmResult::Committed {
+                snapshot_id,
+                changed_names,
+            } => {
+                tracing::info!(
+                    snapshot_id,
+                    changed = changed_names.len(),
+                    "edit session delete confirmed"
+                );
+            }
+            ConfirmResult::Rejected => {
+                if self.as_ref().state().apply_error_key().is_none() {
+                    tracing::debug!("edit session confirm delete rejected");
+                }
+            }
+            ConfirmResult::Idle => {}
+        }
+        self.as_mut().sync_from_state();
+        committed
+    }
+
     pub fn confirm(mut self: Pin<&mut Self>) -> bool {
-        let name = self.name().to_string();
+        self.as_mut().flush_table_qproperties();
         let sql_body = self.sql_body().to_string();
         let data_type = self.data_type().to_string();
         let selected_column = self.selected_column().to_string();
-        self.as_mut().state_mut().set_name(name);
         self.as_mut().state_mut().set_sql_body(sql_body);
         self.as_mut().state_mut().set_data_type(data_type);
         self.as_mut()
@@ -233,25 +809,37 @@ impl qobject::EditSessionBridge {
         &mut self.rust_mut().get_mut().state
     }
 
+    /// Copies live table-level qproperties into state so a later
+    /// `sync_from_state` (column-list notify) cannot restore stale
+    /// loaded values over in-progress editor input.
+    fn flush_table_qproperties(mut self: Pin<&mut Self>) {
+        let name = self.name().to_string();
+        let comment = self.comment().to_string();
+        let unlogged = *self.unlogged();
+        self.as_mut().state_mut().set_name(name);
+        self.as_mut().state_mut().set_comment(comment);
+        self.as_mut().state_mut().set_unlogged(unlogged);
+    }
+
+    fn notify_columns(mut self: Pin<&mut Self>) {
+        let column_names = qlist_from_strings(&self.as_ref().state().column_names());
+        let column_count = i32::try_from(self.as_ref().state().column_count()).unwrap_or(i32::MAX);
+        let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
+        self.as_mut().set_column_names(column_names);
+        self.as_mut().set_column_count(column_count);
+        self.as_mut().set_columns_revision(columns_revision);
+    }
+
     fn sync_from_state(mut self: Pin<&mut Self>) {
         let name = QString::from(self.as_ref().state().name());
+        let comment = QString::from(self.as_ref().state().comment());
+        let unlogged = self.as_ref().state().unlogged();
         let sql_body = QString::from(self.as_ref().state().sql_body());
         let data_type = QString::from(self.as_ref().state().data_type());
         let selected_column = QString::from(self.as_ref().state().selected_column());
-        let data_types: qobject::QList_QString = self
-            .as_ref()
-            .state()
-            .data_types()
-            .iter()
-            .map(|value| QString::from(value.as_str()))
-            .collect();
-        let column_names: qobject::QList_QString = self
-            .as_ref()
-            .state()
-            .column_names()
-            .iter()
-            .map(|value| QString::from(value.as_str()))
-            .collect();
+        let data_types = qlist_from_strings(&self.as_ref().state().data_types());
+        let column_names = qlist_from_strings(&self.as_ref().state().column_names());
+        let column_count = i32::try_from(self.as_ref().state().column_count()).unwrap_or(i32::MAX);
         let last_changed_names: qobject::QList_QString = self
             .as_ref()
             .state()
@@ -272,27 +860,54 @@ impl qobject::EditSessionBridge {
             .unwrap_or(0);
         let confirm_succeeded = self.as_ref().state().last_outcome().is_some();
         let apply_error_key = QString::from(self.as_ref().state().apply_error_key().unwrap_or(""));
+        let dependent_names = qlist_from_strings(&self.as_ref().state().delete_dependent_names());
+        let dependent_kinds = qlist_from_strings(&self.as_ref().state().delete_dependent_kinds());
+        let external_names = qlist_from_strings(&self.as_ref().state().delete_external_names());
+        let external_kinds = qlist_from_strings(&self.as_ref().state().delete_external_kinds());
         let diagnostics_revision = self.as_ref().diagnostics_revision().wrapping_add(1);
+        let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
 
         self.as_mut().set_name(name);
+        self.as_mut().set_comment(comment);
+        self.as_mut().set_unlogged(unlogged);
         self.as_mut().set_sql_body(sql_body);
         self.as_mut().set_data_type(data_type);
         self.as_mut().set_selected_column(selected_column);
         self.as_mut().set_data_types(data_types);
         self.as_mut().set_column_names(column_names);
+        self.as_mut().set_column_count(column_count);
         self.as_mut().set_last_changed_names(last_changed_names);
         self.as_mut().set_last_snapshot_id(last_snapshot_id);
         self.as_mut().set_confirm_succeeded(confirm_succeeded);
         self.as_mut().set_apply_error_key(apply_error_key);
+        self.as_mut().set_dependent_names(dependent_names);
+        self.as_mut().set_dependent_kinds(dependent_kinds);
+        self.as_mut().set_external_names(external_names);
+        self.as_mut().set_external_kinds(external_kinds);
         self.as_mut().set_diagnostics_revision(diagnostics_revision);
+        self.as_mut().set_columns_revision(columns_revision);
     }
+}
+
+fn to_index(index: i32) -> Option<usize> {
+    usize::try_from(index).ok()
+}
+
+fn qlist_from_strings(values: &[String]) -> qobject::QList_QString {
+    values
+        .iter()
+        .map(|value| QString::from(value.as_str()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pg_schema_core::editing::EditOperationService;
-    use pg_schema_core::model::{EntityId, ObjectName, SchemaModel};
+    use pg_schema_core::model::{
+        Column, ColumnGenerationRule, DataType, EntityId, ObjectName, RowSecurity, SchemaModel,
+        Table,
+    };
 
     fn empty_schema(schema_id: &str, schema_name: &str) -> SchemaModel {
         SchemaModel::new(
@@ -308,6 +923,48 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+        )
+    }
+
+    fn schema_with_table(schema_id: &str, schema_name: &str, table: Table) -> SchemaModel {
+        SchemaModel::new(
+            EntityId::new(schema_id).unwrap(),
+            ObjectName::new(schema_name).unwrap(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![table],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn simple_table() -> Table {
+        Table::new(
+            EntityId::new("tbl_orders").unwrap(),
+            ObjectName::new("orders").unwrap(),
+            None,
+            false,
+            vec![Column::new(
+                EntityId::new("col_id").unwrap(),
+                ObjectName::new("id").unwrap(),
+                DataType::new("integer").unwrap(),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
         )
     }
 
@@ -386,5 +1043,121 @@ mod tests {
             .collect();
         assert!(types.contains(&"integer".to_string()));
         assert!(types.contains(&"text".to_string()));
+    }
+
+    #[test]
+    fn load_create_table_then_confirm_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().load_create_table(&QString::from("sales")));
+        bridge.pin_mut().set_name(QString::from("orders"));
+
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
+        assert_eq!(*bridge.column_count(), 1);
+    }
+
+    #[test]
+    fn add_column_after_renaming_keeps_the_typed_table_fields() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().load_create_table(&QString::from("sales")));
+        bridge.pin_mut().set_name(QString::from("orders"));
+        bridge.pin_mut().set_comment(QString::from("order rows"));
+        bridge.pin_mut().set_unlogged(true);
+        bridge.pin_mut().add_column();
+
+        assert_eq!(bridge.name().to_string(), "orders");
+        assert_eq!(bridge.comment().to_string(), "order rows");
+        assert!(*bridge.unlogged());
+        assert_eq!(*bridge.column_count(), 2);
+        assert!(bridge.pin_mut().confirm());
+        assert!(bridge.confirm_succeeded());
+    }
+
+    #[test]
+    fn set_generation_kind_default_is_readable_with_an_empty_expression() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().load_create_table(&QString::from("sales")));
+        bridge
+            .pin_mut()
+            .set_column_generation_kind(0, &QString::from("default"));
+
+        assert_eq!(bridge.column_generation_kind(0).to_string(), "default");
+        assert_eq!(bridge.column_default_expression(0).to_string(), "");
+    }
+
+    #[test]
+    fn load_table_copies_the_existing_name() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+
+        assert!(
+            bridge
+                .pin_mut()
+                .load_table(&QString::from("sales"), &QString::from("orders"))
+        );
+        assert_eq!(bridge.name().to_string(), "orders");
+        assert_eq!(bridge.column_name(0).to_string(), "id");
+        assert!(
+            !bridge
+                .pin_mut()
+                .load_table(&QString::from("sales"), &QString::from("missing"))
+        );
+    }
+
+    #[test]
+    fn analyze_delete_then_confirm_delete_commits() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![schema_with_table("sch_sales", "sales", simple_table())],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().analyze_delete(
+            &QString::from("table"),
+            &QString::from("sales"),
+            &QString::from("orders"),
+            &QString::from(""),
+        ));
+        assert!(bridge.pin_mut().confirm_delete());
+        assert!(bridge.confirm_succeeded());
+    }
+
+    #[test]
+    fn confirm_delete_of_missing_target_sets_apply_error_key() {
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge.pin_mut().bind_service(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+
+        assert!(bridge.pin_mut().analyze_delete(
+            &QString::from("table"),
+            &QString::from("sales"),
+            &QString::from("orders"),
+            &QString::from(""),
+        ));
+        assert!(!bridge.pin_mut().confirm_delete());
+        assert_eq!(
+            bridge.apply_error_key().to_string(),
+            "error-edit-apply-failed"
+        );
     }
 }

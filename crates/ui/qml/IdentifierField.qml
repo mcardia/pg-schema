@@ -13,6 +13,7 @@ ColumnLayout {
     required property TranslationBridge translationBridge
     required property EditSessionBridge session
     property string fieldPath: "name"
+    property int columnIndex: -1
 
     spacing: 2
 
@@ -32,8 +33,18 @@ ColumnLayout {
         id: nameField
 
         Layout.fillWidth: true
-        text: root.session.name
-        onTextEdited: root.session.name = nameField.text
+        text: {
+            root.session.columnsRevision;
+            if (root.columnIndex >= 0)
+                return root.session.columnName(root.columnIndex);
+            return root.session.name;
+        }
+        onTextEdited: {
+            if (root.columnIndex >= 0)
+                root.session.setColumnName(root.columnIndex, nameField.text);
+            else
+                root.session.name = nameField.text;
+        }
     }
 
     Label {

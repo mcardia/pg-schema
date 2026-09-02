@@ -148,6 +148,16 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   root.session.sqlBody` is the unstructured SQL/PL body stored as-is
 ///   (spec.md: bodies are entered as body text, not translatable UI
 ///   copy). The same file's field label still routes through `tr(...)`.
+/// - `TableEditor.qml` / `ColumnEditor.qml` (`specs/model-editing/tasks.md`
+///   task 18): identifier, type, collation, comment, and SQL-expression
+///   `TextField`s bind live draft values from the edit-session bridge —
+///   catalog data and SQL fragments, not app-authored chrome. Chrome in
+///   both files still routes through `tr(...)`.
+/// - `DeleteImpactDialog.qml` (same task): dependent/external row text
+///   concatenates a qualified catalog name with a translated kind label
+///   (the same "raw catalog data + structural separator" category as
+///   `ConnectionList.qml`). The heading, note, title, and buttons route
+///   through `tr(...)`.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
@@ -156,6 +166,9 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("DiagramCanvas.qml", "text"),
     ("IdentifierField.qml", "text"),
     ("SqlBodyEditor.qml", "text"),
+    ("TableEditor.qml", "text"),
+    ("ColumnEditor.qml", "text"),
+    ("DeleteImpactDialog.qml", "text"),
 ];
 
 #[test]

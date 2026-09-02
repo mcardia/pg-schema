@@ -11,6 +11,7 @@ ColumnLayout {
 
     required property TranslationBridge translationBridge
     required property EditSessionBridge session
+    property int columnIndex: -1
 
     spacing: 2
 
@@ -27,8 +28,8 @@ ColumnLayout {
         Layout.fillWidth: true
         editable: true
         model: root.session.dataTypes
-        onActivated: root.session.dataType = typeCombo.currentText
-        onAccepted: root.session.dataType = typeCombo.editText
+        onActivated: root.writeToSession()
+        onAccepted: root.writeToSession()
 
         Component.onCompleted: root.syncFromSession()
 
@@ -39,16 +40,33 @@ ColumnLayout {
             function onDataTypesChanged() {
                 root.syncFromSession();
             }
+            function onColumnsRevisionChanged() {
+                root.syncFromSession();
+            }
 
             target: root.session
         }
     }
 
+    function currentType() {
+        if (root.columnIndex >= 0)
+            return root.session.columnDataType(root.columnIndex);
+        return root.session.dataType;
+    }
+
+    function writeToSession() {
+        const value = typeCombo.editText.length > 0 ? typeCombo.editText : typeCombo.currentText;
+        if (root.columnIndex >= 0)
+            root.session.setColumnDataType(root.columnIndex, value);
+        else
+            root.session.dataType = value;
+    }
+
     function syncFromSession() {
-        const index = typeCombo.find(root.session.dataType);
+        const index = typeCombo.find(root.currentType());
         if (index >= 0)
             typeCombo.currentIndex = index;
         else
-            typeCombo.editText = root.session.dataType;
+            typeCombo.editText = root.currentType();
     }
 }

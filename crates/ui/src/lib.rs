@@ -42,16 +42,17 @@
 //!   above (see that module's own doc for the full rationale).
 //! - `edit_session_bridge` — the `cxx-qt` bridge exposing
 //!   `qobject::EditSessionBridge`: loads an entity or a create draft into
-//!   QML properties, exposes a `confirm` invokable that calls
-//!   `pg_schema_core::editing::EditOperationService::apply` synchronously,
-//!   and surfaces per-field diagnostics. Thinly delegates to
+//!   QML properties, exposes `confirm` / `confirmDelete` invokables that
+//!   call `pg_schema_core::editing::EditOperationService::apply`
+//!   synchronously, and surfaces per-field diagnostics. Thinly delegates to
 //!   [`edit_session_state::EditSessionState`]. Sits flat here for the
 //!   same `cxx-qt-build` `QmlModule` single-directory reason as
 //!   `undo_bridge` above.
 //! - [`edit_session_state`] — pure Rust, no `cxx-qt`/Qt dependency: the
-//!   edit-session load / confirm / per-field diagnostic surface
-//!   (`specs/model-editing/tasks.md` task 17). Read this module first,
-//!   exactly like [`undo_state`] above.
+//!   edit-session load / confirm / per-field diagnostic surface and the
+//!   table/column draft + delete-impact analyze/confirm path
+//!   (`specs/model-editing/tasks.md` tasks 17 and 18). Read this module
+//!   first, exactly like [`undo_state`] above.
 //! - `qml/` — the `PgSchema.ConnectionManagement` QML module's `.qml` sources
 //!   (registered in `build.rs`'s `QmlModule`, compiled into the binary via
 //!   the Qt Resource System, never loaded loose from disk per
@@ -61,7 +62,9 @@
 //!   and `DuplicateConnectionDialog.qml` (the "Duplicate" action's name
 //!   prompt), plus the model-editing shared field components
 //!   (`IdentifierField.qml`, `TypePicker.qml`, `ColumnPicker.qml`,
-//!   `SqlBodyEditor.qml`; `specs/model-editing/tasks.md` task 17).
+//!   `SqlBodyEditor.qml`; `specs/model-editing/tasks.md` task 17) and the
+//!   table/column editors plus delete-impact dialog (`TableEditor.qml`,
+//!   `ColumnEditor.qml`, `DeleteImpactDialog.qml`; task 18).
 //!   Declarative only, per-field validation feedback presentational
 //!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD
