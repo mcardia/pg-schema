@@ -20,7 +20,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 11. Core: apply functions — sequences, enums, domains, composites
 - [x] 12. Core: apply functions — extensions, partitions, RLS policies
 - [x] 13. Core: impact analyzer — dependents from the cross-reference graph
-- [ ] 14. Core: cascade deletion — consistent cascade, schema delete as full-content impact, external references informational
+- [x] 14. Core: cascade deletion — consistent cascade, schema delete as full-content impact, external references informational
 - [ ] 15. Core: commit pipeline — validate → apply → commit as one ADR-011 snapshot; undo/redo restore tests; cancel is not a history step
 - [ ] 16. Core: property tests — arbitrary valid edit sequences always yield a valid, saveable ADR-007 model
 - [ ] 17. UI: shared field components (identifier field, type picker, column picker, SQL body editor) + edit-session bridge QObject base

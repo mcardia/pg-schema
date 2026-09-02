@@ -18,8 +18,11 @@
 //! values appended to `SchemaModel.tables()`; RLS-policy apply does not
 //! change table `rowSecurity` flags). This task (task 13) lands the
 //! analyze half of C4 `ImpactAnalyzer` — dependents from the
-//! cross-reference graph; cascade removal is task 14. ADR-011 snapshot
-//! commit is a later task in the same feature.
+//! cross-reference graph. This task (task 14) lands [`cascade`]:
+//! consistent delete of a target and its dependents so the model never
+//! holds dangling references; schema delete is full-content impact;
+//! external refs are informational. ADR-011 snapshot commit is a later
+//! task in the same feature.
 
 mod apply;
 mod catalog;
@@ -36,7 +39,7 @@ pub use apply::{
     apply_schema, apply_sequence, apply_table, apply_trigger, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
-pub use impact::{DependencyKind, Dependent, ImpactReport, analyze};
+pub use impact::{DependencyKind, Dependent, ImpactReport, analyze, cascade};
 pub use validation::{
     Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
     validate_contradictory_definitions, validate_identifier, validate_name_uniqueness,

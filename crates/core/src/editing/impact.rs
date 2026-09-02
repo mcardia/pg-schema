@@ -1,8 +1,8 @@
 //! Impact analyzer (`specs/model-editing/tasks.md` task 13): the analyze
 //! half of C4 `ImpactAnalyzer`. Given a model and an [`EntityRef`]
 //! target, walks the existing [`CrossReferenceGraph`] and returns an
-//! [`ImpactReport`]. Does not mutate the model. Cascade removal is
-//! task 14.
+//! [`ImpactReport`]. Does not mutate the model. [`cascade`] is the
+//! mutating sibling (task 14).
 //!
 //! ## Built from [`CrossReferenceGraph`], not a second graph
 //!
@@ -35,8 +35,9 @@
 
 use super::{EntityKind, EntityRef};
 use crate::model::{
-    ConstraintKind, CrossReferenceGraph, CrossReferenceKind, EntityNamespace, ObjectName,
-    ResolvedReference, SchemaModel, Table, Trigger,
+    Column, CompositeType, Constraint, ConstraintKind, CrossReferenceGraph, CrossReferenceKind,
+    DomainType, EntityNamespace, EnumType, Function, Index, MaterializedView, ObjectName,
+    Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
 };
 
 /// How a [`Dependent`] relates to the deletion target (C4 `DependencyKind`).
@@ -112,6 +113,399 @@ pub fn analyze(schemas: &[SchemaModel], target: &EntityRef) -> ImpactReport {
         dependents,
         external,
     }
+}
+
+/// C4 `ImpactAnalyzer.cascade`: remove `target` and every model-internal
+/// dependent [`analyze`] reports, walking until a re-`analyze` of what
+/// remains would not still see removed identities.
+///
+/// Takes `&mut Vec<SchemaModel>` rather than `&mut [SchemaModel]` because
+/// schema delete must drop a schema from the list (spec Schema
+/// management: zero schemas is a valid empty workspace). There is no
+/// wrapping `Model` type.
+///
+/// A missing target is a no-op so the list is never half-mutated.
+/// [`ImpactReport::external`] entries are informational — deletion
+/// proceeds. A sequence → owned column listing is a detach: the column
+/// stays. Extensions are not on [`SchemaModel`]; an extension target is
+/// a no-op (apply still returns `ExtensionDeleteNotApplied`).
+/// A function or procedure `EntityRef` that matches more than one
+/// overload is also a no-op — catalog routine identity is name-only,
+/// so Delete must not resolve by name when overloads exist.
+pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) {
+    if !target_exists(schemas, target) {
+        return;
+    }
+    let drop = collect_cascade_set(schemas, target);
+    *schemas = apply_removals(schemas, &drop);
+}
+
+/// `analyze` is one hop. Walk every newly discovered dependent until the
+/// set is closed, so a later re-`analyze` cannot still see removed
+/// identities. A [`DependencyKind::SequenceDefault`] column is a detach
+/// (the column stays); every other dependent is removed.
+fn collect_cascade_set(schemas: &[SchemaModel], target: &EntityRef) -> Vec<EntityRef> {
+    let mut drop = vec![target.clone()];
+    let mut frontier = vec![target.clone()];
+    while let Some(current) = frontier.pop() {
+        let report = analyze(schemas, &current);
+        for dependent in report.dependents() {
+            if is_sequence_column_detach(dependent) {
+                continue;
+            }
+            let entity = dependent.entity();
+            if drop.iter().any(|existing| existing == entity) {
+                continue;
+            }
+            drop.push(entity.clone());
+            frontier.push(entity.clone());
+        }
+    }
+    drop
+}
+
+fn is_sequence_column_detach(dependent: &Dependent) -> bool {
+    dependent.via() == DependencyKind::SequenceDefault
+        && dependent.entity().kind() == EntityKind::Column
+}
+
+fn target_exists(schemas: &[SchemaModel], target: &EntityRef) -> bool {
+    match target.kind() {
+        EntityKind::Extension => false,
+        EntityKind::Schema => schema_named(schemas, target.name()).is_some(),
+        EntityKind::Table | EntityKind::Partition => {
+            find_table_in_model(schemas, target.schema(), target.name()).is_some()
+        }
+        EntityKind::View => schema_named(schemas, target.schema()).is_some_and(|schema| {
+            schema
+                .views()
+                .iter()
+                .any(|view| view.name() == target.name())
+        }),
+        EntityKind::MaterializedView => {
+            schema_named(schemas, target.schema()).is_some_and(|schema| {
+                schema
+                    .materialized_views()
+                    .iter()
+                    .any(|view| view.name() == target.name())
+            })
+        }
+        EntityKind::Function => uniquely_named_occupant(schemas, target, |schema| {
+            schema
+                .functions()
+                .iter()
+                .filter(|function| function.name() == target.name())
+                .count()
+        }),
+        EntityKind::Procedure => uniquely_named_occupant(schemas, target, |schema| {
+            schema
+                .procedures()
+                .iter()
+                .filter(|procedure| procedure.name() == target.name())
+                .count()
+        }),
+        EntityKind::Sequence => schema_named(schemas, target.schema()).is_some_and(|schema| {
+            schema
+                .sequences()
+                .iter()
+                .any(|sequence| sequence.name() == target.name())
+        }),
+        EntityKind::Enum => schema_named(schemas, target.schema()).is_some_and(|schema| {
+            schema
+                .enum_types()
+                .iter()
+                .any(|enum_type| enum_type.name() == target.name())
+        }),
+        EntityKind::Domain => schema_named(schemas, target.schema()).is_some_and(|schema| {
+            schema
+                .domain_types()
+                .iter()
+                .any(|domain| domain.name() == target.name())
+        }),
+        EntityKind::Composite => schema_named(schemas, target.schema()).is_some_and(|schema| {
+            schema
+                .composite_types()
+                .iter()
+                .any(|composite| composite.name() == target.name())
+        }),
+        EntityKind::Column => table_scoped_parent(schemas, target).is_some_and(|table| {
+            table
+                .columns()
+                .iter()
+                .any(|column| column.name() == target.name())
+        }),
+        EntityKind::Constraint => table_scoped_parent(schemas, target).is_some_and(|table| {
+            table
+                .constraints()
+                .iter()
+                .any(|constraint| constraint.name() == target.name())
+        }),
+        EntityKind::Trigger => table_scoped_parent(schemas, target).is_some_and(|table| {
+            table
+                .triggers()
+                .iter()
+                .any(|trigger| trigger.name() == target.name())
+        }),
+        EntityKind::RlsPolicy => table_scoped_parent(schemas, target).is_some_and(|table| {
+            table
+                .rls_policies()
+                .iter()
+                .any(|policy| policy.name() == target.name())
+        }),
+        EntityKind::Index => index_exists(schemas, target),
+    }
+}
+
+/// Catalog forbids resolving a routine Delete by name when more than
+/// one occupant shares that name. Count must be exactly one.
+fn uniquely_named_occupant(
+    schemas: &[SchemaModel],
+    target: &EntityRef,
+    count: impl Fn(&SchemaModel) -> usize,
+) -> bool {
+    schema_named(schemas, target.schema()).is_some_and(|schema| count(schema) == 1)
+}
+
+fn table_scoped_parent<'a>(schemas: &'a [SchemaModel], target: &EntityRef) -> Option<&'a Table> {
+    let parent = target.parent_table()?;
+    find_table_in_model(schemas, target.schema(), parent)
+}
+
+fn index_exists(schemas: &[SchemaModel], target: &EntityRef) -> bool {
+    let Some(parent) = target.parent_table() else {
+        return false;
+    };
+    if let Some(table) = find_table_in_model(schemas, target.schema(), parent) {
+        return table
+            .indexes()
+            .iter()
+            .any(|index| index.name() == target.name());
+    }
+    schema_named(schemas, target.schema()).is_some_and(|schema| {
+        schema.materialized_views().iter().any(|view| {
+            view.name() == parent
+                && view
+                    .indexes()
+                    .iter()
+                    .any(|index| index.name() == target.name())
+        })
+    })
+}
+
+fn apply_removals(schemas: &[SchemaModel], drop: &[EntityRef]) -> Vec<SchemaModel> {
+    schemas
+        .iter()
+        .filter(|schema| !named_dropped(drop, schema.name(), schema.name(), EntityKind::Schema))
+        .map(|schema| reconstruct_schema_without(schema, drop))
+        .collect()
+}
+
+fn named_dropped(
+    drop: &[EntityRef],
+    schema: &ObjectName,
+    name: &ObjectName,
+    kind: EntityKind,
+) -> bool {
+    drop.iter()
+        .any(|entity| entity.kind() == kind && entity.schema() == schema && entity.name() == name)
+}
+
+fn nested_dropped(
+    drop: &[EntityRef],
+    schema: &ObjectName,
+    parent: &ObjectName,
+    name: &ObjectName,
+    kind: EntityKind,
+) -> bool {
+    drop.iter().any(|entity| {
+        entity.kind() == kind
+            && entity.schema() == schema
+            && entity.name() == name
+            && entity.parent_table() == Some(parent)
+    })
+}
+
+fn table_dropped(drop: &[EntityRef], schema: &ObjectName, table: &Table) -> bool {
+    named_dropped(drop, schema, table.name(), EntityKind::Table)
+        || named_dropped(drop, schema, table.name(), EntityKind::Partition)
+}
+
+fn reconstruct_schema_without(schema: &SchemaModel, drop: &[EntityRef]) -> SchemaModel {
+    let schema_name = schema.name();
+    SchemaModel::new(
+        schema.id().clone(),
+        schema.name().clone(),
+        schema.comment().map(str::to_string),
+        filter_named(
+            schema.sequences(),
+            drop,
+            schema_name,
+            EntityKind::Sequence,
+            Sequence::name,
+        ),
+        filter_named(
+            schema.enum_types(),
+            drop,
+            schema_name,
+            EntityKind::Enum,
+            EnumType::name,
+        ),
+        filter_named(
+            schema.domain_types(),
+            drop,
+            schema_name,
+            EntityKind::Domain,
+            DomainType::name,
+        ),
+        filter_named(
+            schema.composite_types(),
+            drop,
+            schema_name,
+            EntityKind::Composite,
+            CompositeType::name,
+        ),
+        schema
+            .tables()
+            .iter()
+            .filter(|table| !table_dropped(drop, schema_name, table))
+            .map(|table| reconstruct_table_without(schema_name, table, drop))
+            .collect(),
+        filter_named(
+            schema.views(),
+            drop,
+            schema_name,
+            EntityKind::View,
+            View::name,
+        ),
+        schema
+            .materialized_views()
+            .iter()
+            .filter(|view| {
+                !named_dropped(drop, schema_name, view.name(), EntityKind::MaterializedView)
+            })
+            .map(|view| reconstruct_matview_without(schema_name, view, drop))
+            .collect(),
+        filter_named(
+            schema.functions(),
+            drop,
+            schema_name,
+            EntityKind::Function,
+            Function::name,
+        ),
+        filter_named(
+            schema.procedures(),
+            drop,
+            schema_name,
+            EntityKind::Procedure,
+            Procedure::name,
+        ),
+    )
+}
+
+fn filter_named<T: Clone>(
+    items: &[T],
+    drop: &[EntityRef],
+    schema: &ObjectName,
+    kind: EntityKind,
+    name: impl Fn(&T) -> &ObjectName,
+) -> Vec<T> {
+    items
+        .iter()
+        .filter(|item| !named_dropped(drop, schema, name(item), kind))
+        .cloned()
+        .collect()
+}
+
+fn reconstruct_table_without(schema: &ObjectName, table: &Table, drop: &[EntityRef]) -> Table {
+    let parent = table.name();
+    Table::new(
+        table.id().clone(),
+        table.name().clone(),
+        table.comment().map(str::to_string),
+        table.unlogged(),
+        filter_nested(
+            table.columns(),
+            drop,
+            schema,
+            parent,
+            EntityKind::Column,
+            Column::name,
+        ),
+        filter_nested(
+            table.constraints(),
+            drop,
+            schema,
+            parent,
+            EntityKind::Constraint,
+            Constraint::name,
+        ),
+        filter_nested(
+            table.indexes(),
+            drop,
+            schema,
+            parent,
+            EntityKind::Index,
+            Index::name,
+        ),
+        filter_nested(
+            table.triggers(),
+            drop,
+            schema,
+            parent,
+            EntityKind::Trigger,
+            Trigger::name,
+        ),
+        table.row_security(),
+        filter_nested(
+            table.rls_policies(),
+            drop,
+            schema,
+            parent,
+            EntityKind::RlsPolicy,
+            RlsPolicy::name,
+        ),
+        table.partitioning().cloned(),
+        table.partition_membership().cloned(),
+    )
+}
+
+fn reconstruct_matview_without(
+    schema: &ObjectName,
+    view: &MaterializedView,
+    drop: &[EntityRef],
+) -> MaterializedView {
+    MaterializedView::new(
+        view.id().clone(),
+        view.name().clone(),
+        view.columns().to_vec(),
+        view.definition().clone(),
+        view.dependencies().to_vec(),
+        view.populated(),
+        filter_nested(
+            view.indexes(),
+            drop,
+            schema,
+            view.name(),
+            EntityKind::Index,
+            Index::name,
+        ),
+        view.comment().map(str::to_string),
+    )
+}
+
+fn filter_nested<T: Clone>(
+    items: &[T],
+    drop: &[EntityRef],
+    schema: &ObjectName,
+    parent: &ObjectName,
+    kind: EntityKind,
+    name: impl Fn(&T) -> &ObjectName,
+) -> Vec<T> {
+    items
+        .iter()
+        .filter(|item| !nested_dropped(drop, schema, parent, name(item), kind))
+        .cloned()
+        .collect()
 }
 
 fn analyze_schema(schemas: &[SchemaModel], schema_name: &ObjectName) -> ImpactReport {
@@ -983,16 +1377,24 @@ mod tests {
     }
 
     fn simple_function(function_id: &str, function_name: &str) -> Function {
+        simple_function_with_arg(function_id, function_name, "integer")
+    }
+
+    fn simple_function_with_arg(
+        function_id: &str,
+        function_name: &str,
+        arg_type: &str,
+    ) -> Function {
         Function::new(
             id(function_id),
             name(function_name),
             vec![Argument::new(
                 None,
-                data_type("integer"),
+                data_type(arg_type),
                 ArgumentMode::In,
                 None,
             )],
-            data_type("integer"),
+            data_type(arg_type),
             false,
             Language::new("sql").unwrap(),
             Volatility::Immutable,
@@ -1626,5 +2028,512 @@ mod tests {
 
         assert!(report.dependents().is_empty());
         assert!(report.external().is_empty());
+    }
+
+    fn table_in<'a>(schemas: &'a [SchemaModel], schema: &str, table: &str) -> Option<&'a Table> {
+        schemas
+            .iter()
+            .find(|candidate| candidate.name().as_str() == schema)
+            .and_then(|candidate| {
+                candidate
+                    .tables()
+                    .iter()
+                    .find(|candidate_table| candidate_table.name().as_str() == table)
+            })
+    }
+
+    fn constraint_names(table: &Table) -> Vec<&str> {
+        table
+            .constraints()
+            .iter()
+            .map(|constraint| constraint.name().as_str())
+            .collect()
+    }
+
+    fn object_names<T>(items: &[T], name: impl Fn(&T) -> &ObjectName) -> Vec<&str> {
+        items.iter().map(|item| name(item).as_str()).collect()
+    }
+
+    fn incoming_to(schemas: &[SchemaModel], qualified: &str) -> usize {
+        cross_reference_graph(schemas)
+            .references_to(qualified)
+            .len()
+    }
+
+    #[test]
+    fn cascade_of_a_table_drops_incoming_fk_constraints() {
+        let mut schemas = vec![
+            schema_with_tables(
+                "sch_hr",
+                "hr",
+                vec![simple_table(
+                    "tbl_employees",
+                    "employees",
+                    vec![simple_column("col_id", "id")],
+                )],
+            ),
+            schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_fk(
+                    "tbl_orders",
+                    "orders",
+                    "con_fk",
+                    "orders_employees_fk",
+                    "hr.employees",
+                    false,
+                )],
+            ),
+        ];
+
+        cascade(&mut schemas, &ref_of("hr", "employees", EntityKind::Table));
+
+        assert!(table_in(&schemas, "hr", "employees").is_none());
+        let orders = table_in(&schemas, "sales", "orders").expect("referencing table stays");
+        assert!(!constraint_names(orders).contains(&"orders_employees_fk"));
+        assert_eq!(incoming_to(&schemas, "hr.employees"), 0);
+    }
+
+    #[test]
+    fn cascade_of_a_table_drops_dependent_views_matviews_partitions_and_owned_sequences() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![simple_sequence(
+                "seq_invoice",
+                "invoice_number_seq",
+                Some("sales.orders.order_id"),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_table(
+                    "tbl_orders",
+                    "orders",
+                    vec![simple_column("col_order_id", "order_id")],
+                ),
+                simple_table(
+                    "tbl_customers",
+                    "customers",
+                    vec![simple_column("col_id", "id")],
+                ),
+                partition_table("tbl_orders_p0", "orders_p0", "sales.orders"),
+            ],
+            vec![simple_view("view_totals", "order_totals", "sales.orders")],
+            vec![simple_matview(
+                "mv_totals",
+                "order_totals_mv",
+                "sales.orders",
+            )],
+            Vec::new(),
+            Vec::new(),
+        )];
+
+        cascade(&mut schemas, &ref_of("sales", "orders", EntityKind::Table));
+
+        let sales = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "sales")
+            .expect("schema stays");
+        assert!(table_in(&schemas, "sales", "orders").is_none());
+        assert!(table_in(&schemas, "sales", "customers").is_some());
+        assert!(table_in(&schemas, "sales", "orders_p0").is_none());
+        assert!(object_names(sales.views(), View::name).is_empty());
+        assert!(object_names(sales.materialized_views(), MaterializedView::name).is_empty());
+        assert!(object_names(sales.sequences(), Sequence::name).is_empty());
+        assert_eq!(incoming_to(&schemas, "sales.orders"), 0);
+    }
+
+    #[test]
+    fn cascade_of_a_function_drops_triggers_that_call_it() {
+        let mut schemas = vec![
+            SchemaModel::new(
+                id("sch_audit"),
+                name("audit"),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![simple_function("fn_log", "log_change")],
+                Vec::new(),
+            ),
+            schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_trigger(
+                    "tbl_orders",
+                    "orders",
+                    "audit.log_change",
+                )],
+            ),
+        ];
+
+        cascade(
+            &mut schemas,
+            &ref_of("audit", "log_change", EntityKind::Function),
+        );
+
+        let audit = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "audit")
+            .expect("function's schema stays");
+        assert!(object_names(audit.functions(), Function::name).is_empty());
+        let orders = table_in(&schemas, "sales", "orders").expect("host table stays");
+        assert!(orders.triggers().is_empty());
+        assert_eq!(incoming_to(&schemas, "audit.log_change"), 0);
+    }
+
+    #[test]
+    fn cascade_of_a_sequence_does_not_drop_the_owned_column() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![simple_sequence(
+                "seq_invoice",
+                "invoice_number_seq",
+                Some("sales.orders.order_id"),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_order_id", "order_id")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+
+        cascade(
+            &mut schemas,
+            &ref_of("sales", "invoice_number_seq", EntityKind::Sequence),
+        );
+
+        let sales = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "sales")
+            .expect("schema stays");
+        assert!(object_names(sales.sequences(), Sequence::name).is_empty());
+        let orders = table_in(&schemas, "sales", "orders").expect("owned table stays");
+        assert_eq!(
+            object_names(orders.columns(), Column::name),
+            vec!["order_id"]
+        );
+    }
+
+    #[test]
+    fn cascade_of_a_table_with_an_external_fk_proceeds_without_error() {
+        let mut schemas = vec![schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![table_with_fk(
+                "tbl_orders",
+                "orders",
+                "con_fk",
+                "orders_legacy_fk",
+                "other_app.legacy_customers",
+                true,
+            )],
+        )];
+
+        cascade(&mut schemas, &ref_of("sales", "orders", EntityKind::Table));
+
+        assert!(table_in(&schemas, "sales", "orders").is_none());
+        assert_eq!(schemas.len(), 1);
+    }
+
+    #[test]
+    fn cascade_of_a_schema_removes_the_schema_and_cross_schema_dependents() {
+        let mut schemas = vec![
+            schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![simple_table(
+                    "tbl_orders",
+                    "orders",
+                    vec![simple_column("col_id", "id")],
+                )],
+            ),
+            SchemaModel::new(
+                id("sch_hr"),
+                name("hr"),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![table_with_fk(
+                    "tbl_departments",
+                    "departments",
+                    "con_fk",
+                    "departments_orders_fk",
+                    "sales.orders",
+                    false,
+                )],
+                vec![simple_view("view_from_hr", "order_summary", "sales.orders")],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+
+        cascade(&mut schemas, &EntityRef::for_schema(name("sales")));
+
+        assert!(
+            schemas
+                .iter()
+                .all(|schema| schema.name().as_str() != "sales")
+        );
+        let hr = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "hr")
+            .expect("other schema stays");
+        let departments = table_in(&schemas, "hr", "departments").expect("host table stays");
+        assert!(!constraint_names(departments).contains(&"departments_orders_fk"));
+        assert!(!object_names(hr.views(), View::name).contains(&"order_summary"));
+        assert_eq!(incoming_to(&schemas, "sales.orders"), 0);
+    }
+
+    #[test]
+    fn cascade_walks_transitive_view_dependents() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            vec![
+                simple_view("view_totals", "order_totals", "sales.orders"),
+                simple_view("view_plus", "order_totals_plus", "sales.order_totals"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+
+        cascade(&mut schemas, &ref_of("sales", "orders", EntityKind::Table));
+
+        let sales = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "sales")
+            .expect("schema stays");
+        assert!(table_in(&schemas, "sales", "orders").is_none());
+        assert!(object_names(sales.views(), View::name).is_empty());
+        assert_eq!(incoming_to(&schemas, "sales.orders"), 0);
+        assert_eq!(incoming_to(&schemas, "sales.order_totals"), 0);
+    }
+
+    #[test]
+    fn cascade_does_not_mutate_when_the_target_is_missing() {
+        let mut schemas = vec![schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+        )];
+        let before = schemas.clone();
+
+        cascade(
+            &mut schemas,
+            &ref_of("sales", "missing_table", EntityKind::Table),
+        );
+        assert_eq!(schemas, before);
+
+        cascade(&mut schemas, &EntityRef::for_schema(name("missing_schema")));
+        assert_eq!(schemas, before);
+    }
+
+    #[test]
+    fn cascade_of_an_overloaded_function_is_a_no_op() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_audit"),
+            name("audit"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                simple_function("fn_add_int", "add"),
+                simple_function_with_arg("fn_add_text", "add", "text"),
+            ],
+            Vec::new(),
+        )];
+        let before = schemas.clone();
+
+        cascade(&mut schemas, &ref_of("audit", "add", EntityKind::Function));
+
+        assert_eq!(schemas, before);
+        assert_eq!(schemas[0].functions().len(), 2);
+    }
+
+    #[test]
+    fn cascade_of_an_overloaded_procedure_is_a_no_op() {
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_audit"),
+            name("audit"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                Procedure::new(
+                    id("proc_run_int"),
+                    name("run_job"),
+                    vec![Argument::new(
+                        None,
+                        data_type("integer"),
+                        ArgumentMode::In,
+                        None,
+                    )],
+                    Language::new("sql").unwrap(),
+                    RoutineSecurity::Invoker,
+                    Vec::new(),
+                    SourceCode::new("SELECT 1").unwrap(),
+                    None,
+                ),
+                Procedure::new(
+                    id("proc_run_text"),
+                    name("run_job"),
+                    vec![Argument::new(
+                        None,
+                        data_type("text"),
+                        ArgumentMode::In,
+                        None,
+                    )],
+                    Language::new("sql").unwrap(),
+                    RoutineSecurity::Invoker,
+                    Vec::new(),
+                    SourceCode::new("SELECT 1").unwrap(),
+                    None,
+                ),
+            ],
+        )];
+        let before = schemas.clone();
+
+        cascade(
+            &mut schemas,
+            &ref_of("audit", "run_job", EntityKind::Procedure),
+        );
+
+        assert_eq!(schemas, before);
+        assert_eq!(schemas[0].procedures().len(), 2);
+    }
+
+    #[test]
+    fn cascade_of_an_extension_is_a_no_op() {
+        let mut schemas = vec![schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+        )];
+        let before = schemas.clone();
+
+        cascade(
+            &mut schemas,
+            &ref_of("public", "pgcrypto", EntityKind::Extension),
+        );
+
+        assert_eq!(schemas, before);
+    }
+
+    #[test]
+    fn cascade_leaves_no_dangling_graph_edges() {
+        let mut schemas = vec![
+            schema_with_tables(
+                "sch_hr",
+                "hr",
+                vec![simple_table(
+                    "tbl_employees",
+                    "employees",
+                    vec![simple_column("col_id", "id")],
+                )],
+            ),
+            SchemaModel::new(
+                id("sch_sales"),
+                name("sales"),
+                None,
+                vec![simple_sequence(
+                    "seq_invoice",
+                    "invoice_number_seq",
+                    Some("sales.orders.id"),
+                )],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    table_with_fk(
+                        "tbl_orders",
+                        "orders",
+                        "con_fk",
+                        "orders_employees_fk",
+                        "hr.employees",
+                        false,
+                    ),
+                    partition_table("tbl_orders_p0", "orders_p0", "sales.orders"),
+                ],
+                vec![
+                    simple_view("view_totals", "order_totals", "sales.orders"),
+                    simple_view("view_plus", "order_totals_plus", "sales.order_totals"),
+                ],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+
+        cascade(&mut schemas, &ref_of("hr", "employees", EntityKind::Table));
+
+        assert!(table_in(&schemas, "hr", "employees").is_none());
+        assert_eq!(incoming_to(&schemas, "hr.employees"), 0);
+        let leftover = table_in(&schemas, "sales", "orders").expect("orders stays");
+        assert!(!constraint_names(leftover).contains(&"orders_employees_fk"));
+
+        cascade(&mut schemas, &ref_of("sales", "orders", EntityKind::Table));
+
+        let graph = cross_reference_graph(&schemas);
+        assert!(graph.references_to("sales.orders").is_empty());
+        assert!(graph.references_to("sales.orders.id").is_empty());
+        assert!(graph.references_to("sales.order_totals").is_empty());
+        assert!(table_in(&schemas, "sales", "orders").is_none());
+        assert!(table_in(&schemas, "sales", "orders_p0").is_none());
+        let sales = schemas
+            .iter()
+            .find(|schema| schema.name().as_str() == "sales")
+            .expect("sales stays");
+        assert!(sales.views().is_empty());
+        assert!(sales.sequences().is_empty());
     }
 }
