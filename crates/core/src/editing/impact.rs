@@ -132,25 +132,44 @@ pub fn analyze(schemas: &[SchemaModel], target: &EntityRef) -> ImpactReport {
 /// A function or procedure `EntityRef` that matches more than one
 /// overload is also a no-op — catalog routine identity is name-only,
 /// so Delete must not resolve by name when overloads exist.
-pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) {
+///
+/// Returns the identities actually removed plus SequenceDefault column
+/// leftovers (the column stays; FR-003 still refreshes it). Empty when
+/// the target is missing, an extension, or an ambiguous overload.
+pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) -> Vec<EntityRef> {
     if !target_exists(schemas, target) {
-        return;
+        return Vec::new();
     }
-    let drop = collect_cascade_set(schemas, target);
+    let (drop, leftovers) = collect_cascade_set(schemas, target);
     *schemas = apply_removals(schemas, &drop);
+    let mut changed = drop;
+    for leftover in leftovers {
+        if !changed.iter().any(|existing| existing == &leftover) {
+            changed.push(leftover);
+        }
+    }
+    changed
 }
 
 /// `analyze` is one hop. Walk every newly discovered dependent until the
 /// set is closed, so a later re-`analyze` cannot still see removed
 /// identities. A [`DependencyKind::SequenceDefault`] column is a detach
 /// (the column stays); every other dependent is removed.
-fn collect_cascade_set(schemas: &[SchemaModel], target: &EntityRef) -> Vec<EntityRef> {
+fn collect_cascade_set(
+    schemas: &[SchemaModel],
+    target: &EntityRef,
+) -> (Vec<EntityRef>, Vec<EntityRef>) {
     let mut drop = vec![target.clone()];
+    let mut leftovers = Vec::new();
     let mut frontier = vec![target.clone()];
     while let Some(current) = frontier.pop() {
         let report = analyze(schemas, &current);
         for dependent in report.dependents() {
             if is_sequence_column_detach(dependent) {
+                let entity = dependent.entity();
+                if !leftovers.iter().any(|existing| existing == entity) {
+                    leftovers.push(entity.clone());
+                }
                 continue;
             }
             let entity = dependent.entity();
@@ -161,7 +180,7 @@ fn collect_cascade_set(schemas: &[SchemaModel], target: &EntityRef) -> Vec<Entit
             frontier.push(entity.clone());
         }
     }
-    drop
+    (drop, leftovers)
 }
 
 fn is_sequence_column_detach(dependent: &Dependent) -> bool {

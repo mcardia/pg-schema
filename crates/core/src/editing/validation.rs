@@ -141,6 +141,16 @@ impl ValidationReport {
         &self.diagnostics
     }
 
+    /// Combine reports. [`Self::is_valid`] is unchanged: still true
+    /// exactly when no diagnostic is [`Severity::Error`].
+    pub fn compose(parts: impl IntoIterator<Item = Self>) -> Self {
+        let mut combined = Self::default();
+        for mut part in parts {
+            combined.diagnostics.append(&mut part.diagnostics);
+        }
+        combined
+    }
+
     /// True when no diagnostic is [`Severity::Error`]. Warnings
     /// (reserved words) do not fail the report.
     pub fn is_valid(&self) -> bool {

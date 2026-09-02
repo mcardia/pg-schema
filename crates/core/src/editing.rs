@@ -21,11 +21,15 @@
 //! cross-reference graph. This task (task 14) lands [`cascade`]:
 //! consistent delete of a target and its dependents so the model never
 //! holds dangling references; schema delete is full-content impact;
-//! external refs are informational. ADR-011 snapshot commit is a later
-//! task in the same feature.
+//! external refs are informational. This task (task 15) lands the C4
+//! [`commit::EditOperationService`] pipeline: validate → apply to a
+//! candidate → commit exactly one ADR-011 snapshot. Snapshot `T` is
+//! schemas + extensions ([`commit::ModelSnapshot`]); layout join is a
+//! later consumer (task 23 / the existing undo-history UI).
 
 mod apply;
 mod catalog;
+mod commit;
 mod impact;
 mod validation;
 
@@ -39,6 +43,7 @@ pub use apply::{
     apply_schema, apply_sequence, apply_table, apply_trigger, apply_view,
 };
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
+pub use commit::{CommitError, CommitOutcome, EditOperationService, ModelSnapshot, SnapshotId};
 pub use impact::{DependencyKind, Dependent, ImpactReport, analyze, cascade};
 pub use validation::{
     Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,
