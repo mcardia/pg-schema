@@ -7,7 +7,7 @@ audience: [engineering, AI agents]
 
 Execute in order. Each task is one commit / one red-green-refactor cycle.
 
-- [ ] 1. Core `ddl/`: change-set types — typed create/alter/drop operations per entity with identity carriage + diff API skeleton
+- [x] 1. Core `ddl/`: change-set types — typed create/alter/drop operations per entity with identity carriage + diff API skeleton
 - [ ] 2. Core diff: schemas, tables, columns
 - [ ] 3. Core diff: constraints, indexes
 - [ ] 4. Core diff: views, materialized views, functions, procedures, triggers

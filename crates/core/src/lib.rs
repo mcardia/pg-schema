@@ -13,8 +13,10 @@
 //! domain (placement, orthogonal routing, quality metrics; `layout`'s own
 //! docs detail how far it has landed so far) — `project`, the ADR-007
 //! project-directory serialization domain (`project`'s own docs detail how
-//! far it has landed so far) — and `editing`, the model-editing bounded
-//! context (`editing`'s own docs detail how far it has landed so far).
+//! far it has landed so far) — `editing`, the model-editing bounded
+//! context (`editing`'s own docs detail how far it has landed so far) —
+//! and `ddl`, the ADR-009 in-house diff/DDL engine (`ddl`'s own docs
+//! detail how far that engine has landed so far).
 //! Zero Qt and zero tokio dependencies — the
 //! ADR-003 pure-core guard (docs/standards/TESTING.md) fails the build
 //! otherwise; `serde`/`serde_json` are the one addition this domain needed
@@ -23,6 +25,7 @@
 
 pub mod connection;
 pub mod credentials;
+pub mod ddl;
 pub mod editing;
 pub mod history;
 pub mod layout;
