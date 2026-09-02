@@ -30,4 +30,4 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 21. UI: sequence, enum, domain, composite, extension, partition, and RLS-policy editors + schema editor
 - [x] 22. UI: context menus on entity tree and diagram; create flows; new-node handoff to FR-003 placement per layout mode
 - [x] 23. App/UI: propagation wiring (model-change notification → tree/tabs/diagram refresh); editing locked during import; editor closes on entity removal
-- [ ] 24. QML smoke tests (schema → tab + tree section; no-DB assertion during edits) + README feature-summary update
+- [x] 24. QML smoke tests (schema → tab + tree section; no-DB assertion during edits) + README feature-summary update

@@ -62,13 +62,22 @@ next time the app starts, with no rebuild or reinstall required.
 - Undo and redo are disabled — in the menu and for the shortcuts — whenever there is nothing to undo or redo, or while a sync to the database is in progress
 - History is session-local: it starts empty each time a project opens and is cleared on every successful sync back to the database
 
+**Model editing is implemented.** Users can:
+
+- Create, edit, and delete every PostgreSQL entity type — tables, columns, constraints, indexes, views, materialized views, functions, procedures, triggers, sequences, enums, domains, composites, extensions, partitions, and row-level security policies — through structured editors, never by writing SQL
+- Create new schemas in the model; each one appears as a new diagram tab and a collapsible section in the entity tree
+- Create tables from the diagram canvas; a new table is placed according to the active layout mode, and *preserve my layout* keeps existing user-owned positions
+- Work entirely on the in-memory model: edits never contact a database, and the user never writes DDL (bodies of views, functions, and similar objects are entered as SQL/PL text inside the structured editor)
+- See each confirmed change reflected immediately in the entity tree and diagram; undo and redo restore the exact previous model and diagram together
+- Get a specific, field-level message when a definition is invalid — the editor stays open with the input preserved, and the model is unchanged
+- See the impact of a deletion (dependents in the model) before confirming; cancelling changes nothing, and confirming cascades consistently so the model never holds dangling references
+
 **Planned next**, in implementation order:
 
-1. Visual editing of every PostgreSQL entity type, including row-level security policies
-2. DDL generation from the model
-3. Live synchronization to a connected database, with drift detection
-4. Read-only, paged data browsing
-5. Theming that follows the desktop's dark/light preference, with manual override
+1. DDL generation from the model
+2. Live synchronization to a connected database, with drift detection
+3. Read-only, paged data browsing
+4. Theming that follows the desktop's dark/light preference, with manual override
 
 ---
 
