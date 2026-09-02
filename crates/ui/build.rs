@@ -58,6 +58,10 @@ fn main() {
         "qml/ProjectClosePrompt.qml",
         "qml/ProjectMessageDialog.qml",
         "qml/ProjectYesNoDialog.qml",
+        "qml/IdentifierField.qml",
+        "qml/TypePicker.qml",
+        "qml/ColumnPicker.qml",
+        "qml/SqlBodyEditor.qml",
         "qml/main.qml",
     ]);
 
@@ -74,6 +78,7 @@ fn main() {
         "src/diagram_layout_controller.rs",
         "src/project_bridge.rs",
         "src/qobject_variant.rs",
+        "src/edit_session_bridge.rs",
     ];
     // `qml_smoke_probe.rs` (task 11 of `specs/i18n/tasks.md`) + its
     // `qml_test_qobject_variant.rs` FFI helper: a test-only `#[qml_element]`

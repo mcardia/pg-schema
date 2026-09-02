@@ -40,6 +40,18 @@
 //!   Sits flat here, at this crate's root, for the same `cxx-qt-build`
 //!   `QmlModule` single-directory reason as `i18n_bridge`/`i18n_system_locale`
 //!   above (see that module's own doc for the full rationale).
+//! - `edit_session_bridge` — the `cxx-qt` bridge exposing
+//!   `qobject::EditSessionBridge`: loads an entity or a create draft into
+//!   QML properties, exposes a `confirm` invokable that calls
+//!   `pg_schema_core::editing::EditOperationService::apply` synchronously,
+//!   and surfaces per-field diagnostics. Thinly delegates to
+//!   [`edit_session_state::EditSessionState`]. Sits flat here for the
+//!   same `cxx-qt-build` `QmlModule` single-directory reason as
+//!   `undo_bridge` above.
+//! - [`edit_session_state`] — pure Rust, no `cxx-qt`/Qt dependency: the
+//!   edit-session load / confirm / per-field diagnostic surface
+//!   (`specs/model-editing/tasks.md` task 17). Read this module first,
+//!   exactly like [`undo_state`] above.
 //! - `qml/` — the `PgSchema.ConnectionManagement` QML module's `.qml` sources
 //!   (registered in `build.rs`'s `QmlModule`, compiled into the binary via
 //!   the Qt Resource System, never loaded loose from disk per
@@ -47,7 +59,10 @@
 //!   manager surface, task 18 of `specs/connection-management/tasks.md`),
 //!   `ConnectionList.qml` and `ConnectionEditorForm.qml` (its two halves),
 //!   and `DuplicateConnectionDialog.qml` (the "Duplicate" action's name
-//!   prompt). Declarative only, per-field validation feedback presentational
+//!   prompt), plus the model-editing shared field components
+//!   (`IdentifierField.qml`, `TypePicker.qml`, `ColumnPicker.qml`,
+//!   `SqlBodyEditor.qml`; `specs/model-editing/tasks.md` task 17).
+//!   Declarative only, per-field validation feedback presentational
 //!   only (`ConnectionEditorForm.qml`'s own module doc states the boundary);
 //!   `DefinitionsModel` remains the sole source of truth for every CRUD
 //!   decision. Task 19 adds the test-connection/connect/disconnect surface
@@ -137,6 +152,8 @@ pub mod diagram_canvas_state;
 pub mod diagram_connector_model;
 pub mod diagram_layout_controller;
 pub mod diagram_table_model;
+pub mod edit_session_bridge;
+pub mod edit_session_state;
 pub mod i18n;
 pub mod i18n_bridge;
 pub mod i18n_system_locale;

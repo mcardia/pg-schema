@@ -23,7 +23,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 14. Core: cascade deletion — consistent cascade, schema delete as full-content impact, external references informational
 - [x] 15. Core: commit pipeline — validate → apply → commit as one ADR-011 snapshot; undo/redo restore tests; cancel is not a history step
 - [x] 16. Core: property tests — arbitrary valid edit sequences always yield a valid, saveable ADR-007 model
-- [ ] 17. UI: shared field components (identifier field, type picker, column picker, SQL body editor) + edit-session bridge QObject base
+- [x] 17. UI: shared field components (identifier field, type picker, column picker, SQL body editor) + edit-session bridge QObject base
 - [ ] 18. UI: table and column editors + delete-impact dialog
 - [ ] 19. UI: constraint and index editors
 - [ ] 20. UI: view, materialized-view, function, procedure, and trigger editors

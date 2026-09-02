@@ -250,3 +250,24 @@ diagram-layout-undo-button = Undo layout
 diagram-layout-reset-button = Reset layout
 diagram-layout-reset-confirm-title = Reset layout?
 diagram-layout-reset-confirm-message = This replaces your current arrangement with a fresh automatic layout. Your manually placed tables will no longer be marked as manually placed. You can undo this afterward.
+
+## edit-field-* / error-edit-* / warning-edit-* — model-editing structured
+## editors (specs/model-editing/tasks.md task 17): shared field-component
+## labels and the DiagnosticKind mapper keys
+## (crates/ui/src/i18n/error_mapping.rs diagnostic_kind_message_key).
+
+edit-field-name-label = Name
+edit-field-data-type-label = Data type
+edit-field-column-label = Column
+edit-field-sql-body-label = SQL body
+
+error-edit-identifier-blank = Name must not be blank.
+error-edit-identifier-contains-nul = Name must not contain a NUL byte.
+error-edit-identifier-too-long = Identifier is { $len } bytes; PostgreSQL identifiers are at most { $max } bytes.
+warning-edit-reserved-word = This name is a PostgreSQL reserved word and will be quoted.
+error-edit-duplicate-name = The name { $name } is already used in this namespace.
+error-edit-serial-and-generated = Serial type { $dataType } cannot combine with generated or identity.
+error-edit-missing-referenced-table = Referenced table { $qualifiedName } is not in the model.
+error-edit-missing-referenced-column = Referenced column { $column } is not on { $qualifiedName }.
+error-edit-missing-parent-column = Column { $column } is not on the parent table.
+error-edit-apply-failed = The edit could not be applied.

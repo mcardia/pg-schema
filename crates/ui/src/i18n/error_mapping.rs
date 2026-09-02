@@ -110,6 +110,7 @@
 use pg_schema_core::connection::{
     ConnectionDefinitionError, ConnectionFailure, ConnectionName, DefinitionId, DefinitionsError,
 };
+use pg_schema_core::editing::{CommitError, DiagnosticKind};
 use pg_schema_core::ports::{DefinitionStoreError, SecretStoreError};
 use pg_schema_core::reverse_engineering::IntrospectionFailure;
 use pg_schema_core::session::SessionRegistryError;
@@ -197,6 +198,35 @@ pub fn introspection_failure_message_key(failure: &IntrospectionFailure) -> &'st
     }
 }
 
+/// Maps every editing [`DiagnosticKind`] to its catalog key. Exhaustive —
+/// see [`connection_definition_message_key`]'s doc. Keys live in
+/// `error-edit-*` / `warning-edit-*` so they do not collide with the
+/// connection-definition `error-duplicate-name` / `error-empty-name`
+/// entries already in this mapper.
+pub fn diagnostic_kind_message_key(kind: &DiagnosticKind) -> &'static str {
+    match kind {
+        DiagnosticKind::IdentifierBlank => "error-edit-identifier-blank",
+        DiagnosticKind::IdentifierContainsNul => "error-edit-identifier-contains-nul",
+        DiagnosticKind::IdentifierTooLong { .. } => "error-edit-identifier-too-long",
+        DiagnosticKind::ReservedWord => "warning-edit-reserved-word",
+        DiagnosticKind::DuplicateName { .. } => "error-edit-duplicate-name",
+        DiagnosticKind::SerialAndGenerated { .. } => "error-edit-serial-and-generated",
+        DiagnosticKind::MissingReferencedTable { .. } => "error-edit-missing-referenced-table",
+        DiagnosticKind::MissingReferencedColumn { .. } => "error-edit-missing-referenced-column",
+        DiagnosticKind::MissingParentColumn { .. } => "error-edit-missing-parent-column",
+    }
+}
+
+/// Maps a non-validation [`CommitError`] to a catalog key. `Invalid`
+/// already carries field diagnostics; this is the shared confirm
+/// fallback for apply-function failures (`SchemaNotFound`, …).
+pub fn commit_error_message_key(error: &CommitError) -> &'static str {
+    match error {
+        CommitError::Invalid(_) => GENERIC_ERROR_KEY,
+        _ => "error-edit-apply-failed",
+    }
+}
+
 /// The unmapped-code fallback (spec.md's "Core error mapping" exception):
 /// reports `code` at defect severity and always returns
 /// [`GENERIC_ERROR_KEY`] — see the module documentation's "unmapped-code
@@ -273,6 +303,31 @@ fn introspection_failure_samples() -> [IntrospectionFailure; 1] {
     [IntrospectionFailure::ConnectionLost]
 }
 
+fn diagnostic_kind_samples() -> [DiagnosticKind; 9] {
+    [
+        DiagnosticKind::IdentifierBlank,
+        DiagnosticKind::IdentifierContainsNul,
+        DiagnosticKind::IdentifierTooLong { len: 0, max: 0 },
+        DiagnosticKind::ReservedWord,
+        DiagnosticKind::DuplicateName {
+            name: String::new(),
+        },
+        DiagnosticKind::SerialAndGenerated {
+            data_type: String::new(),
+        },
+        DiagnosticKind::MissingReferencedTable {
+            qualified_name: String::new(),
+        },
+        DiagnosticKind::MissingReferencedColumn {
+            qualified_name: String::new(),
+            column: String::new(),
+        },
+        DiagnosticKind::MissingParentColumn {
+            column: String::new(),
+        },
+    ]
+}
+
 /// Every message key this mapper can produce: one per real core error
 /// variant (18 today), plus [`GENERIC_ERROR_KEY`] — the i18n completeness
 /// gate's (`crates/ui/tests/i18n_completeness_gate.rs`) option (a) plug-in
@@ -314,6 +369,12 @@ pub fn all_message_keys() -> impl Iterator<Item = &'static str> {
         )
         .chain(std::iter::once(GENERIC_ERROR_KEY))
         .chain(PROJECT_ERROR_KEYS.iter().copied())
+        .chain(
+            diagnostic_kind_samples()
+                .into_iter()
+                .map(|kind| diagnostic_kind_message_key(&kind)),
+        )
+        .chain(std::iter::once("error-edit-apply-failed"))
 }
 
 #[cfg(test)]
@@ -321,6 +382,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use pg_schema_core::connection::{ConnectionName, DefinitionId};
+    use pg_schema_core::editing::DiagnosticKind;
 
     use super::*;
 
@@ -436,6 +498,66 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_kind_variants_each_map_to_their_own_key() {
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::IdentifierBlank),
+            "error-edit-identifier-blank"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::IdentifierContainsNul),
+            "error-edit-identifier-contains-nul"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::IdentifierTooLong { len: 64, max: 63 }),
+            "error-edit-identifier-too-long"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::ReservedWord),
+            "warning-edit-reserved-word"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::DuplicateName {
+                name: String::new()
+            }),
+            "error-edit-duplicate-name"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::SerialAndGenerated {
+                data_type: String::new()
+            }),
+            "error-edit-serial-and-generated"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::MissingReferencedTable {
+                qualified_name: String::new()
+            }),
+            "error-edit-missing-referenced-table"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::MissingReferencedColumn {
+                qualified_name: String::new(),
+                column: String::new(),
+            }),
+            "error-edit-missing-referenced-column"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::MissingParentColumn {
+                column: String::new()
+            }),
+            "error-edit-missing-parent-column"
+        );
+    }
+
+    #[test]
+    fn commit_error_other_than_invalid_maps_to_apply_failed() {
+        let error = CommitError::DeleteNoOp {
+            kind: pg_schema_core::editing::EntityKind::Table,
+            name: "orders".into(),
+        };
+        assert_eq!(commit_error_message_key(&error), "error-edit-apply-failed");
+    }
+
+    #[test]
     fn an_unmapped_code_renders_the_generic_key() {
         assert_eq!(
             generic_error_message_key("some-future-core-error-not-yet-mapped"),
@@ -480,13 +602,23 @@ mod tests {
             "error-project-load-semantic",
             "error-project-recent-update-failed",
             "error-project-missing-directory",
+            "error-edit-identifier-blank",
+            "error-edit-identifier-contains-nul",
+            "error-edit-identifier-too-long",
+            "warning-edit-reserved-word",
+            "error-edit-duplicate-name",
+            "error-edit-serial-and-generated",
+            "error-edit-missing-referenced-table",
+            "error-edit-missing-referenced-column",
+            "error-edit-missing-parent-column",
+            "error-edit-apply-failed",
         ]);
 
         assert_eq!(keys, expected);
         assert_eq!(
             keys.len(),
-            32,
-            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys"
+            42,
+            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys plus 9 editing DiagnosticKind keys plus apply-failed"
         );
     }
 }

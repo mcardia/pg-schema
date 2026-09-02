@@ -138,12 +138,24 @@ const WATCHED_PROPERTIES: &[&str] = &["text", "title", "placeholderText"];
 ///   string task 22 adds (the mode `Switch`'s label, the reset `Button`'s
 ///   label, `resetConfirmDialog`'s title and message) routes through
 ///   `tr(...)` and needs no allowlist entry at all.
+/// - `IdentifierField.qml`'s identifier `TextField` (`specs/model-editing/
+///   tasks.md` task 17): `text: root.session.name` is the catalog
+///   identifier the user is editing, not app-authored prose — the same
+///   "raw catalog data, not translatable text" category as
+///   `SchemaWorkspace.qml`'s tab-bar schema names. The same file's label
+///   and field-level diagnostic still route through `tr(...)`.
+/// - `SqlBodyEditor.qml`'s body `TextArea` (same task): `text:
+///   root.session.sqlBody` is the unstructured SQL/PL body stored as-is
+///   (spec.md: bodies are entered as body text, not translatable UI
+///   copy). The same file's field label still routes through `tr(...)`.
 const ALLOWLIST: &[(&str, &str)] = &[
     ("ConnectionManager.qml", "text"),
     ("ConnectionList.qml", "text"),
     ("ImportWizard.qml", "text"),
     ("SchemaWorkspace.qml", "text"),
     ("DiagramCanvas.qml", "text"),
+    ("IdentifierField.qml", "text"),
+    ("SqlBodyEditor.qml", "text"),
 ];
 
 #[test]

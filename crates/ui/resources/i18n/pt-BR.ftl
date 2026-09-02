@@ -213,3 +213,23 @@ diagram-layout-undo-button = Desfazer layout
 diagram-layout-reset-button = Redefinir layout
 diagram-layout-reset-confirm-title = Redefinir o layout?
 diagram-layout-reset-confirm-message = Isso substitui seu arranjo atual por um layout automático novo. Suas tabelas posicionadas manualmente deixarão de ser marcadas como posicionadas manualmente. Você pode desfazer isso depois.
+
+## edit-field-* / error-edit-* / warning-edit-* — mirrors en.ftl's
+## model-editing shared field components and DiagnosticKind mapper keys
+## (specs/model-editing/tasks.md task 17).
+
+edit-field-name-label = Nome
+edit-field-data-type-label = Tipo de dados
+edit-field-column-label = Coluna
+edit-field-sql-body-label = Corpo SQL
+
+error-edit-identifier-blank = O nome não pode ficar em branco.
+error-edit-identifier-contains-nul = O nome não pode conter um byte NUL.
+error-edit-identifier-too-long = O identificador tem { $len } bytes; identificadores do PostgreSQL têm no máximo { $max } bytes.
+warning-edit-reserved-word = Este nome é uma palavra reservada do PostgreSQL e será colocado entre aspas.
+error-edit-duplicate-name = O nome { $name } já é usado neste namespace.
+error-edit-serial-and-generated = O tipo serial { $dataType } não pode ser combinado com generated ou identity.
+error-edit-missing-referenced-table = A tabela referenciada { $qualifiedName } não está no modelo.
+error-edit-missing-referenced-column = A coluna referenciada { $column } não está em { $qualifiedName }.
+error-edit-missing-parent-column = A coluna { $column } não está na tabela pai.
+error-edit-apply-failed = A edição não pôde ser aplicada.
