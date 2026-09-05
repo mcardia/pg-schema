@@ -19,26 +19,30 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 5. **No push, no tags** unless explicitly ordered. Commits happen automatically for each successfully completed work stage — a finished spec set, an authored standard or document, a generated diagram corpus, a completed implementation task (one red-green-refactor cycle) — one commit per stage, never batched. Anything that is not a completed stage still requires explicit operator approval to commit.
 6. During interviews, ask only genuinely ambiguous questions; present drafts for approval instead of interrogating stage by stage.
 
-### Session-scoped exception to rule 1, currently in effect
+### Session authorization
 
-Renewed at the start of this Cursor session by a fresh, explicit, live instruction from the operator — not inferred from a bare "continue": **"continue development. dont stop until I say so."** This authorizes the same shape of autonomous per-task execution as every prior grant of this exception — implement, cascade-review, gate-verify, commit — without a fresh approval on every individual task, for the current Cursor session only. It does not relax the commit boundary in rule 5 (still one commit per completed stage, never batched) and does not touch rules 2-4 or 6 — genuine spec-corpus planning gaps still get a fresh operator ruling, never an autonomous decision, even under this grant (established precedent, exercised repeatedly in prior sessions). **This exception is session-scoped, not a permanent constitutional change**: on the operator's next return, it should again be explicitly reconciled (confirmed, narrowed, or revoked) and this note removed or updated to reflect that outcome — do not treat its mere presence here as authorization for a *future*, unrelated session's autonomous operation without its own explicit grant.
+Autonomous implementation permission does not carry over from an earlier session. The live operator authorization for this session covers the Codex tooling adaptation while preserving the existing Cursor and Claude Code trees. It does not renew autonomous feature implementation or approve completing the pre-existing uncommitted DDL work. Completed authorized stages follow rule 5; no push or tags are authorized. A broader implementation grant requires an explicit live instruction and never relaxes rules 2–4 or 6. On a subsequent session, reconcile the live authorization again instead of treating this paragraph as a standing grant.
 
 ## Repository structure and how to use each part
 
 ### IDE tooling roots
 
-Develop with **either** Claude Code **or** Cursor — each IDE owns a separate dot-directory. **Never mix them**: do not read from, write to, spawn from, or symlink across `.claude/` and `.cursor/`. Use only the tree that matches the active IDE. When agent briefs change, update both trees in the same work stage so they stay aligned in ground rules and behavior — model/effort pinning is the one deliberate, standing exception: each track pins its own model per its own row in `docs/standards/AI-MODELS.md` (Claude Code is Claude-only; Cursor's model choice is independent), so that one field is expected to diverge rather than match byte-for-byte.
+Develop with **Claude Code, Cursor, or Codex**. Each track owns separate tooling roots. During normal development, read, write, and spawn only from the active track; never symlink across tracks. An explicitly authorized tooling adaptation may read its selected source track to create a new track. Preserve existing tracks unless the operator explicitly authorizes changing them. The Codex adaptation uses Cursor as its source and leaves both existing trees intact.
+
+When shared agent behavior changes, keep corresponding roles aligned across the tracks within the authorized scope. Track-specific configuration syntax, tool names, model selection, and invocation metadata may differ. `docs/standards/AI-MODELS.md` owns model policy. If another track needs an update outside the authorized scope, report it instead of silently editing it.
 
 | Root | IDE | Contents |
 |---|---|---|
-| `.claude/` | Claude Code | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`) |
-| `.cursor/` | Cursor | `agents/` (same four briefs), `skills/` (amendment-phase generators: `spec`, `adr`, `c4`), `mcp.json` (read-only `postgres-acme`) |
+| `.claude/` | Claude Code | `agents/` and amendment-phase `skills/` (`spec`, `adr`, `c4`) |
+| `.cursor/` | Cursor | `agents/`, amendment-phase `skills/`, and `mcp.json` (read-only `postgres-acme`) |
+| `.codex/` | Codex | `agents/*.toml` (the same four roles) and `config.toml` (read-only `postgres-acme`) |
+| `.agents/skills/` | Codex | Amendment-phase `spec`, `adr`, and `c4`, with explicit-only invocation metadata |
 
-**Agents** — spawn implementation and cascade review from the active IDE's `agents/` tree only (`sdd-executor` → `cascade-reviewer` → `cascade-validator`; session synthesizes stage 3). In Cursor, use the Task tool. **Not** replaceable by Bugbot or Security Review: those are single-shot; this project requires the 3-stage cascade (stage 1 review → stage 2 validation → session synthesizes; which models run each stage is track-specific — see `docs/standards/AI-MODELS.md`). For CI check failures in Cursor, use the native `ci-investigator` subagent (no project file).
+**Agents** — implementation and cascade review use the active track's roles: `sdd-executor` → `cascade-reviewer` → `cascade-validator`; the coordinating session synthesizes stage 3. Cursor uses its Task tool. Codex uses native subagent tools and its custom TOML agents. When the host exposes only generic spawning, read the corresponding `.codex/agents/` definition and supply its instructions in the spawn brief; honor its read-only restriction and model policy. Spawn the reviewer and validator with fresh context (no conversation fork): stage 1 receives the diff or commit range plus the owning spec/plan/task; stage 2 receives stage 1's findings and repository access to verify evidence. Stage 2 follows stage 1, never in parallel. This cascade is not replaceable by a single-shot review. Documentation-only work does not require the production-code cascade. For CI failures, Cursor uses its native `ci-investigator`; Codex investigates with its available shell and file tools without assuming that Cursor role exists.
 
-**Skills** — amendment-phase generators (`/spec`, `/adr`, `/c4`) live under the active IDE's `skills/` tree. Upstream: [mcardia-claude-kit](https://github.com/mcardia/mcardia-claude-kit). Bootstrap generators (`prd`, `constitution`, `doclint`, `traceability`, `readiness-audit`) are omitted: their outputs already live in the repo (`docs/prd.md`, `AGENTS.md`, `scripts/check-docs.sh`, `docs/traceability.md`, `docs/standards/VERIFICATION.md`). Re-sync from upstream on drift.
+**Skills** — amendment-phase generators live in the active track's skills root. Claude Code and Cursor use `/spec`, `/adr`, `/c4`; Codex uses `$spec`, `$adr`, `$c4`. Invoke only when the operator requests the skill. Upstream: [mcardia-claude-kit](https://github.com/mcardia/mcardia-claude-kit). Adapted Codex copies honor project templates, English-only output, Markdown document output, and draft approvals. Bootstrap outputs already live in the repository; do not regenerate them as part of setup.
 
-**MCP** — `.cursor/mcp.json` is Cursor-only; loaded automatically in Cursor sessions. Requires the local `db` container with the `acme` fixture.
+**MCP** — Cursor reads `.cursor/mcp.json`; Codex reads `.codex/config.toml` for a trusted project. Both configure the existing read-only `postgres-acme` integration against the local `db` container's `acme` fixture. Model, reasoning effort, approval, and sandbox settings remain inherited from the Codex session. Configuration does not prove server availability; verify the connection before relying on MCP. The PostgreSQL shell convention below remains unchanged.
 
 | Path | What it is | How to use it |
 |---|---|---|
@@ -50,9 +54,11 @@ Develop with **either** Claude Code **or** Cursor — each IDE owns a separate d
 | `specs/.template/` | House templates for spec/plan/tasks | Start every new feature spec from these; they encode the format rules (cross-feature markers, exception blocks, one-cycle tasks) |
 | `.claude/` | Claude Code project config | **IDE tooling roots** — use only in Claude Code sessions |
 | `.cursor/` | Cursor project config | **IDE tooling roots** — use only in Cursor sessions |
+| `.codex/` | Codex project config and agents | **IDE tooling roots** — use only in Codex sessions |
+| `.agents/skills/` | Codex project skills | Explicitly invoked amendment generators |
 | `docs/reference/` | Reference docs (schemas, file shapes) — authored by spec tasks; may not exist yet | Own data shapes (e.g., `app-config.md`, `model-files.md`, `translations.md`). Plans register changes against them, never redefine shapes elsewhere |
 | `docs/development-environment.md` | Toolchain, packages, dev tools, and container images required to develop and test | Satisfy every checklist row before executing any `tasks.md` |
-| `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions), `TESTING.md` (TDD stack and rules), `logging-errors.md` (tracing conventions, error-type policy), `AI-MODELS.md` (which Claude model executes which work), `CI.md` (mandatory verification gates + pre-push mirror), `VERIFICATION.md` (corpus-audit and re-verification cycle) | Honored by all code / all sessions |
+| `docs/standards/` | Project standards docs: `RUST.md` (official Rust Style Guide), `CXX-QT.md` (Rust↔Qt bridging), `QT-QML.md` (QML conventions), `TESTING.md` (TDD stack and rules), `logging-errors.md` (tracing conventions, error-type policy), `AI-MODELS.md` (model policy by tooling track), `CI.md` (mandatory verification gates + pre-push mirror), `VERIFICATION.md` (corpus-audit and re-verification cycle) | Honored by all code / all sessions |
 | `docs/c4/` | C4 structural diagrams (PlantUML): `platform/` holds the canonical C1+C2 and the naming registry; feature C3/C4 files per spec | Naming registry is the canonical element-name authority; feature diagrams reuse its aliases verbatim |
 | `docs/mermaid/` | Mermaid behavior/relationship diagrams, one file per feature spec | Regenerated from spec.md+plan.md when a spec changes |
 | `fixtures/` | Reference test schemas (PRD acceptance harness): `acme.sql` (small; 4 schemas, full FR-002 entity coverage), plus the suite owned by tasks — medium, large (~200 tables, from the reverse-engineering generator), RLS-heavy | Conventions: one self-contained `.sql` per fixture; generated fixtures commit both generator and output, regenerated deterministically. Apply to a fresh database (local: `acme` in the `db` container, read-only MCP `postgres-acme`); never edit a live copy in place, edit the fixture |
@@ -70,8 +76,8 @@ Develop with **either** Claude Code **or** Cursor — each IDE owns a separate d
 
 ## Documents lifecycle
 
-1. Feature specs are authored via the `/spec` skill from the active IDE's `skills/` tree (user-invoked only): Phase 0 context map → WHAT → acceptance criteria → functional requirements → backing decisions → `spec.md` → approach → touchpoints/contracts/data → test strategy → `plan.md` → ordered tasks → `tasks.md`. Every stage is presented as a draft and approved by the operator before writing.
-2. ADRs are authored via the `/adr` skill from the active IDE's `skills/` tree. The PRD (`docs/prd.md`) is already authored; amend it directly when product intent changes.
+1. Feature specs are authored via the active track's `spec` skill (`$spec` in Codex) (user-invoked only): Phase 0 context map → WHAT → acceptance criteria → functional requirements → backing decisions → `spec.md` → approach → touchpoints/contracts/data → test strategy → `plan.md` → ordered tasks → `tasks.md`. Every stage is presented as a draft and approved by the operator before writing.
+2. ADRs are authored via the active track's `adr` skill (`$adr` in Codex). The PRD (`docs/prd.md`) is already authored; amend it directly when product intent changes.
 3. Document bodies are atemporal: no dates, no change history, no "FIXED/PATCHED" traces.
 4. **Amendment protocol (post-READY):** any change to a spec, ADR, PRD, reference doc, or standard after the corpus is READY runs, in the same work stage: (a) the docs lint (`scripts/check-docs.sh --full`); (b) regeneration of the affected feature's C4/Mermaid diagrams when the change touches behavior or structure; (c) the traceability matrix (`docs/traceability.md`) if FR/criterion/task mapping moved; (d) the AGENTS.md keep-current rule. A spec change without its diagram/traceability sync is an incomplete stage and must not be committed.
 
@@ -92,7 +98,7 @@ Develop with **either** Claude Code **or** Cursor — each IDE owns a separate d
 - Execute each feature's `tasks.md` in order; each task is one commit / one red-green-refactor cycle (TDD).
 - Rust code follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; logging/error conventions follow `docs/standards/logging-errors.md`.
 - Workspace layout planned by the specs — canonical crate map: `crates/core` (pure domain), `crates/adapter-pg` (PostgreSQL: introspection, DDL apply, browsing), `crates/adapter-fs` (JSON project-directory storage), `crates/adapter-secrets` (Secret Service / portal), `crates/adapter-config` (app-level XDG config), `crates/ui` (cxx-qt + QML), `crates/app` (binary, over its own `bootstrap` library seam — `specs/reverse-engineering/tasks.md` task 23). These names are authoritative; specs and diagrams use them verbatim.
-- Production code merging to main goes through the cascade 3-stage review defined in the global operating instructions; documentation does not.
+- Production code merging to main goes through the cascade 3-stage review defined in this file's IDE tooling roots and the active track's agent briefs; documentation does not.
 
 ## Session workflow
 

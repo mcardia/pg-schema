@@ -1,0 +1,6 @@
+# Project configuration is loaded only for a trusted repository.
+# Model, reasoning effort, approvals, and sandbox policy inherit session settings.
+# This mirrors the existing local read-only acme fixture integration.
+[mcp_servers.postgres-acme]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://postgres:postgres@127.0.0.1:5432/acme"]

@@ -1,6 +1,18 @@
 # AI-MODELS.md — Model selection standard for AI-assisted development
 
-Which model executes which implementation work in pg-schema, split by active IDE track (AGENTS.md's IDE tooling roots: Claude Code and Cursor are never mixed, each owns its own dot-directory — and, as of this policy, each also owns its own model choice, since Cursor's available models are independent of Claude Code's Claude-only platform). Verify current model IDs and pricing at time of use; anything below stated as a ratio or a rationale is the decision basis, not a fixed figure to trust blindly forever.
+Model selection is scoped to the active tooling track in `AGENTS.md`. Claude Code, Cursor, and Codex retain separate configurations. Verify model availability before changing a pinned model; historical pricing ratios in the track-specific rationale are not current price quotes.
+
+## Codex track
+
+The coordinating session uses the operator-selected model and reasoning effort. The four custom agents in `.codex/agents/` omit `model` and `model_reasoning_effort`, inheriting the coordinating session settings unless the operator explicitly supplies a subagent override. Do not copy Cursor or Claude model identifiers into Codex configuration. Keep global Codex subagent defaults unset when parent inheritance is intended; an operator-configured global default or explicit spawn override takes precedence over parent settings.
+
+The roles remain `sdd-executor`, `cascade-reviewer`, `cascade-validator`, and `docs-auditor`. Reviewer, validator, and auditor definitions request a read-only sandbox and prohibit mutations in their instructions; execution inherits the session permissions. A role never expands the operator's authorized task scope.
+
+The cascade retains independent stages: a fresh reviewer sees the diff and owning spec/plan/task; a fresh validator sees the findings and checks them against repository evidence; the coordinator synthesizes the result. Inherited models do not guarantee model-family diversity; independence comes from fresh context and different role inputs. If custom-role selection is unavailable in the host, pass the Codex role's instructions to the native generic spawn tool and retain these context and permission constraints.
+
+A task that fails its red-green cycle twice because of an incorrect approach escalates to the coordinator's judgment. Do not silently switch providers or models. TDD, verification gates, and the cascade apply to every implementation task, including DDL, live-sync, and layout engines. A genuine spec or architecture gap still requires an operator ruling.
+
+Configuration conventions: [Codex custom agents](https://developers.openai.com/codex/subagents) and [project configuration](https://developers.openai.com/codex/config-basic).
 
 ## Cursor track
 
@@ -38,6 +50,6 @@ The principle: **split by correctness risk, not uniformly** — the SDD corpus a
 - A task assigned to Sonnet 5 that fails its cycle twice (wrong approach, not a typo-level fix) escalates to Opus 4.8 rather than iterating further.
 - Model choice never relaxes the process: TDD cycle, standards, and cascade review apply identically on every tier, and identically across both tracks.
 
-## Standing rule (both tracks)
+## Standing rule (all tracks)
 
 Re-evaluate this table when a new model generation ships or pricing changes materially.
