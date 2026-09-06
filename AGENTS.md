@@ -21,7 +21,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 
 ### Session authorization
 
-Autonomous implementation permission does not carry over from an earlier session. The live operator authorization for this session covers the Codex tooling adaptation while preserving the existing Cursor and Claude Code trees. It does not renew autonomous feature implementation or approve completing the pre-existing uncommitted DDL work. Completed authorized stages follow rule 5; no push or tags are authorized. A broader implementation grant requires an explicit live instruction and never relaxes rules 2–4 or 6. On a subsequent session, reconcile the live authorization again instead of treating this paragraph as a standing grant.
+Autonomous implementation permission does not carry over from an earlier session. The live operator instruction **"Fix it"**, following the validated code-quality audit, authorizes repairing those findings: document the repair plan, implement regression-tested fixes, run the review cascade and verification gates, and commit each completed repair stage. The scope is `plans/plan-readiness-fixes-code-quality.md`; it does not authorize unrelated feature development or completing the pre-existing uncommitted DDL task. Preserve the existing Cursor and Claude Code trees and unrelated working-tree changes. Completed authorized stages follow rule 5; no push or tags are authorized. This grant never relaxes rules 2–4 or 6. On a subsequent session, reconcile the live authorization again instead of treating this paragraph as a standing grant.
 
 ## Repository structure and how to use each part
 
