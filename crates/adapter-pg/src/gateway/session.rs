@@ -43,42 +43,23 @@
 //!   session nobody will ever receive (`db_gateway.rs`'s cancellation
 //!   contract: "the implementation closes that connection itself" -- the
 //!   post-cancel self-close case).
-//! - The driver task checks `client` right after the `Connection` future
-//!   resolves. If it is already `None`, an explicit close is already
-//!   underway (or already finished) -- there is nothing further to do,
-//!   and in particular the `on_unsolicited_disconnect` listener must never
-//!   fire (the port's own contract: "never invoke this listener when the
-//!   session is closed via an explicit `disconnect` call"). If `client` is
-//!   still `Some`, this is a genuine unsolicited disconnect: the task
-//!   clears it (there is nothing left to serve) and, if a listener was
-//!   registered, fires it exactly once -- both while still under the one
-//!   lock `Drop` also takes, so the two paths can never both believe they
-//!   own the cleanup.
-//!
-//! This design has one narrow, deliberately unhandled edge: if the
-//! connection dies unsolicited in the brief window between `open_session`'s
-//! own success callback handing the session to its caller and that caller
-//! registering a listener via `on_unsolicited_disconnect`, the notice is
-//! simply never delivered -- there is no listener yet to store it against,
-//! and this module does not buffer an "already disconnected, fire on next
-//! registration" state for it. Nothing in the port's contract requires
-//! that buffering (`on_unsolicited_disconnect`'s own doc only promises "at
-//! most once", never "at least once"), and adding it would be speculative
-//! complexity against a window no real caller in this codebase leaves open
-//! (YAGNI): task 8's `SessionRegistry::connect` registers its listener
-//! synchronously, in the same call that receives the session.
+//! - The driver releases the client when the connection completes and retains
+//!   unsolicited completion until a listener is registered. A notification
+//!   wakes the original driver task, so registration never invokes callbacks
+//!   synchronously. Explicit close wakes and cancels any pending delivery.
+//!   The callback is taken under the mutex and invoked outside it exactly once.
 
 use std::sync::{Arc, Mutex};
 
 use pg_schema_core::ports::{DbSession, DisconnectNotice};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio_postgres::{Client, Connection, Socket};
 
 /// The state [`PgSession`]'s `Drop` and its own background driver task
 /// both reach into -- see the module doc's "Unsolicited-disconnect
-/// detection" section. `client` doubles as the "is this session still
-/// open" signal: `Some` while open, `None` once closed by either path --
-/// there is no separate flag to fall out of sync with it.
+/// detection" section. `closed` distinguishes explicit teardown from a
+/// disconnected session awaiting listener registration.
 ///
 /// `Arc<Client>`, not a bare `Client` -- [`PgSession::client_handle`]
 /// needs to hand a `'static`, independently-owned copy of the query
@@ -95,12 +76,15 @@ use tokio_postgres::{Client, Connection, Socket};
 struct Inner {
     client: Option<Arc<Client>>,
     listener: Option<DisconnectNotice>,
+    closed: bool,
+    delivered: bool,
 }
 
 /// The `tokio-postgres` `DbSession` implementation `open_session` hands
 /// back on success. See the module doc for its ownership/threading design.
 pub(crate) struct PgSession {
     inner: Arc<Mutex<Inner>>,
+    notification: Arc<Notify>,
 }
 
 impl PgSession {
@@ -123,42 +107,60 @@ impl PgSession {
         let inner = Arc::new(Mutex::new(Inner {
             client: Some(Arc::new(client)),
             listener: None,
+            closed: false,
+            delivered: false,
         }));
         let inner_for_task = Arc::clone(&inner);
 
-        tokio::spawn(drive(connection, inner_for_task));
+        let notification = Arc::new(Notify::new());
+        tokio::spawn(drive(connection, inner_for_task, Arc::clone(&notification)));
 
-        Box::new(PgSession { inner })
+        Box::new(PgSession {
+            inner,
+            notification,
+        })
     }
 }
 
 /// The background task body: drives `connection` to its own completion,
-/// then applies the module doc's `client`-as-signal protocol.
-async fn drive<S>(connection: Connection<Socket, S>, inner: Arc<Mutex<Inner>>)
-where
+/// then waits for notification registration or explicit teardown.
+async fn drive<S>(
+    connection: Connection<Socket, S>,
+    inner: Arc<Mutex<Inner>>,
+    notification: Arc<Notify>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if let Err(source) = connection.await {
         tracing::debug!(%source, "session's connection driver ended with an error");
     }
 
-    let listener = {
+    {
         let mut guard = inner.lock().unwrap();
-        if guard.client.is_none() {
-            // Already closed via an explicit `disconnect`/drop (or a
-            // cancelled `open_session`'s self-close) -- nothing left to
-            // do, and in particular no unsolicited notice to fire.
+        if guard.closed {
             return;
         }
         guard.client = None;
-        guard.listener.take()
-    };
-
-    tracing::warn!(
-        "session's connection dropped unexpectedly; firing the unsolicited-disconnect notice"
-    );
-    if let Some(listener) = listener {
-        listener();
+    }
+    tracing::warn!("session's connection dropped unexpectedly");
+    loop {
+        let notified = notification.notified();
+        let listener = {
+            let mut guard = inner.lock().unwrap();
+            if guard.closed {
+                return;
+            }
+            let listener = guard.listener.take();
+            if listener.is_some() {
+                guard.delivered = true;
+            }
+            listener
+        };
+        if let Some(listener) = listener {
+            listener();
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -166,7 +168,7 @@ impl PgSession {
     /// Returns a cheap, independently-owned clone of the live query
     /// handle -- `None` once this session has already closed, by any of
     /// the three paths that clear `Inner::client` (`Drop`, an explicit
-    /// `DbGateway::disconnect`, or an already-fired unsolicited
+    /// `DbGateway::disconnect`, or an unsolicited
     /// disconnect). `crate::gateway::recover_client` is this method's one
     /// caller -- see that function's own doc for why this is `pub(crate)`
     /// rather than exposed through the `DbSession` port itself.
@@ -184,15 +186,12 @@ impl PgSession {
 impl DbSession for PgSession {
     fn on_unsolicited_disconnect(&self, listener: DisconnectNotice) {
         let mut guard = self.inner.lock().unwrap();
-        if guard.client.is_none() {
-            // Already closed (explicitly, or an unsolicited disconnect
-            // already fired) -- storing this now would either never fire
-            // (the module doc's deliberately unhandled narrow window) or
-            // violate "never invoke this listener when the session is
-            // closed via an explicit disconnect call".
+        if guard.closed || guard.delivered {
             return;
         }
         guard.listener = Some(listener);
+        drop(guard);
+        self.notification.notify_one();
     }
 }
 
@@ -200,6 +199,10 @@ impl Drop for PgSession {
     fn drop(&mut self) {
         let mut guard = self.inner.lock().unwrap();
         guard.client = None;
+        guard.closed = true;
+        guard.listener = None;
+        drop(guard);
+        self.notification.notify_one();
     }
 }
 
@@ -258,6 +261,124 @@ mod tests {
             *flag.lock().unwrap() = true;
         });
         (fired, callback)
+    }
+
+    #[test]
+    fn disconnect_before_registration_is_delivered_asynchronously() {
+        let rt = runtime();
+        let (port, disconnect, server) =
+            test_support::spawn_server_that_disconnects_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+        let session = {
+            let _guard = rt.enter();
+            PgSession::establish(client, connection)
+        };
+        disconnect.send(()).unwrap();
+        let concrete = (&*session as &dyn std::any::Any)
+            .downcast_ref::<PgSession>()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(TEST_BOUND, async {
+                while concrete.client_handle().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("driver must complete before registration");
+        });
+        let registration_thread = std::thread::current().id();
+        let (tx, rx) = mpsc::channel();
+        session.on_unsolicited_disconnect(Box::new(move || {
+            tx.send(std::thread::current().id()).unwrap();
+        }));
+        assert_ne!(rx.recv_timeout(TEST_BOUND).unwrap(), registration_thread);
+        let (second_tx, second_rx) = mpsc::channel();
+        session.on_unsolicited_disconnect(Box::new(move || {
+            let _ = second_tx.send(());
+        }));
+        assert!(second_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(session);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn registry_observes_disconnect_before_connect_registration() {
+        use pg_schema_core::connection::DefinitionId;
+        use pg_schema_core::session::{SessionRegistry, SessionState};
+
+        let rt = runtime();
+        let (port, disconnect, server) =
+            test_support::spawn_server_that_disconnects_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+        let session = {
+            let _guard = rt.enter();
+            PgSession::establish(client, connection)
+        };
+        disconnect.send(()).unwrap();
+        let concrete = (&*session as &dyn std::any::Any)
+            .downcast_ref::<PgSession>()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(TEST_BOUND, async {
+                while concrete.client_handle().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let gateway = Arc::new(crate::gateway::TokioPostgresDbGateway::new().unwrap());
+        let registry = SessionRegistry::new(gateway);
+        let id = DefinitionId::new(1);
+        let (tx, rx) = mpsc::channel();
+        registry
+            .connect(id, session, Box::new(move || tx.send(()).unwrap()))
+            .unwrap();
+        rx.recv_timeout(TEST_BOUND)
+            .expect("registry must receive early disconnect");
+        assert_eq!(registry.state(id), SessionState::Disconnected);
+        drop(registry);
+        drop(rt);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_after_early_disconnect_releases_pending_driver() {
+        let rt = runtime();
+        let (port, disconnect, server) =
+            test_support::spawn_server_that_disconnects_after_handshake("17.5");
+        let (client, connection) = connect(&rt, port);
+        let session = {
+            let _guard = rt.enter();
+            PgSession::establish(client, connection)
+        };
+        let concrete = (&*session as &dyn std::any::Any)
+            .downcast_ref::<PgSession>()
+            .unwrap();
+        let state = Arc::downgrade(&concrete.inner);
+        disconnect.send(()).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(TEST_BOUND, async {
+                while concrete.client_handle().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        drop(session);
+        rt.block_on(async {
+            tokio::time::timeout(TEST_BOUND, async {
+                while state.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("explicit drop must release the pending driver");
+        });
+        drop(rt);
+        server.join().unwrap();
     }
 
     #[test]

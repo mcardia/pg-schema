@@ -33,16 +33,17 @@ tracing = { workspace = true }
 # "runtime" feature (see below) requires exactly these two tokio features
 # to drive its TCP socket and its `Config::connect_timeout` bound (see
 # runtime.rs's own "Why a multi-thread runtime, not a current-thread one"
-# for the scheduler choice this task does not revisit). No test-only tokio
-# features (`macros`, `sync`) are needed: every test in this crate --
-# hermetic and Docker-gated alike -- is a plain, synchronous `#[test]`
-# (`tests/postgres_integration.rs`'s own module doc explains why: this
-# port's real caller is the sync Qt thread, and `BackgroundRuntime::drop`
-# cannot run from inside any async task regardless of which runtime owns
-# it), so nothing here ever needs `#[tokio::test]` or `tokio::sync`.
+# for the scheduler choice this task does not revisit). `sync` provides
+# `Notify` for the session driver's asynchronous late-disconnect delivery;
+# it is a library requirement rather than a test-runtime feature. Tests
+# remain plain, synchronous `#[test]`s (`tests/postgres_integration.rs`'s
+# own module doc explains why: this port's real caller is the sync Qt
+# thread, and `BackgroundRuntime::drop` cannot run from inside any async
+# task regardless of which runtime owns it).
 tokio = { version = "1.53.0", default-features = false, features = [
     "rt-multi-thread",
     "net",
+    "sync",
     "time",
 ] }
 # Default features (just "runtime", which itself requires tokio/net +
