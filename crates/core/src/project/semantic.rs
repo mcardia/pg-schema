@@ -28,6 +28,11 @@
 //!   `layoutFile` uniqueness; `extensions[].id` uniqueness; the layout
 //!   file's `schemaId` uniqueness and `nodeId` uniqueness within and
 //!   across groups.
+//! - Every modeled entity's identity is unique across the assembled
+//!   project, including nested columns, constraints, indexes, triggers,
+//!   and policies; every `external: false` structured reference resolves
+//!   against that same assembled project. Foreign keys additionally
+//!   resolve their target table and every referenced column.
 //! - Assembling the fully loaded, in-memory project ([`LoadedProject`]).
 //!
 //! ## Tolerant vs. fatal, per Layout file: Invariants' own words
@@ -76,7 +81,7 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::layout::LayoutSnapshot;
-use crate::model::{Extension, SchemaModel};
+use crate::model::{ConstraintKind, EntityId, Extension, Reference, SchemaModel};
 
 use super::migration::{self, MigrationReport};
 use super::reader::FileKind;
@@ -220,6 +225,82 @@ pub enum ProjectSemanticError {
     /// group and never repeated across two different groups".
     #[error("layout.json: nodeId {node_id:?} appears more than once across schemas[] node groups")]
     DuplicateNodeId { node_id: String },
+
+    /// Every model entity has one project-wide identity. The duplicate
+    /// and the first occurrence are both named as JSON Pointers so an
+    /// externally edited project can be repaired directly.
+    #[error(
+        "{file_path} at {json_path}: entity id {id:?} duplicates the entity at {first_file_path} {first_json_path}"
+    )]
+    DuplicateEntityId {
+        file_path: String,
+        json_path: String,
+        id: String,
+        first_file_path: String,
+        first_json_path: String,
+    },
+
+    /// An internal foreign key must resolve to a table in the assembled
+    /// project, including a table in another selected schema.
+    #[error(
+        "{file_path} at {json_path}: internal foreign-key target table {qualified_name:?} is not in the project"
+    )]
+    MissingForeignKeyTargetTable {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+    },
+
+    /// An internal foreign key's target column must exist on its resolved
+    /// target table.
+    #[error(
+        "{file_path} at {json_path}: foreign-key target column {column:?} is not on {qualified_name:?}"
+    )]
+    MissingForeignKeyTargetColumn {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        column: String,
+    },
+
+    /// An `external: false` reference must resolve inside the assembled
+    /// project in the namespace required by its field.
+    #[error(
+        "{file_path} at {json_path}: internal {target_kind} reference {qualified_name:?} is not in the project"
+    )]
+    MissingInternalReference {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        target_kind: &'static str,
+    },
+
+    /// A target present in the assembled project cannot be marked
+    /// `external: true`.
+    #[error(
+        "{file_path} at {json_path}: {target_kind} reference {qualified_name:?} is marked external but resolves inside the project"
+    )]
+    ExternalReferenceTargetsProject {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        target_kind: &'static str,
+    },
+}
+
+#[derive(Debug)]
+struct EntityLocation {
+    file_path: String,
+    json_path: String,
+}
+
+#[derive(Default)]
+struct ProjectReferenceIndex {
+    schema_names: HashSet<String>,
+    relation_names: HashSet<String>,
+    function_names: HashSet<String>,
+    table_columns: HashMap<String, HashSet<String>>,
+    column_names: HashSet<String>,
 }
 
 fn malformed(file_identity: &str, kind: FileKind, reason: String) -> ProjectSemanticError {
@@ -228,6 +309,426 @@ fn malformed(file_identity: &str, kind: FileKind, reason: String) -> ProjectSema
         kind,
         reason,
     }
+}
+
+fn record_entity_id(
+    locations: &mut HashMap<String, EntityLocation>,
+    id: &EntityId,
+    file_path: &str,
+    json_path: String,
+) -> Result<(), ProjectSemanticError> {
+    if let Some(first) = locations.get(id.as_str()) {
+        return Err(ProjectSemanticError::DuplicateEntityId {
+            file_path: file_path.to_string(),
+            json_path,
+            id: id.as_str().to_string(),
+            first_file_path: first.file_path.clone(),
+            first_json_path: first.json_path.clone(),
+        });
+    }
+
+    locations.insert(
+        id.as_str().to_string(),
+        EntityLocation {
+            file_path: file_path.to_string(),
+            json_path,
+        },
+    );
+    Ok(())
+}
+
+fn qualified_name(schema_name: &str, object_name: &str) -> String {
+    format!("{schema_name}.{object_name}")
+}
+
+fn reference_index(schemas: &[SchemaModel]) -> ProjectReferenceIndex {
+    let mut index = ProjectReferenceIndex::default();
+
+    for schema in schemas {
+        index
+            .schema_names
+            .insert(schema.name().as_str().to_string());
+
+        for table in schema.tables() {
+            let table_name = qualified_name(schema.name().as_str(), table.name().as_str());
+            let columns = table
+                .columns()
+                .iter()
+                .map(|column| column.name().as_str().to_string())
+                .collect::<HashSet<_>>();
+            for column in &columns {
+                index.column_names.insert(format!("{table_name}.{column}"));
+            }
+            index.relation_names.insert(table_name.clone());
+            index.table_columns.insert(table_name, columns);
+        }
+
+        index.relation_names.extend(
+            schema
+                .views()
+                .iter()
+                .map(|view| qualified_name(schema.name().as_str(), view.name().as_str())),
+        );
+        index
+            .relation_names
+            .extend(schema.materialized_views().iter().map(|materialized_view| {
+                qualified_name(schema.name().as_str(), materialized_view.name().as_str())
+            }));
+        index.relation_names.extend(
+            schema
+                .sequences()
+                .iter()
+                .map(|sequence| qualified_name(schema.name().as_str(), sequence.name().as_str())),
+        );
+        index.function_names.extend(
+            schema
+                .functions()
+                .iter()
+                .map(|function| qualified_name(schema.name().as_str(), function.name().as_str())),
+        );
+    }
+
+    index
+}
+
+fn validate_reference(
+    reference: &Reference,
+    target_exists: bool,
+    file_path: &str,
+    json_path: &str,
+    target_kind: &'static str,
+) -> Result<(), ProjectSemanticError> {
+    if reference.external() {
+        if target_exists {
+            return Err(ProjectSemanticError::ExternalReferenceTargetsProject {
+                file_path: file_path.to_string(),
+                json_path: json_path.to_string(),
+                qualified_name: reference.qualified_name().to_string(),
+                target_kind,
+            });
+        }
+        return Ok(());
+    }
+
+    if target_exists {
+        return Ok(());
+    }
+
+    Err(ProjectSemanticError::MissingInternalReference {
+        file_path: file_path.to_string(),
+        json_path: json_path.to_string(),
+        qualified_name: reference.qualified_name().to_string(),
+        target_kind,
+    })
+}
+
+fn validate_foreign_key_reference(
+    reference: &Reference,
+    referenced_columns: &[String],
+    index: &ProjectReferenceIndex,
+    file_path: &str,
+    constraint_path: &str,
+) -> Result<(), ProjectSemanticError> {
+    let table = index.table_columns.get(reference.qualified_name());
+
+    if reference.external() {
+        return validate_reference(
+            reference,
+            table.is_some(),
+            file_path,
+            &format!("{constraint_path}/referencedTable"),
+            "table",
+        );
+    }
+
+    let Some(target_columns) = table else {
+        return Err(ProjectSemanticError::MissingForeignKeyTargetTable {
+            file_path: file_path.to_string(),
+            json_path: format!("{constraint_path}/referencedTable"),
+            qualified_name: reference.qualified_name().to_string(),
+        });
+    };
+
+    for (column_index, column) in referenced_columns.iter().enumerate() {
+        if !target_columns.contains(column) {
+            return Err(ProjectSemanticError::MissingForeignKeyTargetColumn {
+                file_path: file_path.to_string(),
+                json_path: format!("{constraint_path}/referencedColumns/{column_index}"),
+                qualified_name: reference.qualified_name().to_string(),
+                column: column.clone(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_entity_ids(
+    schemas: &[SchemaModel],
+    schema_file_paths: &[String],
+    extensions: &[Extension],
+) -> Result<(), ProjectSemanticError> {
+    let mut locations = HashMap::new();
+
+    for (extension_index, extension) in extensions.iter().enumerate() {
+        record_entity_id(
+            &mut locations,
+            extension.id(),
+            "manifest.json",
+            format!("/extensions/{extension_index}/id"),
+        )?;
+    }
+
+    for (schema, file_path) in schemas.iter().zip(schema_file_paths) {
+        record_entity_id(&mut locations, schema.id(), file_path, "/id".to_string())?;
+
+        for (sequence_index, sequence) in schema.sequences().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                sequence.id(),
+                file_path,
+                format!("/sequences/{sequence_index}/id"),
+            )?;
+        }
+        for (enum_index, enum_type) in schema.enum_types().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                enum_type.id(),
+                file_path,
+                format!("/enumTypes/{enum_index}/id"),
+            )?;
+        }
+        for (domain_index, domain_type) in schema.domain_types().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                domain_type.id(),
+                file_path,
+                format!("/domainTypes/{domain_index}/id"),
+            )?;
+        }
+        for (composite_index, composite_type) in schema.composite_types().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                composite_type.id(),
+                file_path,
+                format!("/compositeTypes/{composite_index}/id"),
+            )?;
+        }
+        for (table_index, table) in schema.tables().iter().enumerate() {
+            let table_path = format!("/tables/{table_index}");
+            record_entity_id(
+                &mut locations,
+                table.id(),
+                file_path,
+                format!("{table_path}/id"),
+            )?;
+            for (column_index, column) in table.columns().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    column.id(),
+                    file_path,
+                    format!("{table_path}/columns/{column_index}/id"),
+                )?;
+            }
+            for (constraint_index, constraint) in table.constraints().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    constraint.id(),
+                    file_path,
+                    format!("{table_path}/constraints/{constraint_index}/id"),
+                )?;
+            }
+            for (index_index, index) in table.indexes().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    index.id(),
+                    file_path,
+                    format!("{table_path}/indexes/{index_index}/id"),
+                )?;
+            }
+            for (trigger_index, trigger) in table.triggers().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    trigger.id(),
+                    file_path,
+                    format!("{table_path}/triggers/{trigger_index}/id"),
+                )?;
+            }
+            for (policy_index, policy) in table.rls_policies().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    policy.id(),
+                    file_path,
+                    format!("{table_path}/rlsPolicies/{policy_index}/id"),
+                )?;
+            }
+        }
+        for (view_index, view) in schema.views().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                view.id(),
+                file_path,
+                format!("/views/{view_index}/id"),
+            )?;
+        }
+        for (view_index, materialized_view) in schema.materialized_views().iter().enumerate() {
+            let view_path = format!("/materializedViews/{view_index}");
+            record_entity_id(
+                &mut locations,
+                materialized_view.id(),
+                file_path,
+                format!("{view_path}/id"),
+            )?;
+            for (index_index, index) in materialized_view.indexes().iter().enumerate() {
+                record_entity_id(
+                    &mut locations,
+                    index.id(),
+                    file_path,
+                    format!("{view_path}/indexes/{index_index}/id"),
+                )?;
+            }
+        }
+        for (function_index, function) in schema.functions().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                function.id(),
+                file_path,
+                format!("/functions/{function_index}/id"),
+            )?;
+        }
+        for (procedure_index, procedure) in schema.procedures().iter().enumerate() {
+            record_entity_id(
+                &mut locations,
+                procedure.id(),
+                file_path,
+                format!("/procedures/{procedure_index}/id"),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_references(
+    schemas: &[SchemaModel],
+    schema_file_paths: &[String],
+    extensions: &[Extension],
+) -> Result<(), ProjectSemanticError> {
+    let index = reference_index(schemas);
+
+    for (extension_index, extension) in extensions.iter().enumerate() {
+        validate_reference(
+            extension.install_schema(),
+            index
+                .schema_names
+                .contains(extension.install_schema().qualified_name()),
+            "manifest.json",
+            &format!("/extensions/{extension_index}/installSchema"),
+            "schema",
+        )?;
+    }
+
+    for (schema, file_path) in schemas.iter().zip(schema_file_paths) {
+        for (sequence_index, sequence) in schema.sequences().iter().enumerate() {
+            if let Some(owned_by) = sequence.owned_by() {
+                validate_reference(
+                    owned_by,
+                    index.column_names.contains(owned_by.qualified_name()),
+                    file_path,
+                    &format!("/sequences/{sequence_index}/ownedBy"),
+                    "column",
+                )?;
+            }
+        }
+
+        for (table_index, table) in schema.tables().iter().enumerate() {
+            let table_path = format!("/tables/{table_index}");
+            if let Some(parent) = table.partition_of() {
+                validate_reference(
+                    parent,
+                    index.table_columns.contains_key(parent.qualified_name()),
+                    file_path,
+                    &format!("{table_path}/partitionOf"),
+                    "table",
+                )?;
+            }
+            for (constraint_index, constraint) in table.constraints().iter().enumerate() {
+                if let ConstraintKind::ForeignKey {
+                    referenced_table,
+                    referenced_columns,
+                    ..
+                } = constraint.kind()
+                {
+                    validate_foreign_key_reference(
+                        referenced_table,
+                        referenced_columns,
+                        &index,
+                        file_path,
+                        &format!("{table_path}/constraints/{constraint_index}"),
+                    )?;
+                }
+            }
+            for (trigger_index, trigger) in table.triggers().iter().enumerate() {
+                let trigger_path = format!("{table_path}/triggers/{trigger_index}");
+                validate_reference(
+                    trigger.function(),
+                    index
+                        .function_names
+                        .contains(trigger.function().qualified_name()),
+                    file_path,
+                    &format!("{trigger_path}/function"),
+                    "function",
+                )?;
+                if let Some(constraint_table) = trigger.constraint_table() {
+                    validate_reference(
+                        constraint_table,
+                        index
+                            .table_columns
+                            .contains_key(constraint_table.qualified_name()),
+                        file_path,
+                        &format!("{trigger_path}/constraintTable"),
+                        "table",
+                    )?;
+                }
+            }
+        }
+
+        for (view_index, view) in schema.views().iter().enumerate() {
+            for (dependency_index, dependency) in view.dependencies().iter().enumerate() {
+                validate_reference(
+                    dependency,
+                    index.relation_names.contains(dependency.qualified_name()),
+                    file_path,
+                    &format!("/views/{view_index}/dependencies/{dependency_index}"),
+                    "relation",
+                )?;
+            }
+        }
+        for (view_index, materialized_view) in schema.materialized_views().iter().enumerate() {
+            for (dependency_index, dependency) in
+                materialized_view.dependencies().iter().enumerate()
+            {
+                validate_reference(
+                    dependency,
+                    index.relation_names.contains(dependency.qualified_name()),
+                    file_path,
+                    &format!("/materializedViews/{view_index}/dependencies/{dependency_index}"),
+                    "relation",
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_assembled_project(
+    schemas: &[SchemaModel],
+    schema_file_paths: &[String],
+    extensions: &[Extension],
+) -> Result<(), ProjectSemanticError> {
+    validate_entity_ids(schemas, schema_file_paths, extensions)?;
+    validate_references(schemas, schema_file_paths, extensions)
 }
 
 /// Reader pass 2 (module docs above): assembles a [`LoadedProject`] from
@@ -301,6 +802,7 @@ pub fn load_project(
     // the file at `path` is opened, equals that file's own top-level
     // `id`" (and `name`).
     let mut schemas = Vec::with_capacity(parsed_manifest.schemas.len());
+    let mut schema_file_paths = Vec::with_capacity(parsed_manifest.schemas.len());
     for entry in &parsed_manifest.schemas {
         let mut file_value = schema_files
             .get(entry.path.as_str())
@@ -331,8 +833,11 @@ pub fn load_project(
             });
         }
 
+        schema_file_paths.push(entry.path.clone());
         schemas.push(schema);
     }
+
+    validate_assembled_project(&schemas, &schema_file_paths, &parsed_manifest.extensions)?;
 
     let mut layout = layout;
     if let Some(migrated) = migration::migrate("layout.json", FileKind::LayoutFile, &mut layout) {
@@ -403,7 +908,11 @@ pub fn load_project(
 mod tests {
     use super::*;
     use crate::layout::{LayoutMode, NodePosition, Position};
-    use crate::model::{EntityId, ExtensionVersion, ObjectName, Reference, RowSecurity, Table};
+    use crate::model::{
+        Column, ColumnGenerationRule, Constraint, ConstraintKind, Deferrability, DeleteAction,
+        EntityId, ExtensionVersion, MatchType, ObjectName, Reference, ReferentialAction,
+        RowSecurity, Table,
+    };
     use crate::project::{ProjectWriteInput, validate_project_file, write_project};
 
     fn id(value: &str) -> EntityId {
@@ -428,6 +937,79 @@ mod tests {
             vec![],
             vec![],
             vec![],
+        )
+    }
+
+    fn column(entity_id: &str, column_name: &str) -> Column {
+        Column::new(
+            id(entity_id),
+            name(column_name),
+            crate::model::DataType::new("integer").unwrap(),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        )
+    }
+
+    fn table(
+        entity_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        constraints: Vec<Constraint>,
+    ) -> Table {
+        Table::new(
+            id(entity_id),
+            name(table_name),
+            None,
+            false,
+            columns,
+            constraints,
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        )
+    }
+
+    fn schema_with_tables(schema_id: &str, schema_name: &str, tables: Vec<Table>) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    fn foreign_key(
+        entity_id: &str,
+        local_column: &str,
+        referenced_table: Reference,
+        referenced_columns: Vec<&str>,
+    ) -> Constraint {
+        Constraint::new(
+            id(entity_id),
+            name(entity_id),
+            ConstraintKind::ForeignKey {
+                columns: vec![local_column.to_string()],
+                referenced_table,
+                referenced_columns: referenced_columns.into_iter().map(str::to_string).collect(),
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
         )
     }
 
@@ -729,6 +1311,263 @@ mod tests {
         let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
 
         assert_eq!(loaded.layout().node_count(), 0);
+    }
+
+    #[test]
+    fn a_procedure_cannot_satisfy_an_internal_trigger_function_reference() {
+        use crate::model::{
+            Function, Language, ParallelSafety, Procedure, RoutineSecurity, SourceCode, Trigger,
+            TriggerEvent, TriggerLevel, TriggerTiming, Volatility,
+        };
+        let trigger = Trigger::new(
+            id("trg_audit"),
+            name("audit"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new("sales.log_change", false).unwrap(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![trigger],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let procedure = Procedure::new(
+            id("prc_log"),
+            name("log_change"),
+            vec![],
+            Language::new("plpgsql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new("BEGIN END;").unwrap(),
+            None,
+        );
+        let schema = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![procedure],
+        );
+        let (manifest, schema_files, layout) =
+            real_project_files(std::slice::from_ref(&schema), &[], &LayoutSnapshot::new());
+        let error = load_project(manifest, &schema_files, layout).unwrap_err();
+        assert!(
+            matches!(error, ProjectSemanticError::MissingInternalReference {
+            file_path, json_path, target_kind: "function", ..
+        } if file_path == "schemas/sales.json" && json_path == "/tables/0/triggers/0/function")
+        );
+
+        let function = Function::new(
+            id("fn_log"),
+            name("log_change"),
+            vec![],
+            crate::model::DataType::new("trigger").unwrap(),
+            false,
+            Language::new("plpgsql").unwrap(),
+            Volatility::Volatile,
+            RoutineSecurity::Invoker,
+            vec![],
+            false,
+            ParallelSafety::Unsafe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("BEGIN RETURN NEW; END;").unwrap(),
+            None,
+        );
+        let schema = SchemaModel::new(
+            schema.id().clone(),
+            schema.name().clone(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            schema.tables().to_vec(),
+            vec![],
+            vec![],
+            vec![function],
+            vec![],
+        );
+        let (manifest, schema_files, layout) =
+            real_project_files(&[schema], &[], &LayoutSnapshot::new());
+        assert!(load_project(manifest, &schema_files, layout).is_ok());
+    }
+
+    #[test]
+    fn duplicate_nested_entity_ids_are_refused_with_their_file_and_json_paths() {
+        let orders = table(
+            "tbl_orders",
+            "orders",
+            vec![column("tbl_orders", "order_id")],
+            vec![],
+        );
+        let schemas = vec![schema_with_tables("sch_sales", "sales", vec![orders])];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::DuplicateEntityId {
+                file_path,
+                json_path,
+                id,
+                first_file_path,
+                first_json_path,
+            } => {
+                assert_eq!(file_path, "schemas/sales.json");
+                assert_eq!(json_path, "/tables/0/columns/0/id");
+                assert_eq!(id, "tbl_orders");
+                assert_eq!(first_file_path, "schemas/sales.json");
+                assert_eq!(first_json_path, "/tables/0/id");
+            }
+            other => panic!("expected DuplicateEntityId, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_internal_foreign_key_to_a_missing_cross_schema_table_is_refused() {
+        let orders = table(
+            "tbl_sales_orders",
+            "orders",
+            vec![column("col_sales_orders_customer_id", "customer_id")],
+            vec![foreign_key(
+                "con_sales_orders_customer_fk",
+                "customer_id",
+                Reference::new("hr.customers", false).unwrap(),
+                vec!["customer_id"],
+            )],
+        );
+        let schemas = vec![schema_with_tables("sch_sales", "sales", vec![orders])];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::MissingForeignKeyTargetTable {
+                file_path,
+                json_path,
+                qualified_name,
+            } => {
+                assert_eq!(file_path, "schemas/sales.json");
+                assert_eq!(json_path, "/tables/0/constraints/0/referencedTable");
+                assert_eq!(qualified_name, "hr.customers");
+            }
+            other => panic!("expected MissingForeignKeyTargetTable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_internal_foreign_key_to_a_missing_target_column_is_refused() {
+        let employees = table(
+            "tbl_hr_employees",
+            "employees",
+            vec![column("col_hr_employees_employee_id", "employee_id")],
+            vec![],
+        );
+        let orders = table(
+            "tbl_sales_orders",
+            "orders",
+            vec![column("col_sales_orders_employee_id", "employee_id")],
+            vec![foreign_key(
+                "con_sales_orders_employee_fk",
+                "employee_id",
+                Reference::new("hr.employees", false).unwrap(),
+                vec!["missing_employee_id"],
+            )],
+        );
+        let schemas = vec![
+            schema_with_tables("sch_hr", "hr", vec![employees]),
+            schema_with_tables("sch_sales", "sales", vec![orders]),
+        ];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let error = load_project(manifest, &schema_files, layout_value).unwrap_err();
+
+        match error {
+            ProjectSemanticError::MissingForeignKeyTargetColumn {
+                file_path,
+                json_path,
+                qualified_name,
+                column,
+            } => {
+                assert_eq!(file_path, "schemas/sales.json");
+                assert_eq!(json_path, "/tables/0/constraints/0/referencedColumns/0");
+                assert_eq!(qualified_name, "hr.employees");
+                assert_eq!(column, "missing_employee_id");
+            }
+            other => panic!("expected MissingForeignKeyTargetColumn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_schema_and_external_foreign_key_references_are_retained() {
+        let employees = table(
+            "tbl_hr_employees",
+            "employees",
+            vec![column("col_hr_employees_employee_id", "employee_id")],
+            vec![],
+        );
+        let orders = table(
+            "tbl_sales_orders",
+            "orders",
+            vec![
+                column("col_sales_orders_employee_id", "employee_id"),
+                column("col_sales_orders_account_id", "account_id"),
+            ],
+            vec![
+                foreign_key(
+                    "con_sales_orders_employee_fk",
+                    "employee_id",
+                    Reference::new("hr.employees", false).unwrap(),
+                    vec!["employee_id"],
+                ),
+                foreign_key(
+                    "con_sales_orders_account_fk",
+                    "account_id",
+                    Reference::new("outside.accounts", true).unwrap(),
+                    vec!["account_id"],
+                ),
+            ],
+        );
+        let schemas = vec![
+            schema_with_tables("sch_hr", "hr", vec![employees]),
+            schema_with_tables("sch_sales", "sales", vec![orders]),
+        ];
+        let layout = LayoutSnapshot::new();
+        let (manifest, schema_files, layout_value) = real_project_files(&schemas, &[], &layout);
+
+        let loaded = load_project(manifest, &schema_files, layout_value).unwrap();
+
+        assert_eq!(loaded.schemas(), schemas.as_slice());
     }
 
     #[test]
@@ -1120,6 +1959,19 @@ mod tests {
             )),
         );
 
+        let customers_table = table(
+            "tbl_customers",
+            "customers",
+            vec![column("col_customers_customer_id", "customer_id")],
+            vec![],
+        );
+        let warehouses_table = table(
+            "tbl_warehouses",
+            "warehouses",
+            vec![column("col_warehouses_warehouse_id", "warehouse_id")],
+            vec![],
+        );
+
         let sales_schema = SchemaModel::new(
             id("sch_sales"),
             name("sales"),
@@ -1128,7 +1980,13 @@ mod tests {
             vec![role_enum],
             vec![email_domain],
             vec![address_composite],
-            vec![orders_table, orders_partitioned, orders_partitioned_2024],
+            vec![
+                customers_table,
+                orders_table,
+                orders_partitioned,
+                orders_partitioned_2024,
+                warehouses_table,
+            ],
             vec![orders_view],
             vec![orders_summary_mv],
             vec![order_total_fn],
@@ -1330,7 +2188,7 @@ mod tests {
             name("orders_customer_fk"),
             ConstraintKind::ForeignKey {
                 columns: vec!["customer_id".to_string()],
-                referenced_table: Reference::new("sales.customers", false).unwrap(),
+                referenced_table: Reference::new("sales.customers", true).unwrap(),
                 referenced_columns: vec!["customer_id".to_string()],
                 on_delete: DeleteAction::SetNull {
                     columns: Some(vec!["customer_id".to_string()]),
