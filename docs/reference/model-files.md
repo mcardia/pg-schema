@@ -1,5 +1,15 @@
 # model-files.md — ADR-007 project directory: the model shape
 
+## Interrupted-save recovery artifacts
+
+The Project Storage Adapter serializes save and load using an advisory lock on the project directory. Before any public replacement, it stages the new files and an undo journal under `.pg-schema-save-preparing/`, fsyncs their contents, and atomically publishes that directory as `.pg-schema-save-pending/`. The journal (`journal.json`) is private transaction metadata, containing the staged manifest inode and the original bytes or absence of each destination. It is not a public project file kind or a format-version change. Staged files use numeric private names. The public manifest, per-schema paths, and layout remain canonical JSON at their existing paths.
+
+Model and layout replacements precede the manifest rename. On load or save, pending recovery compares the public manifest inode with the journal's staged manifest inode: a match means the new set committed; otherwise every original destination is restored, including deleting newly introduced files. Backups remain intact until all restores finish, so interruption during recovery is safe to retry. The manifest inode distinguishes commit even when old and new manifest bytes are identical. File and parent-directory fsync order journal publication before replacements and completed restoration or commit before journal retirement. Retiring the pending directory by rename makes interrupted cleanup safe; an unpublished preparing directory can always be discarded.
+
+These private directories must stay with an interrupted project until the adapter recovers it. Third-party editors should operate only after recovery and while the app is not saving; the advisory lock coordinates adapter readers and writers, not uncooperative external tools. Recovery failures retain the journal and refuse to consume a partial file set, reporting the exact failing path through the adapter's existing I/O errors. A first save interrupted before manifest commit recovers to the previous absence of a project.
+
+Before cleanup, restoration, or replacement, the adapter rejects symbolic links in managed public and private storage trees. Temporary files are created exclusively, so an existing entry is neither followed nor truncated. A save that also fails during rollback returns the original save error and logs the secondary recovery path and source; the journal remains available for retry.
+
 The JSON shape of a pg-schema project's **model** — every PostgreSQL entity
 type reverse engineering imports and model editing later mutates — per
 ADR-007's directory-of-JSON decision. Applies to the per-schema model file

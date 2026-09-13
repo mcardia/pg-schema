@@ -104,6 +104,9 @@ use thiserror::Error;
     fields(path = %project_dir.display()),
 )]
 pub fn load_project(project_dir: &Path) -> Result<LoadedProject, LoadProjectError> {
+    let map_recovery_error = |(path, source)| LoadProjectError::ReadFile { path, source };
+    let _lock = super::save::recovery::lock(project_dir).map_err(map_recovery_error)?;
+    super::save::recovery::recover(project_dir).map_err(map_recovery_error)?;
     let manifest_path = project_dir.join(MANIFEST_FILE_NAME);
     let manifest_contents = read_file(&manifest_path)?;
     let manifest_value =

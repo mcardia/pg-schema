@@ -66,9 +66,11 @@ sequenceDiagram
     App->>Core: Serialize model layout
     Core-->>App: Canonical file set
     App->>Store: Write file set
-    Store->>Dir: Write temp files
+    Store->>Dir: Lock and recover pending transaction
+    Store->>Dir: Stage files and publish durable undo journal
     Store->>Dir: Rename model layout
     Store->>Dir: Rename manifest
+    Store->>Dir: Retire journal and release lock
     Store-->>App: Save committed
     App->>Core: Mark saved version
     App-->>UI: Clear dirty indicator
@@ -91,24 +93,29 @@ which step failed, leaving the prior project intact.
 
 ```mermaid
 flowchart TD
-    A[Receive file set] --> B[Write temp files]
+    A[Receive file set] --> R[Lock and validate storage paths]
+    R --> Q[Recover pending transaction]
+    Q --> B[Stage files and durable undo journal]
     B --> C{Write ok?}
-    C -- No --> X[Cleanup temp files]
+    C -- No --> X[Restore originals from retained journal]
     C -- Yes --> D[Rename model layout]
     D --> E{Rename ok?}
     E -- No --> X
     E -- Yes --> F[Rename manifest commit]
     F --> G{Commit ok?}
     G -- No --> X
-    G -- Yes --> H[Save succeeded]
-    X --> Y[Abort report step]
-    Y --> Z[Prior state intact]
+    G -- Yes --> H[Retire journal and succeed]
+    X --> Y{Restoration succeeded?}
+    Y -- Yes --> Z[Retire journal and report original error]
+    Y -- No --> W[Keep journal and log secondary recovery error]
 ```
 
-Notes: each temp file is fsynced before any rename. The manifest is renamed last, so
-until that rename lands the previous manifest still describes the previous consistent
-state. Not-writable and out-of-space failures follow the same cleanup path and leave
-no partial write behind.
+Notes: temporary files use exclusive creation and are fsynced before rename. The
+durable journal retains all originals until the manifest-last commit or completed
+rollback. Load and save recover under the directory lock before consuming files.
+Symlinked storage paths are refused before mutation. Failed rollback retains the
+journal for retry and records its own path and source without replacing the original
+save error.
 
 ### 3. Load flow (two-pass validation)
 
@@ -130,7 +137,8 @@ sequenceDiagram
     User->>UI: Open project
     UI->>App: Request load
     App->>Store: Read directory
-    Store->>Dir: Read file set
+    Store->>Dir: Lock and recover pending transaction
+    Store->>Dir: Read complete committed file set
     Dir-->>Store: File set
     Store-->>App: File set
     App->>Core: Validate and assemble

@@ -1,96 +1,44 @@
-//! Atomic multi-file project save — `specs/project-save-load/tasks.md`
-//! task 10. spec.md's Atomic multi-file write protocol: "Each file is
-//! written via temp-file-plus-rename; files are written in dependency
-//! order with the manifest last as the commit point, so an interrupted
-//! save leaves the previous consistent state in place." Exception: "A
-//! failure at any step aborts the save, cleans up temp files, and
-//! reports which step failed; the directory remains in its prior
-//! state." plan.md: "write every file as `name.tmp` with fsync, rename
-//! model and layout files first, manifest rename last as the commit
-//! point, temp cleanup on any failure."
+//! Atomic project save with durable undo recovery (ADR-007; project-save-load task 10).
 //!
-//! [`save_project`] turns a [`pg_schema_core::project::ProjectFileSet`]
-//! (`crates/core`'s pure writer output — no I/O of its own, `super`'s
-//! own module docs on `crate::project`: "turning this into files on
-//! disk via the atomic temp-plus-rename protocol is `crates/adapter-fs`'s
-//! job") into files under `project_dir`: every schema file, then the
-//! layout file, then the manifest last, each via its own independent
-//! write-temp-fsync-rename ([`write_file_atomically`]).
+//! The adapter locks the project directory, recovers any pending transaction,
+//! and stages the complete new file set alongside a journal of original bytes.
+//! Publication of that journal precedes every public replacement. Schemas and
+//! layout are renamed first; the staged manifest is renamed last as commit.
+//! Recovery identifies the committed manifest by inode, including saves whose
+//! manifest bytes do not change. Otherwise it restores every original file.
 //!
-//! ## What "the directory remains in its prior state" means precisely
+//! Recovery retains its source bytes until every restoration completes, so an
+//! interrupted recovery can be retried. File and parent-directory fsync order
+//! journal publication, replacements, and retirement. Public paths and JSON
+//! shapes remain unchanged; private artifacts are documented in
+//! docs/reference/model-files.md. Storage paths are checked for symlinks before
+//! mutations, and temporary files are created exclusively.
 //!
-//! `rename` is atomic *per file*, on the same filesystem, at the
-//! metadata level — there is no POSIX primitive that renames several
-//! files as one multi-file transaction. So once a schema file's own
-//! rename has succeeded, that one file's content has genuinely
-//! advanced to the new save, even if a *later* step (another schema, the
-//! layout file, or the manifest) then fails; a rollback of that already
-//! -renamed file is not attempted. What manifest-last ordering actually
-//! buys is narrower, and is the guarantee this module's tests hold
-//! it to: at every point during a save, the directory as it stands is
-//! fully **loadable** — schema-valid and semantically consistent,
-//! never a corrupt or half-written project (the acceptance criterion
-//! this task exists to satisfy). This holds because a schema/layout
-//! file's own identity fields (`id`, `name`, its manifest-declared
-//! `path`) never change between an old and a new save of the *same*
-//! entity — model-files.md's Identity section: "stable for the
-//! entity's lifetime" — so a manifest still pointing at the *old*
-//! version of the world cross-checks correctly against a schema file
-//! that has already advanced to the *new* one; the loadable result may
-//! be a genuine blend of old and new content for whichever files
-//! happened to complete before the failure, not necessarily a byte-for
-//! -byte reversion to the pre-save directory. A manifest-*level*
-//! structural change (a schema added or removed, an extension list
-//! changed) only takes effect once the manifest's own rename succeeds,
-//! since nothing before that point ever touches `manifest.json` itself.
-//!
-//! ## Fsync, unlike `crates/adapter-config`'s own decision
-//!
-//! `crates/adapter-config::connections::write_atomically`'s own module
-//! docs deliberately skip `sync_all`, reasoning that a same-directory
-//! `rename` is already atomic regardless of whether the temp file's
-//! bytes have reached disk, and that closing the narrow window between
-//! a successful rename and the journal committing it is not
-//! proportionate for "a small (kilobytes), infrequently-rewritten
-//! desktop metadata file" — explicitly scoping that call to
-//! `connections.json` alone and inviting "a future feature persisting
-//! higher-stakes data (e.g. the project model in `project-save-load`)
-//! [to] make its own, independently justified durability decision."
-//! This is that decision: plan.md states outright that this protocol
-//! writes "every file as `name.tmp` **with fsync**" — a real user's
-//! database model and diagram layout, potentially representing a long
-//! editing session, is exactly the higher-stakes case that module
-//! anticipated, so [`write_file_atomically`] calls
-//! [`std::fs::File::sync_all`] on every temp file before renaming it.
-//! This closes the file-content half of the durability picture only:
-//! the *rename* itself is not additionally hardened by fsyncing
-//! `dest`'s parent directory (which would be needed to guarantee the
-//! new directory entry itself survives a full power loss, not merely a
-//! process crash). Skipping that is deliberate, not an oversight — the
-//! module docs' own "What this means precisely" section above already
-//! establishes that losing an in-flight rename is indistinguishable
-//! from that step never having been attempted at all, which is exactly
-//! the previously-consistent state this protocol already promises to
-//! leave behind on any failure; there is no failure mode a directory
-//! fsync would close that this protocol does not already tolerate by
-//! design.
+//! A save failure returns its original typed error. If rollback also fails,
+//! its path and source are logged and the journal remains for the next attempt.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pg_schema_core::project::{LAYOUT_FILE_PATH, MANIFEST_FILE_NAME, ProjectFileSet};
+use pg_schema_core::project::ProjectFileSet;
+#[cfg(test)]
+use pg_schema_core::project::{LAYOUT_FILE_PATH, MANIFEST_FILE_NAME};
 use thiserror::Error;
+
+#[path = "recovery.rs"]
+pub(crate) mod recovery;
+
+#[cfg(test)]
+use recovery::{interrupt_after_replacement, interrupt_during_recovery_after_restoring};
 
 /// Writes `file_set` to `project_dir`, creating the directory (and any
 /// schema-file subdirectory) if this is the project's first save.
 /// Non-manifest files first — schemas in [`ProjectFileSet::schemas`]'s
 /// own order, then the layout file — the manifest last as the commit
-/// point (module docs above). Stops and returns the first error
-/// encountered; every step after it is never attempted (module docs'
-/// "What this means precisely" section explains exactly what guarantee
-/// that ordering gives, and what it does not).
+/// point. A failed operation restores originals where possible, retaining
+/// the recovery journal if restoration fails.
 #[tracing::instrument(
     name = "adapter_fs.save_project",
     skip(file_set),
@@ -102,22 +50,9 @@ pub fn save_project(project_dir: &Path, file_set: &ProjectFileSet) -> Result<(),
         source,
     })?;
 
-    for schema in file_set.schemas() {
-        write_file_atomically(
-            &project_dir.join(schema.path()),
-            schema.contents().as_bytes(),
-        )?;
-    }
-
-    write_file_atomically(
-        &project_dir.join(LAYOUT_FILE_PATH),
-        file_set.layout().as_bytes(),
-    )?;
-
-    write_file_atomically(
-        &project_dir.join(MANIFEST_FILE_NAME),
-        file_set.manifest().as_bytes(),
-    )?;
+    let _lock = recovery::lock(project_dir).map_err(recovery::save_error)?;
+    recovery::recover(project_dir).map_err(recovery::save_error)?;
+    recovery::save(project_dir, file_set)?;
 
     tracing::info!(schemas = file_set.schemas().len(), "project saved");
     Ok(())
@@ -125,9 +60,9 @@ pub fn save_project(project_dir: &Path, file_set: &ProjectFileSet) -> Result<(),
 
 /// Writes `contents` to `dest` atomically: a uniquely named temp file is
 /// created in `dest`'s own parent directory, written, `fsync`'d
-/// ([`std::fs::File::sync_all`] — module docs above explain why this
-/// protocol calls it and `crates/adapter-config`'s sibling helper does
-/// not), and only then renamed into place. `rename` within the same
+/// ([`std::fs::File::sync_all`]), and only then renamed into place.
+/// Exclusive creation rejects pre-existing entries, including symlinks.
+/// `rename` within the same
 /// directory is atomic on POSIX filesystems, so a crash mid-write never
 /// leaves a partial file at `dest` — the temp file is removed on every
 /// failing step (write, fsync, or rename), so nothing is left behind
@@ -142,39 +77,47 @@ fn write_file_atomically(dest: &Path, contents: &[u8]) -> Result<(), SaveProject
     })?;
 
     let temp_path = parent.join(temp_file_name(dest));
+    write_file_using_temp(dest, contents, &temp_path)
+}
 
-    let mut file = fs::File::create(&temp_path).map_err(|source| {
-        let _ = fs::remove_file(&temp_path);
-        SaveProjectError::WriteTemp {
-            path: temp_path.clone(),
+fn write_file_using_temp(
+    dest: &Path,
+    contents: &[u8],
+    temp_path: &Path,
+) -> Result<(), SaveProjectError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)
+        .map_err(|source| SaveProjectError::WriteTemp {
+            path: temp_path.to_path_buf(),
             source,
-        }
-    })?;
+        })?;
 
     use std::io::Write as _;
     if let Err(source) = file.write_all(contents) {
         drop(file);
-        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(temp_path);
         return Err(SaveProjectError::WriteTemp {
-            path: temp_path,
+            path: temp_path.to_path_buf(),
             source,
         });
     }
 
     if let Err(source) = file.sync_all() {
         drop(file);
-        let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(temp_path);
         return Err(SaveProjectError::Fsync {
-            path: temp_path,
+            path: temp_path.to_path_buf(),
             source,
         });
     }
     drop(file);
 
-    fs::rename(&temp_path, dest).map_err(|source| {
-        let _ = fs::remove_file(&temp_path);
+    fs::rename(temp_path, dest).map_err(|source| {
+        let _ = fs::remove_file(temp_path);
         SaveProjectError::Rename {
-            from: temp_path.clone(),
+            from: temp_path.to_path_buf(),
             to: dest.to_path_buf(),
             source,
         }
@@ -199,52 +142,14 @@ fn temp_file_name(dest: &Path) -> String {
     format!(".{file_name}.tmp-{}-{counter}", std::process::id())
 }
 
-/// Failure modes for [`save_project`] — one variant per step, each
-/// naming the exact path involved, per spec.md's "reports which step
-/// failed." `docs/standards/logging-errors.md`: typed, machine-readable
-/// parameters, never pre-rendered user text; a caller maps this to an
-/// i18n key rather than displaying `Display`'s rendering directly.
+/// Save I/O errors carry the exact failing path for the UI's existing mapping.
+/// Preparation/recovery I/O uses `WriteTemp`; public replacement uses `Rename`.
+/// The initial save error is retained if rollback fails; the secondary failure
+/// is logged and the pending journal remains available for recovery.
 ///
-/// There is no dedicated interruption-injection test for
-/// [`Self::WriteTemp`]'s "already exists but the write itself fails
-/// partway" sub-case (as opposed to `File::create` failing outright,
-/// which [`Self::CreateDir`]'s and [`Self::Rename`]'s own tests already
-/// exercise the surrounding machinery for): deterministically forcing a
-/// partial `write_all` to fail without a permission check (this crate's
-/// own test suite runs as `root` in CI-adjacent sandboxes, where
-/// permission bits do not block writes) would need a fault-injection
-/// seam this module does not otherwise need — the same class of
-/// pragmatic gap `crates/adapter-config`'s own error enum already
-/// tolerates for its analogous branches.
-///
-/// ## The disk-full ("out of space") case: a documented gap, not a fake test
-///
-/// spec.md's own Save and save-as exception names "out of space"
-/// alongside "not writable" — [`Self::WriteTemp`] and [`Self::Fsync`]
-/// are exactly the variants a real `ENOSPC` would surface through
-/// (`write_all`/`sync_all` on the temp file), so the *error type* is
-/// already there; what is missing is a dedicated, deterministic test
-/// that forces a genuine `ENOSPC`. This module's own interruption-
-/// injection tests (above) are deliberately never mocks — "each test
-/// forces a real OS-level failure at one specific step" — and disk-full
-/// is no exception: a fault-injection seam that made `write_all` merely
-/// *report* `ENOSPC` without the filesystem actually being full would be
-/// exactly the kind of fake, misleading green test that convention
-/// forbids. The one real mechanism (mounting a small, size-capped
-/// `tmpfs` and writing until it fills) needs the `CAP_SYS_ADMIN`
-/// capability for the `mount` syscall; investigated directly against
-/// this workspace's own sandboxed test environment, that capability is
-/// absent even for an effective UID of 0 (`CapEff` reads all-zero in
-/// `/proc/self/status`, and `mount` itself fails with `EACCES`
-/// regardless of UID) — there is no portable, privilege-free substitute
-/// that still exercises a real kernel-level `ENOSPC` rather than a
-/// different failure class entirely (e.g. `setrlimit(RLIMIT_FSIZE)`
-/// forces `EFBIG`/`SIGXFSZ`, a file-size limit, not an out-of-space
-/// condition, and would need a new `libc`-family dependency this crate
-/// otherwise has no use for). This is the same class of pragmatic gap
-/// [`Self::WriteTemp`]'s own partial-write sub-case above already
-/// tolerates for the identical reason (no fault-injection seam this
-/// module otherwise needs) — documented here rather than faked.
+/// A genuine disk-full test still requires a constrained filesystem unavailable
+/// in the test environment. Write/fsync errors retain their typed variants;
+/// interruption and real filesystem-error tests cover transaction recovery.
 #[derive(Debug, Error)]
 pub enum SaveProjectError {
     #[error("cannot create directory {path}: {source}", path = path.display())]
@@ -358,6 +263,59 @@ mod tests {
     // -- Happy path -------------------------------------------------------
 
     #[test]
+    fn atomic_temp_creation_never_follows_or_removes_an_existing_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("valuable");
+        fs::write(&target, "original external bytes").unwrap();
+        let dest = dir.path().join("result");
+        let temp = dir.path().join("hostile-temp");
+        symlink(&target, &temp).unwrap();
+
+        let result = write_file_using_temp(&dest, b"replacement", &temp);
+
+        assert!(matches!(result, Err(SaveProjectError::WriteTemp { .. })));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "original external bytes"
+        );
+        assert!(temp.is_symlink(), "a colliding entry is not ours to remove");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_failed_rollback_logs_its_path_and_source_and_preserves_the_original_error() {
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &file_set(&["hr"])).unwrap();
+        let blocked = dir.path().join("schemas/hr.json");
+        recovery::block_after_journal(blocked.clone());
+        let buf = SharedBuffer::default();
+        let subscriber = capturing_subscriber(buf.clone());
+
+        let error = tracing::subscriber::with_default(subscriber, || {
+            save_project(dir.path(), &file_set_with_comment(&["hr"], Some("new"))).unwrap_err()
+        });
+
+        assert!(matches!(error, SaveProjectError::Rename { ref to, .. } if to == &blocked));
+        assert!(
+            dir.path()
+                .join(".pg-schema-save-pending/journal.json")
+                .is_file()
+        );
+        let log = buf.contents();
+        assert!(
+            log.contains("project rollback failed"),
+            "missing secondary failure: {log}"
+        );
+        assert!(
+            log.contains(&blocked.display().to_string()),
+            "missing recovery path: {log}"
+        );
+        assert!(log.contains("source="), "missing recovery source: {log}");
+    }
+
+    #[test]
     fn first_save_creates_the_manifest_schemas_dir_and_layout_file_with_exact_contents() {
         let dir = tempdir().unwrap();
         let set = file_set(&["hr", "sales"]);
@@ -419,6 +377,198 @@ mod tests {
         assert!(dir.path().join("layout.json").is_file());
     }
 
+    fn replacement_file_set(
+        schemas: &[(&str, &str, Option<&str>)],
+        automatic_layout: bool,
+    ) -> ProjectFileSet {
+        let schemas: Vec<SchemaModel> = schemas
+            .iter()
+            .map(|(schema_id, schema_name, comment)| {
+                schema_with_comment(schema_id, schema_name, *comment)
+            })
+            .collect();
+        let mut layout = LayoutSnapshot::new();
+        if automatic_layout {
+            layout.set_layout_mode(pg_schema_core::layout::LayoutMode::Automatic);
+        }
+        write_project(&ProjectWriteInput::new(&schemas, &[], &layout)).unwrap()
+    }
+
+    fn assert_public_files_match(dir: &Path, expected: &ProjectFileSet) {
+        assert_eq!(
+            fs::read_to_string(dir.join(MANIFEST_FILE_NAME)).unwrap(),
+            expected.manifest(),
+            "the manifest must identify one complete committed file set"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(LAYOUT_FILE_PATH)).unwrap(),
+            expected.layout(),
+            "the layout must come from the same committed file set as the manifest"
+        );
+        for schema in expected.schemas() {
+            assert_eq!(
+                fs::read_to_string(dir.join(schema.path())).unwrap(),
+                schema.contents(),
+                "schema file {} must come from the same committed file set",
+                schema.path()
+            );
+        }
+        assert!(
+            !file_names(dir)
+                .iter()
+                .any(|name| name.starts_with(".pg-schema-save-")),
+            "successful recovery must remove private transaction artifacts"
+        );
+    }
+
+    #[test]
+    fn interrupted_resaves_recover_a_complete_old_or_new_project_at_every_replacement_boundary() {
+        let first = replacement_file_set(
+            &[
+                ("sch_hr_before", "hr", Some("before hr")),
+                ("sch_sales_before", "sales", Some("before sales")),
+            ],
+            false,
+        );
+        // `hr` deliberately keeps its public file name while receiving a
+        // fresh identity, exactly the delete/recreate case F02 found. Both
+        // schemas and the layout also change, so a mixed recovery cannot
+        // accidentally satisfy this assertion.
+        let second = replacement_file_set(
+            &[
+                ("sch_hr_after", "hr", Some("after hr")),
+                ("sch_sales_after", "sales", Some("after sales")),
+            ],
+            true,
+        );
+        assert_ne!(first.manifest(), second.manifest());
+        assert_ne!(first.layout(), second.layout());
+
+        for boundary in [
+            "journal",
+            "schemas/hr.json",
+            "schemas/sales.json",
+            LAYOUT_FILE_PATH,
+            MANIFEST_FILE_NAME,
+        ] {
+            let dir = tempdir().unwrap();
+            save_project(dir.path(), &first).unwrap();
+
+            let _interruption = interrupt_after_replacement(boundary);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                save_project(dir.path(), &second).unwrap();
+            }));
+            assert!(
+                result.is_err(),
+                "the test hook must interrupt after {boundary}"
+            );
+            drop(_interruption);
+
+            let loaded = crate::load_project(dir.path()).unwrap();
+            let expected = if boundary == MANIFEST_FILE_NAME {
+                &second
+            } else {
+                &first
+            };
+            assert_public_files_match(dir.path(), expected);
+            assert_eq!(
+                loaded.schemas().len(),
+                expected.schemas().len(),
+                "the production loader must consume the recovered committed set"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_manifest_bytes_still_distinguish_commit_from_rollback() {
+        let first = file_set(&["hr"]);
+        let second = file_set_with_comment(&["hr"], Some("new contents"));
+        assert_eq!(first.manifest(), second.manifest());
+        for boundary in [
+            "journal",
+            "schemas/hr.json",
+            LAYOUT_FILE_PATH,
+            MANIFEST_FILE_NAME,
+        ] {
+            let dir = tempdir().unwrap();
+            save_project(dir.path(), &first).unwrap();
+            let interruption = interrupt_after_replacement(boundary);
+            assert!(std::panic::catch_unwind(|| save_project(dir.path(), &second)).is_err());
+            drop(interruption);
+            crate::load_project(dir.path()).unwrap();
+            assert_public_files_match(
+                dir.path(),
+                if boundary == MANIFEST_FILE_NAME {
+                    &second
+                } else {
+                    &first
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_save_recovers_an_interrupted_first_save_before_starting() {
+        let first = file_set(&["hr", "sales"]);
+        let second = file_set(&["hr"]);
+        for boundary in [
+            "journal",
+            "schemas/hr.json",
+            "schemas/sales.json",
+            LAYOUT_FILE_PATH,
+        ] {
+            let dir = tempdir().unwrap();
+            let interruption = interrupt_after_replacement(boundary);
+            assert!(std::panic::catch_unwind(|| save_project(dir.path(), &first)).is_err());
+            drop(interruption);
+            save_project(dir.path(), &second).unwrap();
+            assert_public_files_match(dir.path(), &second);
+            assert!(!dir.path().join("schemas/sales.json").exists());
+            crate::load_project(dir.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_interrupted_recovery_remains_recoverable_on_the_next_load() {
+        let first = replacement_file_set(
+            &[
+                ("sch_hr_before", "hr", Some("before hr")),
+                ("sch_sales_before", "sales", Some("before sales")),
+            ],
+            false,
+        );
+        let second = replacement_file_set(
+            &[
+                ("sch_hr_after", "hr", Some("after hr")),
+                ("sch_sales_after", "sales", Some("after sales")),
+            ],
+            true,
+        );
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &first).unwrap();
+
+        let _save_interruption = interrupt_after_replacement("schemas/hr.json");
+        let interrupted_save = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            save_project(dir.path(), &second).unwrap();
+        }));
+        assert!(interrupted_save.is_err());
+        drop(_save_interruption);
+
+        let _recovery_interruption = interrupt_during_recovery_after_restoring("schemas/hr.json");
+        let interrupted_recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::load_project(dir.path()).unwrap();
+        }));
+        assert!(
+            interrupted_recovery.is_err(),
+            "the recovery hook must interrupt a real restore operation"
+        );
+        drop(_recovery_interruption);
+
+        let loaded = crate::load_project(dir.path()).unwrap();
+        assert_public_files_match(dir.path(), &first);
+        assert_eq!(loaded.schemas().len(), first.schemas().len());
+    }
+
     // -- Interruption injection -------------------------------------------
     // Each test forces a real OS-level failure at one specific step —
     // never a mock — matching this workspace's own established
@@ -460,8 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_failure_on_a_later_schema_file_leaves_the_earlier_ones_already_advanced_to_the_new_save()
-     {
+    fn a_blocked_later_schema_preserves_earlier_schema_contents() {
         let dir = tempdir().unwrap();
         save_project(dir.path(), &file_set(&["hr", "sales"])).unwrap();
         // Same schemas, but genuinely different contents this time (module
@@ -478,8 +627,8 @@ mod tests {
         assert!(matches!(error, SaveProjectError::Rename { .. }));
         assert_eq!(
             fs::read_to_string(dir.path().join("schemas/hr.json")).unwrap(),
-            second.schemas()[0].contents(),
-            "hr.json (ordered before the blocked sales.json) must have already advanced to the new save -- module docs' \"What this means precisely\""
+            file_set(&["hr", "sales"]).schemas()[0].contents(),
+            "preflight failure must preserve the earlier schema"
         );
         assert_eq!(
             file_names(&dir.path().join("schemas")),
@@ -518,8 +667,8 @@ mod tests {
         assert!(matches!(error, SaveProjectError::Rename { .. }));
         assert_eq!(
             fs::read_to_string(dir.path().join("schemas/hr.json")).unwrap(),
-            second.schemas()[0].contents(),
-            "every schema file is written before the layout file, so it must already be the new save"
+            first.schemas()[0].contents(),
+            "a blocked layout must preserve the prior schema"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
@@ -531,14 +680,8 @@ mod tests {
             "no stray layout or manifest temp file must survive the blocked rename"
         );
 
-        // The strongest form of the acceptance criterion: the directory
-        // at this exact interrupted point still loads successfully
-        // through the real production reader (`super::super::load_project`,
-        // task 11), even though `layout.json` is currently a directory
-        // rather than a file -- proven by replacing it with the *old*
-        // save's own layout content before loading, exactly what a real
-        // crash-recovery reopen would see once the occupying directory
-        // is cleared away.
+        // Repair the deliberately damaged destination before reopening;
+        // the failed save must have left all other prior files intact.
         fs::remove_dir_all(dir.path().join("layout.json")).unwrap();
         fs::write(dir.path().join("layout.json"), first.layout()).unwrap();
         let loaded = crate::load_project(dir.path()).unwrap();
@@ -546,8 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_failure_on_the_manifest_still_completes_every_earlier_step_and_leaves_no_manifest_debris()
-     {
+    fn a_blocked_manifest_prevents_all_public_file_replacements() {
         let dir = tempdir().unwrap();
         let set = file_set(&["hr"]);
         fs::create_dir_all(dir.path().join("manifest.json/occupied")).unwrap();
@@ -555,15 +697,8 @@ mod tests {
         let error = save_project(dir.path(), &set).unwrap_err();
 
         assert!(matches!(error, SaveProjectError::Rename { .. }));
-        assert_eq!(
-            fs::read_to_string(dir.path().join("schemas/hr.json")).unwrap(),
-            set.schemas()[0].contents(),
-            "every schema file is written and renamed before the manifest step"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("layout.json")).unwrap(),
-            set.layout()
-        );
+        assert!(!dir.path().join("schemas/hr.json").exists());
+        assert!(!dir.path().join("layout.json").exists());
         assert!(
             no_stray_temp_files(dir.path()),
             "no stray manifest temp file must survive the blocked rename"
@@ -678,30 +813,13 @@ mod tests {
         assert!(!dir.path().join("schemas").exists());
     }
 
-    /// The more meaningful not-writable case: a *resave* onto a
-    /// directory a prior save already created, now made read-only.
-    /// Unlike the first-save test above, `schemas/` itself already
-    /// exists and keeps its own (writable) permission bits, so every
-    /// schema file's write-temp-fsync-rename genuinely succeeds --
-    /// `create_dir_all`/`rename` inside `schemas/` only need write
-    /// permission on `schemas/`, never on its parent `dir`. The failure
-    /// only lands on the layout file, whose temp file is created
-    /// directly in `dir` itself (`write_file_atomically`'s
-    /// `parent.join(temp_file_name(dest))`) -- verified empirically
-    /// (this test's own assertions) to trip `SaveProjectError::WriteTemp`
-    /// on `File::create`, not `CreateDir` (`create_dir_all` on an
-    /// already-existing `dir` returns `Ok` unconditionally, permission
-    /// bits notwithstanding). This is the case spec.md's "no partial
-    /// write left behind" exception actually stresses: the schema files
-    /// have already advanced to the new save by the time the failure
-    /// happens, exactly the partial-advance outcome this module's own
-    /// docs above ("What this means precisely") already sanction.
+    /// A read-only project root prevents journal preparation even when
+    /// the schemas subdirectory itself remains writable.
     #[test]
-    fn a_resave_onto_a_previously_saved_now_read_only_directory_advances_schemas_then_fails_on_the_layout_file()
-     {
+    fn a_read_only_project_directory_preserves_all_prior_files() {
         if running_as_root() {
             eprintln!(
-                "skipping a_resave_onto_a_previously_saved_now_read_only_directory_advances_schemas_then_fails_on_the_layout_file: \
+                "skipping a_read_only_project_directory_preserves_all_prior_files: \
                  running as root bypasses the permission check this test relies on"
             );
             return;
@@ -727,12 +845,12 @@ mod tests {
         let error = result.unwrap_err();
         assert!(
             matches!(error, SaveProjectError::WriteTemp { .. }),
-            "expected WriteTemp (the layout file's temp file lives directly in the read-only project dir), got {error:?}"
+            "expected WriteTemp for journal preparation in the read-only project dir, got {error:?}"
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("schemas/hr.json")).unwrap(),
-            second.schemas()[0].contents(),
-            "the schema file, written and renamed inside the still-writable schemas/ subdirectory, must have already advanced to the new save"
+            file_set(&["hr"]).schemas()[0].contents(),
+            "failure to prepare a journal must leave prior schemas intact"
         );
         assert!(
             no_stray_temp_files(dir.path()) && no_stray_temp_files(&dir.path().join("schemas")),

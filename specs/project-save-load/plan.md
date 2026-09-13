@@ -15,6 +15,10 @@ The filesystem adapter (`crates/adapter-fs`) implements the atomic protocol: wri
 
 ## Touchpoints
 
+The atomic adapter retains a private undo journal before replacing any public file. Save and load hold an advisory lock on the project directory and recover pending work first. Recovery restores the complete prior file set unless the staged manifest's filesystem identity proves the manifest-last commit occurred; this also distinguishes byte-identical manifests. Original bytes remain available throughout recovery, making repeated interruption safe. Files and parent directories are fsynced before the journal is retired. The private artifact contract is owned by `docs/reference/model-files.md`; public JSON shapes and canonical paths do not change.
+
+The adapter validates physical storage paths before mutation, refusing symlinks in public or private trees, and creates temporary files exclusively. Recovery refusal preserves artifacts; a secondary rollback error is logged with its path and source while the original save error is returned.
+
 Bounded contexts / modules / files to touch
 - `crates/core/` — new `project/` bounded context: canonical writer (file-set output, deterministic ordering), two-pass reader (JSON Schema + semantic validation, path-to-field errors), unknown-field round-trip, version migration functions, dirty-state derivation (ADR-011 version comparison)
 - `crates/adapter-fs/` — atomic multi-file write protocol (temp+fsync+rename, manifest-last commit, failure cleanup), directory reading

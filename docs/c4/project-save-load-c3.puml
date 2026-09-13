@@ -58,14 +58,16 @@ Rel(projectReader, versionMigrator, "Migrates versions and captures unknown fiel
 Rel(atomicWriter, persistencePort, "Implements the write side", "port trait")
 Rel(directoryReader, persistencePort, "Implements the read side", "port trait")
 Rel(atomicWriter, filesystem, "Writes files temp+fsync+rename, manifest last", "filesystem")
-Rel(directoryReader, filesystem, "Reads the project directory", "filesystem")
+Rel(directoryReader, filesystem, "Locks and recovers pending transaction before reading", "filesystem")
 Rel(externaleditors, filesystem, "Edit the JSON project files — a supported input", "filesystem")
 
 note right of core
   • Serialization is pure core; file I/O only behind the persistence port
   • Canonical JSON — stable keys, fixed indentation, deterministic order — gives byte-identical resaves
   • Load validates schema then semantics before any state is replaced; errors name file + JSON path
-  • Manifest renamed last as the commit point; an interrupted save leaves the prior state loadable
+  • Durable private undo journal before replacements; manifest renamed last as the commit point
+  • Save and load lock the directory and recover a complete old or new file set before reading
+  • Refuse symlinked storage paths before mutation; exclusive temp creation; retain journal on rollback failure
   • Projects reference connections by name only — no host or credential is ever written
 end note
 
