@@ -12,7 +12,7 @@ The project follows **Spec-Driven Development (SDD)**: every feature is fully do
 
 ## Cardinal rules (absolute, most-violated first)
 
-1. **Per-item approval.** Every file edit and every git commit requires explicit operator approval BEFORE applying. No batching. "continue" is never approval to apply or commit anything.
+1. **The grade decides who decides.** Development runs autonomously. Every file edit and every commit belongs to the coordinating session unless "Operator decisions" below places the change with the operator — by the weight it carries, or by one of the categories that section reserves at every weight. Asking for approval on work that section leaves with the session is noise, not caution.
 2. **Code only after 100% of the documentation is concluded.** The full SDD corpus (PRD, all ADRs, spec/plan/tasks for every feature) must be complete and approved before any implementation. During the documentation phase, any "continue / vamos lá / seguindo" means: author the next document — never execute tasks, scaffold code, or install toolchains.
 3. **Markdown only.** SDD outputs are `.md` files. Never offer or produce JSON exports of documents.
 4. **English only** in all outputs: documents, code, comments, commit messages — even when the operator writes in Portuguese.
@@ -114,3 +114,36 @@ That is the complete resume procedure. It takes seconds, it is exact (it reads t
 `AGENTS.md` must always be kept up to date: whenever a change makes it stale (moved files, new standards, new rules), update it in the same work unit. Keeping it current is standing-approved by the operator.
 
 PostgreSQL for tests/inspection runs in the local Docker container `db`; there is no host psql. Always `docker exec -u postgres db psql -d <dbname>`.
+
+## Operator decisions
+
+A question the coordinating session cannot settle from this corpus, the code, or
+a ruling the operator has already given is an **operator decision**. This section
+is its only home: no other document restates the rule, and no agent memory is an
+authority over it.
+
+**The gate.** Verify the CAUSE and the REMEDY at source — both, and by something
+other than the pass that produced them. Then grade the change with one word:
+`low`, `minor`, `moderate`, `major`, `critical`. The grade weighs the change
+whole, what it costs to make and how far it reaches. **At `moderate` or below,
+execute the recommendation and report it as done.** Above `moderate`, it is the
+operator's.
+
+**Four things are the operator's at every grade**: a substantive amendment to
+this file, presented as the exact diff, one at a time; money; product behavior he
+has not already decided; and the security surface. A red gate is reported as it
+stands — never forced, and never edited past.
+
+**The record is the same either way.** An operator decision is written as six
+fields, whether it asks or reports: the decision; how things stand; why they
+stand that way; the recommendation, KEEP or CHANGE, with exactly what changes;
+the grade; and where the cause and the remedy were verified. An unverified
+recommendation is not presented — it is verified first.
+
+**Every decision is written down**, so that it can be read back later without
+reconstructing it. A decision that changes something is recorded in the commit
+that carries the change. A decision that changes nothing — a KEEP, a deferral, a
+finding left unscheduled — is recorded as an entry in `docs/decisions.md`
+carrying the same six fields, and the documentation commit that lands that entry
+carries the record too. The grade decides WHO decides, never WHETHER it is
+written down.
