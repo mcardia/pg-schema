@@ -200,7 +200,43 @@ impl EditOperationService {
         let mut candidate_schemas = self.schemas.clone();
         let mut candidate_extensions = self.extensions.clone();
         let changed =
-            apply_to_candidate(&mut candidate_schemas, &mut candidate_extensions, operation)?;
+            apply_to_candidate(&mut candidate_schemas, &mut candidate_extensions, operation)
+                .map_err(|error| match error {
+                    CommitError::Schema(ApplySchemaError::UnsupportedRename { entity, field })
+                    | CommitError::TableColumn(ApplyTableColumnError::UnsupportedRename {
+                        entity,
+                        field,
+                    })
+                    | CommitError::Partition(ApplyPartitionError::UnsupportedRename {
+                        entity,
+                        field,
+                    })
+                    | CommitError::View(ApplyViewError::UnsupportedRename { entity, field })
+                    | CommitError::MaterializedView(
+                        ApplyMaterializedViewError::UnsupportedRename { entity, field },
+                    )
+                    | CommitError::Function(ApplyFunctionError::UnsupportedRename {
+                        entity,
+                        field,
+                    })
+                    | CommitError::Procedure(ApplyProcedureError::UnsupportedRename {
+                        entity,
+                        field,
+                    })
+                    | CommitError::Sequence(ApplySequenceError::UnsupportedRename {
+                        entity,
+                        field,
+                    })
+                    | CommitError::Enum(ApplyEnumError::UnsupportedRename { entity, field })
+                    | CommitError::Domain(ApplyDomainError::UnsupportedRename { entity, field })
+                    | CommitError::Composite(ApplyCompositeError::UnsupportedRename {
+                        entity,
+                        field,
+                    }) => {
+                        CommitError::Invalid(super::validation::unsupported_rename(entity, field))
+                    }
+                    other => other,
+                })?;
 
         self.schemas = candidate_schemas;
         self.extensions = candidate_extensions;
@@ -472,7 +508,22 @@ fn apply_create_or_update(
     operation: &EditOperation,
 ) -> Result<(), CommitError> {
     match operation.kind() {
-        EntityKind::Schema => apply_schema(schemas, operation)?,
+        EntityKind::Schema => {
+            let rename = match operation {
+                EditOperation::Update {
+                    draft: EntityDraft::Schema(draft),
+                    ..
+                } => schemas
+                    .iter()
+                    .find(|schema| schema.id() == draft.id())
+                    .map(|schema| (schema.name().clone(), draft.name().clone())),
+                _ => None,
+            };
+            apply_schema(schemas, operation)?;
+            if let Some((old, new)) = rename {
+                super::rename::schema_extensions(extensions, &old, &new);
+            }
+        }
         EntityKind::Table => apply_table(schemas, operation)?,
         EntityKind::Column => apply_column(schemas, operation)?,
         EntityKind::Constraint => apply_constraint(schemas, operation)?,

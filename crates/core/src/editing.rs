@@ -33,6 +33,7 @@ mod apply;
 mod catalog;
 mod commit;
 mod impact;
+mod rename;
 mod validation;
 
 #[cfg(test)]

@@ -52,6 +52,9 @@ pub enum Severity {
 /// (docs/standards/logging-errors.md).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DiagnosticKind {
+    /// An affected SQL field needs rebinding that rename cannot perform.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// Empty, or only whitespace — the same blank-after-trim rule as
     /// [`crate::model::ObjectName`].
     #[error("identifier must not be blank")]
@@ -192,6 +195,14 @@ pub fn validate_identifier(field: &str, input: &str) -> ValidationReport {
         return report(field, Severity::Warning, DiagnosticKind::ReservedWord);
     }
     ValidationReport::default()
+}
+
+pub(super) fn unsupported_rename(entity: String, field: String) -> ValidationReport {
+    report(
+        "name",
+        Severity::Error,
+        DiagnosticKind::UnsupportedRename { entity, field },
+    )
 }
 
 fn report(field: &str, severity: Severity, kind: DiagnosticKind) -> ValidationReport {

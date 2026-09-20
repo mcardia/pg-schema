@@ -75,18 +75,9 @@
 //! Update). Expressions on policies and partition bounds are stored
 //! as-is and not parsed.
 //!
-//! ## Rename does not rewrite references
-//!
-//! A schema or table rename changes only that record.
-//! [`crate::model::Reference`] `qualifiedName` values inside tables,
-//! foreign keys, and other entities are left as they are. Constraint
-//! apply does not rename tables; a foreign-key draft is copied as-is,
-//! including its `referenced_table` qualified name. View and
-//! materialized-view apply copy `dependencies` as-is; they do not parse
-//! the SQL body or rewrite those references. Function, procedure, and
-//! trigger apply copy their bodies and trigger-function references
-//! as-is. Sequence apply copies `owned_by` as-is. Rewriting those
-//! strings would be a separate engine this module does not own.
+//! Schema, table, and column renames preserve explicit internal references
+//! and structured column lists through identity-based rename maps. External
+//! references and arbitrary SQL bodies/expressions remain verbatim.
 //!
 //! ## Delete is not this function
 //!
@@ -114,6 +105,9 @@ use super::{EditOperation, EntityDraft, EntityKind, SchemaDraft};
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplySchemaError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// [`EditOperation::Update`] named a schema [`crate::model::EntityId`]
     /// that is not in the list.
     #[error("schema {id} is not in the model")]
@@ -132,6 +126,9 @@ pub enum ApplySchemaError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyTableColumnError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -218,6 +215,9 @@ pub enum ApplyIndexError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyViewError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -239,6 +239,9 @@ pub enum ApplyViewError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyMaterializedViewError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -260,6 +263,9 @@ pub enum ApplyMaterializedViewError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyFunctionError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -281,6 +287,9 @@ pub enum ApplyFunctionError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyProcedureError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -327,6 +336,9 @@ pub enum ApplyTriggerError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplySequenceError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -348,6 +360,9 @@ pub enum ApplySequenceError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyEnumError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -369,6 +384,9 @@ pub enum ApplyEnumError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyDomainError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -390,6 +408,9 @@ pub enum ApplyDomainError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyCompositeError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -429,6 +450,9 @@ pub enum ApplyExtensionError {
 /// (`docs/standards/logging-errors.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApplyPartitionError {
+    /// A dependent SQL field cannot be rebound safely during rename.
+    #[error("rename requires rewriting entity {entity} field {field}")]
+    UnsupportedRename { entity: String, field: String },
     /// The draft named a schema that is not in the list.
     #[error("schema {name} is not in the model")]
     SchemaNotFound { name: String },
@@ -505,7 +529,10 @@ pub fn apply_schema(
                 draft.name().clone(),
                 draft.comment().map(str::to_string),
             );
-            schemas[position] = updated;
+            let rename = super::rename::Rename::schema(&schemas[position], draft.name());
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplySchemaError::UnsupportedRename { entity, field })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Schema => {
@@ -551,8 +578,15 @@ pub fn apply_table(
                 .ok_or_else(|| ApplyTableColumnError::TableNotFound {
                     id: table.id().as_str().to_string(),
                 })?;
+            let rename = super::rename::Rename::table(schema, &tables[table_position], table);
             tables[table_position] = table.clone();
-            schemas[position] = with_tables(&schemas[position], tables);
+            let updated = with_tables(&schemas[position], tables);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyTableColumnError::UnsupportedRename {
+                    entity,
+                    field,
+                })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Table => {
@@ -717,8 +751,12 @@ pub fn apply_view(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<(),
                 .ok_or_else(|| ApplyViewError::ViewNotFound {
                     id: view.id().as_str().to_string(),
                 })?;
+            let rename = super::rename::Rename::view(schema, &views[view_position], view);
             views[view_position] = view.clone();
-            schemas[position] = with_views(&schemas[position], views);
+            let updated = with_views(&schemas[position], views);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyViewError::UnsupportedRename { entity, field })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::View => {
@@ -770,8 +808,21 @@ pub fn apply_materialized_view(
                 .ok_or_else(|| ApplyMaterializedViewError::MaterializedViewNotFound {
                     id: materialized_view.id().as_str().to_string(),
                 })?;
+            let rename = super::rename::Rename::materialized_view(
+                schema,
+                &materialized_views[view_position],
+                materialized_view,
+            );
             materialized_views[view_position] = materialized_view.clone();
-            schemas[position] = with_materialized_views(&schemas[position], materialized_views);
+            let updated = with_materialized_views(&schemas[position], materialized_views);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(
+                    |(entity, field)| ApplyMaterializedViewError::UnsupportedRename {
+                        entity,
+                        field,
+                    },
+                )?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::MaterializedView => Err(
@@ -820,8 +871,16 @@ pub fn apply_function(
                 .ok_or_else(|| ApplyFunctionError::FunctionNotFound {
                     id: function.id().as_str().to_string(),
                 })?;
+            let rename =
+                super::rename::Rename::function(schema, &functions[function_position], function);
             functions[function_position] = function.clone();
-            schemas[position] = with_functions(&schemas[position], functions);
+            let updated = with_functions(&schemas[position], functions);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyFunctionError::UnsupportedRename {
+                    entity,
+                    field,
+                })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Function => {
@@ -867,8 +926,19 @@ pub fn apply_procedure(
                 .ok_or_else(|| ApplyProcedureError::ProcedureNotFound {
                     id: procedure.id().as_str().to_string(),
                 })?;
+            let rename = super::rename::Rename::procedure(
+                schema,
+                &procedures[procedure_position],
+                procedure,
+            );
             procedures[procedure_position] = procedure.clone();
-            schemas[position] = with_procedures(&schemas[position], procedures);
+            let updated = with_procedures(&schemas[position], procedures);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyProcedureError::UnsupportedRename {
+                    entity,
+                    field,
+                })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Procedure => {
@@ -952,8 +1022,16 @@ pub fn apply_sequence(
                 .ok_or_else(|| ApplySequenceError::SequenceNotFound {
                     id: sequence.id().as_str().to_string(),
                 })?;
+            let rename =
+                super::rename::Rename::sequence(schema, &sequences[sequence_position], sequence);
             sequences[sequence_position] = sequence.clone();
-            schemas[position] = with_sequences(&schemas[position], sequences);
+            let updated = with_sequences(&schemas[position], sequences);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplySequenceError::UnsupportedRename {
+                    entity,
+                    field,
+                })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Sequence => {
@@ -993,8 +1071,13 @@ pub fn apply_enum(schemas: &mut [SchemaModel], op: &EditOperation) -> Result<(),
                 .ok_or_else(|| ApplyEnumError::EnumNotFound {
                     id: enum_type.id().as_str().to_string(),
                 })?;
+            let rename =
+                super::rename::Rename::enum_type(schema, &enum_types[enum_position], enum_type);
             enum_types[enum_position] = enum_type.clone();
-            schemas[position] = with_enum_types(&schemas[position], enum_types);
+            let updated = with_enum_types(&schemas[position], enum_types);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyEnumError::UnsupportedRename { entity, field })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Enum => {
@@ -1047,8 +1130,13 @@ pub fn apply_domain(
                 .ok_or_else(|| ApplyDomainError::DomainNotFound {
                     id: domain_type.id().as_str().to_string(),
                 })?;
+            let rename =
+                super::rename::Rename::domain(schema, &domain_types[domain_position], domain_type);
             domain_types[domain_position] = domain_type.clone();
-            schemas[position] = with_domain_types(&schemas[position], domain_types);
+            let updated = with_domain_types(&schemas[position], domain_types);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyDomainError::UnsupportedRename { entity, field })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Domain => {
@@ -1098,8 +1186,19 @@ pub fn apply_composite(
                 .ok_or_else(|| ApplyCompositeError::CompositeNotFound {
                     id: composite_type.id().as_str().to_string(),
                 })?;
+            let rename = super::rename::Rename::composite(
+                schema,
+                &composite_types[composite_position],
+                composite_type,
+            );
             composite_types[composite_position] = composite_type.clone();
-            schemas[position] = with_composite_types(&schemas[position], composite_types);
+            let updated = with_composite_types(&schemas[position], composite_types);
+            rename
+                .apply_candidate(schemas, position, updated)
+                .map_err(|(entity, field)| ApplyCompositeError::UnsupportedRename {
+                    entity,
+                    field,
+                })?;
             Ok(())
         }
         EditOperation::Delete(target) if target.kind() == EntityKind::Composite => {
@@ -1273,8 +1372,13 @@ fn replace_column_on_parent(
             columns[column_position] = column.clone();
         }
     }
-    tables[table_position] = with_columns(&tables[table_position], columns);
-    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    let updated = with_columns(&tables[table_position], columns);
+    let rename = super::rename::Rename::table(schema_name, &tables[table_position], &updated);
+    tables[table_position] = updated;
+    let updated = with_tables(&schemas[schema_position], tables);
+    rename
+        .apply_candidate(schemas, schema_position, updated)
+        .map_err(|(entity, field)| ApplyTableColumnError::UnsupportedRename { entity, field })?;
     Ok(())
 }
 
@@ -1391,6 +1495,7 @@ fn replace_partition_in_schema(
             name: parent_table.as_str().to_string(),
         });
     }
+    let mut rename = None;
     match apply {
         PartitionApply::Append(partition) => tables.push(partition.clone()),
         PartitionApply::Replace(partition) => {
@@ -1400,10 +1505,22 @@ fn replace_partition_in_schema(
                 .ok_or_else(|| ApplyPartitionError::PartitionNotFound {
                     id: partition.id().as_str().to_string(),
                 })?;
+            rename = Some(super::rename::Rename::table(
+                schema_name,
+                &tables[partition_position],
+                partition,
+            ));
             tables[partition_position] = partition.clone();
         }
     }
-    schemas[schema_position] = with_tables(&schemas[schema_position], tables);
+    let updated = with_tables(&schemas[schema_position], tables);
+    if let Some(rename) = rename {
+        rename
+            .apply_candidate(schemas, schema_position, updated)
+            .map_err(|(entity, field)| ApplyPartitionError::UnsupportedRename { entity, field })?;
+    } else {
+        schemas[schema_position] = updated;
+    }
     Ok(())
 }
 
@@ -1916,6 +2033,1027 @@ fn with_matview_indexes(view: &MaterializedView, indexes: Vec<Index>) -> Materia
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_rename_rejects_attached_trigger_function_row_references_atomically() {
+        let table = table_with_triggers(
+            "table",
+            "orders",
+            vec![simple_column("column", "id")],
+            vec![simple_trigger("trigger", "audit")],
+        );
+        for (body, accepted) in [
+            ("BEGIN NEW.id := OLD.id + 1; RETURN NEW; END", false),
+            ("BEGIN RETURN NEW; END", true),
+            ("BEGIN RAISE NOTICE 'id'; RETURN NEW; END", true),
+        ] {
+            let original = vec![
+                schema_with_table("sales", "sales", table.clone()),
+                schema_with_function(
+                    "audit",
+                    "audit",
+                    simple_function("function", "log_change", &[], body),
+                ),
+            ];
+            let mut service = super::super::EditOperationService::new(original.clone(), vec![]);
+            let result = service.apply(&column_update(
+                "id",
+                "sales",
+                "orders",
+                simple_column("column", "renamed"),
+            ));
+            assert_eq!(result.is_ok(), accepted, "{body}: {result:?}");
+            if !accepted {
+                let crate::editing::CommitError::Invalid(report) = result.unwrap_err() else {
+                    panic!("expected field diagnostic")
+                };
+                assert_eq!(
+                    report.diagnostics()[0].kind(),
+                    &crate::editing::DiagnosticKind::UnsupportedRename {
+                        entity: "function".into(),
+                        field: "sourceCode".into(),
+                    }
+                );
+                assert_eq!(service.schemas(), original);
+                assert!(!service.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn schema_rename_rejects_cast_regclass_default_without_mutation_or_history() {
+        let column = Column::new(
+            id("column"),
+            name("id"),
+            data_type("integer"),
+            None,
+            false,
+            ColumnGenerationRule::DefaultExpression(
+                "nextval(CAST('sales.seq' AS regclass))".into(),
+            ),
+            None,
+        );
+        let original = vec![with_sequences(
+            &schema_with_table(
+                "sales",
+                "sales",
+                simple_table("table", "orders", vec![column]),
+            ),
+            vec![simple_sequence("sequence", "seq", None)],
+        )];
+        let mut service = super::super::EditOperationService::new(original.clone(), vec![]);
+        let error = service
+            .apply(&EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(id("sales"), name("renamed"), None)),
+            })
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "column".into(),
+                field: "defaultExpression".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
+    fn column_rename_validates_added_removed_and_replaced_candidate_sql_atomically() {
+        let column = |column_name: &str, expression: Option<&str>| {
+            Column::new(
+                id("column"),
+                name(column_name),
+                data_type("integer"),
+                None,
+                true,
+                expression.map_or(ColumnGenerationRule::None, |sql| {
+                    ColumnGenerationRule::DefaultExpression(sql.into())
+                }),
+                None,
+            )
+        };
+        for (old, new, accepted) in [
+            (None, Some("id + 1"), false),
+            (Some("id + 1"), None, true),
+            (Some("id + 1"), Some("42"), true),
+        ] {
+            let original = vec![schema_with_table(
+                "sales",
+                "sales",
+                simple_table("table", "orders", vec![column("id", old)]),
+            )];
+            let mut schemas = original.clone();
+            let result = apply_column(
+                &mut schemas,
+                &column_update("id", "sales", "orders", column("renamed", new)),
+            );
+            assert_eq!(result.is_ok(), accepted, "{old:?} -> {new:?}: {result:?}");
+            if !accepted {
+                assert_eq!(schemas, original);
+            }
+        }
+    }
+
+    #[test]
+    fn schema_rename_checks_materialized_view_index_sql() {
+        let index = Index::new(
+            id("index"),
+            name("index"),
+            false,
+            btree(),
+            vec![index_column("id")],
+            vec![],
+            false,
+            Some("sales.helper() > 0".into()),
+        );
+        let view = MaterializedView::new(
+            id("view"),
+            name("view"),
+            vec![],
+            Definition::new("SELECT 1").unwrap(),
+            vec![],
+            true,
+            vec![index],
+            None,
+        );
+        let schema = with_functions(
+            &schema_with_table_and_matview(
+                "sales",
+                "sales",
+                simple_table("table", "orders", vec![]),
+                view,
+            ),
+            vec![simple_function("helper", "helper", &[], "SELECT 1")],
+        );
+        let schemas = vec![schema];
+        let rename = super::super::rename::Rename::schema(&schemas[0], &name("renamed"));
+        assert_eq!(
+            rename.unsupported(&schemas),
+            Some(("index".into(), "predicate".into()))
+        );
+    }
+
+    #[test]
+    fn schema_rename_checks_routine_argument_defaults() {
+        let arguments = vec![Argument::new(
+            None,
+            data_type("integer"),
+            ArgumentMode::In,
+            Some("sales.helper()".into()),
+        )];
+        let function = Function::new(
+            id("function"),
+            name("function"),
+            arguments.clone(),
+            data_type("integer"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Invoker,
+            vec![],
+            true,
+            ParallelSafety::Safe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        );
+        let procedure = Procedure::new(
+            id("procedure"),
+            name("procedure"),
+            arguments,
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        );
+        let base = schema_with_function(
+            "sales",
+            "sales",
+            simple_function("helper", "helper", &[], "SELECT 1"),
+        );
+        for (schema, entity) in [
+            (
+                with_functions(&base, vec![base.functions()[0].clone(), function]),
+                "function",
+            ),
+            (with_procedures(&base, vec![procedure]), "procedure"),
+        ] {
+            let rename = super::super::rename::Rename::schema(&schema, &name("renamed"));
+            assert_eq!(
+                rename.unsupported(&[schema]),
+                Some((entity.into(), "arguments[0].defaultExpression".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn rename_rejects_each_affected_column_sql_field_with_precise_diagnostic() {
+        let original = simple_table("table", "orders", vec![simple_column("column", "id")]);
+        let check = with_constraints(
+            &original,
+            vec![Constraint::new(
+                id("check"),
+                name("check"),
+                ConstraintKind::Check(CheckConstraintDetails::new("id > 0", false, false).unwrap()),
+            )],
+        );
+        let index = with_indexes(
+            &original,
+            vec![Index::new(
+                id("index"),
+                name("index"),
+                false,
+                btree(),
+                vec![index_column("id")],
+                vec![],
+                false,
+                Some("id > 0".into()),
+            )],
+        );
+        let trigger = with_triggers(
+            &original,
+            vec![Trigger::new(
+                id("trigger"),
+                name("trigger"),
+                TriggerTiming::After,
+                vec![TriggerEvent::Update],
+                TriggerLevel::Row,
+                Reference::new("outside.fn", true).unwrap(),
+                vec![],
+                None,
+                Some("OLD.id > 0".into()),
+                None,
+                None,
+                true,
+                None,
+                None,
+            )],
+        );
+        let policy = with_rls_policies(
+            &original,
+            vec![RlsPolicy::new(
+                id("policy"),
+                name("policy"),
+                true,
+                PolicyCommand::All,
+                vec!["public".into()],
+                Some("id > 0".into()),
+                None,
+                None,
+            )],
+        );
+        for (table, entity, field) in [
+            (check, "check", "expression"),
+            (index, "index", "predicate"),
+            (trigger, "trigger", "whenExpression"),
+            (policy, "policy", "usingExpression"),
+        ] {
+            let schemas = vec![schema_with_table("sales", "sales", table)];
+            let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+            let error = service
+                .apply(&column_update(
+                    "id",
+                    "sales",
+                    "orders",
+                    simple_column("column", "renamed"),
+                ))
+                .unwrap_err();
+            let crate::editing::CommitError::Invalid(report) = error else {
+                panic!("expected field diagnostic")
+            };
+            assert_eq!(report.diagnostics()[0].field(), Some("name"));
+            assert_eq!(
+                report.diagnostics()[0].kind(),
+                &crate::editing::DiagnosticKind::UnsupportedRename {
+                    entity: entity.into(),
+                    field: field.into()
+                }
+            );
+            assert_eq!(service.schemas(), schemas);
+            assert!(!service.can_undo());
+            assert!(!service.can_redo());
+        }
+    }
+
+    #[test]
+    fn schema_rename_rejects_modeled_types_in_domain_composite_and_routine_arguments() {
+        let base = schema_with_table("sales", "sales", simple_table("table", "orders", vec![]));
+        let domain = DomainType::new(
+            id("domain"),
+            name("domain"),
+            data_type("sales.status[]"),
+            None,
+            false,
+            None,
+            vec![],
+            None,
+        );
+        let composite = CompositeType::new(
+            id("composite"),
+            name("composite"),
+            vec![CompositeAttribute::new(
+                name("value"),
+                data_type("sales.status"),
+                None,
+                None,
+            )],
+            None,
+        );
+        let function = simple_function("function", "function", &["sales.status[]"], "SELECT 1");
+        let procedure = simple_procedure("procedure", "procedure", &["sales.status"], "SELECT 1");
+        for (schema, entity, field) in [
+            (with_domain_types(&base, vec![domain]), "domain", "baseType"),
+            (
+                with_composite_types(&base, vec![composite]),
+                "composite",
+                "attributes[0].dataType",
+            ),
+            (
+                with_functions(&base, vec![function]),
+                "function",
+                "arguments[0].dataType",
+            ),
+            (
+                with_procedures(&base, vec![procedure]),
+                "procedure",
+                "arguments[0].dataType",
+            ),
+        ] {
+            let schemas = vec![schema];
+            let mut direct = schemas.clone();
+            let op = EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(id("sales"), name("renamed"), None)),
+            };
+            assert_eq!(
+                apply_schema(&mut direct, &op),
+                Err(ApplySchemaError::UnsupportedRename {
+                    entity: entity.into(),
+                    field: field.into()
+                })
+            );
+            assert_eq!(direct, schemas);
+        }
+    }
+
+    #[test]
+    fn rename_rejects_dependent_view_sql_without_mutation_or_history() {
+        let parent = simple_table("parent", "orders", vec![simple_column("col", "id")]);
+        let view = View::new(
+            id("view"),
+            name("view"),
+            vec![],
+            Definition::new("SELECT id FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let schemas = vec![with_views(
+            &schema_with_table("sales", "sales", parent),
+            vec![view],
+        )];
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        let result = service.apply(&table_update(
+            "orders",
+            "sales",
+            simple_table("parent", "renamed", vec![simple_column("col", "id")]),
+        ));
+        assert!(
+            result.is_err(),
+            "dependent view SQL cannot be rewritten safely"
+        );
+        assert_eq!(service.schemas(), schemas);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
+    fn rename_rejects_column_expression_without_mutation_or_history() {
+        let table = table_with_indexes(
+            "parent",
+            "orders",
+            vec![simple_column("col", "id")],
+            vec![Index::new(
+                id("idx"),
+                name("idx"),
+                false,
+                btree(),
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Expression("abs(id)".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )],
+                vec![],
+                false,
+                None,
+            )],
+        );
+        let schemas = vec![schema_with_table("sales", "sales", table)];
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        assert!(
+            service
+                .apply(&column_update(
+                    "id",
+                    "sales",
+                    "orders",
+                    simple_column("col", "renamed")
+                ))
+                .is_err()
+        );
+        assert_eq!(service.schemas(), schemas);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
+    fn rename_rejects_modeled_qualified_type_without_mutation_or_history() {
+        let column = Column::new(
+            id("col"),
+            name("status"),
+            data_type("sales.status[]"),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        );
+        let schemas = vec![schema_with_table(
+            "sales",
+            "sales",
+            simple_table("parent", "orders", vec![column]),
+        )];
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        assert!(
+            service
+                .apply(&EditOperation::Update {
+                    target: EntityRef::for_schema(name("sales")),
+                    draft: EntityDraft::Schema(SchemaDraft::new(
+                        id("sales"),
+                        name("renamed"),
+                        None
+                    ))
+                })
+                .is_err()
+        );
+        assert_eq!(service.schemas(), schemas);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
+    fn rename_column_updates_cross_schema_fk_columns_but_preserves_external_targets() {
+        let parent = simple_table("parent", "orders", vec![simple_column("col_parent", "id")]);
+        let incoming = table_named_with_fk("incoming", "incoming", "sales.orders");
+        let mut external_kind = incoming.constraints()[0].kind().clone();
+        if let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = &mut external_kind
+        {
+            *referenced_table = referenced_table.with_external(true);
+        }
+        let external = with_constraints(
+            &simple_table(
+                "external",
+                "external",
+                vec![simple_column("external_col", "id")],
+            ),
+            vec![Constraint::new(
+                id("external_fk"),
+                name("external_fk"),
+                external_kind,
+            )],
+        );
+        let mut schemas = vec![
+            schema_with_table("sales", "sales", parent),
+            with_tables(
+                &empty_schema_model("other", "other", None),
+                vec![incoming, external.clone()],
+            ),
+        ];
+        apply_column(
+            &mut schemas,
+            &column_update("id", "sales", "orders", simple_column("col_parent", "key")),
+        )
+        .unwrap();
+        let ConstraintKind::ForeignKey {
+            columns,
+            referenced_columns,
+            ..
+        } = schemas[1].tables()[0].constraints()[0].kind()
+        else {
+            panic!("expected FK")
+        };
+        assert_eq!(columns, &["id"]);
+        assert_eq!(referenced_columns, &["key"]);
+        assert_eq!(schemas[1].tables()[1], external);
+    }
+
+    #[test]
+    fn rename_partition_preserves_child_partition_parent() {
+        let root = simple_table("root", "root", vec![]);
+        let partition = simple_partition("partition", "partition", "sales.root");
+        let child = simple_partition("child", "child", "sales.partition");
+        let mut schemas = vec![with_tables(
+            &empty_schema_model("sch", "sales", None),
+            vec![root, partition, child],
+        )];
+        apply_partition(
+            &mut schemas,
+            &partition_update(
+                "partition",
+                "sales",
+                "root",
+                simple_partition("partition", "renamed", "sales.root"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            schemas[0].tables()[2]
+                .partition_of()
+                .unwrap()
+                .qualified_name(),
+            "sales.renamed"
+        );
+    }
+
+    #[test]
+    fn rename_table_updates_cross_schema_structured_references_only() {
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let trigger = Trigger::new(
+            id("trg"),
+            name("trg"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Update],
+            TriggerLevel::Row,
+            Reference::new("sales.orders", false).unwrap(),
+            vec!["sales.orders".into()],
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(crate::model::ConstraintTriggerDetails::new(
+                Deferrability::NotDeferrable,
+                Some(Reference::new("sales.orders", false).unwrap()),
+            )),
+            None,
+        );
+        let child = with_triggers(
+            &with_columns(
+                &simple_partition("tbl_child", "child", "sales.orders"),
+                vec![simple_column("col_child", "id")],
+            ),
+            vec![trigger],
+        );
+        let foreign = with_tables(
+            &empty_schema_model("sch_other", "other", None),
+            vec![
+                with_columns(
+                    &table_named_with_fk("tbl_incoming", "incoming", "sales.orders"),
+                    vec![simple_column("col_incoming", "id")],
+                ),
+                child,
+            ],
+        );
+        let foreign = with_sequences(
+            &foreign,
+            vec![simple_sequence("seq", "seq", Some("sales.orders.id"))],
+        );
+        let schemas = vec![
+            with_functions(
+                &schema_with_table("sch_sales", "sales", parent),
+                vec![simple_function("fn_orders", "orders", &[], "SELECT 1")],
+            ),
+            foreign,
+        ];
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&table_update(
+                "orders",
+                "sales",
+                simple_table(
+                    "tbl_orders",
+                    "purchases",
+                    vec![simple_column("col_id", "id")],
+                ),
+            ))
+            .unwrap();
+        let other = &service.schemas()[1];
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = other.tables()[0].constraints()[0].kind()
+        else {
+            panic!("expected FK")
+        };
+        assert_eq!(referenced_table.qualified_name(), "sales.purchases");
+        assert_eq!(
+            other.tables()[1].partition_of().unwrap().qualified_name(),
+            "sales.purchases"
+        );
+        assert_eq!(
+            other.tables()[1].triggers()[0]
+                .constraint_table()
+                .unwrap()
+                .qualified_name(),
+            "sales.purchases"
+        );
+        assert_eq!(
+            other.tables()[1].triggers()[0].function().qualified_name(),
+            "sales.orders"
+        );
+        assert_eq!(
+            other.sequences()[0].owned_by().unwrap().qualified_name(),
+            "sales.purchases.id"
+        );
+        let changed = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), changed);
+        service
+            .apply(&EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(
+                    id("sch_sales"),
+                    name("warehouse"),
+                    None,
+                )),
+            })
+            .unwrap();
+        let other = &service.schemas()[1];
+        assert_eq!(
+            other.tables()[1].partition_of().unwrap().qualified_name(),
+            "warehouse.purchases"
+        );
+        assert_eq!(
+            other.tables()[1].triggers()[0].function().qualified_name(),
+            "warehouse.orders"
+        );
+        assert_eq!(
+            other.tables()[1].triggers()[0]
+                .constraint_table()
+                .unwrap()
+                .qualified_name(),
+            "warehouse.purchases"
+        );
+        assert_eq!(
+            other.sequences()[0].owned_by().unwrap().qualified_name(),
+            "warehouse.purchases.id"
+        );
+        assert!(service.undo());
+        assert_eq!(service.schemas(), changed);
+    }
+
+    #[test]
+    fn rename_column_preserves_constraints_indexes_triggers_partition_key_and_sequence() {
+        let table = table_with_fk_to("sales.orders");
+        let mut constraints = table.constraints().to_vec();
+        constraints.push(primary_key("pk", "pk", &["id"]));
+        constraints.push(unique_key("uq", "uq", &["id"]));
+        constraints.push(Constraint::new(
+            id("ex"),
+            name("ex"),
+            ConstraintKind::Exclusion {
+                using: btree(),
+                elements: vec![ExclusionElement::new(
+                    ColumnOrExpression::Column("id".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "=",
+                )],
+                predicate: None,
+                include: vec!["id".into()],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        ));
+        let trigger = Trigger::new(
+            id("trg"),
+            name("trg"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Update],
+            TriggerLevel::Row,
+            Reference::new("external.fn", true).unwrap(),
+            vec![],
+            Some(vec!["id".into()]),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let table = Table::new(
+            table.id().clone(),
+            table.name().clone(),
+            None,
+            false,
+            table.columns().to_vec(),
+            constraints,
+            vec![btree_index("idx", "idx", "id")],
+            vec![trigger],
+            table.row_security(),
+            vec![],
+            Some(crate::model::Partitioning::new(
+                crate::model::PartitionStrategy::Range,
+                vec!["id".into()],
+            )),
+            None,
+        );
+        let mut schemas = vec![with_sequences(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![simple_sequence("seq", "seq", Some("sales.orders.id"))],
+        )];
+        apply_column(
+            &mut schemas,
+            &column_update("id", "sales", "orders", simple_column("col_id", "key")),
+        )
+        .unwrap();
+        let table = &schemas[0].tables()[0];
+        for constraint in &table.constraints()[1..3] {
+            let (ConstraintKind::PrimaryKey { columns, .. }
+            | ConstraintKind::Unique { columns, .. }) = constraint.kind()
+            else {
+                panic!("expected key")
+            };
+            assert_eq!(columns, &["key"]);
+        }
+        let ConstraintKind::Exclusion {
+            elements, include, ..
+        } = table.constraints()[3].kind()
+        else {
+            panic!("expected exclusion")
+        };
+        assert_eq!(elements[0].target().column(), Some("key"));
+        assert_eq!(include, &["key"]);
+        assert_eq!(
+            table.indexes()[0].columns()[0].target().column(),
+            Some("key")
+        );
+        assert_eq!(table.triggers()[0].columns().unwrap(), &["key"]);
+        assert_eq!(table.partition_key().unwrap(), &["key"]);
+        assert_eq!(
+            schemas[0].sequences()[0]
+                .owned_by()
+                .unwrap()
+                .qualified_name(),
+            "sales.orders.key"
+        );
+        assert_eq!(table.columns()[0].id().as_str(), "col_id");
+    }
+
+    #[test]
+    fn rename_schema_preserves_extension_install_schema_and_undo_redo() {
+        let schemas = vec![empty_schema_model("sch_sales", "sales", None)];
+        let extensions = vec![Extension::new(
+            id("ext_a"),
+            name("a"),
+            ExtensionVersion::new("1").unwrap(),
+            true,
+            Reference::new("sales", false).unwrap(),
+            None,
+        )];
+        let mut service =
+            crate::editing::EditOperationService::new(schemas.clone(), extensions.clone());
+        service
+            .apply(&EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(
+                    id("sch_sales"),
+                    name("renamed"),
+                    None,
+                )),
+            })
+            .unwrap();
+        assert_eq!(
+            service.extensions()[0].install_schema().qualified_name(),
+            "renamed"
+        );
+        let renamed_schemas = service.schemas().to_vec();
+        let renamed_extensions = service.extensions().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert_eq!(service.extensions(), extensions);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), renamed_schemas);
+        assert_eq!(service.extensions(), renamed_extensions);
+    }
+
+    #[test]
+    fn rename_schema_preserves_incoming_foreign_key_reference() {
+        let original = schema_with_table("sch_sales", "sales", table_with_fk_to("sales.orders"));
+        let mut schemas = vec![original];
+        apply_schema(
+            &mut schemas,
+            &EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(
+                    id("sch_sales"),
+                    name("renamed"),
+                    None,
+                )),
+            },
+        )
+        .unwrap();
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = schemas[0].tables()[0].constraints()[0].kind()
+        else {
+            panic!("expected FK")
+        };
+        assert_eq!(referenced_table.qualified_name(), "renamed.orders");
+    }
+
+    #[test]
+    fn rename_table_preserves_incoming_foreign_key_reference() {
+        let table = table_with_fk_to("sales.orders");
+        let mut schemas = vec![schema_with_table("sch_sales", "sales", table.clone())];
+        let renamed = Table::new(
+            table.id().clone(),
+            name("purchases"),
+            None,
+            false,
+            table.columns().to_vec(),
+            table.constraints().to_vec(),
+            vec![],
+            vec![],
+            table.row_security(),
+            vec![],
+            None,
+            None,
+        );
+        apply_table(&mut schemas, &table_update("orders", "sales", renamed)).unwrap();
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = schemas[0].tables()[0].constraints()[0].kind()
+        else {
+            panic!("expected FK")
+        };
+        assert_eq!(referenced_table.qualified_name(), "sales.purchases");
+    }
+
+    #[test]
+    fn rename_column_preserves_both_sides_of_self_foreign_key() {
+        let mut schemas = vec![schema_with_table(
+            "sch_sales",
+            "sales",
+            table_with_fk_to("sales.orders"),
+        )];
+        apply_column(
+            &mut schemas,
+            &column_update("id", "sales", "orders", simple_column("col_id", "key")),
+        )
+        .unwrap();
+        let ConstraintKind::ForeignKey {
+            columns,
+            referenced_columns,
+            ..
+        } = schemas[0].tables()[0].constraints()[0].kind()
+        else {
+            panic!("expected FK")
+        };
+        assert_eq!(columns, &["key"]);
+        assert_eq!(referenced_columns, &["key"]);
+    }
+
+    #[test]
+    fn rename_column_refuses_when_a_dependent_view_reads_it() {
+        let table = simple_table(
+            "tbl_orders",
+            "orders",
+            vec![simple_column("col_notes", "notes")],
+        );
+        let view = View::new(
+            id("view_notes"),
+            name("notes_view"),
+            vec![ViewColumn::new(name("notes"), data_type("text"), None)],
+            Definition::new("SELECT notes FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let mut schemas = vec![with_views(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![view],
+        )];
+        let err = apply_column(
+            &mut schemas,
+            &column_update(
+                "notes",
+                "sales",
+                "orders",
+                simple_column("col_notes", "comment"),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ApplyTableColumnError::UnsupportedRename {
+                entity: "view_notes".into(),
+                field: "definition".into(),
+            }
+        );
+    }
+
+    /// The F4 reproduction: a view structurally depends on the table
+    /// (`dependencies()` references it) but its body and derived output
+    /// columns never mention the renamed column, so the rename must
+    /// proceed — a table-granular refusal keyed only on "this table has
+    /// some dependent view" would wrongly block this.
+    #[test]
+    fn rename_column_succeeds_when_a_dependent_view_does_not_read_it() {
+        let table = simple_table(
+            "tbl_orders",
+            "orders",
+            vec![simple_column("col_notes", "notes")],
+        );
+        let view = View::new(
+            id("view_notes"),
+            name("notes_view"),
+            vec![ViewColumn::new(name("literal"), data_type("integer"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let mut schemas = vec![with_views(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![view],
+        )];
+        apply_column(
+            &mut schemas,
+            &column_update(
+                "notes",
+                "sales",
+                "orders",
+                simple_column("col_notes", "comment"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            schemas[0].tables()[0].columns()[0].name().as_str(),
+            "comment"
+        );
+    }
+
+    /// A `SELECT *` (or an unaliased direct selection) leaves the
+    /// view's stored `columns[].name` mirroring the base column's
+    /// pre-rename name, even though nothing in `definition()`'s raw SQL
+    /// text literally names it. Letting this rename through would
+    /// silently desynchronize `columns[].name` from the real query.
+    #[test]
+    fn rename_column_refuses_when_a_dependent_view_output_column_mirrors_the_old_name() {
+        let table = simple_table(
+            "tbl_orders",
+            "orders",
+            vec![simple_column("col_notes", "notes")],
+        );
+        let view = View::new(
+            id("view_notes"),
+            name("notes_view"),
+            vec![ViewColumn::new(name("notes"), data_type("text"), None)],
+            Definition::new("SELECT * FROM sales.orders").unwrap(),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let mut schemas = vec![with_views(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![view],
+        )];
+        let err = apply_column(
+            &mut schemas,
+            &column_update(
+                "notes",
+                "sales",
+                "orders",
+                simple_column("col_notes", "comment"),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ApplyTableColumnError::UnsupportedRename {
+                entity: "view_notes".into(),
+                field: "columns[0].name".into(),
+            }
+        );
+    }
     use crate::editing::EntityRef;
     use crate::model::{
         AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
@@ -2105,7 +3243,7 @@ mod tests {
     }
 
     #[test]
-    fn update_preserves_entity_arrays_and_does_not_rewrite_qualified_names() {
+    fn update_preserves_entity_arrays_and_unresolved_qualified_names() {
         let table = table_with_fk_to("sales.other");
         let mut schemas = vec![schema_with_table("sch_sales", "sales", table.clone())];
         apply_schema(
@@ -2468,7 +3606,7 @@ mod tests {
     }
 
     #[test]
-    fn update_table_does_not_rewrite_qualified_names_on_sibling_tables() {
+    fn update_table_preserves_sibling_identity_and_rewrites_its_foreign_key() {
         let orders = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
         let invoices = table_named_with_fk("tbl_invoices", "invoices", "sales.orders");
         let mut schemas = vec![SchemaModel::new(
@@ -2500,11 +3638,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(schemas[0].tables()[0].name().as_str(), "purchases");
-        assert_eq!(schemas[0].tables()[1], invoices);
+        assert_eq!(schemas[0].tables()[1].id(), invoices.id());
+        assert_eq!(schemas[0].tables()[1].columns(), invoices.columns());
         match schemas[0].tables()[1].constraints()[0].kind() {
             ConstraintKind::ForeignKey {
                 referenced_table, ..
-            } => assert_eq!(referenced_table.qualified_name(), "sales.orders"),
+            } => assert_eq!(referenced_table.qualified_name(), "sales.purchases"),
             other => panic!("expected foreign key, got {other:?}"),
         }
     }
@@ -4202,6 +5341,46 @@ mod tests {
     }
 
     #[test]
+    fn rename_view_rejects_dependent_view_reference_without_mutation_or_history() {
+        let base = simple_view("view_base", "base", "SELECT id FROM sales.orders");
+        let wrapper = View::new(
+            id("view_wrapper"),
+            name("wrapper"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new("sales.base", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let original = vec![with_views(
+            &schema_with_view("sch_sales", "sales", base),
+            vec![
+                simple_view("view_base", "base", "SELECT id FROM sales.orders"),
+                wrapper,
+            ],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_view("view_base", "renamed", "SELECT id FROM sales.orders");
+        let error = service
+            .apply(&view_update("base", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "view_wrapper".into(),
+                field: "definition".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
     fn update_looks_up_the_view_by_draft_entity_id_not_target_name() {
         let mut schemas = vec![SchemaModel::new(
             id("sch_sales"),
@@ -4517,6 +5696,49 @@ mod tests {
             schemas[0].materialized_views()[0].dependencies()[0].qualified_name(),
             "sales.orders"
         );
+    }
+
+    #[test]
+    fn rename_materialized_view_rejects_dependent_view_reference_without_mutation_or_history() {
+        let matview = simple_matview("matview_order_totals", "order_totals_mv", Vec::new());
+        let wrapper = View::new(
+            id("view_wrapper"),
+            name("wrapper"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new("sales.order_totals_mv", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        let schema = with_views(
+            &schema_with_table_and_matview(
+                "sch_sales",
+                "sales",
+                simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]),
+                matview,
+            ),
+            vec![wrapper],
+        );
+        let original = vec![schema];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_matview("matview_order_totals", "renamed_mv", Vec::new());
+        let error = service
+            .apply(&matview_update("order_totals_mv", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "view_wrapper".into(),
+                field: "definition".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
     }
 
     #[test]
@@ -5077,6 +6299,82 @@ mod tests {
     }
 
     #[test]
+    fn rename_function_preserves_trigger_reference() {
+        let function = simple_function("fn_validate", "validate", &[], "SELECT 1");
+        let trigger = Trigger::new(
+            id("trg_check"),
+            name("check"),
+            TriggerTiming::Before,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new("sales.validate", false).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let table = table_with_triggers(
+            "tbl_orders",
+            "orders",
+            vec![simple_column("col_id", "id")],
+            vec![trigger],
+        );
+        let original = vec![with_tables(
+            &schema_with_function("sch_sales", "sales", function),
+            vec![table],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_function("fn_validate", "verify", &[], "SELECT 1");
+        service
+            .apply(&function_update("validate", "sales", renamed))
+            .unwrap();
+
+        assert_eq!(
+            service.schemas()[0].tables()[0].triggers()[0]
+                .function()
+                .qualified_name(),
+            "sales.verify"
+        );
+        let changed = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), original);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), changed);
+    }
+
+    #[test]
+    fn rename_function_rejects_dependent_source_code_reference_without_mutation_or_history() {
+        let helper = simple_function("fn_helper", "helper", &[], "SELECT 1");
+        let caller = simple_function("fn_caller", "caller", &[], "SELECT sales.helper()");
+        let table = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let original = vec![with_functions(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![helper, caller],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_function("fn_helper", "renamed", &[], "SELECT 1");
+        let error = service
+            .apply(&function_update("helper", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "fn_caller".into(),
+                field: "sourceCode".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
     fn update_looks_up_the_function_by_draft_entity_id_not_target_name() {
         let mut schemas = vec![SchemaModel::new(
             id("sch_sales"),
@@ -5328,6 +6626,34 @@ mod tests {
 
         assert_eq!(schemas[0].procedures()[0].source_code().as_str(), body);
         assert_eq!(schemas[0].procedures()[0], updated);
+    }
+
+    #[test]
+    fn rename_procedure_rejects_dependent_source_code_reference_without_mutation_or_history() {
+        let helper = simple_procedure("prc_helper", "helper", &[], "SELECT 1");
+        let caller = simple_procedure("prc_caller", "caller", &[], "CALL sales.helper()");
+        let table = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let original = vec![with_procedures(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![helper, caller],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_procedure("prc_helper", "renamed", &[], "SELECT 1");
+        let error = service
+            .apply(&procedure_update("helper", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "prc_caller".into(),
+                field: "sourceCode".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
     }
 
     #[test]
@@ -6061,6 +7387,41 @@ mod tests {
     }
 
     #[test]
+    fn rename_sequence_rejects_dependent_nextval_default_without_mutation_or_history() {
+        let column = Column::new(
+            id("col_id"),
+            name("id"),
+            data_type("integer"),
+            None,
+            false,
+            ColumnGenerationRule::DefaultExpression("nextval('sales.seq'::regclass)".into()),
+            None,
+        );
+        let table = simple_table("tbl_orders", "orders", vec![column]);
+        let original = vec![with_sequences(
+            &schema_with_table("sch_sales", "sales", table),
+            vec![simple_sequence("seq_id", "seq", None)],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_sequence("seq_id", "renamed", None);
+        let error = service
+            .apply(&sequence_update("seq", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "col_id".into(),
+                field: "defaultExpression".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
     fn update_looks_up_the_sequence_by_draft_entity_id_not_target_name() {
         let mut schemas = vec![SchemaModel::new(
             id("sch_sales"),
@@ -6315,6 +7676,42 @@ mod tests {
     }
 
     #[test]
+    fn rename_enum_rejects_dependent_column_data_type_without_mutation_or_history() {
+        let enum_type = simple_enum_type("enm_status", "status", &["open", "closed"]);
+        let column = Column::new(
+            id("col_status"),
+            name("status"),
+            data_type("sales.status"),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        );
+        let table = simple_table("tbl_orders", "orders", vec![column]);
+        let original = vec![with_tables(
+            &schema_with_enum("sch_sales", "sales", enum_type),
+            vec![table],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_enum_type("enm_status", "renamed", &["open", "closed"]);
+        let error = service
+            .apply(&enum_update("status", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "col_status".into(),
+                field: "dataType".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
+    }
+
+    #[test]
     fn update_looks_up_the_enum_by_draft_entity_id_not_target_name() {
         let mut schemas = vec![SchemaModel::new(
             id("sch_sales"),
@@ -6552,6 +7949,42 @@ mod tests {
             Some("email_check")
         );
         assert_eq!(schemas[0].domain_types()[0], updated);
+    }
+
+    #[test]
+    fn rename_domain_rejects_dependent_column_data_type_without_mutation_or_history() {
+        let domain_type = simple_domain("dom_email", "email", Vec::new());
+        let column = Column::new(
+            id("col_contact"),
+            name("contact"),
+            data_type("sales.email"),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        );
+        let table = simple_table("tbl_orders", "orders", vec![column]);
+        let original = vec![with_tables(
+            &schema_with_domain("sch_sales", "sales", domain_type),
+            vec![table],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_domain("dom_email", "renamed", Vec::new());
+        let error = service
+            .apply(&domain_update("email", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "col_contact".into(),
+                field: "dataType".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
     }
 
     #[test]
@@ -6849,6 +8282,60 @@ mod tests {
             Some("line 1")
         );
         assert_eq!(schemas[0].composite_types()[0], updated);
+    }
+
+    #[test]
+    fn rename_composite_rejects_dependent_column_data_type_without_mutation_or_history() {
+        let composite_type = simple_composite(
+            "cmp_address",
+            "address",
+            vec![CompositeAttribute::new(
+                name("city"),
+                data_type("text"),
+                None,
+                None,
+            )],
+        );
+        let column = Column::new(
+            id("col_shipping"),
+            name("shipping"),
+            data_type("sales.address"),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        );
+        let table = simple_table("tbl_orders", "orders", vec![column]);
+        let original = vec![with_tables(
+            &schema_with_composite("sch_sales", "sales", composite_type),
+            vec![table],
+        )];
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let renamed = simple_composite(
+            "cmp_address",
+            "renamed",
+            vec![CompositeAttribute::new(
+                name("city"),
+                data_type("text"),
+                None,
+                None,
+            )],
+        );
+        let error = service
+            .apply(&composite_update("address", "sales", renamed))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected field diagnostic")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: "col_shipping".into(),
+                field: "dataType".into(),
+            }
+        );
+        assert_eq!(service.schemas(), original);
+        assert!(!service.can_undo());
     }
 
     #[test]

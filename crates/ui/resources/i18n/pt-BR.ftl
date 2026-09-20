@@ -285,6 +285,7 @@ error-edit-missing-referenced-table = A tabela referenciada { $qualifiedName } n
 error-edit-missing-referenced-column = A coluna referenciada { $column } não está em { $qualifiedName }.
 error-edit-missing-parent-column = A coluna { $column } não está na tabela pai.
 error-edit-apply-failed = A edição não pôde ser aplicada.
+error-edit-unsupported-rename = Não é possível renomear: a entidade { $entity }, campo { $field }, contém uma expressão SQL ou tipo dependente que não pode ser atualizado com segurança.
 
 edit-constraint-editor-title = Restrição
 edit-index-editor-title = Índice
@@ -526,4 +527,3 @@ edit-need-schema-confirm = Criar schema
 edit-locked-import = A edição fica bloqueada enquanto uma importação está em andamento.
 edit-editor-target-missing-title = A entidade não existe mais
 edit-editor-target-missing-message = A entidade em edição não está mais no modelo. Alterações não confirmadas foram descartadas.
-

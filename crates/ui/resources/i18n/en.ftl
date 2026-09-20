@@ -323,6 +323,7 @@ error-edit-missing-referenced-table = Referenced table { $qualifiedName } is not
 error-edit-missing-referenced-column = Referenced column { $column } is not on { $qualifiedName }.
 error-edit-missing-parent-column = Column { $column } is not on the parent table.
 error-edit-apply-failed = The edit could not be applied.
+error-edit-unsupported-rename = Cannot rename: entity { $entity }, field { $field }, contains a dependent SQL expression or type that cannot be updated safely.
 
 edit-constraint-editor-title = Constraint
 edit-index-editor-title = Index
@@ -565,4 +566,3 @@ edit-need-schema-confirm = Create schema
 edit-locked-import = Editing is locked while an import is running.
 edit-editor-target-missing-title = Entity no longer exists
 edit-editor-target-missing-message = The entity being edited is no longer in the model. Unconfirmed changes were discarded.
-

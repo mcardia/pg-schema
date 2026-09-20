@@ -1,0 +1,589 @@
+//! Refuse a rename when an affected SQL field cannot be rebound safely.
+
+use super::Rename;
+use crate::model::{ColumnOrExpression, ConstraintKind, SchemaModel};
+
+impl Rename {
+    /// The entity and field requiring a SQL-aware rewrite, before mutation.
+    pub(crate) fn unsupported(&self, schemas: &[SchemaModel]) -> Option<(String, String)> {
+        for schema in schemas {
+            let scope = self
+                .original_scopes
+                .get(schema.id())
+                .map_or(schema.name().as_str(), String::as_str);
+            for view in schema.views() {
+                if self.dependent(view.dependencies())
+                    || self.sql(view.definition().as_str(), scope, &[])
+                {
+                    return Some((view.id().as_str().into(), "definition".into()));
+                }
+                for (i, c) in view.columns().iter().enumerate() {
+                    if self.data_type(c.data_type().as_str()) {
+                        return Some((view.id().as_str().into(), format!("columns[{i}].dataType")));
+                    }
+                    if self.column_name_drift(view.dependencies(), c.name().as_str()) {
+                        return Some((view.id().as_str().into(), format!("columns[{i}].name")));
+                    }
+                }
+            }
+            for view in schema.materialized_views() {
+                if self.dependent(view.dependencies())
+                    || self.sql(view.definition().as_str(), scope, &[])
+                {
+                    return Some((view.id().as_str().into(), "definition".into()));
+                }
+                for (i, c) in view.columns().iter().enumerate() {
+                    if self.data_type(c.data_type().as_str()) {
+                        return Some((view.id().as_str().into(), format!("columns[{i}].dataType")));
+                    }
+                    if self.column_name_drift(view.dependencies(), c.name().as_str()) {
+                        return Some((view.id().as_str().into(), format!("columns[{i}].name")));
+                    }
+                }
+                for index in view.indexes() {
+                    if index
+                        .predicate()
+                        .is_some_and(|sql| self.sql(sql, scope, &[]))
+                    {
+                        return Some((index.id().as_str().into(), "predicate".into()));
+                    }
+                    for (i, column) in index.columns().iter().enumerate() {
+                        if let ColumnOrExpression::Expression(sql) = column.target()
+                            && self.sql(sql, scope, &[])
+                        {
+                            return Some((
+                                index.id().as_str().into(),
+                                format!("columns[{i}].expression"),
+                            ));
+                        }
+                    }
+                }
+            }
+            for table in schema.tables() {
+                let names: Vec<&str> = self
+                    .columns
+                    .get(table.id())
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str))
+                    .collect();
+                let affected = |text: &str| self.sql(text, scope, &names);
+                for column in table.columns() {
+                    if self.data_type(column.data_type().as_str()) {
+                        return Some((column.id().as_str().into(), "dataType".into()));
+                    }
+                    for (field, value) in [
+                        ("defaultExpression", column.default_expression()),
+                        ("generatedExpression", column.generated_expression()),
+                    ] {
+                        if value.is_some_and(affected) {
+                            return Some((column.id().as_str().into(), field.into()));
+                        }
+                    }
+                }
+                for constraint in table.constraints() {
+                    let field = match constraint.kind() {
+                        ConstraintKind::Check(c) if affected(c.expression()) => {
+                            Some("expression".to_owned())
+                        }
+                        ConstraintKind::Exclusion {
+                            elements,
+                            predicate,
+                            ..
+                        } => {
+                            if predicate.as_deref().is_some_and(affected) {
+                                Some("predicate".into())
+                            } else {
+                                elements
+                                    .iter()
+                                    .enumerate()
+                                    .find_map(|(i, e)| match e.target() {
+                                        ColumnOrExpression::Expression(sql) if affected(sql) => {
+                                            Some(format!("elements[{i}].expression"))
+                                        }
+                                        _ => None,
+                                    })
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(field) = field {
+                        return Some((constraint.id().as_str().into(), field));
+                    }
+                }
+                for index in table.indexes() {
+                    if index.predicate().is_some_and(affected) {
+                        return Some((index.id().as_str().into(), "predicate".into()));
+                    }
+                    for (i, column) in index.columns().iter().enumerate() {
+                        if let ColumnOrExpression::Expression(sql) = column.target()
+                            && affected(sql)
+                        {
+                            return Some((
+                                index.id().as_str().into(),
+                                format!("columns[{i}].expression"),
+                            ));
+                        }
+                    }
+                }
+                for trigger in table.triggers() {
+                    if trigger.when_expression().is_some_and(affected) {
+                        return Some((trigger.id().as_str().into(), "whenExpression".into()));
+                    }
+                    if !names.is_empty() && !trigger.function().external() {
+                        for function_schema in schemas {
+                            for function in function_schema.functions() {
+                                let qualified = format!(
+                                    "{}.{}",
+                                    function_schema.name().as_str(),
+                                    function.name().as_str()
+                                );
+                                if trigger.function().qualified_name() == qualified
+                                    && names.iter().any(|name| {
+                                        references_column(function.source_code().as_str(), name)
+                                    })
+                                {
+                                    return Some((
+                                        function.id().as_str().into(),
+                                        "sourceCode".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                for policy in table.rls_policies() {
+                    for (field, value) in [
+                        ("usingExpression", policy.using_expression()),
+                        ("withCheckExpression", policy.with_check_expression()),
+                    ] {
+                        if value.is_some_and(affected) {
+                            return Some((policy.id().as_str().into(), field.into()));
+                        }
+                    }
+                }
+                if let Some(keys) = table.partition_key() {
+                    for (i, key) in keys.iter().enumerate() {
+                        if !names.contains(&key.as_str()) && affected(key) {
+                            return Some((
+                                table.id().as_str().into(),
+                                format!("partitionKey[{i}]"),
+                            ));
+                        }
+                    }
+                }
+            }
+            for domain in schema.domain_types() {
+                if self.data_type(domain.base_type().as_str()) {
+                    return Some((domain.id().as_str().into(), "baseType".into()));
+                }
+                if domain
+                    .default_expression()
+                    .is_some_and(|sql| self.sql(sql, scope, &[]))
+                {
+                    return Some((domain.id().as_str().into(), "defaultExpression".into()));
+                }
+                for (i, check) in domain.check_constraints().iter().enumerate() {
+                    if self.sql(check.expression(), scope, &[]) {
+                        return Some((
+                            domain.id().as_str().into(),
+                            format!("checkConstraints[{i}].expression"),
+                        ));
+                    }
+                }
+            }
+            for composite in schema.composite_types() {
+                for (i, attribute) in composite.attributes().iter().enumerate() {
+                    if self.data_type(attribute.data_type().as_str()) {
+                        return Some((
+                            composite.id().as_str().into(),
+                            format!("attributes[{i}].dataType"),
+                        ));
+                    }
+                }
+            }
+            for function in schema.functions() {
+                if self.data_type(function.return_type().as_str()) {
+                    return Some((function.id().as_str().into(), "returnType".into()));
+                }
+                for (i, arg) in function.arguments().iter().enumerate() {
+                    if arg
+                        .default_expression()
+                        .is_some_and(|sql| self.sql(sql, scope, &[]))
+                    {
+                        return Some((
+                            function.id().as_str().into(),
+                            format!("arguments[{i}].defaultExpression"),
+                        ));
+                    }
+                    if self.data_type(arg.data_type().as_str()) {
+                        return Some((
+                            function.id().as_str().into(),
+                            format!("arguments[{i}].dataType"),
+                        ));
+                    }
+                }
+                if self.sql(function.source_code().as_str(), scope, &[]) {
+                    return Some((function.id().as_str().into(), "sourceCode".into()));
+                }
+            }
+            for procedure in schema.procedures() {
+                for (i, arg) in procedure.arguments().iter().enumerate() {
+                    if arg
+                        .default_expression()
+                        .is_some_and(|sql| self.sql(sql, scope, &[]))
+                    {
+                        return Some((
+                            procedure.id().as_str().into(),
+                            format!("arguments[{i}].defaultExpression"),
+                        ));
+                    }
+                    if self.data_type(arg.data_type().as_str()) {
+                        return Some((
+                            procedure.id().as_str().into(),
+                            format!("arguments[{i}].dataType"),
+                        ));
+                    }
+                }
+                if self.sql(procedure.source_code().as_str(), scope, &[]) {
+                    return Some((procedure.id().as_str().into(), "sourceCode".into()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The view/matview is renamed on its own, or the relation it
+    /// structurally depends on is (schema/table/view/matview rename):
+    /// a dependency reference whose target name changed cannot be
+    /// safely rewritten inside the dependent's SQL body.
+    fn dependent(&self, refs: &[crate::model::Reference]) -> bool {
+        refs.iter().any(|r| {
+            !r.external()
+                && self
+                    .relations
+                    .get(r.qualified_name())
+                    .is_some_and(|new| new != r.qualified_name())
+        })
+    }
+
+    /// A dependent view/matview's own derived output column shares the
+    /// pre-rename name of a column being renamed on a relation it
+    /// structurally depends on. `SELECT *`, and an unaliased
+    /// `SELECT <column>`, both leave the view's stored output column
+    /// bearing that exact name, so a match here is precisely the case
+    /// where `columns[].name` would silently drift out of sync with
+    /// the real definition if the rename proceeded — even when nothing
+    /// in the raw SQL text (checked separately via `sql`) literally
+    /// names the column, as `*` does not. Scoped to the dependency's
+    /// own renamed columns (not "this relation has any renamed column
+    /// at all") so a view that reads other, unrenamed columns of the
+    /// same table is unaffected.
+    fn column_name_drift(&self, refs: &[crate::model::Reference], name: &str) -> bool {
+        refs.iter().any(|r| {
+            !r.external()
+                && self
+                    .incoming_columns
+                    .get(r.qualified_name())
+                    .is_some_and(|renamed| renamed.contains_key(name))
+        })
+    }
+
+    fn data_type(&self, text: &str) -> bool {
+        if self.type_names.is_empty() {
+            return false;
+        }
+        let Some(tokens) = identifiers(text) else {
+            return true;
+        };
+        self.type_names
+            .iter()
+            .any(|(schema, name)| qualified(&tokens, schema, name))
+    }
+
+    fn sql(&self, text: &str, scope: &str, columns: &[&str]) -> bool {
+        if self.sql_names.is_empty()
+            && self.type_names.is_empty()
+            && self.column_sql_names.is_empty()
+            && columns.is_empty()
+        {
+            return false;
+        }
+        let Some(tokens) = identifiers(text) else {
+            return true;
+        };
+        tokens.iter().any(|token| columns.contains(&token.as_str()))
+            || self
+                .column_sql_names
+                .iter()
+                .any(|(schema, relation, names)| {
+                    (qualified(&tokens, schema, relation)
+                        || (schema == scope && tokens.iter().any(|token| token == relation)))
+                        && tokens.iter().any(|token| names.contains(token))
+                })
+            || tokens.iter().enumerate().any(|(i, token)| {
+                let Some(literal) = token.strip_prefix("<literal>") else {
+                    return false;
+                };
+                if !regclass_context(&tokens, i) {
+                    return false;
+                }
+                let Some(names) = identifiers(literal) else {
+                    return true;
+                };
+                self.sql_names.iter().any(|(schema, name)| {
+                    qualified(&names, schema, name) || (schema == scope && names == [name.clone()])
+                })
+            })
+            || self.sql_names.iter().any(|(schema, name)| {
+                qualified(&tokens, schema, name)
+                    || (schema == scope && tokens.iter().any(|token| token == name))
+            })
+            || self
+                .type_names
+                .iter()
+                .any(|(schema, name)| qualified(&tokens, schema, name))
+    }
+}
+
+fn regclass_context(tokens: &[String], i: usize) -> bool {
+    let call = i >= 2
+        && tokens[i - 1] == "("
+        && matches!(
+            tokens[i - 2].as_str(),
+            "nextval" | "currval" | "setval" | "to_regclass"
+        );
+    let tail = &tokens[i + 1..];
+    let cast = i >= 2
+        && tokens[i - 2..i] == ["cast", "("]
+        && (tail.starts_with(&["as".into(), "regclass".into(), ")".into()])
+            || tail.starts_with(&[
+                "as".into(),
+                "pg_catalog".into(),
+                ".".into(),
+                "regclass".into(),
+                ")".into(),
+            ]));
+    call || cast
+        || (tail.starts_with(&[":".into(), ":".into()])
+            && (tail.get(2).is_some_and(|t| t == "regclass")
+                || tail
+                    .get(2..5)
+                    .is_some_and(|t| t == ["pg_catalog", ".", "regclass"])))
+}
+
+/// Detect column identifiers while excluding comments and string literals.
+/// Malformed SQL is conservatively treated as a possible dependency.
+pub(super) fn references_column(text: &str, column: &str) -> bool {
+    identifiers(text).is_none_or(|tokens| tokens.iter().any(|token| token == column))
+}
+
+fn qualified(tokens: &[String], schema: &str, name: &str) -> bool {
+    tokens
+        .windows(3)
+        .any(|t| t[0] == schema && t[1] == "." && t[2] == name)
+}
+
+/// SQL tokens; literal contents are retained only for regclass context checks.
+/// Punctuation is retained so qualification cannot bridge operators.
+fn identifiers(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['-', '-']) {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['/', '*']) {
+            i += 2;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i..].starts_with(&['/', '*']) {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i..].starts_with(&['*', '/']) {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            continue;
+        }
+        let escape = matches!(chars[i], 'e' | 'E') && chars.get(i + 1) == Some(&'\'');
+        if escape {
+            i += 1;
+        }
+        if chars[i] == '\'' {
+            i += 1;
+            let mut literal = String::new();
+            loop {
+                let c = *chars.get(i)?;
+                i += 1;
+                if escape && c == '\\' {
+                    literal.push(*chars.get(i)?);
+                    i += 1;
+                } else if c == '\'' {
+                    if chars.get(i) == Some(&'\'') {
+                        literal.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    literal.push(c);
+                }
+            }
+            tokens.push(format!("<literal>{literal}"));
+            continue;
+        }
+        if chars[i] == '$' {
+            let start = i;
+            let mut end = i + 1;
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            if chars.get(end) == Some(&'$') {
+                let delimiter = &chars[start..=end];
+                i = end + 1;
+                let body = i;
+                while i < chars.len() && !chars[i..].starts_with(delimiter) {
+                    i += 1;
+                }
+                if i == chars.len() {
+                    return None;
+                }
+                tokens.push(format!(
+                    "<literal>{}",
+                    chars[body..i].iter().collect::<String>()
+                ));
+                i += delimiter.len();
+                continue;
+            }
+        }
+        if chars[i] == '"' {
+            i += 1;
+            let mut name = String::new();
+            loop {
+                let c = *chars.get(i)?;
+                i += 1;
+                if c == '"' {
+                    if chars.get(i) == Some(&'"') {
+                        name.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    name.push(c);
+                }
+            }
+            tokens.push(name);
+        } else if chars[i].is_alphabetic() || chars[i] == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$')) {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect::<String>().to_lowercase());
+        } else {
+            tokens.push(chars[i].to_string());
+            i += 1;
+        }
+    }
+    Some(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regclass_literals_establish_dependencies_only_in_reference_contexts() {
+        let rename = Rename {
+            sql_names: vec![("sales".into(), "seq".into())],
+            ..Rename::default()
+        };
+        for sql in [
+            "nextval('sales.seq'::regclass)",
+            "nextval('sales.seq')",
+            "'sales.seq'::pg_catalog.regclass",
+            "nextval(CAST('sales.seq' AS regclass))",
+            "CAST('sales.seq' AS pg_catalog.regclass)",
+        ] {
+            assert!(rename.sql(sql, "sales", &[]), "{sql}");
+        }
+        assert!(!rename.sql("SELECT 'sales.seq'", "sales", &[]));
+        assert!(!rename.sql("CAST('sales.seq' AS text)", "sales", &[]));
+    }
+
+    #[test]
+    fn routine_sql_detects_column_dependencies_without_catalog_edges() {
+        let rename = Rename {
+            incoming_columns: std::collections::BTreeMap::from([(
+                "sales.orders".into(),
+                std::collections::BTreeMap::from([("id".into(), "renamed".into())]),
+            )]),
+            column_sql_names: vec![("sales".into(), "orders".into(), vec!["id".into()])],
+            ..Rename::default()
+        };
+        assert!(rename.sql("SELECT id FROM sales.orders", "sales", &[]));
+    }
+
+    #[test]
+    fn identifiers_ignore_literals_comments_and_keep_quoted_identifier_case() {
+        let rename = Rename::default();
+        for sql in [
+            "'id'",
+            "E'id\\\' id'",
+            "$$id$$",
+            "$body$id$body$",
+            "/* id /* id */ */ 1",
+            "1 -- id",
+            "identifier",
+            "\"ID\"",
+        ] {
+            assert!(!rename.sql(sql, "sales", &["id"]), "{sql}");
+        }
+        for sql in ["abs(id)", "OLD.id > 0", "\"id\" > 0", "ID > 0"] {
+            assert!(rename.sql(sql, "sales", &["id"]), "{sql}");
+        }
+    }
+
+    #[test]
+    fn modeled_type_detection_supports_quoted_names_arrays_and_modifiers() {
+        let rename = Rename {
+            type_names: vec![
+                ("sales".into(), "status".into()),
+                ("Sales.Team".into(), "Order State".into()),
+            ],
+            ..Rename::default()
+        };
+        for ty in [
+            "sales.status",
+            "sales.status[][]",
+            "sales . status [ ]",
+            "\"Sales.Team\".\"Order State\"[]",
+        ] {
+            assert!(rename.data_type(ty), "{ty}");
+        }
+        for ty in [
+            "other.status[]",
+            "sales.status_extra",
+            "integer",
+            "numeric(10, 2)",
+            "\"SALES\".status",
+        ] {
+            assert!(!rename.data_type(ty), "{ty}");
+        }
+    }
+}

@@ -205,6 +205,7 @@ pub fn introspection_failure_message_key(failure: &IntrospectionFailure) -> &'st
 /// entries already in this mapper.
 pub fn diagnostic_kind_message_key(kind: &DiagnosticKind) -> &'static str {
     match kind {
+        DiagnosticKind::UnsupportedRename { .. } => "error-edit-unsupported-rename",
         DiagnosticKind::IdentifierBlank => "error-edit-identifier-blank",
         DiagnosticKind::IdentifierContainsNul => "error-edit-identifier-contains-nul",
         DiagnosticKind::IdentifierTooLong { .. } => "error-edit-identifier-too-long",
@@ -303,8 +304,12 @@ fn introspection_failure_samples() -> [IntrospectionFailure; 1] {
     [IntrospectionFailure::ConnectionLost]
 }
 
-fn diagnostic_kind_samples() -> [DiagnosticKind; 9] {
+fn diagnostic_kind_samples() -> [DiagnosticKind; 10] {
     [
+        DiagnosticKind::UnsupportedRename {
+            entity: "view_orders".into(),
+            field: "definition".into(),
+        },
         DiagnosticKind::IdentifierBlank,
         DiagnosticKind::IdentifierContainsNul,
         DiagnosticKind::IdentifierTooLong { len: 0, max: 0 },
@@ -612,13 +617,14 @@ mod tests {
             "error-edit-missing-referenced-column",
             "error-edit-missing-parent-column",
             "error-edit-apply-failed",
+            "error-edit-unsupported-rename",
         ]);
 
         assert_eq!(keys, expected);
         assert_eq!(
             keys.len(),
-            42,
-            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys plus 9 editing DiagnosticKind keys plus apply-failed"
+            43,
+            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys plus 10 editing DiagnosticKind keys plus apply-failed"
         );
     }
 }

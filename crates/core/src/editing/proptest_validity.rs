@@ -19,8 +19,10 @@ use super::{
 use crate::layout::LayoutSnapshot;
 use crate::model::{
     CheckConstraintDetails, Column, ColumnGenerationRule, Constraint, ConstraintKind, DataType,
-    Deferrability, Definition, DeleteAction, EntityId, MatchType, ObjectName, Reference,
-    ReferentialAction, RowSecurity, SchemaModel, Table, View, ViewColumn,
+    Deferrability, Definition, DeleteAction, EntityId, Function, Language, MatchType, ObjectName,
+    ParallelSafety, Reference, ReferentialAction, RoutineSecurity, RowSecurity, SchemaModel,
+    SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn,
+    Volatility,
 };
 use crate::project::{FileKind, ProjectWriteInput, validate_project_file, write_project};
 
@@ -35,6 +37,8 @@ const FK_CONSTRAINT_ID: &str = "id_fk0";
 const VIEW_ID: &str = "id_v0";
 const VIEW_PLUS_ID: &str = "id_v1";
 const EXTRA_SCHEMA_ID: &str = "id_s1";
+const FUNCTION_ID: &str = "id_fn0";
+const TRIGGER_ID: &str = "id_trg0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NestedKind {
@@ -48,6 +52,13 @@ enum RenameTarget {
     Schema,
     Table,
     Nested,
+    /// Renaming a standalone routine, not a schema/table/column: proves
+    /// the trigger's structured [`Reference`] to its function
+    /// (`super::rename::Rename::function`) survives, the same shape as
+    /// the fatal finding this step repairs (a renamed function a
+    /// trigger names left [`crate::project::semantic`]'s
+    /// `MissingInternalReference` on reload).
+    Function,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +215,71 @@ fn view_create(schema: &str, view: View) -> EditOperation {
     EditOperation::Create(EntityDraft::View {
         schema: name(schema),
         view,
+    })
+}
+
+fn simple_trigger_function(function_id: &str, function_name: &str) -> Function {
+    Function::new(
+        id(function_id),
+        name(function_name),
+        Vec::new(),
+        integer_type(),
+        false,
+        Language::new("plpgsql").unwrap(),
+        Volatility::Volatile,
+        RoutineSecurity::Invoker,
+        Vec::new(),
+        false,
+        ParallelSafety::Unsafe,
+        false,
+        100.0,
+        0.0,
+        SourceCode::new("BEGIN RETURN NEW; END").unwrap(),
+        None,
+    )
+}
+
+fn function_create(schema: &str, function: Function) -> EditOperation {
+    EditOperation::Create(EntityDraft::Function {
+        schema: name(schema),
+        function,
+    })
+}
+
+fn function_update(target_name: &str, schema: &str, function: Function) -> EditOperation {
+    EditOperation::Update {
+        target: EntityRef::new(name(schema), name(target_name), EntityKind::Function).unwrap(),
+        draft: EntityDraft::Function {
+            schema: name(schema),
+            function,
+        },
+    }
+}
+
+fn trigger_referencing(trigger_id: &str, trigger_name: &str, function_qualified: &str) -> Trigger {
+    Trigger::new(
+        id(trigger_id),
+        name(trigger_name),
+        TriggerTiming::Before,
+        vec![TriggerEvent::Insert],
+        TriggerLevel::Row,
+        Reference::new(function_qualified, false).unwrap(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        None,
+        None,
+    )
+}
+
+fn trigger_create(schema: &str, table: &str, trigger: Trigger) -> EditOperation {
+    EditOperation::Create(EntityDraft::Trigger {
+        schema: name(schema),
+        table: name(table),
+        trigger,
     })
 }
 
@@ -777,6 +853,18 @@ fn run_script(script: ValidityScript) -> Result<(), TestCaseError> {
         ),
     )?;
     apply_ok(&mut service, &nested_create("s0", "t0", script.nested))?;
+    apply_ok(
+        &mut service,
+        &function_create("s0", simple_trigger_function(FUNCTION_ID, "audit")),
+    )?;
+    apply_ok(
+        &mut service,
+        &trigger_create(
+            "s0",
+            "t0",
+            trigger_referencing(TRIGGER_ID, "trg_audit", "s0.audit"),
+        ),
+    )?;
 
     match script.rename {
         RenameTarget::Schema => {
@@ -818,6 +906,16 @@ fn run_script(script: ValidityScript) -> Result<(), TestCaseError> {
             let schema_name = schema.name().as_str().to_string();
             let operation = rename_nested(&schema_name, table, script.nested, &script.rename_name)?;
             apply_ok(&mut service, &operation)?;
+        }
+        RenameTarget::Function => {
+            apply_ok(
+                &mut service,
+                &function_update(
+                    "audit",
+                    "s0",
+                    simple_trigger_function(FUNCTION_ID, &script.rename_name),
+                ),
+            )?;
         }
     }
 
@@ -897,6 +995,7 @@ fn rename_target_strategy() -> impl Strategy<Value = RenameTarget> {
         Just(RenameTarget::Schema),
         Just(RenameTarget::Table),
         Just(RenameTarget::Nested),
+        Just(RenameTarget::Function),
     ]
 }
 

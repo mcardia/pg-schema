@@ -7367,6 +7367,10 @@ fn routine_identifier_warning_names(
 fn args_for_kind(kind: &DiagnosticKind) -> BTreeMap<String, String> {
     let mut args = BTreeMap::new();
     match kind {
+        DiagnosticKind::UnsupportedRename { entity, field } => {
+            args.insert("entity".into(), entity.clone());
+            args.insert("field".into(), field.clone());
+        }
         DiagnosticKind::IdentifierTooLong { len, max } => {
             args.insert("len".to_string(), len.to_string());
             args.insert("max".to_string(), max.to_string());
@@ -7400,6 +7404,62 @@ fn args_for_kind(kind: &DiagnosticKind) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_rename_diagnostic_carries_entity_and_field_for_localization() {
+        let args = args_for_kind(&DiagnosticKind::UnsupportedRename {
+            entity: "view_orders".into(),
+            field: "definition".into(),
+        });
+        assert_eq!(args.get("entity").map(String::as_str), Some("view_orders"));
+        assert_eq!(args.get("field").map(String::as_str), Some("definition"));
+    }
+
+    #[test]
+    fn unsupported_rename_confirm_exposes_localized_diagnostic_and_keeps_input() {
+        let schemas = vec![schema_with_tables(
+            "sales",
+            "sales",
+            vec![
+                simple_table(
+                    "orders",
+                    "orders",
+                    vec![simple_column("id", "id", "integer")],
+                ),
+                simple_table(
+                    "holder",
+                    "holder",
+                    vec![simple_column("holder_value", "value", "sales.orders")],
+                ),
+            ],
+        )];
+        let mut session = EditSessionState::new(EditOperationService::new(schemas.clone(), vec![]));
+        assert!(session.load_schema("sales"));
+        session.set_name("warehouse");
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.diagnostic_key("name"),
+            Some("error-edit-unsupported-rename")
+        );
+        assert_eq!(
+            session
+                .diagnostic_args("name")
+                .get("entity")
+                .map(String::as_str),
+            Some("holder_value")
+        );
+        assert_eq!(
+            session
+                .diagnostic_args("name")
+                .get("field")
+                .map(String::as_str),
+            Some("dataType")
+        );
+        assert_eq!(session.name(), "warehouse");
+        assert_eq!(session.service().schemas(), schemas);
+        assert!(!session.service().can_undo());
+        assert_eq!(session.apply_error_key(), None);
+    }
     use pg_schema_core::editing::{EntityKind, MAX_IDENTIFIER_BYTES};
     use pg_schema_core::model::{
         AccessMethod, Column, ColumnGenerationRule, ColumnOrExpression, CompositeAttribute,

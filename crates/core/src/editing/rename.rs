@@ -1,0 +1,574 @@
+//! Preserve explicit model references when their identity's name changes.
+//! Maps are built from actual entities, never by splitting or replacing SQL.
+
+use std::collections::BTreeMap;
+
+use crate::model::{
+    ColumnOrExpression, CompositeType, Constraint, ConstraintKind, ConstraintTriggerDetails,
+    Deferrability, DeleteAction, DomainType, EntityId, EnumType, ExclusionElement, Extension,
+    Function, Index, IndexColumn, MaterializedView, ObjectName, OperatorClass, PartitionMembership,
+    Partitioning, Procedure, Reference, SchemaModel, Sequence, Table, Trigger, View,
+};
+
+mod checks;
+
+/// Conservative column dependency check shared with deletion impact analysis.
+/// Consumed by `editing::impact::columns` (model-editing task 14, a separate
+/// repair step landing in its own commit); step 5's own files never call
+/// this re-export, only `checks::references_column` directly, so it is
+/// legitimately unused within a step-5-only tree.
+#[allow(
+    dead_code,
+    reason = "sole caller is editing::impact::columns, committed separately"
+)]
+pub(super) fn references_column(text: &str, column: &str) -> bool {
+    checks::references_column(text, column)
+}
+
+#[derive(Default)]
+pub(super) struct Rename {
+    relations: BTreeMap<String, String>,
+    routines: BTreeMap<String, String>,
+    columns: BTreeMap<EntityId, BTreeMap<String, String>>,
+    incoming_columns: BTreeMap<String, BTreeMap<String, String>>,
+    column_sql_names: Vec<(String, String, Vec<String>)>,
+    sql_names: Vec<(String, String)>,
+    type_names: Vec<(String, String)>,
+    original_scopes: BTreeMap<EntityId, String>,
+}
+
+impl Rename {
+    pub(super) fn schema(old: &SchemaModel, new: &ObjectName) -> Self {
+        let mut rename = Self::default();
+        let old_name = old.name().as_str();
+        let new_name = new.as_str();
+        if old_name == new_name {
+            return rename;
+        }
+        rename
+            .original_scopes
+            .insert(old.id().clone(), old_name.to_owned());
+        for name in old
+            .tables()
+            .iter()
+            .map(Table::name)
+            .chain(old.views().iter().map(View::name))
+            .chain(old.materialized_views().iter().map(MaterializedView::name))
+            .chain(old.sequences().iter().map(Sequence::name))
+        {
+            rename
+                .sql_names
+                .push((old_name.to_owned(), name.as_str().to_owned()));
+            rename.relations.insert(
+                format!("{old_name}.{}", name.as_str()),
+                format!("{new_name}.{}", name.as_str()),
+            );
+        }
+        for table in old.tables() {
+            for column in table.columns() {
+                rename.relations.insert(
+                    format!(
+                        "{old_name}.{}.{}",
+                        table.name().as_str(),
+                        column.name().as_str()
+                    ),
+                    format!(
+                        "{new_name}.{}.{}",
+                        table.name().as_str(),
+                        column.name().as_str()
+                    ),
+                );
+            }
+        }
+        for name in old
+            .functions()
+            .iter()
+            .map(|f| f.name())
+            .chain(old.procedures().iter().map(|p| p.name()))
+        {
+            rename
+                .sql_names
+                .push((old_name.to_owned(), name.as_str().to_owned()));
+            rename.routines.insert(
+                format!("{old_name}.{}", name.as_str()),
+                format!("{new_name}.{}", name.as_str()),
+            );
+        }
+        for name in old
+            .enum_types()
+            .iter()
+            .map(|t| t.name())
+            .chain(old.domain_types().iter().map(|t| t.name()))
+            .chain(old.composite_types().iter().map(|t| t.name()))
+            .chain(old.tables().iter().map(|t| t.name()))
+        {
+            rename
+                .type_names
+                .push((old_name.to_owned(), name.as_str().to_owned()));
+        }
+        rename
+    }
+
+    pub(super) fn table(schema: &ObjectName, old: &Table, new: &Table) -> Self {
+        let mut rename = Self::default();
+        let old_name = format!("{}.{}", schema.as_str(), old.name().as_str());
+        let new_name = format!("{}.{}", schema.as_str(), new.name().as_str());
+        if old.name() != new.name() {
+            rename
+                .sql_names
+                .push((schema.as_str().to_owned(), old.name().as_str().to_owned()));
+            rename
+                .type_names
+                .push((schema.as_str().to_owned(), old.name().as_str().to_owned()));
+        }
+        rename.relations.insert(old_name.clone(), new_name.clone());
+        let mut columns = BTreeMap::new();
+        for old_column in old.columns() {
+            if let Some(new_column) = new.columns().iter().find(|c| c.id() == old_column.id()) {
+                let old_column_name = old_column.name().as_str();
+                let new_column_name = new_column.name().as_str();
+                rename.relations.insert(
+                    format!("{old_name}.{old_column_name}"),
+                    format!("{new_name}.{new_column_name}"),
+                );
+                if old_column_name != new_column_name {
+                    columns.insert(old_column_name.to_owned(), new_column_name.to_owned());
+                }
+            }
+        }
+        rename.columns.insert(new.id().clone(), columns.clone());
+        if !columns.is_empty() {
+            rename.column_sql_names.push((
+                schema.as_str().into(),
+                old.name().as_str().into(),
+                columns.keys().cloned().collect(),
+            ));
+        }
+        rename.incoming_columns.insert(old_name, columns);
+        rename
+    }
+
+    /// A relation renamed on its own (view, materialized view): another
+    /// view or materialized view's own [`Reference`] dependency on it is
+    /// never silently rewritten. `unsupported` (`checks.rs`) refuses the
+    /// whole rename first, via `dependent`, whenever such a dependency
+    /// exists, because the dependent's SQL body cannot be safely
+    /// rewritten to the new name; raw SQL mentioning it elsewhere is
+    /// separately detected and refused via `sql_names`.
+    pub(super) fn view(schema: &ObjectName, old: &View, new: &View) -> Self {
+        Self::relation_rename(schema, old.name(), new.name())
+    }
+
+    pub(super) fn materialized_view(
+        schema: &ObjectName,
+        old: &MaterializedView,
+        new: &MaterializedView,
+    ) -> Self {
+        Self::relation_rename(schema, old.name(), new.name())
+    }
+
+    /// A routine renamed on its own (function): a trigger's structured
+    /// [`Reference`] to it is rewritten via `routines`; raw SQL calling
+    /// it elsewhere is detected and refused via `sql_names`.
+    pub(super) fn function(schema: &ObjectName, old: &Function, new: &Function) -> Self {
+        Self::routine_rename(schema, old.name(), new.name())
+    }
+
+    /// A procedure renamed on its own: nothing in the model holds a
+    /// structured [`Reference`] to a procedure (unlike a trigger's
+    /// function), so only raw-SQL mentions (e.g. `CALL`) need detecting.
+    pub(super) fn procedure(schema: &ObjectName, old: &Procedure, new: &Procedure) -> Self {
+        Self::text_only_rename(schema, old.name(), new.name())
+    }
+
+    /// A sequence renamed on its own: nothing holds a structured
+    /// [`Reference`] to a sequence by name (`ownedBy` points the other
+    /// way, sequence to column); only a `nextval('schema.seq')`-shaped
+    /// default expression can mention it, which `sql_names` detects via
+    /// the `regclass` literal-context check in `checks.rs`.
+    pub(super) fn sequence(schema: &ObjectName, old: &Sequence, new: &Sequence) -> Self {
+        Self::text_only_rename(schema, old.name(), new.name())
+    }
+
+    /// An enum/domain/composite renamed on its own: type references are
+    /// free-text `dataType` strings, never rewritten (same as a renamed
+    /// table's own `type_names` entry) — only detected and refused via
+    /// `type_names`.
+    pub(super) fn enum_type(schema: &ObjectName, old: &EnumType, new: &EnumType) -> Self {
+        Self::type_rename(schema, old.name(), new.name())
+    }
+
+    pub(super) fn domain(schema: &ObjectName, old: &DomainType, new: &DomainType) -> Self {
+        Self::type_rename(schema, old.name(), new.name())
+    }
+
+    pub(super) fn composite(schema: &ObjectName, old: &CompositeType, new: &CompositeType) -> Self {
+        Self::type_rename(schema, old.name(), new.name())
+    }
+
+    fn relation_rename(schema: &ObjectName, old_name: &ObjectName, new_name: &ObjectName) -> Self {
+        let mut rename = Self::default();
+        if old_name == new_name {
+            return rename;
+        }
+        let scope = schema.as_str();
+        rename
+            .sql_names
+            .push((scope.to_owned(), old_name.as_str().to_owned()));
+        rename.relations.insert(
+            format!("{scope}.{}", old_name.as_str()),
+            format!("{scope}.{}", new_name.as_str()),
+        );
+        rename
+    }
+
+    fn routine_rename(schema: &ObjectName, old_name: &ObjectName, new_name: &ObjectName) -> Self {
+        let mut rename = Self::default();
+        if old_name == new_name {
+            return rename;
+        }
+        let scope = schema.as_str();
+        rename
+            .sql_names
+            .push((scope.to_owned(), old_name.as_str().to_owned()));
+        rename.routines.insert(
+            format!("{scope}.{}", old_name.as_str()),
+            format!("{scope}.{}", new_name.as_str()),
+        );
+        rename
+    }
+
+    fn text_only_rename(schema: &ObjectName, old_name: &ObjectName, new_name: &ObjectName) -> Self {
+        let mut rename = Self::default();
+        if old_name == new_name {
+            return rename;
+        }
+        rename
+            .sql_names
+            .push((schema.as_str().to_owned(), old_name.as_str().to_owned()));
+        rename
+    }
+
+    fn type_rename(schema: &ObjectName, old_name: &ObjectName, new_name: &ObjectName) -> Self {
+        let mut rename = Self::default();
+        if old_name == new_name {
+            return rename;
+        }
+        rename
+            .type_names
+            .push((schema.as_str().to_owned(), old_name.as_str().to_owned()));
+        rename
+    }
+
+    pub(super) fn apply(&self, schemas: &mut [SchemaModel]) {
+        for schema in schemas {
+            *schema = SchemaModel::new(
+                schema.id().clone(),
+                schema.name().clone(),
+                schema.comment().map(str::to_owned),
+                schema
+                    .sequences()
+                    .iter()
+                    .map(|s| self.rewrite_sequence(s))
+                    .collect(),
+                schema.enum_types().to_vec(),
+                schema.domain_types().to_vec(),
+                schema.composite_types().to_vec(),
+                schema
+                    .tables()
+                    .iter()
+                    .map(|t| self.rewrite_table(t))
+                    .collect(),
+                schema
+                    .views()
+                    .iter()
+                    .map(|v| {
+                        View::new(
+                            v.id().clone(),
+                            v.name().clone(),
+                            v.columns().to_vec(),
+                            v.definition().clone(),
+                            v.dependencies()
+                                .iter()
+                                .map(|r| mapped_reference(&self.relations, r))
+                                .collect(),
+                            v.check_option(),
+                            v.security_barrier(),
+                            v.security_invoker(),
+                            v.comment().map(str::to_owned),
+                        )
+                    })
+                    .collect(),
+                schema
+                    .materialized_views()
+                    .iter()
+                    .map(|v| {
+                        MaterializedView::new(
+                            v.id().clone(),
+                            v.name().clone(),
+                            v.columns().to_vec(),
+                            v.definition().clone(),
+                            v.dependencies()
+                                .iter()
+                                .map(|r| mapped_reference(&self.relations, r))
+                                .collect(),
+                            v.populated(),
+                            v.indexes().to_vec(),
+                            v.comment().map(str::to_owned),
+                        )
+                    })
+                    .collect(),
+                schema.functions().to_vec(),
+                schema.procedures().to_vec(),
+            );
+        }
+    }
+
+    /// Check the completed draft while retaining names from the previous state.
+    /// Neither SQL rejection nor reference propagation exposes a partial edit.
+    pub(super) fn apply_candidate(
+        &self,
+        schemas: &mut [SchemaModel],
+        position: usize,
+        updated: SchemaModel,
+    ) -> Result<(), (String, String)> {
+        let mut candidate = schemas.to_vec();
+        candidate[position] = updated;
+        if let Some(error) = self.unsupported(&candidate) {
+            return Err(error);
+        }
+        self.apply(&mut candidate);
+        schemas.clone_from_slice(&candidate);
+        Ok(())
+    }
+
+    fn rewrite_table(&self, table: &Table) -> Table {
+        let empty = BTreeMap::new();
+        let columns = self.columns.get(table.id()).unwrap_or(&empty);
+        Table::new(
+            table.id().clone(),
+            table.name().clone(),
+            table.comment().map(str::to_owned),
+            table.unlogged(),
+            table.columns().to_vec(),
+            table
+                .constraints()
+                .iter()
+                .map(|c| self.constraint(c, columns))
+                .collect(),
+            table
+                .indexes()
+                .iter()
+                .map(|i| rewrite_index(i, columns))
+                .collect(),
+            table
+                .triggers()
+                .iter()
+                .map(|t| self.trigger(t, columns))
+                .collect(),
+            table.row_security(),
+            table.rls_policies().to_vec(),
+            table
+                .partitioning()
+                .map(|p| Partitioning::new(p.strategy(), mapped_columns(columns, p.key()))),
+            table.partition_membership().map(|p| {
+                PartitionMembership::new(
+                    mapped_reference(&self.relations, p.parent()),
+                    p.bound(),
+                    p.is_default(),
+                )
+            }),
+        )
+    }
+
+    fn constraint(&self, constraint: &Constraint, local: &BTreeMap<String, String>) -> Constraint {
+        let mut kind = constraint.kind().clone();
+        match &mut kind {
+            ConstraintKind::PrimaryKey {
+                columns, include, ..
+            }
+            | ConstraintKind::Unique {
+                columns, include, ..
+            } => {
+                *columns = mapped_columns(local, columns);
+                *include = mapped_columns(local, include);
+            }
+            ConstraintKind::ForeignKey {
+                columns,
+                referenced_table,
+                referenced_columns,
+                on_delete,
+                ..
+            } => {
+                *columns = mapped_columns(local, columns);
+                if !referenced_table.external()
+                    && let Some(names) =
+                        self.incoming_columns.get(referenced_table.qualified_name())
+                {
+                    *referenced_columns = mapped_columns(names, referenced_columns);
+                }
+                *referenced_table = mapped_reference(&self.relations, referenced_table);
+                if let DeleteAction::SetNull {
+                    columns: Some(columns),
+                }
+                | DeleteAction::SetDefault {
+                    columns: Some(columns),
+                } = on_delete
+                {
+                    *columns = mapped_columns(local, columns);
+                }
+            }
+            ConstraintKind::Exclusion {
+                elements, include, ..
+            } => {
+                *include = mapped_columns(local, include);
+                *elements = elements
+                    .iter()
+                    .map(|e| {
+                        ExclusionElement::new(
+                            mapped_target(local, e.target()),
+                            e.operator_class().map(|name| {
+                                OperatorClass::new(
+                                    name,
+                                    e.operator_class_parameters().cloned().unwrap_or_default(),
+                                )
+                            }),
+                            e.sort_order(),
+                            e.nulls_order(),
+                            e.collation().map(str::to_owned),
+                            e.operator(),
+                        )
+                    })
+                    .collect();
+            }
+            ConstraintKind::Check(_) => {}
+        }
+        Constraint::new(constraint.id().clone(), constraint.name().clone(), kind)
+    }
+
+    fn trigger(&self, trigger: &Trigger, columns: &BTreeMap<String, String>) -> Trigger {
+        let details = trigger.is_constraint_trigger().then(|| {
+            ConstraintTriggerDetails::new(
+                if trigger.deferrable() {
+                    Deferrability::Deferrable {
+                        initially_deferred: trigger.initially_deferred(),
+                    }
+                } else {
+                    Deferrability::NotDeferrable
+                },
+                trigger
+                    .constraint_table()
+                    .map(|r| mapped_reference(&self.relations, r)),
+            )
+        });
+        Trigger::new(
+            trigger.id().clone(),
+            trigger.name().clone(),
+            trigger.timing(),
+            trigger.events().to_vec(),
+            trigger.level(),
+            mapped_reference(&self.routines, trigger.function()),
+            trigger.arguments().to_vec(),
+            trigger.columns().map(|c| mapped_columns(columns, c)),
+            trigger.when_expression().map(str::to_owned),
+            trigger.old_transition_table_name().cloned(),
+            trigger.new_transition_table_name().cloned(),
+            trigger.enabled(),
+            details,
+            trigger.comment().map(str::to_owned),
+        )
+    }
+
+    fn rewrite_sequence(&self, sequence: &Sequence) -> Sequence {
+        Sequence::new(
+            sequence.id().clone(),
+            sequence.name().clone(),
+            sequence.data_type().clone(),
+            sequence.unlogged(),
+            sequence.start_value(),
+            sequence.increment_by(),
+            sequence.min_value(),
+            sequence.max_value(),
+            sequence.cache_size(),
+            sequence.cycle(),
+            sequence
+                .owned_by()
+                .map(|r| mapped_reference(&self.relations, r)),
+            sequence.comment().map(str::to_owned),
+        )
+    }
+}
+
+pub(super) fn schema_extensions(extensions: &mut [Extension], old: &ObjectName, new: &ObjectName) {
+    let names = BTreeMap::from([(old.as_str().to_owned(), new.as_str().to_owned())]);
+    for extension in extensions {
+        *extension = Extension::new(
+            extension.id().clone(),
+            extension.name().clone(),
+            extension.version().clone(),
+            extension.relocatable(),
+            mapped_reference(&names, extension.install_schema()),
+            extension.comment().map(str::to_owned),
+        );
+    }
+}
+
+fn mapped_reference(names: &BTreeMap<String, String>, reference: &Reference) -> Reference {
+    if !reference.external()
+        && let Some(name) = names.get(reference.qualified_name())
+    {
+        Reference::new(name.clone(), false)
+            .expect("qualified names constructed from model names are nonblank")
+    } else {
+        reference.clone()
+    }
+}
+
+fn mapped_columns(names: &BTreeMap<String, String>, columns: &[String]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|column| names.get(column).unwrap_or(column).clone())
+        .collect()
+}
+
+fn mapped_target(
+    names: &BTreeMap<String, String>,
+    target: &ColumnOrExpression,
+) -> ColumnOrExpression {
+    match target {
+        ColumnOrExpression::Column(name) => {
+            ColumnOrExpression::Column(names.get(name).unwrap_or(name).clone())
+        }
+        ColumnOrExpression::Expression(_) => target.clone(),
+    }
+}
+
+fn rewrite_index(index: &Index, columns: &BTreeMap<String, String>) -> Index {
+    Index::new(
+        index.id().clone(),
+        index.name().clone(),
+        index.unique(),
+        index.method().clone(),
+        index
+            .columns()
+            .iter()
+            .map(|c| {
+                IndexColumn::new(
+                    mapped_target(columns, c.target()),
+                    c.operator_class().map(|name| {
+                        OperatorClass::new(
+                            name,
+                            c.operator_class_parameters().cloned().unwrap_or_default(),
+                        )
+                    }),
+                    c.sort_order(),
+                    c.nulls_order(),
+                    c.collation().map(str::to_owned),
+                )
+            })
+            .collect(),
+        mapped_columns(columns, index.include()),
+        index.nulls_not_distinct(),
+        index.predicate().map(str::to_owned),
+    )
+}
