@@ -2519,6 +2519,145 @@ mod tests {
     }
 
     #[test]
+    fn schema_rename_refuses_composing_a_data_type_the_new_schema_would_need_quoting_for() {
+        // Driven by the independent closeout: `b285d8d` traded this
+        // precise refusal for silently writing an unquoted `dataType` no
+        // `format_type()` call would ever produce. A new schema name
+        // `format_type()` itself would quote — an uppercase letter, an
+        // embedded space, or a reserved word — must still refuse the
+        // rename rather than compose one.
+        for new_schema in ["Warehouse", "ware house", "select"] {
+            let column = Column::new(
+                id("col"),
+                name("status"),
+                data_type("sales.status[]"),
+                None,
+                false,
+                ColumnGenerationRule::None,
+                None,
+            );
+            let schemas = vec![schema_with_table(
+                "sales",
+                "sales",
+                simple_table("parent", "orders", vec![column]),
+            )];
+            let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+            let error = service
+                .apply(&EditOperation::Update {
+                    target: EntityRef::for_schema(name("sales")),
+                    draft: EntityDraft::Schema(SchemaDraft::new(
+                        id("sales"),
+                        name(new_schema),
+                        None,
+                    )),
+                })
+                .unwrap_err();
+            let crate::editing::CommitError::Invalid(report) = error else {
+                panic!("expected field diagnostic for new schema {new_schema:?}")
+            };
+            assert_eq!(
+                report.diagnostics()[0].kind(),
+                &crate::editing::DiagnosticKind::UnsupportedRename {
+                    entity: "col".into(),
+                    field: "dataType".into(),
+                },
+                "new schema {new_schema:?}"
+            );
+            assert_eq!(service.schemas(), schemas, "new schema {new_schema:?}");
+            assert!(!service.can_undo(), "new schema {new_schema:?}");
+        }
+    }
+
+    #[test]
+    fn schema_rename_retargets_view_output_column_typed_with_its_own_schema_type() {
+        // R2 covered table columns only (previous test): a view's own
+        // output-column `dataType` comes from the identical
+        // `pg_catalog.format_type()` call adapter-pg's view and table
+        // introspection both use, so it was still refused outright —
+        // the very symptom R2 was raised to remove, still present for
+        // views. Also proves the retargeted value round-trips through
+        // the real writer and `crate::project::semantic` reader.
+        let view = View::new(
+            id("view"),
+            name("vw_status"),
+            vec![ViewColumn::new(
+                name("status"),
+                data_type("sales.status"),
+                None,
+            )],
+            Definition::new("SELECT 'open' AS status").unwrap(),
+            Vec::new(),
+            None,
+            false,
+            false,
+            None,
+        );
+        let schemas = vec![SchemaModel::new(
+            id("sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![view],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(id("sales"), name("renamed"), None)),
+            })
+            .expect(
+                "a view output column typed with its own schema's enum must retarget, not refuse",
+            );
+        let renamed_schemas = service.schemas().to_vec();
+        assert_eq!(
+            renamed_schemas[0].views()[0].columns()[0]
+                .data_type()
+                .as_str(),
+            "renamed.status",
+        );
+
+        let layout = crate::layout::LayoutSnapshot::new();
+        let file_set = crate::project::write_project(&crate::project::ProjectWriteInput::new(
+            &renamed_schemas,
+            &[],
+            &layout,
+        ))
+        .expect("write_project must accept the retargeted model");
+        let manifest: serde_json::Value = serde_json::from_str(file_set.manifest()).unwrap();
+        let layout_value: serde_json::Value = serde_json::from_str(file_set.layout()).unwrap();
+        let schema_files: std::collections::HashMap<String, serde_json::Value> = file_set
+            .schemas()
+            .iter()
+            .map(|f| {
+                (
+                    f.path().to_string(),
+                    serde_json::from_str(f.contents()).unwrap(),
+                )
+            })
+            .collect();
+        let loaded = crate::project::load_project(manifest, &schema_files, layout_value)
+            .expect("the retargeted dataType must round-trip through save/load");
+        assert_eq!(
+            loaded.schemas()[0].views()[0].columns()[0]
+                .data_type()
+                .as_str(),
+            "renamed.status",
+        );
+    }
+
+    #[test]
     fn rename_column_updates_cross_schema_fk_columns_but_preserves_external_targets() {
         let parent = simple_table("parent", "orders", vec![simple_column("col_parent", "id")]);
         let incoming = table_named_with_fk("incoming", "incoming", "sales.orders");

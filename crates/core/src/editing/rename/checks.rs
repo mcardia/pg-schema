@@ -18,7 +18,9 @@ impl Rename {
                     return Some((view.id().as_str().into(), "definition".into()));
                 }
                 for (i, c) in view.columns().iter().enumerate() {
-                    if self.data_type(c.data_type().as_str()) {
+                    if self.data_type(c.data_type().as_str())
+                        && self.retarget_data_type(c.data_type()).is_none()
+                    {
                         return Some((view.id().as_str().into(), format!("columns[{i}].dataType")));
                     }
                     if self.column_name_drift(view.dependencies(), c.name().as_str()) {
@@ -33,7 +35,9 @@ impl Rename {
                     return Some((view.id().as_str().into(), "definition".into()));
                 }
                 for (i, c) in view.columns().iter().enumerate() {
-                    if self.data_type(c.data_type().as_str()) {
+                    if self.data_type(c.data_type().as_str())
+                        && self.retarget_data_type(c.data_type()).is_none()
+                    {
                         return Some((view.id().as_str().into(), format!("columns[{i}].dataType")));
                     }
                     if self.column_name_drift(view.dependencies(), c.name().as_str()) {
@@ -310,13 +314,23 @@ impl Rename {
     /// a schema rename (`Rename::table`/relation-rename callers never set
     /// [`Rename::new_schema_name`], so a table/relation rename keeps
     /// refusing a matching `dataType` exactly as before — narrowing this
-    /// to schema renames only, matching the reported regression) or when
+    /// to schema renames only, matching the reported regression), when
     /// `text` does not, at its very start, name one of `self.type_names`'
     /// entries — every one of which shares this same renamed schema,
     /// since `Rename::schema` is `type_names`' only populator on this
-    /// path.
+    /// path — or when `new_schema` is not [`is_bare_identifier`]: this
+    /// composition only ever grafts `new_schema` in unquoted (docs
+    /// there), so a name `format_type()` would itself have to quote
+    /// (an uppercase letter, a space, a reserved word, …) can only be
+    /// composed correctly by quoting it — a decision this function
+    /// deliberately leaves unmade — so retargeting refuses rather than
+    /// writing a `dataType` `format_type()` would never produce
+    /// (`docs/reference/model-files.md`'s `dataType` contract).
     pub(super) fn retarget_data_type(&self, text: &DataType) -> Option<DataType> {
         let new_schema = self.new_schema_name.as_deref()?;
+        if !is_bare_identifier(new_schema) {
+            return None;
+        }
         let text = text.as_str();
         self.type_names.iter().find_map(|(schema, name)| {
             let name_start = qualified_type_name_start(text, schema, name)?;
@@ -442,6 +456,218 @@ pub(super) fn references_sequence_default(
         qualified(&names, schema, sequence) || (schema == scope && names == [sequence.to_owned()])
     })
 }
+
+/// Whether PostgreSQL's `format_type()` would render `name` unquoted: an
+/// ASCII lowercase letter or underscore, followed by ASCII lowercase
+/// letters, digits, or underscores, and not a word in [`NEEDS_QUOTING`].
+/// `$` is deliberately excluded even though PostgreSQL's own identifier
+/// grammar otherwise allows it unquoted after the first character:
+/// confirmed live, `format_type()` quotes a schema named `abc$def`
+/// (`"abc$def".status`) — `quote_identifier()`'s own safety check never
+/// special-cases it. [`Rename::retarget_data_type`] is the only caller:
+/// it grafts a schema name in unquoted, so this is exactly the set of
+/// names that composition can produce correctly — still leaving
+/// unsettled *how* a name outside this set should be quoted, which is
+/// deliberately not this function's job.
+///
+/// Deliberately not [`crate::editing::validation::validate_identifier`]'s
+/// reserved-word check: that one is scoped, by its own docs, to
+/// identifiers used as a table or column name and omits PostgreSQL's
+/// column-name-keyword category (`C`) because *that* category does not
+/// need quoting in *that* position. `format_type()`'s own
+/// `quote_identifier()` is position-independent — confirmed live:
+/// `CREATE SCHEMA "between"` plus a same-schema enum type round-tripped
+/// through `format_type()` comes back `"between".status`, quoted, even
+/// though `between` is exactly the column-name-keyword category
+/// [`crate::editing::validation`]'s list omits. Reusing that narrower
+/// list here would silently under-refuse this exact class of schema
+/// name, reproducing the corruption this gate exists to prevent.
+fn is_bare_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_lowercase())
+        && chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit())
+        && NEEDS_QUOTING.binary_search(&name).is_err()
+}
+
+/// Every PostgreSQL word `quote_identifier()` will not print bare —
+/// `catcode <> 'U'` (every non-unreserved keyword category: reserved,
+/// reserved-as-function-or-type, and column-name) — confirmed live
+/// against PostgreSQL 17 (`select word from pg_get_keywords() where
+/// catcode <> 'U' order by word`), the same PostgreSQL major
+/// `crate::editing::validation::RESERVED_WORDS` is sourced from. Unlike
+/// that list — scoped to the words a table/column name warning cares
+/// about — this one is scoped to [`is_bare_identifier`]'s own,
+/// position-independent question and is not reused for anything else.
+/// Sorted, for [`is_bare_identifier`]'s binary search.
+const NEEDS_QUOTING: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "between",
+    "bigint",
+    "binary",
+    "bit",
+    "boolean",
+    "both",
+    "case",
+    "cast",
+    "char",
+    "character",
+    "check",
+    "coalesce",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "dec",
+    "decimal",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "extract",
+    "false",
+    "fetch",
+    "float",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "greatest",
+    "group",
+    "grouping",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "inout",
+    "int",
+    "integer",
+    "intersect",
+    "interval",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "json",
+    "json_array",
+    "json_arrayagg",
+    "json_exists",
+    "json_object",
+    "json_objectagg",
+    "json_query",
+    "json_scalar",
+    "json_serialize",
+    "json_table",
+    "json_value",
+    "lateral",
+    "leading",
+    "least",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "merge_action",
+    "national",
+    "natural",
+    "nchar",
+    "none",
+    "normalize",
+    "not",
+    "notnull",
+    "null",
+    "nullif",
+    "numeric",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "out",
+    "outer",
+    "overlaps",
+    "overlay",
+    "placing",
+    "position",
+    "precision",
+    "primary",
+    "real",
+    "references",
+    "returning",
+    "right",
+    "row",
+    "select",
+    "session_user",
+    "setof",
+    "similar",
+    "smallint",
+    "some",
+    "substring",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "time",
+    "timestamp",
+    "to",
+    "trailing",
+    "treat",
+    "trim",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "values",
+    "varchar",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+    "xmlattributes",
+    "xmlconcat",
+    "xmlelement",
+    "xmlexists",
+    "xmlforest",
+    "xmlnamespaces",
+    "xmlparse",
+    "xmlpi",
+    "xmlroot",
+    "xmlserialize",
+    "xmltable",
+];
 
 /// The byte offset in `text` — a `dataType` field — where the unqualified
 /// type name begins, when `text` opens with a qualified reference to
@@ -742,6 +968,29 @@ mod tests {
             "\"SALES\".status",
         ] {
             assert!(!rename.data_type(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn bare_identifier_accepts_only_what_format_type_would_leave_unquoted() {
+        for safe in ["warehouse", "_warehouse", "warehouse2", "ware_house"] {
+            assert!(is_bare_identifier(safe), "{safe}");
+        }
+        // Driven by the independent closeout: an uppercase letter, an
+        // embedded space, and a reserved word (category R/T) all force
+        // `format_type()` to quote.
+        for unsafe_name in ["Warehouse", "ware house", "select"] {
+            assert!(!is_bare_identifier(unsafe_name), "{unsafe_name}");
+        }
+        // A PostgreSQL column-name keyword (category C) — omitted from
+        // `crate::editing::validation::RESERVED_WORDS` on purpose for
+        // that module's own, narrower question, but still quoted by
+        // `format_type()` — and `$`, otherwise a legal unquoted
+        // identifier character PostgreSQL's own `quote_identifier()`
+        // still quotes (this function's own doc comment cites both
+        // live-confirmed cases).
+        for still_unsafe in ["between", "abc$def", "1warehouse", ""] {
+            assert!(!is_bare_identifier(still_unsafe), "{still_unsafe:?}");
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::model::{
     ConstraintTriggerDetails, Deferrability, DeleteAction, DomainType, EntityId, EnumType,
     ExclusionElement, Extension, Function, Index, IndexColumn, MaterializedView, ObjectName,
     OperatorClass, PartitionMembership, Partitioning, Procedure, Reference, SchemaModel, Sequence,
-    Table, Trigger, View,
+    Table, Trigger, View, ViewColumn,
 };
 
 mod checks;
@@ -303,7 +303,10 @@ impl Rename {
                         View::new(
                             v.id().clone(),
                             v.name().clone(),
-                            v.columns().to_vec(),
+                            v.columns()
+                                .iter()
+                                .map(|c| self.rewrite_view_column(c))
+                                .collect(),
                             v.definition().clone(),
                             v.dependencies()
                                 .iter()
@@ -323,7 +326,10 @@ impl Rename {
                         MaterializedView::new(
                             v.id().clone(),
                             v.name().clone(),
-                            v.columns().to_vec(),
+                            v.columns()
+                                .iter()
+                                .map(|c| self.rewrite_view_column(c))
+                                .collect(),
                             v.definition().clone(),
                             v.dependencies()
                                 .iter()
@@ -418,6 +424,22 @@ impl Rename {
             column.collation().map(str::to_owned),
             column.not_null(),
             column.generation_rule().clone(),
+            column.comment().map(str::to_owned),
+        )
+    }
+
+    /// A view/materialized-view output column's own `dataType` retargets
+    /// the identical way a table column's does (`Self::rewrite_column`):
+    /// `pg_catalog.format_type()` produces both (`checks.rs`'s own
+    /// per-column check now covers view/matview columns the same way it
+    /// already covered table columns — R2 was not table-only).
+    fn rewrite_view_column(&self, column: &ViewColumn) -> ViewColumn {
+        let Some(retargeted) = self.retarget_data_type(column.data_type()) else {
+            return column.clone();
+        };
+        ViewColumn::new(
+            column.name().clone(),
+            retargeted,
             column.comment().map(str::to_owned),
         )
     }
