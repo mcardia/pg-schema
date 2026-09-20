@@ -152,3 +152,98 @@ them is not a decision yet and does not belong here.
   correction verified live by reading
   `crates/ui/src/edit_session_state.rs:849-871` and
   `crates/ui/qml/ArgumentEditor.qml:55-90` directly, this session.
+
+---
+
+## `partitionkey-empty-residue`
+
+- **Decision** — whether the last-entry residue of the operator's
+  column-delete ruling — stripping a deleted column's name out of the
+  `partitionKey` it names, per candidate (c), leaves a partitioned parent
+  declaring `partitionStrategy` over an empty `partitionKey` when that
+  column was the key's sole entry — needs its own guard now, beyond
+  implementing (c) itself.
+- **How things stand** — `crates/core/src/editing/impact.rs`'s
+  `reconstruct_table_without` now calls `reconstruct_partitioning`
+  (`impact.rs:664,683-704`), which filters the dropped column's name out
+  of `Partitioning::key()` and passes `Partitioning::strategy()` through
+  unchanged, including when the filtered key is left empty — regression
+  tests pin both the multi-entry case (`cascade_of_a_column_named_in_a_multi_entry_partition_key_strips_only_that_entry`,
+  `impact.rs:3007-3049`) and the sole-entry case
+  (`cascade_of_the_sole_partition_key_column_leaves_the_strategy_with_an_empty_key`,
+  `impact.rs:3051-3093`), each round-tripping through undo/redo. A set
+  strategy over an empty key is not a shape this change introduces: it was
+  already writable, loadable, and schema-valid, by two routes that predate
+  it. Writable — the partition editor's remove-key control has no floor
+  (`crates/ui/src/edit_session_state.rs:1982-1988`'s `remove_partition_key`
+  removes down to zero entries with nothing to stop it, and the draft
+  builder that turns the edited fields into a `Partitioning` carries the
+  key straight through with no emptiness check,
+  `edit_session_state.rs:5713-5718`), and reverse engineering's own
+  `to_partitioning` reports an empty key, strategy still set, whenever it
+  cannot parse the catalog's partition-key clause
+  (`crates/adapter-pg/src/introspection/tables.rs:481-515`, the `None =>`
+  arm at `tables.rs:505-513`, with its own `tracing::warn!` saying so).
+  Loadable — `crates/core/src/project/model_file.rs`'s `table_from_read`
+  accepts any `key` length on the `(Some(strategy), Some(key))` arm
+  (`model_file.rs:1426-1430`); no length check exists on that arm. Schema-
+  valid — `docs/reference/model-file.schema.json:463`'s `partitionKey`
+  schema (`{ "type": ["array", "null"], "items": { "type": "string" } }`)
+  carries no `minItems`, so an empty array already validates.
+- **Why they stand that way** — three narrower fixes were named and
+  verified, then rejected on their own merit, not on cost. Clearing
+  `partitionStrategy` alongside the emptied key was rejected because the
+  semantic reader's only partitioning-adjacent check is that a
+  `partitionOf` target exists (`crates/core/src/project/semantic.rs:643-653`'s
+  `validate_reference` on `table.partition_of()`) — it never checks that
+  the target itself is still partitioned, so clearing the parent's
+  strategy would relocate an invalid shape one level out, into any child
+  partition still claiming membership of a now-unpartitioned table; it
+  would also destroy the user's own partitioning declaration on a path
+  commit `b0aa13c` (`fix(editing): disclose exactly what a delete
+  destroys`) established discloses exactly what it destroys — the delete-
+  impact dialog labels every row by a fixed `EntityKind` switch
+  (`crates/ui/qml/DeleteImpactDialog.qml:27-63`) with no case for "a
+  declaration was cleared". Refusing the delete in the last-entry case was
+  rejected because it is the candidate the operator did not choose,
+  narrowed to one case, and `ImpactReport` has no channel for it to land
+  in — `analyze`/`cascade` report `dependents` and `external` only
+  (`impact.rs:173-216`), no blocked-entity list, and `columns::collect`
+  does not even walk `partitionKey` for a column target
+  (`crates/core/src/editing/impact/columns.rs`), so a column named only in
+  a partition key produces no dependent entry today, refusal or otherwise.
+  Moving the loader's emptiness guard onto the `(Some, Some)` arm was
+  rejected because it would make unloadable a shape the shipped editor can
+  already write (above) and the JSON Schema already accepts (above) —
+  the defect, if any, is upstream of the loader, not in it. The residue
+  also does not stand alone: `partitionKey` carries two further,
+  identically unguarded shapes — a blank-string entry (the JSON Schema's
+  `items` carries no `minLength`, and `semantic.rs` performs no
+  `partitionKey` validation at all, confirmed live via `grep -n
+  "partitionKey\|partition_key" crates/core/src/project/semantic.rs`,
+  zero hits) and an entry naming a column the table does not have (the
+  same absence of validation) — so a fix scoped only to emptiness would
+  close one of three open doors, not the family.
+- **Recommendation** — KEEP: implement candidate (c) exactly (done, above)
+  and accept the empty-key residue rather than guard it here. The place
+  that must actually reject or report all three unguarded `partitionKey`
+  shapes — empty, blank-entry, nonexistent-column — is the DDL emitter
+  that renders `CREATE TABLE ... PARTITION BY`, not yet built
+  (`specs/ddl-generation/tasks.md:22`'s task 13, "Core emitters (CREATE):
+  sequences, enums, domains, composites, extensions, partitions, RLS
+  policies"). This is recorded as a constraint that task must satisfy
+  when it lands, not as new, separately scheduled work.
+- **Grade** — minor; none of the constitution's four reserved axes
+  (a substantive AGENTS.md amendment, money, undecided product behavior,
+  the security surface) is engaged.
+- **Where verified** — the fix and its regression coverage verified live
+  by editing `crates/core/src/editing/impact.rs` and running
+  `cargo nextest run -p pg-schema-core -E 'test(partition_key)'`, red
+  against the unpatched `reconstruct_table_without` (both new behavioral
+  tests failing) then green after the patch, this session. Every "how
+  things stand" and "why" citation above was read directly from its named
+  file and line range this session — the panel's claims were treated as
+  claims, not facts, until confirmed at source, per
+  `docs/standards/VERIFICATION.md` principle 1 and AGENTS.md's "verify
+  the CAUSE and the REMEDY at source... by something other than the pass
+  that produced them."

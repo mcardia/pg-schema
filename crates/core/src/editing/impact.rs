@@ -108,8 +108,8 @@ use super::{EntityKind, EntityRef};
 use crate::model::{
     Column, ColumnGenerationRule, CompositeType, Constraint, ConstraintKind, CrossReferenceGraph,
     CrossReferenceKind, DomainType, EntityNamespace, EnumType, Function, Index, MaterializedView,
-    ObjectName, Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence, Table, Trigger,
-    View,
+    ObjectName, Partitioning, Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence,
+    Table, Trigger, View,
 };
 
 mod columns;
@@ -661,9 +661,46 @@ fn reconstruct_table_without(
             EntityKind::RlsPolicy,
             RlsPolicy::name,
         ),
-        table.partitioning().cloned(),
+        reconstruct_partitioning(table.partitioning(), drop, schema, parent),
         table.partition_membership().cloned(),
     )
+}
+
+/// Strips a dropped column's name out of a partitioned parent's own key
+/// (`partitionKey`), leaving the strategy (`partitionStrategy`) and every
+/// other key entry untouched — including when the filtered key is left
+/// empty. This is an explicit operator ruling
+/// (`docs/decisions.md`: `partitionkey-empty-residue`), not an inferred
+/// default: candidates that cleared `partitionStrategy` alongside the
+/// emptied key, or refused the delete outright, were both considered and
+/// rejected. The residue this leaves — a partitioned parent declaring a
+/// strategy over an empty key — is an accepted outcome, not a defect this
+/// function should work around; it already joins two other unguarded
+/// `partitionKey` shapes (a blank-string entry, a nonexistent-column
+/// entry) that predate this function, so the fix for all three belongs to
+/// the ddl-generation emitter that will need to reject or report them
+/// (`specs/ddl-generation/tasks.md` task 13), not here.
+fn reconstruct_partitioning(
+    partitioning: Option<&Partitioning>,
+    drop: &[EntityRef],
+    schema: &ObjectName,
+    parent: &ObjectName,
+) -> Option<Partitioning> {
+    let partitioning = partitioning?;
+    let key = partitioning
+        .key()
+        .iter()
+        .filter(|entry| {
+            !drop.iter().any(|dropped| {
+                dropped.kind() == EntityKind::Column
+                    && dropped.schema() == schema
+                    && dropped.parent_table() == Some(parent)
+                    && dropped.name().as_str() == entry.as_str()
+            })
+        })
+        .cloned()
+        .collect();
+    Some(Partitioning::new(partitioning.strategy(), key))
 }
 
 fn reconstruct_matview_without(
@@ -1478,9 +1515,10 @@ mod tests {
         Argument, ArgumentMode, Column, ColumnGenerationRule, CompositeAttribute, CompositeType,
         Constraint, ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition,
         DeleteAction, DomainType, EntityId, EnumType, Function, Language, MatchType,
-        MaterializedView, ParallelSafety, PartitionMembership, PolicyCommand, Procedure, Reference,
-        ReferentialAction, RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger,
-        TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+        MaterializedView, ParallelSafety, PartitionMembership, PartitionStrategy, PolicyCommand,
+        Procedure, Reference, ReferentialAction, RoutineSecurity, RowSecurity, Sequence,
+        SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn,
+        Volatility,
     };
 
     #[test]
@@ -2940,6 +2978,154 @@ mod tests {
         assert!(object_names(sales.materialized_views(), MaterializedView::name).is_empty());
         assert!(object_names(sales.sequences(), Sequence::name).is_empty());
         assert_eq!(incoming_to(&schemas, "sales.orders"), 0);
+    }
+
+    fn partitioned_table(
+        table_id: &str,
+        table_name: &str,
+        columns: Vec<Column>,
+        strategy: PartitionStrategy,
+        key: Vec<String>,
+    ) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            columns,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            Some(Partitioning::new(strategy, key)),
+            None,
+        )
+    }
+
+    #[test]
+    fn cascade_of_a_column_named_in_a_multi_entry_partition_key_strips_only_that_entry() {
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_id", "id"),
+                simple_column("col_region", "region"),
+                simple_column("col_order_date", "order_date"),
+            ],
+            PartitionStrategy::Range,
+            vec!["region".into(), "order_date".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("region"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+
+        let orders_after = table_in(service.schemas(), "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::Range)
+        );
+        assert_eq!(
+            orders_after.partition_key(),
+            Some(&["order_date".to_string()][..])
+        );
+
+        let after = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), after);
+    }
+
+    #[test]
+    fn cascade_of_the_sole_partition_key_column_leaves_the_strategy_with_an_empty_key() {
+        // Accepted outcome per the operator ruling (`docs/decisions.md`:
+        // `partitionkey-empty-residue`), pinned here as a regression rather
+        // than a bug: the strategy survives the emptied key.
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_id", "id"),
+                simple_column("col_order_date", "order_date"),
+            ],
+            PartitionStrategy::Range,
+            vec!["order_date".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("order_date"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+
+        let orders_after = table_in(service.schemas(), "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::Range)
+        );
+        assert!(orders_after.partition_key().is_some());
+        assert!(orders_after.partition_key().unwrap().is_empty());
+
+        let after = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), after);
+    }
+
+    #[test]
+    fn cascade_of_a_column_not_named_in_the_partition_key_leaves_it_unchanged() {
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_id", "id"),
+                simple_column("col_region", "region"),
+            ],
+            PartitionStrategy::Range,
+            vec!["region".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+
+        let orders_after = table_in(service.schemas(), "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::Range)
+        );
+        assert_eq!(
+            orders_after.partition_key(),
+            Some(&["region".to_string()][..])
+        );
     }
 
     #[test]
