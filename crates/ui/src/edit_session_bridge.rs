@@ -1638,15 +1638,23 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn refresh_confirmed_workspace(mut self: Pin<&mut Self>, restore: bool) {
-        if restore
-            && let Some(snapshot) = self
+        if restore {
+            // `current()` is `None` after
+            // `crate::confirmed_workspace::ConfirmedWorkspace::clear` (a
+            // closed project): fall back to an empty model rather than
+            // leaving this bridge's own live service on the closed
+            // project's stale schemas — the `unwrap_or_default` is the
+            // whole fix, matching `apply_live_model`'s own doc ("dismisses
+            // an open editor whose loaded target is gone").
+            let (schemas, extensions) = self
                 .confirmed_workspace
                 .as_ref()
                 .and_then(|workspace| workspace.current())
-        {
+                .map(|snapshot| (snapshot.schemas, snapshot.extensions))
+                .unwrap_or_default();
             self.as_mut()
                 .state_mut()
-                .apply_live_model(snapshot.schemas, snapshot.extensions);
+                .apply_live_model(schemas, extensions);
         }
         self.sync_from_state();
     }

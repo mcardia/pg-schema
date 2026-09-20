@@ -86,6 +86,37 @@ impl ConfirmedWorkspace {
         state.baseline = Some(snapshot);
     }
 
+    /// Close project: releases the baseline and every history entry, so
+    /// [`Self::current`] becomes `None` — there is no project left to be
+    /// the current (or the baseline) state of. Bumps `generation` and
+    /// `revision`, exactly like [`Self::install`], so every outstanding
+    /// [`WorkspaceGuard`] (a queued background job from the now-closed
+    /// project — an in-flight save/load completion, a late initial
+    /// placement) reads `is_current() == false` and drops its result
+    /// instead of resurrecting a phantom project. Notifies the observer
+    /// with `restore = true` — the same signal `undo`/`redo`/`install`
+    /// already use to mean "this bridge's own retained state must
+    /// re-derive from the shared workspace" — so
+    /// [`crate::edit_session_bridge::qobject::EditSessionBridge::
+    /// refresh_confirmed_workspace`] re-applies [`Self::current`] (now
+    /// `None`, so an empty model) onto its own live service instead of
+    /// keeping the closed project's schemas. A no-op survives cleanly:
+    /// clearing an already-empty (or never-installed) workspace still
+    /// leaves `current()` `None`.
+    pub fn clear(&self) {
+        let observer = {
+            let mut state = self.lock();
+            state.generation += 1;
+            state.revision += 1;
+            state.baseline = None;
+            state.history = History::new();
+            state.observer.clone()
+        };
+        if let Some(observer) = observer {
+            observer(true);
+        }
+    }
+
     /// Off-thread initial placement completes the baseline, not an undo
     /// step. Each schema's own placement job (`DiagramLayoutController::
     /// load_graph`'s completion) calls this independently and
@@ -510,6 +541,43 @@ mod tests {
             true,
         ));
         layout
+    }
+
+    #[test]
+    fn clear_releases_the_current_snapshot_and_invalidates_outstanding_guards() {
+        let workspace = baseline();
+        workspace.commit_layout(moved_layout());
+        let guard = workspace.guard();
+        let schema_guard = workspace.schema_guard(&EntityId::new("schema").unwrap());
+        assert!(workspace.can_undo(), "sanity: there is a real step to undo");
+
+        workspace.clear();
+
+        assert!(
+            workspace.current().is_none(),
+            "close must release the confirmed snapshot, not fall back to an empty baseline"
+        );
+        assert!(!workspace.can_undo());
+        assert!(!workspace.can_redo());
+        assert!(
+            !guard.is_current(),
+            "a background result queued before close must be stale after it"
+        );
+        assert!(
+            !schema_guard.is_current(),
+            "a per-schema background result queued before close must be stale after it too"
+        );
+    }
+
+    #[test]
+    fn clear_on_a_never_installed_workspace_is_a_harmless_no_op() {
+        let workspace = ConfirmedWorkspace::default();
+
+        workspace.clear();
+
+        assert!(workspace.current().is_none());
+        assert!(!workspace.can_undo());
+        assert!(!workspace.can_redo());
     }
 
     #[test]

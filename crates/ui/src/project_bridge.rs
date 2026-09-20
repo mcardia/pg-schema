@@ -361,6 +361,18 @@ impl qobject::ProjectBridge {
             rust.closed = true;
             rust.generation = rust.generation.wrapping_add(1);
         }
+        // Releases the shared paired snapshot and its whole history
+        // before `reset_undo_and_slot`, below, reads `current()` for the
+        // slot it publishes — a closed project's `workspace_slot` must
+        // read back the empty default, not the last confirmed state.
+        // Also invalidates every outstanding `WorkspaceGuard`, so a
+        // pending background job from this project (an in-flight
+        // save/load completion, a late initial placement) is stale once
+        // it lands (`crate::confirmed_workspace::ConfirmedWorkspace::
+        // clear`'s own doc).
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            workspace.clear();
+        }
         if let Some(project) = self.project.clone() {
             project.clear();
         }
