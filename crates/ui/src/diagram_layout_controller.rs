@@ -410,13 +410,18 @@ pub mod qobject {
         ///
         /// `isAutomaticLayoutMode`/`canUndoLayout` are genuine `#[qproperty]`s,
         /// not plain invokables — module doc's "Task 22 amendment: making the
-        /// mode/undo surface genuinely reactive" section has the full
-        /// rationale: both are re-derived and re-set (through
+        /// mode surface genuinely reactive" section has the full rationale:
+        /// both are re-derived and re-set (through
         /// [`Self::sync_layout_properties`]) after every path that can change
-        /// either, so a QML binding over either one (`DiagramCanvas.qml`'s own
-        /// `modeSwitch.checked`/the new `undoButton.enabled`) stays live
-        /// through a setter call, a reset, or an undo — never a one-shot read
-        /// frozen at component-creation time.
+        /// either, so a QML binding over `DiagramCanvas.qml`'s own
+        /// `modeSwitch.checked` stays live through a setter call, a reset, or
+        /// an undo — never a one-shot read frozen at component-creation
+        /// time. `canUndoLayout` has no QML consumer left after that
+        /// amendment (the diagram canvas's own undo control was removed;
+        /// undo now runs only through the Edit-menu/Ctrl+Z surface), but it
+        /// stays a `#[qproperty]` and stays synced, since
+        /// `crates/app/tests/diagram_layout_end_to_end_smoke_integration.rs`
+        /// exercises it directly through `can_undo_layout()`.
         #[qobject]
         #[qml_element]
         #[qproperty(bool, is_automatic_layout_mode, cxx_name = "isAutomaticLayoutMode")]

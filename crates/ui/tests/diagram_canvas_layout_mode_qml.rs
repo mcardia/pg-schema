@@ -103,28 +103,31 @@
 //! in-memory bookkeeping never records the untouched node), so `undoLayout()`
 //! restored the dragged table alone and silently dropped every other one.
 //!
-//! ## Test 5: the real `undoButton` — enablement reacts to `LayoutHistory`,
-//! ## clicking it undoes a reset, and `modeSwitch` reacts to a mode change
-//! ## that arrives through `undoLayout` rather than the switch itself
+//! ## Test 5: undoing a reset through the controller also resyncs
+//! ## `modeSwitch` to a mode change it did not cause
 //!
-//! [`the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resyncs_a_mode_change_it_did_not_cause`]
-//! proves both halves of this amendment together: `undoButton.enabled`
-//! starts `false` (nothing to undo), flips to `true` the instant a reset
-//! commits its first history entry — with no further interaction of any
-//! kind, proving the binding is live, not a one-shot read — and clicking the
-//! real button (`undoButton.clicked()`, never a synthesized pointer gesture,
-//! this file's own established precedent) restores the pre-reset
-//! arrangement exactly like calling `undoLayout()` directly already proved
-//! in Test 2. It then drives the mode-flip sequence
+//! [`undoing_a_reset_through_the_controller_also_resyncs_a_mode_change_it_did_not_cause`]
+//! proves the `Connections { function onIsAutomaticLayoutModeChanged() { ...
+//! } }` block on `modeSwitch` (`DiagramCanvas.qml`, module doc's own "Task
+//! 22 amendment" section) stays live once `modeSwitch.checked` has already
+//! been driven by real user interaction — not merely on its first,
+//! declarative-binding-only read. It drives the mode-flip sequence
 //! `crate::diagram_layout_controller::qobject::DiagramLayoutController::sync_layout_properties`'s
 //! own doc names as the real, reachable case: reset under `Preserve`,
 //! switch to `Automatic` (touching `layout_snapshot` alone, never
-//! `history`), reset again under `Automatic`, then undo twice — landing back
-//! on the *first* reset's own `Preserve`-mode history entry with
-//! `setAutomaticLayoutMode` never called a second time. `modeSwitch.checked`
-//! is asserted to have flipped back to `false` after those two undos with no
-//! further interaction — the property genuinely re-evaluated through
-//! `undoLayout`'s own restore path, not merely through its own setter.
+//! `history`), reset again under `Automatic`, then
+//! `layoutController.undoLayout()` twice — landing back on the *first*
+//! reset's own `Preserve`-mode history entry with `setAutomaticLayoutMode`
+//! never called a second time. `modeSwitch.checked` is asserted to have
+//! flipped back to `false` after those two undos with no further
+//! interaction — the property genuinely re-evaluated through `undoLayout`'s
+//! own restore path, not merely through its own setter. The undo itself is
+//! driven by calling `layoutController.undoLayout()` directly, the same
+//! real, non-synthesized mechanism Test 6 below uses — `DiagramCanvas.qml`
+//! no longer carries its own undo control (workspace-level undo owns that
+//! surface: the Edit menu and Ctrl+Z, `specs/undo-history/spec.md`); this
+//! test's own concern is `modeSwitch`'s reactivity, not how the undo is
+//! triggered.
 //!
 //! ## Test 6: `commitTableDrag` itself commits to `LayoutHistory`
 //! ## (`specs/diagram-layout/tasks.md` task 23)
@@ -1212,11 +1215,10 @@ fn resetting_after_exactly_one_drag_and_no_prior_reset_is_fully_undoable_for_eve
     );
 }
 
-// --- Test 5: the real undoButton reacts to LayoutHistory, clicking it
-// undoes a reset, and modeSwitch reacts to a mode change that arrives
-// through undoLayout rather than through the switch itself -----------------
+// --- Test 5: undoing a reset through the controller also resyncs
+// modeSwitch to a mode change it did not cause -----------------------------
 
-const UNDO_BUTTON_WRAPPER_QML: &str = r#"
+const MODE_RESYNC_AFTER_UNDO_WRAPPER_QML: &str = r#"
 import QtQuick
 import PgSchema.ConnectionManagement 1.0
 
@@ -1257,17 +1259,14 @@ Window {
         running: true
         repeat: false
         onTriggered: {
-            root.probe.record("undo-enabled-fresh-load", canvas.undoButton.enabled.toString());
-            // R1 regression: this control now drives the same unified
-            // undo the Edit menu's own Undo entry drives (whatever entry
-            // -- model edit, layout move, or reset -- was committed most
-            // recently), never just a layout-scoped undo, so its label
-            // must read the identical, shared "Undo" text
-            // `undo-menu-undo-label` already renders for that Edit-menu
-            // entry (`crates/ui/qml/UndoRedoController.qml`) -- never a
-            // "layout"-qualified label implying a narrower scope than
-            // what a click actually undoes.
-            root.probe.record("undo-button-text", canvas.undoButton.text);
+            // f07/D3: DiagramCanvas carries no undo control of its own --
+            // specs/undo-history/spec.md names the undo triggers
+            // exhaustively (the Edit-menu entries and Ctrl+Z /
+            // Ctrl+Shift+Z) and this component owns neither. Accessing an
+            // undeclared QML property yields `undefined`, never a load
+            // error, so this assertion alone is safe against a build
+            // where the property genuinely does not exist.
+            root.probe.record("undo-button-alias-exists", (canvas.undoButton !== undefined && canvas.undoButton !== null).toString());
             // Nothing user-owned -- resetButton.clicked() performs the reset
             // directly, no dialog. This is the first reset, under the
             // default Preserve mode.
@@ -1276,16 +1275,13 @@ Window {
         }
     }
 
-    // --- Stage 2: the first reset committed two LayoutHistory entries --
-    // undoButton.enabled must react with no further interaction of any kind. -
+    // --- Stage 2: the first reset committed two LayoutHistory entries -----
     Timer {
         id: afterFirstResetTimer
         interval: 60
         running: false
         repeat: false
         onTriggered: {
-            root.probe.record("undo-enabled-after-first-reset", canvas.undoButton.enabled.toString());
-
             // Switch to Automatic -- the real control's own real API,
             // mirroring this file's own Test 1 precedent. Touches
             // layout_snapshot alone, never history.
@@ -1306,10 +1302,10 @@ Window {
         running: false
         repeat: false
         onTriggered: {
-            root.probe.record("undo-enabled-before-double-undo", canvas.undoButton.enabled.toString());
-            // The real button's own real API -- never a synthesized pointer
-            // gesture, this file's own established precedent.
-            canvas.undoButton.clicked();
+            // The controller's own real invokable, directly -- this test's
+            // own concern is modeSwitch's reactivity, not how the undo is
+            // triggered (module doc's own "Test 5" section).
+            root.layoutController.undoLayout();
             afterFirstUndoTimer.running = true;
         }
     }
@@ -1324,7 +1320,7 @@ Window {
         onTriggered: {
             root.probe.record("mode-switch-checked-after-first-undo", canvas.modeSwitch.checked.toString());
             root.probe.record("is-automatic-after-first-undo", root.layoutController.isAutomaticLayoutMode.toString());
-            canvas.undoButton.clicked();
+            root.layoutController.undoLayout();
             afterSecondUndoTimer.running = true;
         }
     }
@@ -1340,7 +1336,6 @@ Window {
         onTriggered: {
             root.probe.record("mode-switch-checked-after-second-undo", canvas.modeSwitch.checked.toString());
             root.probe.record("is-automatic-after-second-undo", root.layoutController.isAutomaticLayoutMode.toString());
-            root.probe.record("undo-enabled-after-second-undo", canvas.undoButton.enabled.toString());
             Qt.quit();
         }
     }
@@ -1348,8 +1343,7 @@ Window {
 "#;
 
 #[test]
-fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resyncs_a_mode_change_it_did_not_cause()
- {
+fn undoing_a_reset_through_the_controller_also_resyncs_a_mode_change_it_did_not_cause() {
     let mut table_model = DiagramTableModel::new();
     let mut connector_model = DiagramConnectorModel::new();
     let mut layout_controller = DiagramLayoutController::new();
@@ -1364,7 +1358,7 @@ fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resync
     let mut probe = QmlSmokeProbe::new();
 
     run_wrapper(
-        UNDO_BUTTON_WRAPPER_QML,
+        MODE_RESYNC_AFTER_UNDO_WRAPPER_QML,
         &mut table_model,
         &mut connector_model,
         &mut layout_controller,
@@ -1372,31 +1366,20 @@ fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resync
         &mut probe,
     );
 
-    // --- The Undo control's own enablement is genuinely reactive, not a
-    // one-shot read: it starts disabled and flips to enabled purely as a
-    // consequence of the reset committing to LayoutHistory, with no
-    // interaction of its own -------------------------------------------------
-    assert_eq!(recorded(&mut probe, "undo-enabled-fresh-load"), "false");
-    // R1: the button's own label is the shared "Undo" text
-    // (`undo-menu-undo-label`) the Edit-menu's own Undo entry already
-    // renders -- never the retired, layout-scoped
-    // "diagram-layout-undo-button" wording, since a click here can just
-    // as well undo a model edit as a layout move.
-    assert_eq!(recorded(&mut probe, "undo-button-text"), "Undo");
+    // --- f07/D3: no undo control of DiagramCanvas's own -- specs/undo-
+    // history/spec.md names the undo triggers exhaustively (Edit menu,
+    // Ctrl+Z/Ctrl+Shift+Z) and this component owns neither -----------------
     assert_eq!(
-        recorded(&mut probe, "undo-enabled-after-first-reset"),
-        "true",
-        "undoButton.enabled must react live to LayoutHistory gaining an undoable entry -- a \
-         stale, one-shot binding would still read false here"
+        recorded(&mut probe, "undo-button-alias-exists"),
+        "false",
+        "DiagramCanvas must expose no undo control of its own -- \
+         specs/undo-history/spec.md names the Edit menu and Ctrl+Z as the \
+         only undo triggers"
     );
 
     // --- The mode switch genuinely drove the controller -----------------
     assert_eq!(
         recorded(&mut probe, "mode-switch-checked-after-switch"),
-        "true"
-    );
-    assert_eq!(
-        recorded(&mut probe, "undo-enabled-before-double-undo"),
         "true"
     );
 
@@ -1426,11 +1409,6 @@ fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resync
         "false",
         "modeSwitch.checked must resync through undoLayout's own restore path, not just \
          through its own setter -- this is the M2 reactivity fix"
-    );
-    assert_eq!(
-        recorded(&mut probe, "undo-enabled-after-second-undo"),
-        "true",
-        "the history still has an earlier entry left to undo to"
     );
 }
 

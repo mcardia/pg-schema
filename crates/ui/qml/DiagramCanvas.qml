@@ -242,8 +242,7 @@ import PgSchema.ConnectionManagement 1.0
 // `layoutController.resetNeedsConfirmation()` is `true` — spec.md's own
 // "asks confirmation when discarding user-owned positions" exception, and
 // its paired one ("Reset cancelled … no change to the arrangement" — the
-// dialog's own `No` button simply closes it, calling nothing) — and a
-// `Button` (`undoButton`) that calls `layoutController.undoLayout()`.
+// dialog's own `No` button simply closes it, calling nothing).
 // Mirrors `crates/ui/qml/DuplicateConnectionDialog.qml`'s own `Dialog {
 // modal: true; standardButtons: … }` shape — this project's own established
 // confirmation-dialog precedent — with `Dialog.Yes | Dialog.No` in place of
@@ -274,50 +273,39 @@ import PgSchema.ConnectionManagement 1.0
 // by the time this component's own `Component.onCompleted` below ever
 // runs and calls `take`, the Loader is guaranteed already active.
 //
-// ## Task 22 amendment: a real Undo control, and making the mode/undo
-// ## surface genuinely reactive
+// ## Task 22 amendment: making the mode surface genuinely reactive
 //
-// `undoButton` — mirroring `resetButton`'s own style and position in
-// `overlayToolbar`'s `RowLayout` — calls `layoutController.undoLayout()`,
-// `enabled` bound to `layoutController.canUndoLayout`. This closes a real
-// gap the confirmation dialog's own copy already promised
-// (`diagram-layout-reset-confirm-message`: "You can undo this afterward")
-// but that, until this amendment, no control in this file ever delivered on
-// — `undoLayout`/`canUndoLayout` were real, tested invokables/properties on
-// the controller with nothing here ever calling either.
+// `layoutController.resetNeedsConfirmation()`'s own confirmation dialog
+// copy (`diagram-layout-reset-confirm-message`) promises "You can undo
+// this afterward". For one commit this component kept that promise
+// itself, with its own `undoButton` calling `layoutController.undoLayout()`
+// directly. That control is gone: `specs/undo-history/spec.md` names the
+// undo triggers exhaustively — the Edit-menu entries and Ctrl+Z /
+// Ctrl+Shift+Z (`crates/ui/qml/UndoRedoController.qml`) — never a second,
+// diagram-local one, and it is that surface, not this file, which now
+// keeps the dialog's promise. A future reader tempted to re-add a button
+// here for the same reason should re-read that spec section first — the
+// gap that justified `undoButton` no longer exists.
 //
-// Making that binding — and `modeSwitch.checked` above — genuinely live
-// needed a second, paired fix: both `isAutomaticLayoutMode` and
-// `canUndoLayout` are now genuine `#[qproperty]`s on
+// What the amendment still needs, surviving that control's own removal,
+// is `isAutomaticLayoutMode` staying a genuine `#[qproperty]` on
 // `crate::diagram_layout_controller::qobject::DiagramLayoutController`
-// (that file's own doc has the full design), not plain invokables. A plain
-// invokable bound into a QML property expression (`checked:
+// (that file's own doc has the full design), not a plain invokable. A
+// plain invokable bound into a QML property expression (`checked:
 // layoutController.isAutomaticLayoutMode()`) is evaluated once, at
 // binding-creation time, and never again — QML's property system only
 // re-evaluates a binding when a *property* it references changes; calling a
-// plain function inside the expression creates no such dependency. Before
-// this amendment that was merely a latent gap (nothing here ever called
-// `undoLayout`, so the mode could never actually change through any path
-// `modeSwitch`'s own one-shot read would miss) — adding `undoButton` above
-// reopens it for real: `undoLayout`'s own restore path can genuinely change
-// the effective mode (`crate::diagram_layout_controller`'s own
-// `sync_layout_properties` doc has the exact reachable sequence), and with a
-// real control now calling it, a stale, one-shot `checked:` binding would go
-// visibly wrong in front of a real user. Both bindings below now read
-// genuine properties (`layoutController.isAutomaticLayoutMode`/
-// `.canUndoLayout`, no parentheses — a property read, not a function call),
-// re-evaluating automatically through every path that can change either:
-// the switch's own `setAutomaticLayoutMode`, a reset, or an undo.
+// plain function inside the expression creates no such dependency. A
+// workspace undo (Edit menu or Ctrl+Z) can change the effective mode
+// through this same controller regardless of which surface triggered it
+// (`crate::diagram_layout_controller`'s own `sync_layout_properties` doc
+// has the exact reachable sequence), so `modeSwitch.checked` below reads
+// the genuine property (`layoutController.isAutomaticLayoutMode`, no
+// parentheses — a property read, not a function call), re-evaluating
+// automatically through every path that can change it: the switch's own
+// `setAutomaticLayoutMode`, a reset, or a workspace undo.
 //
-// `undoButton.enabled` needs nothing further: `Button.enabled` is never
-// itself written to by user interaction (clicking a button does not assign
-// its own `enabled`), so the plain declarative binding above stays alive
-// for the component's entire lifetime — the general QML case, and the one
-// every other `enabled: bridge.canX`-shaped binding in this crate already
-// relies on (`crates/ui/qml/UndoRedoController.qml`'s own `canUndo`/
-// `canRedo`-bound `Action`s).
-//
-// `modeSwitch.checked` is the one genuine exception, and needs the
+// `modeSwitch.checked` needs more than that binding alone, and needs the
 // `Connections` block declared alongside it below: `Switch.checked` is
 // itself user-writable (a real click writes it via `AbstractButton`'s own
 // press-handling, exactly like a plain JS assignment would), and Qt Quick's
@@ -326,8 +314,8 @@ import PgSchema.ConnectionManagement 1.0
 // toggle included. A bare `checked: layoutController.isAutomaticLayoutMode`
 // binding therefore only guarantees the diagram's *initial* switch state;
 // after one real toggle it is silently gone, and no later
-// `isAutomaticLayoutMode` change (an undo, in particular) would ever reach
-// the switch again. The `Connections { function
+// `isAutomaticLayoutMode` change (a workspace undo, in particular) would
+// ever reach the switch again. The `Connections { function
 // onIsAutomaticLayoutModeChanged() { modeSwitch.checked = ...; } }` block on
 // `modeSwitch` is what makes that resync permanent instead: a signal
 // connection, unlike a property binding, is never destroyed by an unrelated
@@ -388,7 +376,6 @@ Item {
     readonly property alias contentArea: contentArea
     readonly property alias modeSwitch: modeSwitch
     readonly property alias resetButton: resetButton
-    readonly property alias undoButton: undoButton
     readonly property alias resetConfirmDialog: resetConfirmDialog
     readonly property alias recoveryWarningLabel: recoveryWarningLabel
     readonly property alias canvasContextMenu: canvasContextMenu
@@ -713,28 +700,6 @@ Item {
 
             Item {
                 Layout.fillWidth: true
-            }
-
-            Button {
-                id: undoButton
-
-                // R1 fix: the unified paired history (spec.md's "Paired
-                // atomic restoration" -- undo/redo always restore the
-                // model and layout version together, structurally, never
-                // scoped to just one) means a click here can undo a model
-                // edit exactly as often as a layout move -- undoLayout()
-                // (below, and `crate::diagram_layout_controller`'s own
-                // doc) already delegates straight to the same workspace-
-                // wide undo the Edit menu's own Undo entry drives
-                // (`UndoRedoController.qml`) whenever a real project is
-                // open. The label must say so: it reuses that entry's own
-                // shared "Undo" catalog key rather than the retired,
-                // layout-scoped "diagram-layout-undo-button" wording
-                // (`docs/reference/translations.md`: "reuse existing
-                // message keys where the same UI text already has one").
-                text: root.tr("undo-menu-undo-label")
-                enabled: root.layoutController.canUndoLayout && !root.editingLocked
-                onClicked: root.layoutController.undoLayout()
             }
 
             Button {
