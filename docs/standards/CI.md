@@ -6,7 +6,7 @@ The mandatory verification gates for pg-schema. The CI **runner/platform choice 
 
 1. **Full test set** — `cargo nextest run` including the container-backed families the default local loop gates out (TESTING.md). Integration families the plans mark "containerized PG 14–17" run against all four majors (postgres:14/15/16/17 images).
 2. **Pure-core guard** — the `crates/core` no-Qt/no-tokio test build from TESTING.md; the ADR-003 architecture regression guard.
-3. **Formatting and lints** — `cargo fmt --check` and `cargo clippy` per `docs/standards/RUST.md`; `qmlformat --check` and `qmllint` over all QML per `docs/standards/QT-QML.md`.
+3. **Formatting and lints** — `cargo fmt --check` and `cargo clippy` per `docs/standards/RUST.md`; `qmllint` and `qmlformat` (the shipped 6.x line has no `--check` flag — checked by diffing each file against its own reformatted output) over all QML per `docs/standards/QT-QML.md`.
 4. **i18n completeness gate** — the key-extraction test from the i18n spec (every key referenced in QML/Rust UI code exists in the English catalog). Active from the moment the i18n feature lands.
 5. **Dependency currency** — `scripts/check-deps-currency.sh` per the global dependency-management policy (fails on any security advisory ≥ moderate, any available patch bump, or any minor/major older than 30 days unapplied).
 5a. **Docs lint** — `scripts/check-docs.sh --full`: dead cross-references, stale markers, canonical crate names, the Wayland-only policy, ADR range, traceability coverage, diagram fence/structure checks, and (in `--full` mode) PlantUML deep-syntax validation. Active now (documentation phase included).

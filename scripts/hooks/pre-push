@@ -14,12 +14,17 @@ cd "$(git rev-parse --show-toplevel)"
 step() { printf '\n==> %s\n' "$1"; }
 
 step "Fast test loop (workspace, non-container)"
-if cargo nextest --version >/dev/null 2>&1; then
-  cargo nextest run --workspace
-else
-  echo "note: cargo-nextest not installed, falling back to cargo test" >&2
-  cargo test --workspace
+if ! cargo nextest --version >/dev/null 2>&1; then
+  echo "FAIL: cargo-nextest not installed. Several Qt-backed test binaries" >&2
+  echo "      construct more than one QGuiApplication across the process" >&2
+  echo "      (or across concurrently running tests) and crash or flake" >&2
+  echo "      under plain \`cargo test\`'s shared-process, multi-threaded" >&2
+  echo "      harness (docs/standards/TESTING.md); nextest's one-process-" >&2
+  echo "      per-test isolation is required for a full run. Install it:" >&2
+  echo "      cargo install cargo-nextest --locked" >&2
+  exit 1
 fi
+cargo nextest run --workspace
 
 step "Gate 2: pure-core guard (crates/core has zero Qt, zero tokio)"
 # The workspace test run above already covers crates/core; only the
@@ -34,7 +39,10 @@ step "Gate 3: formatting and lints"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-QML_FILES=$(find . -path ./target -prune -o -name '*.qml' -print 2>/dev/null | sed '/^$/d')
+# Tracked QML only (`git ls-files`, not `find`): covers every tracked file
+# under any path by construction (docs/standards/CI.md's "over all QML"),
+# present and future, while never sweeping in gitignored scratch content.
+QML_FILES=$(git ls-files '*.qml')
 if [ -n "$QML_FILES" ]; then
   QMLLINT=$(command -v qmllint || echo /usr/lib64/qt6/bin/qmllint)
   QMLFORMAT=$(command -v qmlformat || echo /usr/lib64/qt6/bin/qmlformat)
@@ -46,8 +54,34 @@ if [ -n "$QML_FILES" ]; then
     exit 1
   fi
   if [ -x "$QMLFORMAT" ]; then
-    # shellcheck disable=SC2086
-    "$QMLFORMAT" --check $QML_FILES
+    # The shipped qmlformat (6.11.2) has no `--check` flag: it only ever
+    # formats to stdout or in-place. Reproduce a check by formatting each
+    # file to a scratch copy and diffing it against the tracked original,
+    # keeping qmlformat's own exit status separate from the diff result so
+    # a tool crash is reported distinctly from a formatting drift; every
+    # file is checked and every failure collected before exiting once.
+    mkdir -p tmp
+    qmlformat_scratch="$(mktemp -d tmp/qmlformat-check.XXXXXX)"
+    qmlformat_failed=0
+    while IFS= read -r qml_file; do
+      [ -z "$qml_file" ] && continue
+      if ! "$QMLFORMAT" "$qml_file" >"$qmlformat_scratch/formatted.qml" 2>"$qmlformat_scratch/stderr.txt"; then
+        echo "FAIL: qmlformat could not process $qml_file" >&2
+        cat "$qmlformat_scratch/stderr.txt" >&2
+        qmlformat_failed=1
+        continue
+      fi
+      if ! diff -u "$qml_file" "$qmlformat_scratch/formatted.qml"; then
+        echo "FAIL: $qml_file is not qmlformat-clean (run: $QMLFORMAT -i $qml_file)" >&2
+        qmlformat_failed=1
+      fi
+    done <<EOF
+$QML_FILES
+EOF
+    rm -rf "$qmlformat_scratch"
+    if [ "$qmlformat_failed" -ne 0 ]; then
+      exit 1
+    fi
   else
     echo "FAIL: qmlformat not found (docs/development-environment.md Qt QML tools)" >&2
     exit 1
