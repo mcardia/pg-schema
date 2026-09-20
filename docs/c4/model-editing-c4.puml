@@ -63,6 +63,8 @@ package "crates/core :: editing" {
 
   enum DependencyKind {
     ForeignKey
+    Constraint
+    Index
     View
     Trigger
     Partition

@@ -117,7 +117,7 @@ sequenceDiagram
     end
 ```
 
-Notes: Dependents include foreign keys, views, triggers, partitions, and defaults using sequences. Deleting a schema follows the same path, with its entire content as the impact list. External-object references are listed as informational and do not stop the cascade.
+Notes: Dependents include foreign keys, views, triggers, partitions, and defaults using sequences. Column deletion includes local constraints and indexes and incoming foreign keys that name that column; the same impact set drives their removal. Deleting a schema follows the same path, with its entire content as the impact list. External-object references are listed as informational and do not stop the cascade.
 
 ### 4. Edit-session lifecycle
 

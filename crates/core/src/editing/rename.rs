@@ -12,15 +12,10 @@ use crate::model::{
 
 mod checks;
 
-/// Conservative column dependency check shared with deletion impact analysis.
-/// Consumed by `editing::impact::columns` (model-editing task 14, a separate
-/// repair step landing in its own commit); step 5's own files never call
-/// this re-export, only `checks::references_column` directly, so it is
-/// legitimately unused within a step-5-only tree.
-#[allow(
-    dead_code,
-    reason = "sole caller is editing::impact::columns, committed separately"
-)]
+/// Conservative column dependency check shared with deletion impact
+/// analysis. Consumed by `editing::impact::columns` (model-editing task 14)
+/// to find CHECK/exclusion/index-predicate expressions that mention a
+/// column being deleted.
 pub(super) fn references_column(text: &str, column: &str) -> bool {
     checks::references_column(text, column)
 }

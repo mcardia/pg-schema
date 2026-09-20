@@ -18,10 +18,20 @@
 //! ## Dependents versus external
 //!
 //! `dependents` are model-internal objects that reference the target
-//! (C4 `DependencyKind`: foreign keys, views, triggers, partitions,
-//! sequence defaults). `external` holds informational out-of-model
-//! targets the deleted entity (or, for a schema, its content) points
-//! at — spec Deletion exception: listed, not blockers.
+//! (C4 `DependencyKind`: foreign keys, local constraints, local indexes,
+//! views, triggers, partitions, sequence defaults). `external` holds
+//! informational out-of-model targets the deleted entity (or, for a
+//! schema, its content) points at — spec Deletion exception: listed, not
+//! blockers.
+//!
+//! ## Column dependents are a direct model walk, not a graph query
+//!
+//! A deleted column's local constraints/indexes and incoming FK columns
+//! (task 14's column-cascade requirement) are found by [`columns::collect`]
+//! walking `schemas` directly — [`CrossReferenceGraph`] only indexes
+//! whole-relation and whole-routine edges (module docs above), never a
+//! single column of a constraint's or index's column list, so there is no
+//! graph edge to query for this case.
 //!
 //! ## Schema delete
 //!
@@ -40,10 +50,14 @@ use crate::model::{
     Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
 };
 
+mod columns;
+
 /// How a [`Dependent`] relates to the deletion target (C4 `DependencyKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DependencyKind {
     ForeignKey,
+    Constraint,
+    Index,
     View,
     Trigger,
     Partition,
@@ -108,6 +122,9 @@ pub fn analyze(schemas: &[SchemaModel], target: &EntityRef) -> ImpactReport {
             &mut dependents,
             &mut external,
         );
+    }
+    if target.kind() == EntityKind::Column {
+        columns::collect(schemas, target, &mut dependents);
     }
     ImpactReport {
         dependents,
@@ -1160,8 +1177,283 @@ mod tests {
         TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
 
+    #[test]
+    fn column_cascade_reports_and_removes_exact_structured_dependents_and_undo_restores() {
+        use crate::model::{AccessMethod, ColumnOrExpression, IndexColumn, NullsOrder, SortOrder};
+        let unique = |key: &str, columns: Vec<String>, include: Vec<String>| {
+            Constraint::new(
+                id(key),
+                name(key),
+                ConstraintKind::Unique {
+                    columns,
+                    include,
+                    nulls_not_distinct: false,
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )
+        };
+        let index = |key: &str, column: &str, include: Vec<String>| {
+            Index::new(
+                id(key),
+                name(key),
+                false,
+                AccessMethod::new("btree").unwrap(),
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Column(column.into()),
+                    None,
+                    Some(SortOrder::Asc),
+                    Some(NullsOrder::Last),
+                    None,
+                )],
+                include,
+                false,
+                None,
+            )
+        };
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("id", "id"), simple_column("other", "other")],
+            vec![
+                unique("compound", vec!["other".into(), "id".into()], vec![]),
+                unique("included", vec!["other".into()], vec!["id".into()]),
+                unique("unrelated", vec!["other".into()], vec![]),
+            ],
+            vec![
+                index("key_index", "id", vec![]),
+                index("include_index", "other", vec!["id".into()]),
+                index("keep_index", "other", vec![]),
+            ],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let incoming = table_with_fk("incoming", "incoming", "fk", "fk", "sales.orders", false);
+        let external = table_with_fk(
+            "external",
+            "external",
+            "external_fk",
+            "external_fk",
+            "sales.orders",
+            true,
+        );
+        let schemas = vec![
+            schema_with_tables("sales", "sales", vec![orders]),
+            schema_with_tables("hr", "hr", vec![incoming, external]),
+        ];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+        let report = analyze(&schemas, &target);
+        let mut names: Vec<_> = report
+            .dependents()
+            .iter()
+            .map(|d| d.entity().name().as_str())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["compound", "fk", "include_index", "included", "key_index"]
+        );
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+        let remaining = service.schemas()[0].tables()[0].clone();
+        assert_eq!(object_names(remaining.columns(), Column::name), ["other"]);
+        assert_eq!(constraint_names(&remaining), ["unrelated"]);
+        assert_eq!(
+            object_names(remaining.indexes(), Index::name),
+            ["keep_index"]
+        );
+        assert!(service.schemas()[1].tables()[0].constraints().is_empty());
+        assert_eq!(
+            constraint_names(&service.schemas()[1].tables()[1]),
+            ["external_fk"]
+        );
+        let after = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), after);
+    }
+
     fn id(value: &str) -> EntityId {
         EntityId::new(value).unwrap()
+    }
+
+    #[test]
+    fn column_cascade_includes_expression_dependencies_but_preserves_literals() {
+        use crate::model::{AccessMethod, CheckConstraintDetails, ColumnOrExpression, IndexColumn};
+        let check = |key: &str, expression: &str| {
+            Constraint::new(
+                id(key),
+                name(key),
+                ConstraintKind::Check(
+                    CheckConstraintDetails::new(expression, false, false).unwrap(),
+                ),
+            )
+        };
+        let index = |key: &str, expression: &str, predicate: Option<&str>| {
+            Index::new(
+                id(key),
+                name(key),
+                false,
+                AccessMethod::new("btree").unwrap(),
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Expression(expression.into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )],
+                vec![],
+                false,
+                predicate.map(str::to_owned),
+            )
+        };
+        let table = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("id", "id"), simple_column("other", "other")],
+            vec![
+                check("check_id", "\"id\" > 0"),
+                check("keep_check", "other <> 'id'"),
+            ],
+            vec![
+                index("expression_index", "id + 1", None),
+                index("partial_index", "other", Some("id > 0")),
+                index("keep_index", "other", Some("other <> 'id' /* id */")),
+            ],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let mut schemas = vec![schema_with_tables("sales", "sales", vec![table])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+        let report = analyze(&schemas, &target);
+        let mut names: Vec<_> = report
+            .dependents()
+            .iter()
+            .map(|d| d.entity().name().as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["check_id", "expression_index", "partial_index"]);
+        cascade(&mut schemas, &target);
+        assert_eq!(constraint_names(&schemas[0].tables()[0]), ["keep_check"]);
+        assert_eq!(
+            object_names(schemas[0].tables()[0].indexes(), Index::name),
+            ["keep_index"]
+        );
+    }
+
+    /// Compound key regression: a two-column incoming FK cannot survive
+    /// with only one of its referenced columns present, so deleting
+    /// either referenced column drops the whole constraint — while the
+    /// referencing table's other FK column and every unrelated column on
+    /// both tables stay.
+    #[test]
+    fn column_cascade_drops_a_compound_incoming_fk_when_either_referenced_column_is_deleted() {
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![
+                simple_column("tenant_id", "tenant_id"),
+                simple_column("id", "id"),
+                simple_column("total", "total"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let fk = Constraint::new(
+            id("line_items_orders_fk"),
+            name("line_items_orders_fk"),
+            ConstraintKind::ForeignKey {
+                columns: vec!["ord_tenant_id".into(), "ord_id".into()],
+                referenced_table: Reference::new("sales.orders", false).unwrap(),
+                referenced_columns: vec!["tenant_id".into(), "id".into()],
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let line_items = Table::new(
+            id("line_items"),
+            name("line_items"),
+            None,
+            false,
+            vec![
+                simple_column("ord_tenant_id", "ord_tenant_id"),
+                simple_column("ord_id", "ord_id"),
+                simple_column("sku", "sku"),
+            ],
+            vec![fk],
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut schemas = vec![
+            schema_with_tables("sales", "sales", vec![orders]),
+            schema_with_tables("hr", "hr", vec![line_items]),
+        ];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        assert_eq!(report.dependents().len(), 1);
+        assert_eq!(report.dependents()[0].via(), DependencyKind::ForeignKey);
+        assert_eq!(
+            report.dependents()[0].entity().name().as_str(),
+            "line_items_orders_fk"
+        );
+
+        cascade(&mut schemas, &target);
+        let orders_after = table_in(&schemas, "sales", "orders").expect("orders stays");
+        assert_eq!(
+            object_names(orders_after.columns(), Column::name),
+            ["tenant_id", "total"]
+        );
+        let line_items_after = table_in(&schemas, "hr", "line_items").expect("line_items stays");
+        assert!(constraint_names(line_items_after).is_empty());
+        assert_eq!(
+            object_names(line_items_after.columns(), Column::name),
+            ["ord_tenant_id", "ord_id", "sku"]
+        );
     }
 
     fn name(value: &str) -> ObjectName {
