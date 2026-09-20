@@ -92,12 +92,20 @@ for entry in "${LOCKED[@]}"; do
     continue
   fi
 
-  # Last non-yanked line is the latest published version (index is append-only).
+  # Maximum-by-semver among non-yanked, non-prerelease entries. The index is
+  # append-only in PUBLISH order, not version order, and it carries
+  # prereleases, so neither "last line" nor "last non-yanked line" is a safe
+  # proxy for "latest". A version is a prerelease when its string contains a
+  # `-` before any `+`; build metadata after a `+` (e.g. `+wasi-0.2.4`,
+  # `+spec-1.1.0`) is kept verbatim and takes part in the version-sort below,
+  # never causes exclusion.
   latest=$(printf '%s\n' "$body" \
     | grep -E '"yanked":false' \
     | grep -oE '"vers":"[^"]+"' \
-    | tail -1 \
-    | sed -E 's/"vers":"([^"]+)"/\1/')
+    | sed -E 's/"vers":"([^"]+)"/\1/' \
+    | awk '{v=$0; p=index(v,"+"); d=index(v,"-"); if (d>0 && (p==0 || d<p)) next; print}' \
+    | sort -V \
+    | tail -1)
 
   [ -z "$latest" ] && continue
   [ "$latest" = "$version" ] && continue
