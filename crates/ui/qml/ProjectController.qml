@@ -35,6 +35,7 @@ Item {
     property string pendingClose: ""
     property string pendingSaveAsPath: ""
     property string pendingMissingPath: ""
+    property string pendingOpenPath: ""
 
     readonly property Action openAction: Action {
         text: {
@@ -42,7 +43,8 @@ Item {
             return root.translationBridge.tr("workspace-menu-project-open");
         }
         shortcut: "Ctrl+O"
-        onTriggered: root.openFolderRequested()
+        enabled: !root.bridge.busy
+        onTriggered: root.requestClose("open")
     }
 
     readonly property Action saveAction: Action {
@@ -100,6 +102,16 @@ Item {
     }
 
     function finishClose(kind) {
+        if (kind === "open") {
+            root.openFolderRequested();
+            return;
+        }
+        if (kind === "replace") {
+            var path = root.pendingOpenPath;
+            root.pendingOpenPath = "";
+            root.bridge.load(path);
+            return;
+        }
         if (kind === "project") {
             root.bridge.closeProject();
             return;
@@ -135,6 +147,7 @@ Item {
 
     function cancelClose() {
         root.pendingClose = "";
+        root.pendingOpenPath = "";
     }
 
     function confirmSaveAs() {
@@ -148,12 +161,15 @@ Item {
     }
 
     function openRecent(path, missing) {
+        if (root.bridge.busy)
+            return;
         if (missing) {
             root.pendingMissingPath = path;
             root.missingRecentRequested(path);
             return;
         }
-        root.bridge.load(path);
+        root.pendingOpenPath = path;
+        root.requestClose("replace");
     }
 
     function removePendingMissing() {
@@ -182,7 +198,7 @@ Item {
         }
 
         function onSaveSucceeded() {
-            if (root.pendingClose === "project" || root.pendingClose === "quit" || root.pendingClose === "window") {
+            if (root.pendingClose !== "") {
                 var kind = root.pendingClose;
                 root.pendingClose = "";
                 root.finishClose(kind);

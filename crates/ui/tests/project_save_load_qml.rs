@@ -149,6 +149,102 @@ fn recorded(probe: &mut cxx::UniquePtr<QmlSmokeProbe>, key: &str) -> String {
         .unwrap_or_else(|| panic!("probe never recorded a value for {key:?}"))
 }
 
+#[test]
+fn dirty_project_replacement_requires_a_decision_before_loading_or_opening_a_picker() {
+    unsafe {
+        std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+    }
+    let _app = QGuiApplication::new();
+    for (request, discard) in [
+        "controller.openAction.trigger()",
+        "controller.openRecent(REPLACEMENT, false)",
+    ]
+    .into_iter()
+    .flat_map(|request| [(request, false), (request, true)])
+    {
+        let memory = InMemoryProject::new();
+        memory.set_has_working(true);
+        memory.set_dirty(true);
+        memory.set_load_outcome(ui::project_ops::ProjectLoadOutcome::Failed {
+            message_key: "error-project-missing-directory",
+            detail: "injected load failure".to_string(),
+        });
+        let replacement = tempfile::tempdir_in("/tmp").unwrap();
+        let mut workspace = WorkspaceModel::new();
+        let mut bridge = ProjectBridge::new();
+        bridge.pin_mut().configure(
+            memory.project_port(),
+            memory.recents_port(),
+            Arc::new(Mutex::new(WorkspaceState::new())),
+            workspace.pin_mut().qt_thread(),
+        );
+        bridge.pin_mut().notify_imported();
+        let mut translation = configured_translation_bridge();
+        let mut probe = QmlSmokeProbe::new();
+        let qml = r#"
+import QtQuick
+import PgSchema.ConnectionManagement 1.0
+Item {
+    required property TranslationBridge translationBridge
+    required property ProjectBridge projectBridge
+    required property QmlSmokeProbe probe
+    property int prompts: 0
+    property int pickers: 0
+    ProjectController {
+        id: controller
+        bridge: projectBridge
+        translationBridge: parent.translationBridge
+        onClosePromptRequested: parent.prompts++
+        onOpenFolderRequested: parent.pickers++
+    }
+    Component.onCompleted: {
+        REQUEST;
+        probe.record("prompts", prompts.toString());
+        probe.record("pickers", pickers.toString());
+        DECISION;
+        probe.record("pending", controller.pendingClose);
+        probe.record("pickers-after", pickers.toString());
+    }
+}
+"#
+        .replace("REQUEST", request)
+        .replace(
+            "REPLACEMENT",
+            &format!("{:?}", replacement.path().to_string_lossy()),
+        )
+        .replace(
+            "DECISION",
+            if discard {
+                "controller.confirmCloseDiscard()"
+            } else {
+                "controller.cancelClose()"
+            },
+        );
+        let _engine = load_document(
+            &qml,
+            "file:///replacement_test.qml",
+            &mut translation,
+            &mut bridge,
+            &mut probe,
+        );
+        assert_eq!(recorded(&mut probe, "prompts"), "1", "{request}");
+        assert_eq!(recorded(&mut probe, "pickers"), "0", "{request}");
+        assert_eq!(recorded(&mut probe, "pending"), "");
+        let recent = request.contains("openRecent");
+        assert_eq!(
+            memory.last_load_path().is_some(),
+            discard && recent,
+            "{request}"
+        );
+        assert_eq!(
+            recorded(&mut probe, "pickers-after"),
+            if discard && !recent { "1" } else { "0" }
+        );
+        assert!(bridge.has_project());
+        assert!(bridge.dirty());
+    }
+}
+
 fn load_controller(
     translation_bridge: &mut cxx::UniquePtr<TranslationBridge>,
     project_bridge: &mut cxx::UniquePtr<ProjectBridge>,
@@ -193,6 +289,92 @@ fn load_controller(
          diagnostic"
     );
     engine
+}
+
+#[test]
+fn replacement_waits_for_save_and_preserves_work_on_cancellation_or_failure() {
+    unsafe {
+        std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+    }
+    let mut app = QGuiApplication::new();
+    for outcome in [
+        ProjectSaveOutcome::SaveAsRequired,
+        ProjectSaveOutcome::Failed {
+            message_key: "error-project-save",
+            detail: "injected".into(),
+        },
+        ProjectSaveOutcome::Saved,
+    ] {
+        let should_load = outcome == ProjectSaveOutcome::Saved;
+        let memory = InMemoryProject::new();
+        memory.set_has_working(true);
+        memory.set_dirty(true);
+        memory.set_has_directory(outcome != ProjectSaveOutcome::SaveAsRequired);
+        memory.set_save_outcome(outcome);
+        memory.set_load_outcome(ui::project_ops::ProjectLoadOutcome::Failed {
+            message_key: "error-project-missing-directory",
+            detail: "injected".into(),
+        });
+        let replacement = tempfile::tempdir_in("/tmp").unwrap();
+        let mut workspace = WorkspaceModel::new();
+        let mut bridge = ProjectBridge::new();
+        bridge.pin_mut().configure(
+            memory.project_port(),
+            memory.recents_port(),
+            Arc::new(Mutex::new(WorkspaceState::new())),
+            workspace.pin_mut().qt_thread(),
+        );
+        bridge.pin_mut().notify_imported();
+        bridge.pin_mut().set_has_directory(memory.has_directory());
+        let mut translation = configured_translation_bridge();
+        let mut probe = QmlSmokeProbe::new();
+        let qml = r#"
+import QtQuick
+import PgSchema.ConnectionManagement 1.0
+Item {
+    required property TranslationBridge translationBridge
+    required property ProjectBridge projectBridge
+    required property QmlSmokeProbe probe
+    ProjectController {
+        id: controller
+        bridge: projectBridge
+        translationBridge: parent.translationBridge
+        onSaveAsFolderRequested: controller.cancelClose()
+    }
+    Timer {
+        interval: 100
+        running: true
+        onTriggered: {
+            probe.record("pending", controller.pendingClose);
+            Qt.quit();
+        }
+    }
+    Component.onCompleted: {
+        controller.openRecent(REPLACEMENT, false);
+        controller.confirmCloseSave();
+    }
+}
+"#
+        .replace(
+            "REPLACEMENT",
+            &format!("{:?}", replacement.path().to_string_lossy()),
+        );
+        let _engine = load_document(
+            &qml,
+            "file:///replacement_save.qml",
+            &mut translation,
+            &mut bridge,
+            &mut probe,
+        );
+        app.as_mut().unwrap().exec();
+        assert_eq!(memory.last_load_path().is_some(), should_load);
+        assert_eq!(recorded(&mut probe, "pending"), "");
+        assert!(
+            bridge.has_project(),
+            "failed replacement must preserve the open project"
+        );
+        assert_eq!(*bridge.dirty(), !should_load);
+    }
 }
 
 #[test]
