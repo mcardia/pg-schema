@@ -107,7 +107,25 @@ they would need to trust. A reference to a non-built-in type (an enum,
 domain, or composite this project defines) is always schema-qualified in
 `dataType`, regardless of which schema's file is doing the referencing —
 this document does not resolve unqualified type names the way PostgreSQL's
-`search_path` does.
+`search_path` does. A base type an installed extension provides (`citext`,
+`hstore`, …) is qualified the identical way, even though it is neither a
+`pg_catalog` built-in nor a type this project itself defines: introspection
+connects with an empty `search_path` (ADR-008), so
+`format_type()` can only ever resolve a `pg_catalog` built-in unqualified —
+every other type name, extension-provided or project-defined, comes back
+schema-qualified as a direct consequence of that one posture, not a second,
+separately carved-out rule.
+
+The same posture reaches every expression field this format records verbatim
+from PostgreSQL's own `pg_get_*` functions — a CHECK expression, a column
+default, an index predicate, an RLS clause, a partition key. Those fields are
+raw in the sense that this format neither parses nor rewrites them, not in the
+sense that they read the way a user typed them: under an empty `search_path`
+the server qualifies every operator and cast that resolves outside
+`pg_catalog`, so a domain constraint written `VALUE ~ '…'` over a `citext`
+column is recorded as `VALUE OPERATOR(public.~) '…'::public.citext`. A
+consumer must treat these strings as already-qualified SQL, and must not
+assume a `search_path` when emitting them.
 
 ### 64-bit integer fields
 
@@ -510,7 +528,7 @@ matching FR-002's grouping ("data types (enums, domains, composites)").
 |---|---|---|---|
 | `id` | string, non-blank | yes | Identity. |
 | `name` | string, non-blank | yes | Unqualified type name. |
-| `baseType` | string, non-blank | yes | The underlying type (`dataType` convention above), e.g. `citext`, `numeric(12,2)`. |
+| `baseType` | string, non-blank | yes | The underlying type (`dataType` convention above), e.g. `public.citext`, `numeric(12,2)`. |
 | `collation` | string, nullable | yes | Collation convention above, applying to `baseType` — `format_type()` never emits `COLLATE`, confirmed live even when read directly off the domain's own base type, so a `COLLATE`d domain (`CREATE DOMAIN ... AS text COLLATE "en_US.utf8"`) needs this sibling field the same way a column does. `null` when `baseType` uses its own default collation. |
 | `notNull` | boolean | yes | Domain-level `NOT NULL`. |
 | `defaultExpression` | string, nullable | yes | Raw default expression, or `null`. |
@@ -521,12 +539,12 @@ matching FR-002's grouping ("data types (enums, domains, composites)").
 {
   "id": "dom_sales_email_address",
   "name": "email_address",
-  "baseType": "citext",
+  "baseType": "public.citext",
   "collation": null,
   "notNull": false,
   "defaultExpression": null,
   "checkConstraints": [
-    { "name": null, "expression": "VALUE ~ '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'", "notValid": false }
+    { "name": null, "expression": "VALUE OPERATOR(public.~) '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'::public.citext", "notValid": false }
   ],
   "comment": null
 }

@@ -49,6 +49,8 @@ FR-002 promises 100% coverage of PostgreSQL entity types — including RLS polic
 
 pg-schema introspects **exclusively via `pg_catalog`**, with a version-compatibility layer keyed on `server_version_num` covering PostgreSQL 14–17, using pg_dump's published queries as the reference for version handling, and preferring server-side `pg_get_*` functions (`pg_get_viewdef`, `pg_get_indexdef`, `pg_get_expr`, …) over any client-side parsing of catalog internals.
 
+Every connection this introspection client opens carries an empty `search_path` (`crates/adapter-pg/src/gateway/config.rs`'s `build()`), so only `pg_catalog` — always implicitly searched regardless of `search_path` — resolves an unqualified name; every other type `pg_catalog.format_type()` names, including one an installed extension provides (`citext`, …), therefore arrives schema-qualified in `dataType` (`docs/reference/model-files.md`'s `dataType` convention), and every future feature that issues SQL on this same shared client (`crates/adapter-pg/src/gateway.rs`'s `TokioPostgresDbGateway`, e.g. live sync's apply, data browsing) must schema-qualify every non-`pg_catalog` reference itself, the same discipline this decision already holds every introspection query to.
+
 **Rationale:** Only `pg_catalog` satisfies the coverage driver — RLS, extensions, indexes, and partitioning simply do not exist in `information_schema`, which disqualifies options B and C's premise. Set-based catalog queries satisfy the performance driver, and reading the same source as pg_dump gives the fidelity that round-trip DDL demands. The cost — owning a version-compatibility layer — is bounded and testable.
 
 ---

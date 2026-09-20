@@ -138,6 +138,15 @@ fn start_acme_container() -> (Control, testcontainers::Container<Postgres>) {
     let port = container.get_host_port_ipv4(5432).unwrap();
     let control = Control::connect(&host, port);
     control.batch_execute(ACME_FIXTURE);
+    // Empty search_path from here on, mirroring `gateway::config::build`'s
+    // own production posture (ADR-008): the fixture itself still loads
+    // under the connection's default search_path (`CREATE EXTENSION
+    // citext` above has no `SCHEMA` clause and needs one to resolve), but
+    // every `discover()` call below -- and every test's own supplementary
+    // `batch_execute`, always schema-qualified -- runs the way production
+    // introspection actually connects, so `format_type()` schema-qualifies
+    // a non-built-in type here exactly as it will against a real database.
+    control.batch_execute("SET search_path = '';");
     (control, container)
 }
 
@@ -442,6 +451,19 @@ fn imports_every_domain_type_with_its_checks() {
     assert_eq!(positive_money.check_constraints().len(), 1);
     assert!(!positive_money.check_constraints()[0].not_valid());
     assert!(positive_money.check_constraints()[0].name().is_some());
+
+    // sales.email_address's own base type is citext, an extension type
+    // installed into `public` -- with the control connection's empty
+    // search_path (matching `gateway::config::build`'s own posture, ADR-008),
+    // `pg_catalog.format_type()` schema-qualifies it rather than printing
+    // whatever the connecting role's default search path made visible
+    // (`docs/reference/model-files.md:107-110`).
+    let email_address = mapped
+        .iter()
+        .find(|(_, d)| d.name().as_str() == "email_address")
+        .map(|(_, d)| d)
+        .unwrap();
+    assert_eq!(email_address.base_type().as_str(), "public.citext");
 }
 
 #[test]

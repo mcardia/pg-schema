@@ -29,7 +29,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// case (`db_gateway`'s "Credential channel" section) -- when absent, no
 /// password is set on the config at all, so `tokio_postgres` negotiates
 /// whatever passwordless method the server's `pg_hba.conf` allows (`trust`,
-/// `peer`, ...).
+/// `peer`, ...). Every connection this builds carries an empty
+/// `search_path` (`-c search_path=`, sent as a startup-packet option):
+/// introspection reads types via `pg_catalog.format_type()`, and
+/// `docs/reference/model-files.md:107-110` requires a non-built-in type's
+/// `dataType` to be schema-qualified -- with `search_path` empty, only
+/// `pg_catalog` (always implicitly searched, per PostgreSQL's own rule)
+/// resolves unqualified, so `format_type()` is forced to qualify every
+/// other type instead of printing whatever name the connecting role's
+/// default search path happened to make visible.
 pub(crate) fn build(
     definition: &ConnectionDefinition,
     credential: Option<&Secret>,
@@ -41,7 +49,8 @@ pub(crate) fn build(
         .dbname(definition.database().as_str())
         .user(definition.user().as_str())
         .ssl_mode(tls::ssl_mode(definition.tls_mode()))
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(CONNECT_TIMEOUT)
+        .options("-c search_path=");
 
     if let Some(secret) = credential {
         config.password(secret.expose_secret());
@@ -82,6 +91,13 @@ mod tests {
         assert_eq!(config.get_ports(), [5433]);
         assert_eq!(config.get_dbname(), Some("app"));
         assert_eq!(config.get_user(), Some("alice"));
+    }
+
+    #[test]
+    fn connects_with_an_empty_search_path_so_format_type_qualifies_every_non_catalog_type() {
+        let config = build(&definition(TlsMode::Disable), None);
+
+        assert_eq!(config.get_options(), Some("-c search_path="));
     }
 
     #[test]

@@ -48,8 +48,10 @@
 //! `convalidated = false` and is readable back as ordinary catalog
 //! state), and `pg_catalog.pg_get_constraintdef(con.oid, true)` for the
 //! expression -- but model-files.md's `checkConstraints[].expression` is
-//! the bare `CHECK` predicate (`domain_type.rs`'s own worked example:
-//! `"VALUE ~ '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'"`, no `CHECK (...)`
+//! the bare `CHECK` predicate (`docs/reference/model-files.md`'s own
+//! worked example, under the empty-`search_path` posture ADR-008 requires:
+//! `"VALUE OPERATOR(public.~) '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'::public.citext"`,
+//! no `CHECK (...)`
 //! wrapper), while `pg_get_constraintdef` always returns the full clause
 //! (`CHECK (VALUE > 0::numeric)`, confirmed live), plus a trailing
 //! ` NOT VALID` when `convalidated` is `false` (confirmed live:
