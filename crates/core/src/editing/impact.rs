@@ -54,6 +54,34 @@
 //! the same regclass-context tokenizer `rename` uses to refuse an unsafe
 //! rename — to actually name the sequence being removed. `OWNED BY`
 //! alone never clears a default naming something else, or none at all.
+//!
+//! ## `analyze` discloses exactly what `cascade` destroys
+//!
+//! A single graph query only ever sees one hop: the dependents that
+//! point directly at `target`, never the dependents of those
+//! dependents. A dependent can itself be depended upon (a view built on
+//! a view; a schema whose content is itself referenced elsewhere), so a
+//! one-hop [`ImpactReport`] would tell a confirmation dialog only part
+//! of what deleting `target` actually removes. [`analyze`] and
+//! [`cascade`] both delegate to [`transitive_impact`], the one walk that
+//! starts at `target` and keeps following every newly discovered
+//! dependent until the set is closed — so what a caller discloses
+//! before the user confirms and what a caller destroys after they do
+//! are, by construction, the same computation, not two computations a
+//! future change could pull apart.
+//!
+//! A [`DependencyKind::SequenceDefault`] dependent is never expanded
+//! further: it is either a sequence about to be removed (which can have
+//! its own further dependents) or a column being detached, never
+//! removed, from a sequence default (module doc above; nothing depends
+//! on a column keeping its default, so there is nothing to walk from
+//! it). [`transitive_impact`] also drops a detach leftover from the
+//! report entirely when the column — or its whole table — is already
+//! among the entities being removed outright: a column whose table is
+//! going away is not "kept with its default cleared", and reporting it
+//! as one would claim the opposite, the same falsehood
+//! `edit-delete-impact-dependents-heading`'s wording already guards
+//! against for a genuine leftover (F07).
 
 use super::rename::references_sequence_default;
 use super::{EntityKind, EntityRef};
@@ -117,38 +145,15 @@ impl ImpactReport {
     }
 }
 
-/// C4 `ImpactAnalyzer.analyze`: walk the cross-reference graph for
-/// `target` without mutating `schemas`.
+/// C4 `ImpactAnalyzer.analyze`: the full transitive impact of deleting
+/// `target`, without mutating `schemas` (module docs above:
+/// [`analyze`] discloses exactly what [`cascade`] destroys).
 pub fn analyze(schemas: &[SchemaModel], target: &EntityRef) -> ImpactReport {
-    if target.kind() == EntityKind::Schema {
-        return analyze_schema(schemas, target.name());
-    }
-
-    let graph = cross_reference_graph(schemas);
-    let mut dependents = Vec::new();
-    let mut external = Vec::new();
-    for key in target_lookup_keys(schemas, target) {
-        collect_incoming(schemas, &graph, &key, &mut dependents);
-        collect_outgoing(
-            &graph,
-            &key,
-            target.kind() == EntityKind::Sequence,
-            &mut dependents,
-            &mut external,
-        );
-    }
-    if target.kind() == EntityKind::Column {
-        columns::collect(schemas, target, &mut dependents);
-    }
-    ImpactReport {
-        dependents,
-        external,
-    }
+    transitive_impact(schemas, target).into_report()
 }
 
-/// C4 `ImpactAnalyzer.cascade`: remove `target` and every model-internal
-/// dependent [`analyze`] reports, walking until a re-`analyze` of what
-/// remains would not still see removed identities.
+/// C4 `ImpactAnalyzer.cascade`: remove `target` and its full transitive
+/// impact — the same walk [`analyze`] reports (module docs above).
 ///
 /// Takes `&mut Vec<SchemaModel>` rather than `&mut [SchemaModel]` because
 /// schema delete must drop a schema from the list (spec Schema
@@ -176,11 +181,11 @@ pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) -> Vec<Entity
     if !target_exists(schemas, target) {
         return Vec::new();
     }
-    let (drop, leftovers) = collect_cascade_set(schemas, target);
-    let detach = detach_targets(schemas, &drop, &leftovers);
-    *schemas = apply_removals(schemas, &drop, &detach);
-    let mut changed = drop;
-    for leftover in leftovers {
+    let walk = transitive_impact(schemas, target);
+    let detach = detach_targets(schemas, &walk.removed, &walk.leftover_columns);
+    *schemas = apply_removals(schemas, &walk.removed, &detach);
+    let mut changed = walk.removed;
+    for leftover in walk.leftover_columns {
         if !changed.iter().any(|existing| existing == &leftover) {
             changed.push(leftover);
         }
@@ -188,36 +193,141 @@ pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) -> Vec<Entity
     changed
 }
 
-/// `analyze` is one hop. Walk every newly discovered dependent until the
-/// set is closed, so a later re-`analyze` cannot still see removed
-/// identities. A [`DependencyKind::SequenceDefault`] column is a detach
-/// (the column stays); every other dependent is removed.
-fn collect_cascade_set(
-    schemas: &[SchemaModel],
-    target: &EntityRef,
-) -> (Vec<EntityRef>, Vec<EntityRef>) {
-    let mut drop = vec![target.clone()];
-    let mut leftovers = Vec::new();
+/// [`analyze`]'s and [`cascade`]'s shared computation (module docs
+/// above): `target` plus every dependent [`one_hop`] finds, walked
+/// outward from each newly discovered dependent until the set is
+/// closed — a later re-walk of what remains can never still see a
+/// removed identity.
+struct Walk {
+    /// `target` plus every dependent that will actually be removed, in
+    /// discovery order. Always non-empty — `target` is always first,
+    /// whether or not it turns out to exist ([`cascade`] checks
+    /// existence itself before calling this).
+    removed: Vec<EntityRef>,
+    /// Genuine [`DependencyKind::SequenceDefault`] leftovers: columns
+    /// that survive with their default cleared. Never one already
+    /// covered by `removed` (module docs above).
+    leftover_columns: Vec<EntityRef>,
+    /// Every dependent worth disclosing: `removed`'s own dependents
+    /// (never `target` itself, since [`one_hop`] never reports a target
+    /// as its own dependent) plus the genuine leftovers, each kept as a
+    /// [`Dependent`] so its [`DependencyKind`] survives for the UI.
+    dependents: Vec<Dependent>,
+    /// Informational external references, unioned across every entity
+    /// in `removed`.
+    external: Vec<Dependent>,
+}
+
+impl Walk {
+    fn into_report(self) -> ImpactReport {
+        ImpactReport {
+            dependents: self.dependents,
+            external: self.external,
+        }
+    }
+}
+
+fn transitive_impact(schemas: &[SchemaModel], target: &EntityRef) -> Walk {
+    let graph = cross_reference_graph(schemas);
+    let mut removed = vec![target.clone()];
+    let mut dependents = Vec::new();
+    let mut leftover_dependents: Vec<Dependent> = Vec::new();
+    let mut external = Vec::new();
     let mut frontier = vec![target.clone()];
     while let Some(current) = frontier.pop() {
-        let report = analyze(schemas, &current);
-        for dependent in report.dependents() {
+        let hop = one_hop(schemas, &graph, &current);
+        for notice in hop.external() {
+            push_unique(&mut external, notice.clone());
+        }
+        for dependent in hop.dependents() {
             if is_sequence_column_detach(dependent) {
-                let entity = dependent.entity();
-                if !leftovers.iter().any(|existing| existing == entity) {
-                    leftovers.push(entity.clone());
-                }
+                push_unique(&mut leftover_dependents, dependent.clone());
                 continue;
             }
             let entity = dependent.entity();
-            if drop.iter().any(|existing| existing == entity) {
+            if removed.iter().any(|existing| existing == entity) {
                 continue;
             }
-            drop.push(entity.clone());
+            removed.push(entity.clone());
+            push_unique(&mut dependents, dependent.clone());
             frontier.push(entity.clone());
         }
     }
-    (drop, leftovers)
+    let mut leftover_columns = Vec::new();
+    for leftover in leftover_dependents {
+        let column = leftover.entity().clone();
+        if is_leftover_subsumed(&removed, &column) {
+            continue;
+        }
+        if !leftover_columns.iter().any(|existing| existing == &column) {
+            leftover_columns.push(column);
+        }
+        push_unique(&mut dependents, leftover);
+    }
+    Walk {
+        removed,
+        leftover_columns,
+        dependents,
+        external,
+    }
+}
+
+/// `true` when `column` — or the whole table that owns it — is already
+/// in `removed`: the column is being destroyed outright, so listing it
+/// as a `SequenceDefault` leftover ("kept, default cleared") would be
+/// false (module docs above).
+fn is_leftover_subsumed(removed: &[EntityRef], column: &EntityRef) -> bool {
+    if removed.iter().any(|entity| entity == column) {
+        return true;
+    }
+    let Some(parent) = column.parent_table() else {
+        return false;
+    };
+    removed.iter().any(|entity| {
+        matches!(entity.kind(), EntityKind::Table | EntityKind::Partition)
+            && entity.schema() == column.schema()
+            && entity.name() == parent
+    })
+}
+
+/// One hop: walks the cross-reference graph for `target` alone, never
+/// its dependents' own dependents — [`transitive_impact`] is what makes
+/// the walk transitive by calling this repeatedly. Takes the already-built
+/// `graph` rather than rebuilding it: `schemas` never changes across a
+/// walk, so [`transitive_impact`] builds [`cross_reference_graph`] once
+/// and every hop — including [`analyze_schema`] for a schema target (spec
+/// Schema management: the impact list is the schema's whole content) —
+/// reuses it. Otherwise walks [`target_lookup_keys`] against the graph,
+/// plus [`columns::collect`]'s direct model walk when `target` is a
+/// column (module docs above: column dependents are not graph edges).
+fn one_hop(
+    schemas: &[SchemaModel],
+    graph: &CrossReferenceGraph,
+    target: &EntityRef,
+) -> ImpactReport {
+    if target.kind() == EntityKind::Schema {
+        return analyze_schema(schemas, graph, target.name());
+    }
+
+    let mut dependents = Vec::new();
+    let mut external = Vec::new();
+    for key in target_lookup_keys(schemas, target) {
+        collect_incoming(schemas, graph, &key, &mut dependents);
+        collect_outgoing(
+            graph,
+            &key,
+            target.kind() == EntityKind::Sequence,
+            &mut dependents,
+            &mut external,
+        );
+    }
+    if target.kind() == EntityKind::Column {
+        columns::collect(schemas, target, &mut dependents);
+    }
+    ImpactReport {
+        dependents,
+        external,
+    }
 }
 
 fn is_sequence_column_detach(dependent: &Dependent) -> bool {
@@ -572,7 +682,7 @@ fn filter_nested<T: Clone>(
 
 /// Drops columns in `drop` (unrelated to sequences: a table or column
 /// delete) and clears the default of a surviving column in `detach` — a
-/// [`DependencyKind::SequenceDefault`] leftover ([`collect_cascade_set`])
+/// [`DependencyKind::SequenceDefault`] leftover ([`transitive_impact`])
 /// whose default was confirmed ([`should_detach_default`]) to actually
 /// name the sequence being removed. Every other column, including one
 /// merely `OWNED BY` the removed sequence with an unrelated or absent
@@ -609,7 +719,7 @@ fn clear_default(column: &Column) -> Column {
     )
 }
 
-/// The [`Dependent::entity`] leftovers ([`collect_cascade_set`]) whose
+/// The [`Dependent::entity`] leftovers ([`transitive_impact`]) whose
 /// current default is confirmed to genuinely name a sequence in `drop` —
 /// the subset [`reconstruct_columns`] actually clears.
 fn detach_targets(
@@ -686,16 +796,19 @@ fn column_qualified_name(column: &EntityRef) -> String {
     )
 }
 
-fn analyze_schema(schemas: &[SchemaModel], schema_name: &ObjectName) -> ImpactReport {
+fn analyze_schema(
+    schemas: &[SchemaModel],
+    graph: &CrossReferenceGraph,
+    schema_name: &ObjectName,
+) -> ImpactReport {
     let Some(schema) = schema_named(schemas, schema_name) else {
         return ImpactReport::default();
     };
-    let graph = cross_reference_graph(schemas);
     let mut dependents = schema_content_dependents(schema);
     let mut external = Vec::new();
     for key in schema_lookup_keys(schema) {
-        collect_incoming(schemas, &graph, &key, &mut dependents);
-        collect_outgoing(&graph, &key, true, &mut dependents, &mut external);
+        collect_incoming(schemas, graph, &key, &mut dependents);
+        collect_outgoing(graph, &key, true, &mut dependents, &mut external);
     }
     ImpactReport {
         dependents,
@@ -1094,6 +1207,11 @@ fn schema_lookup_keys(schema: &SchemaModel) -> Vec<String> {
     keys
 }
 
+/// The graph lookup key(s) for `target` — never just schema+name for a
+/// kind the graph itself never keys that way, so a same-schema name
+/// collision with an unrelated relation can't alias onto it (F06: a
+/// constraint sharing a name with a table routed through exactly this
+/// catch-all and inherited the table's incoming/outgoing edges).
 fn target_lookup_keys(schemas: &[SchemaModel], target: &EntityRef) -> Vec<String> {
     match target.kind() {
         EntityKind::Schema => Vec::new(),
@@ -1118,7 +1236,56 @@ fn target_lookup_keys(schemas: &[SchemaModel], target: &EntityRef) -> Vec<String
             }
             keys
         }
-        _ => vec![qualified_name(target.schema(), target.name())],
+        // `cross_reference_graph` only ever registers/records these five
+        // kinds as a source or target (`register_relations_and_routines`,
+        // `record_view_edges`, `record_sequence_edges`, and the
+        // `TriggerFunction` edges `record_table_edges` records against a
+        // routine): schema+name is the key the graph itself was built
+        // with, for all five. For View | MaterializedView | Sequence that
+        // key is also collision-free: PostgreSQL keeps tables, views,
+        // materialized views and sequences in one relation namespace per
+        // schema, and the model's own uniqueness validation enforces it
+        // (`relation_or_type_occupants`,
+        // `crates/core/src/editing/validation/uniqueness.rs`), so no
+        // other relation can be sitting under the same schema+name.
+        // Function | Procedure are NOT collision-free the same way:
+        // PostgreSQL keeps routines in a separate namespace from
+        // relations (`routine_occupants`, same file, checked
+        // independently of `relation_or_type_occupants`), so a function
+        // or procedure can legally share schema+name with a table, view,
+        // materialized view or sequence in the same schema, and
+        // `CrossReferenceGraph` does not disambiguate: it keeps
+        // `known_relations`/`known_routines` as separate registries for
+        // `is_known`, but `references_to`/`references_from`
+        // (`crates/core/src/model/cross_reference.rs`) match purely on
+        // the qualified-name string, with no namespace filter. Deleting a
+        // routine can therefore pull in an edge that actually names a
+        // same-schema, same-name table/view/sequence. This is the
+        // Routine/Relation half of the kind-blind key F06 closed for
+        // every table-scoped kind below — reported, not fixed here.
+        EntityKind::View
+        | EntityKind::MaterializedView
+        | EntityKind::Function
+        | EntityKind::Procedure
+        | EntityKind::Sequence => vec![qualified_name(target.schema(), target.name())],
+        // Every other kind has no entry in the graph's source/target
+        // vocabulary at all — table-scoped objects (Constraint, Index,
+        // Trigger, RlsPolicy) are never a graph node, and neither are
+        // Enum/Domain/Composite/Extension. Nothing in the model ever
+        // records an edge whose source or target names one of these by
+        // its own schema+name, so there is no legitimate key to look up:
+        // returning one would silently alias onto whatever table, view,
+        // sequence, function, or procedure happens to share that name in
+        // the same schema — legal PostgreSQL, since each occupies a
+        // distinct catalog/namespace.
+        EntityKind::Constraint
+        | EntityKind::Index
+        | EntityKind::Trigger
+        | EntityKind::RlsPolicy
+        | EntityKind::Enum
+        | EntityKind::Domain
+        | EntityKind::Composite
+        | EntityKind::Extension => Vec::new(),
     }
 }
 
@@ -2920,6 +3087,144 @@ mod tests {
         assert!(object_names(sales.views(), View::name).is_empty());
         assert_eq!(incoming_to(&schemas, "sales.orders"), 0);
         assert_eq!(incoming_to(&schemas, "sales.order_totals"), 0);
+    }
+
+    /// F06 regression (`plans/plan-readiness-fixes-code-quality.md` step
+    /// 6): a re-verification pass deleted `sales.orders` in a three-deep
+    /// view chain (`v_one` depends on `orders`, `v_two` on `v_one`,
+    /// `v_three` on `v_two`) and found the confirmation dialog — backed
+    /// by a single `analyze` call — named only `v_one`, while the
+    /// mutation it confirmed went on to destroy `v_one`, `v_two`, and
+    /// `v_three`. `analyze` must disclose the same transitive closure
+    /// `cascade` removes, undo must restore all of it, and the disclosed
+    /// set never includes the deletion target itself.
+    #[test]
+    fn analyze_discloses_the_same_transitive_closure_cascade_removes_and_undo_restores_it() {
+        let schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+            vec![
+                simple_view("view_one", "v_one", "sales.orders"),
+                simple_view("view_two", "v_two", "sales.v_one"),
+                simple_view("view_three", "v_three", "sales.v_two"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let target = ref_of("sales", "orders", EntityKind::Table);
+
+        let report = analyze(&schemas, &target);
+        let mut disclosed: Vec<&str> = report
+            .dependents()
+            .iter()
+            .map(|dependent| dependent.entity().name().as_str())
+            .collect();
+        disclosed.sort_unstable();
+        assert_eq!(
+            disclosed,
+            ["v_one", "v_three", "v_two"],
+            "the dialog must disclose the whole transitive chain cascade will remove, not just \
+             the one view directly on the target"
+        );
+        assert!(
+            report
+                .dependents()
+                .iter()
+                .all(|dependent| dependent.entity().name().as_str() != "orders"),
+            "the target itself is never its own dependent"
+        );
+
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+        assert!(service.schemas()[0].views().is_empty());
+        assert!(service.schemas()[0].tables().is_empty());
+
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+    }
+
+    /// F06 regression: a constraint and a table sharing a name in the
+    /// same schema — legal PostgreSQL, distinct catalogs — must not
+    /// route through the same graph lookup key. Before this fix,
+    /// `target_lookup_keys`'s catch-all built a delete target's lookup
+    /// key from schema+name alone, so a constraint named the same as an
+    /// unrelated table aliased onto that table's own incoming/outgoing
+    /// edges: deleting the constraint disclosed (and would have cascaded
+    /// into) an FK that actually targets the unrelated table.
+    #[test]
+    fn deleting_a_constraint_does_not_collide_with_a_same_named_relation_in_the_schema() {
+        use crate::model::CheckConstraintDetails;
+
+        let name_collision = Constraint::new(
+            id("con_widget_check"),
+            name("widget"),
+            ConstraintKind::Check(CheckConstraintDetails::new("id > 0", false, false).unwrap()),
+        );
+        let other = Table::new(
+            id("tbl_other"),
+            name("other"),
+            None,
+            false,
+            vec![simple_column("col_id", "id")],
+            vec![name_collision],
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let widget = simple_table("tbl_widget", "widget", vec![simple_column("col_id", "id")]);
+        let mut schemas = vec![
+            schema_with_tables("sch_sales", "sales", vec![widget, other]),
+            schema_with_tables(
+                "sch_hr",
+                "hr",
+                vec![table_with_fk(
+                    "tbl_orders",
+                    "orders",
+                    "con_fk",
+                    "orders_widget_fk",
+                    "sales.widget",
+                    false,
+                )],
+            ),
+        ];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("other"),
+            name("widget"),
+            EntityKind::Constraint,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        assert!(
+            report.dependents().is_empty(),
+            "a constraint sharing a name with an unrelated table must not inherit that \
+             table's incoming references: {:?}",
+            report.dependents()
+        );
+
+        cascade(&mut schemas, &target);
+        let orders = table_in(&schemas, "hr", "orders").expect("unrelated table stays");
+        assert!(constraint_names(orders).contains(&"orders_widget_fk"));
+        assert!(table_in(&schemas, "sales", "widget").is_some());
+        let other = table_in(&schemas, "sales", "other").expect("host table stays");
+        assert!(!constraint_names(other).contains(&"widget"));
     }
 
     #[test]
