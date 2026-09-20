@@ -247,3 +247,54 @@ them is not a decision yet and does not belong here.
   `docs/standards/VERIFICATION.md` principle 1 and AGENTS.md's "verify
   the CAUSE and the REMEDY at source... by something other than the pass
   that produced them."
+
+## `partition-key-delete-disclosure`
+
+- **Decision** — whether `columns::collect` should report a column's own
+  partitioned table as a dependent, so the delete dialog discloses the
+  `partitionKey` entry that `reconstruct_partitioning` strips, or whether
+  that disclosure waits for the column-delete surface FR-005 requires and
+  the application does not yet have.
+- **How things stand** — the mechanism is as described: the column-dependent
+  walk in `crates/core/src/editing/impact/columns.rs` reads constraints,
+  incoming foreign keys, indexes, triggers and RLS policies, and never
+  `table.partitioning()`, so a column named only in its own table's
+  partition key yields an empty dependent list while the cascade strips the
+  key anyway. Its reachability is not: no shipped surface can invoke a
+  column delete. The entity tree offers Delete for nine top-level kinds and
+  `RowKind` carries no column row; the diagram offers table, view and
+  materialized view. The dialog with an empty list is therefore something no
+  user can open against a column target — the path exists for the bridge and
+  for Rust tests.
+- **Why they stand that way** — every row the walk emits goes through one
+  closure that hardcodes `EntityRef::with_parent_table`, so by construction
+  it can emit only table-scoped siblings of the deleted column, never the
+  column's own container. The container is what the strip mutates. The walk
+  was widened twice in this cycle, each time to a sibling shape the closure
+  could already express, which is why a parent-table row was never reached.
+- **Recommendation** — KEEP. Do not add the partition-key branch now. The
+  disclosure becomes work in the same stage that lands a column-delete
+  control, because the row's label and its wording can only be chosen
+  together with the surface that opens the dialog. Recorded with that
+  condition so a later session inherits the reason rather than re-deriving
+  it. Three traps the panel verified, for whoever lands it: reusing
+  `DependencyKind::Partition` would emit a row byte-identical to a genuine
+  child-partition removal, because a table may be both a partition and
+  partitioned; a `Table` dependent pushed through the ordinary path is
+  removed and cascaded through rather than disclosed, so the branch must
+  precede the dedupe and touch neither the removal set nor the frontier;
+  and the validity property test fails a surviving `Table` dependent, so its
+  filter must key on the dependency kind rather than on the entity kind.
+- **Grade** — major, on the undecided-product-behavior axis. Ruled KEEP by
+  the operator.
+- **Where verified** — `od-gate` panel, three adversarial lenses and a
+  critic. Cause traced at source through `impact/columns.rs` in full,
+  `impact.rs`'s `reconstruct_partitioning` and `transitive_impact`,
+  `catalog.rs`'s rejection of `Table` in `with_parent_table`,
+  `model/table.rs` on partitioning and membership being combinable,
+  `workspace_model_state.rs`'s nine tree kinds, `EntityEditorHost.qml`'s
+  three diagram kinds, and `proptest_validity.rs`'s survived-cascade
+  assertion. The panel states plainly that it ran no build and no test —
+  it is read-only and the sandbox denies writes — so every verdict in it is
+  a source trace rather than a compiled result, and is recorded here as
+  such.
