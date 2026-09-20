@@ -91,3 +91,64 @@ them is not a decision yet and does not belong here.
   `#![cfg(...)]` line; the proposed remedy's own cost (orphaned
   containers under `terminate-after`) verified live by the same
   reproduction, not asserted from the panel's finding alone.
+
+---
+
+## `data-type-qualification-scope`
+
+- **Decision** — whether to add identifier-quoting composition to the
+  model layer, or a `dataType` resolution pass at load, now that
+  introspection connects with an empty `search_path` and every non-
+  `pg_catalog` type arrives schema-qualified in `dataType` (ADR-008's
+  new posture sentence).
+- **How things stand** — `crates/core/src/editing/rename/checks.rs`'s
+  `retarget_data_type` already refuses, rather than composes, a schema
+  rename whose new schema name is not `is_bare_identifier`
+  (`checks.rs:309-339`), backed by a 164-entry `NEEDS_QUOTING` table
+  sourced from PostgreSQL's own `catcode <> 'U'` keyword list
+  (`checks.rs:495-670`) and its own test
+  (`bare_identifier_accepts_only_what_format_type_would_leave_unquoted`,
+  `checks.rs:975-995`). `crates/core/src/project/semantic.rs` has no
+  `dataType` resolution pass at all — confirmed live, its only
+  `resolve`-shaped machinery is the existing foreign-key/reference
+  validation (`semantic.rs:243-281`), which never touches `dataType`.
+  `docs/reference/model-files.md`'s own "References between entities"
+  section confirms `dataType` is not reference-shaped: `DataType`
+  carries no `external` flag the way `Reference` does.
+- **Why they stand that way** — Inverting the refusal into a
+  composition rule would promote `NEEDS_QUOTING` from a refuse-list
+  into a write-list: an entry this project's table is missing (a
+  keyword a later PostgreSQL major adds, or a plain omission) would
+  then silently compose a corrupt, unquoted `dataType` instead of
+  refusing the rename with a message — worse than today's spurious
+  refusal. A `dataType` resolution pass at load would need a rule
+  stricter than "a qualified reference must resolve" to be useful, and
+  every such rule false-positives on a legitimate partial-schema
+  import — a `dataType` naming a schema the user deliberately did not
+  select is exactly the case `Reference::external` exists to mark, and
+  `DataType` has no equivalent flag for a resolution pass to consult.
+- **Recommendation** — KEEP, both: no identifier-quoting composition in
+  `crates/core/src/editing/rename/checks.rs`; no `dataType` resolution
+  pass in `crates/core/src/project/semantic.rs`. This KEEP corrects a
+  premise it would otherwise be argued on: "the editing layer is
+  solely responsible for `dataType`'s shape" is false as things stand
+  today — the editing layer itself composes and offers unquoted,
+  unvalidated qualified `dataType` strings, from
+  `crates/ui/src/edit_session_state.rs:857-867`'s `data_types()`
+  (`format!("{schema_name}.{}", …)`) into
+  `crates/ui/qml/ArgumentEditor.qml:71`'s type picker, and neither call
+  site is scheduled to change. The security-surface category this KEEP
+  would otherwise engage is not live today only because no DDL emitter
+  exists yet to splice `dataType` into SQL applied to a live database;
+  it engages the moment `specs/ddl-generation/tasks.md` tasks 10–14
+  land.
+- **Grade** — minor.
+- **Where verified** — the refusal and its keyword table verified live
+  at `crates/core/src/editing/rename/checks.rs:297-339,495-670` and its
+  own test module; the absence of a `dataType` resolution pass verified
+  live via `grep -n "dataType\|data_type\|resolve"
+  crates/core/src/project/semantic.rs` (no hits outside the existing
+  foreign-key/reference machinery); the editing-layer premise
+  correction verified live by reading
+  `crates/ui/src/edit_session_state.rs:849-871` and
+  `crates/ui/qml/ArgumentEditor.qml:55-90` directly, this session.

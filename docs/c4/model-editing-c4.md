@@ -33,7 +33,9 @@ domain seam types, not the internal fields of each entity type.
   informational out-of-model references (spec, Deletion with impact analysis;
   plan, technical approach). `DependencyKind` lists the dependent relations the
   spec names (FKs, views, triggers, partitions, sequence defaults), including
-  local constraints and indexes that depend on a deleted column.
+  local constraints, indexes, triggers, and RLS policies that depend on a
+  deleted column (spec.md's own "FKs, views, triggers, partitions" phrasing
+  already names triggers explicitly).
 - **`EditOperationService` / `CommitOutcome`** — the apply seam: a failed
   validation returns the report and never mutates the model; a success yields a
   commit outcome whose `snapshot_id` is the single ADR-011 snapshot and whose

@@ -26,12 +26,21 @@
 //!
 //! ## Column dependents are a direct model walk, not a graph query
 //!
-//! A deleted column's local constraints/indexes and incoming FK columns
-//! (task 14's column-cascade requirement) are found by [`columns::collect`]
+//! A deleted column's local constraints/indexes/triggers/RLS policies and
+//! incoming FK columns (task 14's column-cascade requirement;
+//! specs/model-editing/spec.md:75 names triggers explicitly among a
+//! delete's model-internal dependents) are found by [`columns::collect`]
 //! walking `schemas` directly — [`CrossReferenceGraph`] only indexes
 //! whole-relation and whole-routine edges (module docs above), never a
-//! single column of a constraint's or index's column list, so there is no
-//! graph edge to query for this case.
+//! single column of a constraint's, index's, trigger's, or policy's own
+//! column list or expression, so there is no graph edge to query for this
+//! case. A trigger matches via its own `UPDATE OF` column list or its
+//! `WHEN` expression; an RLS policy matches via its `USING` or
+//! `WITH CHECK` expression — both expression checks reuse
+//! [`super::rename::references_column`]'s existing conservative,
+//! fail-open-on-unparseable-text behavior (same as a CHECK constraint or
+//! an index predicate above), so a policy whose `USING` clause does not
+//! parse is treated as a dependent rather than silently skipped.
 //!
 //! ## An unowned sequence's default is also a direct model walk
 //!
@@ -116,6 +125,7 @@ pub enum DependencyKind {
     Trigger,
     Partition,
     SequenceDefault,
+    RlsPolicy,
 }
 
 /// One object on an [`ImpactReport`] (C4 `Dependent`).
@@ -1468,7 +1478,7 @@ mod tests {
         Argument, ArgumentMode, Column, ColumnGenerationRule, CompositeAttribute, CompositeType,
         Constraint, ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition,
         DeleteAction, DomainType, EntityId, EnumType, Function, Language, MatchType,
-        MaterializedView, ParallelSafety, PartitionMembership, Procedure, Reference,
+        MaterializedView, ParallelSafety, PartitionMembership, PolicyCommand, Procedure, Reference,
         ReferentialAction, RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger,
         TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
@@ -1658,6 +1668,185 @@ mod tests {
         assert_eq!(
             object_names(schemas[0].tables()[0].indexes(), Index::name),
             ["keep_index"]
+        );
+    }
+
+    /// Ruling B: a local trigger naming the deleted column in its own
+    /// `UPDATE OF` column list, or referencing it in its `WHEN` clause, is
+    /// a dependent -- and so is a local RLS policy referencing it in
+    /// either `USING` or `WITH CHECK`. An unrelated trigger/policy on the
+    /// same table is neither reported nor removed.
+    #[test]
+    fn column_cascade_reports_and_removes_local_triggers_and_rls_policies_dependent_on_the_column()
+    {
+        let trigger = |key: &str, columns: Option<Vec<&str>>, when: Option<&str>| {
+            Trigger::new(
+                id(key),
+                name(key),
+                TriggerTiming::Before,
+                vec![TriggerEvent::Update],
+                TriggerLevel::Row,
+                Reference::new("sales.audit_fn", false).unwrap(),
+                Vec::new(),
+                columns.map(|cols| cols.into_iter().map(String::from).collect()),
+                when.map(str::to_owned),
+                None,
+                None,
+                true,
+                None,
+                None,
+            )
+        };
+        let policy = |key: &str, using: Option<&str>, with_check: Option<&str>| {
+            RlsPolicy::new(
+                id(key),
+                name(key),
+                true,
+                PolicyCommand::All,
+                Vec::new(),
+                using.map(str::to_owned),
+                with_check.map(str::to_owned),
+                None,
+            )
+        };
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("id", "id"), simple_column("other", "other")],
+            Vec::new(),
+            Vec::new(),
+            vec![
+                trigger("column_list_trigger", Some(vec!["id"]), None),
+                trigger("when_trigger", None, Some("NEW.id > 0")),
+                trigger(
+                    "unrelated_trigger",
+                    Some(vec!["other"]),
+                    Some("NEW.other > 0"),
+                ),
+            ],
+            RowSecurity::new(true, false),
+            vec![
+                policy("using_policy", Some("id > 0"), None),
+                policy("check_policy", None, Some("id > 0")),
+                policy("unrelated_policy", Some("other > 0"), Some("other > 0")),
+            ],
+            None,
+            None,
+        );
+        let mut schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        let mut names: Vec<_> = report
+            .dependents()
+            .iter()
+            .map(|d| d.entity().name().as_str())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "check_policy",
+                "column_list_trigger",
+                "using_policy",
+                "when_trigger"
+            ]
+        );
+        assert!(
+            report
+                .dependents()
+                .iter()
+                .find(|d| d.entity().name().as_str() == "column_list_trigger")
+                .is_some_and(|d| d.via() == DependencyKind::Trigger)
+        );
+        assert!(
+            report
+                .dependents()
+                .iter()
+                .find(|d| d.entity().name().as_str() == "using_policy")
+                .is_some_and(|d| d.via() == DependencyKind::RlsPolicy)
+        );
+
+        cascade(&mut schemas, &target);
+        let remaining = &schemas[0].tables()[0];
+        assert_eq!(
+            object_names(remaining.triggers(), Trigger::name),
+            ["unrelated_trigger"]
+        );
+        assert_eq!(
+            object_names(remaining.rls_policies(), RlsPolicy::name),
+            ["unrelated_policy"]
+        );
+    }
+
+    /// Ruling B / the panel's specific finding: [`references_column`]
+    /// already fails open (treats unparseable text as a possible
+    /// dependency) for CHECK constraints and index predicates; widening
+    /// column-delete discovery into RLS policies inherits the identical
+    /// fail-open behavior for a `USING` clause that does not parse --
+    /// pinned here as a decision, not left for the next reader to
+    /// discover as a surprise. An unterminated string literal is what
+    /// makes `checks::identifiers` return `None`.
+    #[test]
+    fn column_cascade_fail_open_deletes_an_rls_policy_whose_using_clause_does_not_parse() {
+        let policy = RlsPolicy::new(
+            id("unparseable_policy"),
+            name("unparseable_policy"),
+            true,
+            PolicyCommand::All,
+            Vec::new(),
+            Some("id > 0 AND note = 'unterminated".to_owned()),
+            None,
+            None,
+        );
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("id", "id")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(true, false),
+            vec![policy],
+            None,
+            None,
+        );
+        let mut schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        assert_eq!(
+            report
+                .dependents()
+                .iter()
+                .map(|d| d.entity().name().as_str())
+                .collect::<Vec<_>>(),
+            ["unparseable_policy"],
+            "an unparseable USING clause must fail open, exactly as it already does for a CHECK \
+             constraint or an index predicate"
+        );
+
+        cascade(&mut schemas, &target);
+        assert!(
+            schemas[0].tables()[0].rls_policies().is_empty(),
+            "the fail-open match means the policy is silently deleted along with the column, \
+             not merely reported"
         );
     }
 

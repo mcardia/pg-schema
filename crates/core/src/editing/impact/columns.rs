@@ -1,5 +1,7 @@
-//! Column dependencies recorded directly in constraint and index fields.
-//! The impact report is also the cascade's source of removal identities.
+//! Column dependencies recorded directly in constraint, index, trigger, and
+//! RLS policy fields (specs/model-editing/spec.md:75 names triggers
+//! explicitly among a delete's model-internal dependents). The impact
+//! report is also the cascade's source of removal identities.
 
 use super::{DependencyKind, Dependent, EntityKind, EntityRef, push_unique, table_scoped_parent};
 use crate::editing::rename::references_column;
@@ -31,7 +33,10 @@ pub(super) fn collect(
                             name.clone(),
                             kind,
                         )
-                        .expect("constraint and index identities are table-scoped"),
+                        .expect(
+                            "constraint, index, trigger, and RLS policy identities are \
+                             table-scoped",
+                        ),
                         via,
                     ),
                 );
@@ -60,6 +65,32 @@ pub(super) fn collect(
                             .is_some_and(|text| references_column(text, column))
                     {
                         add(index.name(), EntityKind::Index, DependencyKind::Index);
+                    }
+                }
+                for trigger in table.triggers() {
+                    if trigger
+                        .columns()
+                        .is_some_and(|cols| cols.iter().any(|c| c == column))
+                        || trigger
+                            .when_expression()
+                            .is_some_and(|text| references_column(text, column))
+                    {
+                        add(trigger.name(), EntityKind::Trigger, DependencyKind::Trigger);
+                    }
+                }
+                for policy in table.rls_policies() {
+                    if policy
+                        .using_expression()
+                        .is_some_and(|text| references_column(text, column))
+                        || policy
+                            .with_check_expression()
+                            .is_some_and(|text| references_column(text, column))
+                    {
+                        add(
+                            policy.name(),
+                            EntityKind::RlsPolicy,
+                            DependencyKind::RlsPolicy,
+                        );
                     }
                 }
             }
