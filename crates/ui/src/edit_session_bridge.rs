@@ -1388,6 +1388,7 @@ use crate::workspace_model::qobject::WorkspaceModel;
 
 /// The backing Rust struct for [`qobject::EditSessionBridge`].
 pub struct EditSessionBridgeRust {
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
     state: EditSessionState,
     name: QString,
     comment: QString,
@@ -1623,11 +1624,32 @@ impl Default for EditSessionBridgeRust {
             can_undo: false,
             can_redo: false,
             workspace_thread: None,
+            confirmed_workspace: None,
         }
     }
 }
 
 impl qobject::EditSessionBridge {
+    pub fn configure_confirmed_workspace(
+        mut self: Pin<&mut Self>,
+        workspace: crate::confirmed_workspace::ConfirmedWorkspace,
+    ) {
+        self.as_mut().rust_mut().confirmed_workspace = Some(workspace);
+    }
+
+    pub fn refresh_confirmed_workspace(mut self: Pin<&mut Self>, restore: bool) {
+        if restore
+            && let Some(snapshot) = self
+                .confirmed_workspace
+                .as_ref()
+                .and_then(|workspace| workspace.current())
+        {
+            self.as_mut()
+                .state_mut()
+                .apply_live_model(snapshot.schemas, snapshot.extensions);
+        }
+        self.sync_from_state();
+    }
     pub fn new() -> cxx::UniquePtr<Self> {
         qobject::edit_session_bridge_new()
     }
@@ -1650,6 +1672,14 @@ impl qobject::EditSessionBridge {
     }
 
     fn hand_off_workspace_refresh(self: Pin<&mut Self>) {
+        if let Some(workspace) = &self.confirmed_workspace {
+            workspace.commit_model(
+                self.state().service().schemas().to_vec(),
+                self.state().service().extensions().to_vec(),
+                &self.state().changed_diagram_node_ids(),
+            );
+            return;
+        }
         let Some(thread) = self.workspace_thread.clone() else {
             return;
         };
@@ -3442,6 +3472,15 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn confirm_delete(mut self: Pin<&mut Self>) -> bool {
+        if let Some(snapshot) = self
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current())
+        {
+            self.as_mut()
+                .state_mut()
+                .apply_live_model(snapshot.schemas, snapshot.extensions);
+        }
         let locked = *self.as_ref().editing_locked();
         self.as_mut().state_mut().set_editing_locked(locked);
         let result = self.as_mut().state_mut().confirm_delete();
@@ -3473,6 +3512,15 @@ impl qobject::EditSessionBridge {
 
     pub fn confirm(mut self: Pin<&mut Self>) -> bool {
         self.as_mut().flush_editor_qproperties();
+        if let Some(snapshot) = self
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current())
+        {
+            self.as_mut()
+                .state_mut()
+                .apply_live_model(snapshot.schemas, snapshot.extensions);
+        }
         let locked = *self.as_ref().editing_locked();
         self.as_mut().state_mut().set_editing_locked(locked);
         let result = self.as_mut().state_mut().confirm();
@@ -3503,6 +3551,23 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn undo(mut self: Pin<&mut Self>) -> bool {
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            if *self.editing_locked() {
+                return false;
+            }
+            // Fire-and-let-the-observer-propagate — mirrors `confirm()`'s
+            // own confirmed_workspace branch above (`hand_off_workspace_refresh`
+            // calls `workspace.commit_model(...)` and returns with no
+            // explicit local refresh). `workspace.undo()` already drives
+            // `ConfirmedWorkspace::restore`'s own observer
+            // (`crates/app/src/project_wiring.rs`'s `state.observe(...)`),
+            // which queues exactly one `refresh_confirmed_workspace` call
+            // back onto this bridge's own Qt thread. Calling it again here,
+            // synchronously, made one logical undo drive two refreshes —
+            // a stage-2 cascade finding on
+            // `plans/plan-readiness-fixes-code-quality.md` step 1.
+            return workspace.undo();
+        }
         let locked = *self.as_ref().editing_locked();
         self.as_mut().state_mut().set_editing_locked(locked);
         let restored = self.as_mut().state_mut().undo();
@@ -3514,6 +3579,13 @@ impl qobject::EditSessionBridge {
     }
 
     pub fn redo(mut self: Pin<&mut Self>) -> bool {
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            if *self.editing_locked() {
+                return false;
+            }
+            // See `undo()`'s own comment above — identical reasoning.
+            return workspace.redo();
+        }
         let locked = *self.as_ref().editing_locked();
         self.as_mut().state_mut().set_editing_locked(locked);
         let restored = self.as_mut().state_mut().redo();
@@ -3911,8 +3983,16 @@ impl qobject::EditSessionBridge {
         let dismiss_notice_key =
             QString::from(self.as_ref().state().dismiss_notice_key().unwrap_or(""));
         let locked = *self.as_ref().editing_locked() || self.as_ref().state().editing_locked();
-        let can_undo = !locked && self.as_ref().state().service().can_undo();
-        let can_redo = !locked && self.as_ref().state().service().can_redo();
+        let can_undo = !locked
+            && self.confirmed_workspace.as_ref().map_or_else(
+                || self.as_ref().state().service().can_undo(),
+                |workspace| workspace.can_undo(),
+            );
+        let can_redo = !locked
+            && self.confirmed_workspace.as_ref().map_or_else(
+                || self.as_ref().state().service().can_redo(),
+                |workspace| workspace.can_redo(),
+            );
         let diagnostics_revision = self.as_ref().diagnostics_revision().wrapping_add(1);
         let columns_revision = self.as_ref().columns_revision().wrapping_add(1);
 
@@ -4875,5 +4955,95 @@ mod tests {
 
         assert!(bridge.pin_mut().confirm());
         assert!(bridge.confirm_succeeded());
+    }
+
+    // -- confirmed_workspace-wired undo()/redo(): exactly one refresh, not
+    // two (stage-2 cascade finding on
+    // `plans/plan-readiness-fixes-code-quality.md` step 1, TASK C item 4).
+    // No observer is registered on `workspace` here — unlike production's
+    // `crates/app/src/project_wiring.rs`, which always wires one — so a
+    // synchronous, redundant local refresh inside `undo()`/`redo()` is the
+    // only way this bridge's own retained model could pick up the
+    // restored snapshot in this test. Before the fix, `undo()` called
+    // `self.refresh_confirmed_workspace(restored)` directly, which
+    // synced this bridge's own state regardless of any observer; after
+    // the fix, `undo()`/`redo()` fire-and-let-the-observer-propagate,
+    // exactly like `confirm()`'s own, already-established
+    // confirmed_workspace branch — so with no observer wired, this
+    // bridge's own retained model must stay exactly as `bind_service`
+    // left it. -----------------------------------------------------------
+
+    #[test]
+    fn confirmed_workspace_undo_does_not_synchronously_refresh_this_bridge() {
+        use crate::confirmed_workspace::ConfirmedWorkspace;
+        use pg_schema_core::layout::LayoutSnapshot;
+
+        let with_table = schema_with_table("sch_sales", "sales", simple_table());
+        let without_table = empty_schema("sch_sales", "sales");
+
+        let workspace = ConfirmedWorkspace::default();
+        workspace.install(vec![with_table], Vec::new(), LayoutSnapshot::new());
+        // A confirmed delete of "orders" — undo() below must bring it
+        // back only through the observer, never synchronously.
+        workspace.commit_model(vec![without_table.clone()], Vec::new(), &[]);
+
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge
+            .pin_mut()
+            .bind_service(EditOperationService::new(vec![without_table], Vec::new()));
+        bridge.pin_mut().configure_confirmed_workspace(workspace);
+
+        assert!(
+            bridge.pin_mut().undo(),
+            "the confirmed_workspace's own history has a real step to undo"
+        );
+        assert!(
+            !bridge
+                .pin_mut()
+                .load_table(&QString::from("sales"), &QString::from("orders")),
+            "undo() must not itself, synchronously, re-apply the restored snapshot onto this \
+             bridge's own retained model — only the workspace's own registered observer may do \
+             that; a stray synchronous refresh here is exactly the double-refresh this test \
+             guards against"
+        );
+    }
+
+    #[test]
+    fn confirmed_workspace_redo_does_not_synchronously_refresh_this_bridge() {
+        use crate::confirmed_workspace::ConfirmedWorkspace;
+        use pg_schema_core::layout::LayoutSnapshot;
+
+        let with_table = schema_with_table("sch_sales", "sales", simple_table());
+        let without_table = empty_schema("sch_sales", "sales");
+
+        let workspace = ConfirmedWorkspace::default();
+        workspace.install(
+            vec![without_table.clone()],
+            Vec::new(),
+            LayoutSnapshot::new(),
+        );
+        // A confirmed create of "orders" — redo() below (after undoing
+        // it away) must bring it back only through the observer.
+        workspace.commit_model(vec![with_table], Vec::new(), &[]);
+        assert!(workspace.undo(), "sanity: back at the table-less baseline");
+
+        let mut bridge = qobject::EditSessionBridge::new();
+        bridge
+            .pin_mut()
+            .bind_service(EditOperationService::new(vec![without_table], Vec::new()));
+        bridge.pin_mut().configure_confirmed_workspace(workspace);
+
+        assert!(
+            bridge.pin_mut().redo(),
+            "the confirmed_workspace's own history has a real step to redo"
+        );
+        assert!(
+            !bridge
+                .pin_mut()
+                .load_table(&QString::from("sales"), &QString::from("orders")),
+            "redo() must not itself, synchronously, re-apply the restored snapshot onto this \
+             bridge's own retained model — only the workspace's own registered observer may do \
+             that"
+        );
     }
 }

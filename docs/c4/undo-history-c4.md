@@ -15,10 +15,10 @@ to the spec set. It carries no PlantUML.
   `naming-registry.md`). The C3 connects to platform containers by their canonical
   registry aliases.
 - **C4 Code:** generated. `plan.md` fixes a concrete, generic data structure — a
-  capped `History<T>` with a cursor, `push` / `undo` / `redo` / `reset_to_baseline`
-  and `can_undo` / `can_redo`, a named capacity constant (default 100), values-not-
-  deltas storage, and version-stamped paired state — so a code view depicts real
-  code-level detail rather than inventing it.
+  capped `History<T>` with a cursor, `push` / `undo` / `redo` / `reset_to_baseline` /
+  `replace_current` and `can_undo` / `can_redo`, a named capacity constant (default
+  100), values-not-deltas storage, and version-stamped paired state — so a code view
+  depicts real code-level detail rather than inventing it.
 
 ## Container zoomed (C3)
 
@@ -42,8 +42,8 @@ The C3 view zooms into three platform containers this feature touches:
 
 - **`History<T>`** — the generic capped stack plus cursor: `entries: Vec<T>` and a
   `cursor`, with `new` / `default`, `len` / `is_empty` / `current`, `push`, `undo`,
-  `redo`, `can_undo` / `can_redo` and `reset_to_baseline` (plan, technical approach;
-  spec, "History stack"). The struct itself carries no trait bound; it derives
+  `redo`, `can_undo` / `can_redo`, `reset_to_baseline` and `replace_current` (plan,
+  technical approach; spec, "History stack"). The struct itself carries no trait bound; it derives
   `Clone`, which reflects ADR-011's delegated memory-strategy procedure — implement
   over plain `Clone` first, and only switch the paired state's collections to the
   `im` crate if the benchmark crosses the 5 ms / 200 MB thresholds, a change

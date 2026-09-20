@@ -564,6 +564,10 @@ pub mod qobject {
 /// leaves them correct with no explicit sync needed at construction.
 #[derive(Default)]
 pub struct DiagramLayoutControllerRust {
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
+    schema_id: Option<EntityId>,
+    last_job_guard: Option<crate::confirmed_workspace::WorkspaceGuard>,
+    workspace_generation: u64,
     submit: Option<LayoutJobSubmitter>,
     table_thread: Option<Box<CxxQtThread<DiagramTableModel>>>,
     connector_thread: Option<Box<CxxQtThread<DiagramConnectorModel>>>,
@@ -580,6 +584,54 @@ pub struct DiagramLayoutControllerRust {
 }
 
 impl qobject::DiagramLayoutController {
+    fn workspace_guard(mut self: Pin<&mut Self>) -> crate::confirmed_workspace::WorkspaceGuard {
+        let guard = self
+            .confirmed_workspace
+            .as_ref()
+            .map(|workspace| {
+                self.schema_id
+                    .as_ref()
+                    .map_or_else(|| workspace.guard(), |id| workspace.schema_guard(id))
+            })
+            .unwrap_or_default();
+        self.as_mut().rust_mut().last_job_guard = Some(guard.clone());
+        guard
+    }
+
+    pub(crate) fn has_stale_confirmed_job(&self) -> bool {
+        self.last_job_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.is_current())
+    }
+
+    fn workspace_is_current(&self) -> bool {
+        self.confirmed_workspace
+            .as_ref()
+            .is_none_or(|workspace| workspace.generation() == self.workspace_generation)
+    }
+
+    fn schema_snapshot(&self, snapshot: &LayoutSnapshot) -> LayoutSnapshot {
+        let mut own = LayoutSnapshot::new();
+        own.set_layout_mode(snapshot.layout_mode());
+        if let Some(graph) = &self.graph {
+            for node in graph.nodes() {
+                if let Some(position) = snapshot.position_of(node.id()) {
+                    own.set_position(position.clone());
+                }
+            }
+        }
+        own
+    }
+
+    pub fn configure_confirmed_workspace(
+        mut self: Pin<&mut Self>,
+        workspace: crate::confirmed_workspace::ConfirmedWorkspace,
+        schema_id: EntityId,
+    ) {
+        self.as_mut().rust_mut().schema_id = Some(schema_id);
+        self.as_mut().rust_mut().workspace_generation = workspace.generation();
+        self.as_mut().rust_mut().confirmed_workspace = Some(workspace);
+    }
     /// Constructs a new, unconfigured instance on the heap — see
     /// `crate::definitions_model::qobject::DefinitionsModel::new`'s
     /// identical doc for the full rationale.
@@ -652,21 +704,39 @@ impl qobject::DiagramLayoutController {
 
         self.as_mut().rust_mut().graph = Some(graph.clone());
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_layout_job(
             &submit,
             graph,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
+                        let initial =
+                            full_snapshot_for_reset(&arrangement, &controller.layout_snapshot);
+                        if let Some(workspace) = &controller.confirmed_workspace {
+                            workspace.initialize_layout(&initial);
+                        }
                         controller.as_mut().rust_mut().arrangement = Some(arrangement);
                     },
                 );
@@ -692,6 +762,9 @@ impl qobject::DiagramLayoutController {
     /// `node_id`..." section has the full reasoning for treating those two
     /// cases differently.
     pub fn drag_table(mut self: Pin<&mut Self>, node_id: &QString, x: f64, y: f64) {
+        if !self.workspace_is_current() {
+            return;
+        }
         let Ok(dragged) = EntityId::new(node_id.to_string()) else {
             return;
         };
@@ -721,6 +794,7 @@ impl qobject::DiagramLayoutController {
             .expect("DiagramLayoutController::configure must be called before use")
             .clone();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_drag_reroute_job(
             &submit,
             graph,
@@ -728,9 +802,15 @@ impl qobject::DiagramLayoutController {
             dragged,
             position,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let connector_guard = guard.clone();
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(outcome.connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(outcome.connectors);
+                        }
                     });
             }),
         );
@@ -764,6 +844,9 @@ impl qobject::DiagramLayoutController {
     /// wired in" module-doc section for how this compares with
     /// `reset_layout`'s own before/after commit pair.
     pub fn commit_table_drag(mut self: Pin<&mut Self>, node_id: &QString, x: f64, y: f64) {
+        if !self.workspace_is_current() {
+            return;
+        }
         let Ok(dragged) = EntityId::new(node_id.to_string()) else {
             return;
         };
@@ -814,8 +897,13 @@ impl qobject::DiagramLayoutController {
         let before = full_snapshot_for_reset(&arrangement, &self.layout_snapshot);
         let mut after = before.clone();
         after.set_position(NodePosition::new(dragged.clone(), position, true));
-        self.as_mut().rust_mut().history.commit_if_changed(before);
-        self.as_mut().rust_mut().history.commit(after);
+        if self.confirmed_workspace.is_none() {
+            self.as_mut().rust_mut().history.commit_if_changed(before);
+            self.as_mut().rust_mut().history.commit(after.clone());
+        }
+        if let Some(workspace) = &self.confirmed_workspace {
+            workspace.commit_layout(self.schema_snapshot(&after));
+        }
         self.as_mut().sync_layout_properties();
 
         self.as_mut()
@@ -840,6 +928,7 @@ impl qobject::DiagramLayoutController {
             .clone();
         let controller_thread = self.as_mut().qt_thread();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_drag_reroute_job(
             &submit,
             graph,
@@ -847,17 +936,29 @@ impl qobject::DiagramLayoutController {
             dragged,
             position,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let new_arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
                         let mut rust_mut = controller.as_mut().rust_mut();
                         rust_mut.arrangement = Some(new_arrangement);
                         rust_mut.commit_job = None;
@@ -896,6 +997,9 @@ impl qobject::DiagramLayoutController {
     /// `#[qproperty]` (module doc's "Task 22 amendment" section) so a QML
     /// binding over it reflects this call immediately.
     pub fn set_automatic_layout_mode(mut self: Pin<&mut Self>, automatic: bool) {
+        if !self.workspace_is_current() {
+            return;
+        }
         let mode = if automatic {
             LayoutMode::Automatic
         } else {
@@ -905,6 +1009,9 @@ impl qobject::DiagramLayoutController {
             .rust_mut()
             .layout_snapshot
             .set_layout_mode(mode);
+        if let Some(workspace) = &self.confirmed_workspace {
+            workspace.commit_layout_mode(mode);
+        }
         self.as_mut().sync_layout_properties();
     }
 
@@ -954,6 +1061,9 @@ impl qobject::DiagramLayoutController {
     /// already committed as its `after` entry, pushing a redundant
     /// duplicate.
     pub fn reset_layout(mut self: Pin<&mut Self>) {
+        if !self.workspace_is_current() {
+            return;
+        }
         let Some(graph) = self.graph.clone() else {
             return;
         };
@@ -971,7 +1081,9 @@ impl qobject::DiagramLayoutController {
             Some(arrangement) => full_snapshot_for_reset(arrangement, &self.layout_snapshot),
             None => self.layout_snapshot.clone(),
         };
-        self.as_mut().rust_mut().history.commit_if_changed(before);
+        if self.confirmed_workspace.is_none() {
+            self.as_mut().rust_mut().history.commit_if_changed(before);
+        }
         self.as_mut().sync_layout_properties();
 
         let submit = self
@@ -992,26 +1104,44 @@ impl qobject::DiagramLayoutController {
         let controller_thread = self.as_mut().qt_thread();
         let current_mode = self.layout_snapshot.layout_mode();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_layout_job(
             &submit,
             graph,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let arrangement = arrangement_from_outcome(&outcome);
                 let after = snapshot_after_reset(current_mode, &outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
                         let mut rust_mut = controller.as_mut().rust_mut();
                         rust_mut.arrangement = Some(arrangement);
-                        rust_mut.history.commit(after.clone());
+                        if rust_mut.confirmed_workspace.is_none() {
+                            rust_mut.history.commit(after.clone());
+                        }
                         rust_mut.layout_snapshot = after;
+                        if let Some(workspace) = &rust_mut.confirmed_workspace {
+                            workspace.commit_layout(rust_mut.layout_snapshot.clone());
+                        }
                         controller.as_mut().sync_layout_properties();
                     },
                 );
@@ -1034,6 +1164,13 @@ impl qobject::DiagramLayoutController {
     /// stale rows after this undo's own restored arrangement has already
     /// landed.
     pub fn undo_layout(mut self: Pin<&mut Self>) {
+        if !self.workspace_is_current() {
+            return;
+        }
+        if let Some(workspace) = &self.confirmed_workspace {
+            workspace.undo();
+            return;
+        }
         let Some(graph) = self.graph.clone() else {
             return;
         };
@@ -1070,22 +1207,35 @@ impl qobject::DiagramLayoutController {
         let controller_thread = self.as_mut().qt_thread();
         let snapshot_for_apply = restored.clone();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_outcome_for_snapshot_job(
             &submit,
             graph,
             restored,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
                         let mut rust_mut = controller.as_mut().rust_mut();
                         rust_mut.arrangement = Some(arrangement);
                         rust_mut.layout_snapshot = snapshot_for_apply;
@@ -1144,22 +1294,35 @@ impl qobject::DiagramLayoutController {
         let controller_thread = self.as_mut().qt_thread();
         let snapshot_for_apply = snapshot.clone();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_outcome_for_snapshot_job(
             &submit,
             graph,
             snapshot,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
                         let mut rust_mut = controller.as_mut().rust_mut();
                         rust_mut.arrangement = Some(arrangement);
                         rust_mut.layout_snapshot = snapshot_for_apply;
@@ -1218,22 +1381,35 @@ impl qobject::DiagramLayoutController {
         let controller_thread = self.as_mut().qt_thread();
         let snapshot_for_apply = next.clone();
 
+        let guard = self.as_mut().workspace_guard();
         let handle = submit_outcome_for_snapshot_job(
             &submit,
             graph,
             next,
             Box::new(move |outcome: DiagramLayoutOutcome| {
+                if !guard.is_current() {
+                    return;
+                }
+                let table_guard = guard.clone();
+                let connector_guard = guard.clone();
                 let arrangement = arrangement_from_outcome(&outcome);
                 let DiagramLayoutOutcome { tables, connectors } = outcome;
                 let _ = table_thread.queue(move |mut model: Pin<&mut DiagramTableModel>| {
-                    model.as_mut().set_rows(tables);
+                    if table_guard.is_current() {
+                        model.as_mut().set_rows(tables);
+                    }
                 });
                 let _ =
                     connector_thread.queue(move |mut model: Pin<&mut DiagramConnectorModel>| {
-                        model.as_mut().set_rows(connectors);
+                        if connector_guard.is_current() {
+                            model.as_mut().set_rows(connectors);
+                        }
                     });
                 let _ = controller_thread.queue(
                     move |mut controller: Pin<&mut qobject::DiagramLayoutController>| {
+                        if !guard.is_current() {
+                            return;
+                        }
                         let mut rust_mut = controller.as_mut().rust_mut();
                         rust_mut.arrangement = Some(arrangement);
                         rust_mut.layout_snapshot = snapshot_for_apply;
@@ -1277,7 +1453,10 @@ impl qobject::DiagramLayoutController {
     /// again.
     fn sync_layout_properties(mut self: Pin<&mut Self>) {
         let automatic = self.layout_snapshot.layout_mode() == LayoutMode::Automatic;
-        let can_undo = self.history.can_undo();
+        let can_undo = self
+            .confirmed_workspace
+            .as_ref()
+            .map_or_else(|| self.history.can_undo(), |workspace| workspace.can_undo());
         self.as_mut().set_is_automatic_layout_mode(automatic);
         self.as_mut().set_can_undo_layout(can_undo);
     }

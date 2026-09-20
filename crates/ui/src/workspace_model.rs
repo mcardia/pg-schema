@@ -494,6 +494,7 @@ struct DiagramTabResources {
 /// struct retains.
 #[derive(Default)]
 pub struct WorkspaceModelRust {
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
     state: WorkspaceModelState,
     has_model: bool,
     editing_locked: bool,
@@ -537,6 +538,75 @@ fn retire_diagram_tabs(rust: &mut WorkspaceModelRust, new_tabs: Vec<DiagramTabRe
 }
 
 impl qobject::WorkspaceModel {
+    pub fn configure_confirmed_workspace(
+        mut self: Pin<&mut Self>,
+        workspace: crate::confirmed_workspace::ConfirmedWorkspace,
+    ) {
+        self.as_mut().rust_mut().confirmed_workspace = Some(workspace);
+    }
+
+    /// Reconciles this bridge's retained model/diagram tabs with
+    /// [`crate::confirmed_workspace::ConfirmedWorkspace::current`] —
+    /// `crate::project_wiring::wire_confirmed_workspace`'s own observer
+    /// queues this onto this bridge's own Qt thread whenever the shared
+    /// workspace restores (undo/redo, or — via
+    /// [`crate::confirmed_workspace::ConfirmedWorkspace::commit_model`] — a
+    /// confirmed edit), always with an empty `added_ids`
+    /// ([`Self::apply_model`]'s only production call site: see its own
+    /// doc). Per tab, `model_changed` compares the pre-call retained
+    /// schema against the post-call one *by value*: a deletion, an
+    /// addition, a rename, or any other structural change all make it
+    /// `true`, and a `true` `model_changed` alone already forces
+    /// `load_graph` — a full graph replacement, so a deleted node/
+    /// connector is simply absent from the graph handed to it. This is
+    /// the mechanism that actually delivers F11
+    /// (`plans/plan-readiness-fixes-code-quality.md` step 3: "Deleted
+    /// tables and connectors disappear; undo restores them") for the
+    /// shipped binary — see this file's own test module for its
+    /// regression coverage.
+    pub fn restore_confirmed_workspace(mut self: Pin<&mut Self>) {
+        let Some(snapshot) = self
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current())
+        else {
+            return;
+        };
+        let previous = self.state.schemas().to_vec();
+        if previous != snapshot.schemas || self.extensions != snapshot.extensions {
+            self.as_mut()
+                .apply_model(snapshot.schemas.clone(), snapshot.extensions, &[]);
+        }
+        let shared = self
+            .confirmed_workspace
+            .clone()
+            .expect("confirmed_workspace is Some: the early return above already required it");
+        for (tab, schema) in self
+            .as_mut()
+            .rust_mut()
+            .diagram_tabs
+            .iter_mut()
+            .zip(&snapshot.schemas)
+        {
+            tab.controller
+                .pin_mut()
+                .configure_confirmed_workspace(shared.clone(), schema.id().clone());
+            let model_changed = previous.iter().find(|old| old.id() == schema.id()) != Some(schema);
+            let own_layout = crate::confirmed_workspace::schema_layout(schema, &snapshot.layout);
+            let layout_changed =
+                crate::confirmed_workspace::schema_layout(schema, tab.controller.layout_snapshot())
+                    != own_layout;
+            let stale = tab.controller.has_stale_confirmed_job();
+            if model_changed || (stale && own_layout.node_count() == 0) {
+                tab.controller
+                    .pin_mut()
+                    .load_graph(layout_graph_for_schema(schema));
+            }
+            if model_changed || layout_changed || stale {
+                tab.controller.pin_mut().restore_saved_layout(own_layout);
+            }
+        }
+    }
     /// Constructs a new instance on the heap — see the module doc's "No
     /// `configure()` step" section.
     pub fn new() -> cxx::UniquePtr<Self> {
@@ -551,6 +621,20 @@ impl qobject::WorkspaceModel {
     /// it reaches here. Plain Rust method, never `#[qinvokable]` — QML
     /// never calls this directly.
     pub fn set_model(mut self: Pin<&mut Self>, schemas: Vec<SchemaModel>) {
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            let same = workspace.current().is_some_and(|snapshot| {
+                snapshot.schemas == schemas && snapshot.extensions == self.extensions
+            });
+            if !same {
+                workspace.install(
+                    schemas.clone(),
+                    self.extensions.clone(),
+                    self.pending_layout.clone().unwrap_or_default(),
+                );
+            }
+            self.as_mut().rust_mut().pending_layout =
+                workspace.current().map(|snapshot| snapshot.layout);
+        }
         unsafe {
             self.as_mut().begin_reset_model();
         }
@@ -567,6 +651,13 @@ impl qobject::WorkspaceModel {
             self.as_mut().end_reset_model();
         }
         self.as_mut().rebuild_diagram_tabs();
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            for tab in &mut self.as_mut().rust_mut().diagram_tabs {
+                tab.controller
+                    .pin_mut()
+                    .configure_confirmed_workspace(workspace.clone(), tab.schema_id.clone());
+            }
+        }
         self.as_mut().rust_mut().pending_layout = None;
         if let Some(binder) = self.edit_session_binder.clone() {
             binder(self.state.schemas().to_vec(), self.extensions.clone());
@@ -726,6 +817,7 @@ impl qobject::WorkspaceModel {
                 schema,
                 submit.clone(),
                 pending_layout.clone(),
+                self.confirmed_workspace.clone(),
             ));
         }
 
@@ -739,6 +831,28 @@ impl qobject::WorkspaceModel {
     /// a tab built the same way [`Self::rebuild_diagram_tabs`] builds one
     /// schema; deleted schemas' tabs are retired. Does **not** rebind the
     /// edit session — the session is the source of these schemas.
+    ///
+    /// [`Self::sync_diagram_tabs_after_edit`] only ever re-places a
+    /// surviving tab whose graph *gained* one of `added_ids` — it never
+    /// tries to detect a diagram node a deletion *removed*. This is not a
+    /// gap: this method's own one production caller,
+    /// [`Self::restore_confirmed_workspace`], already forces every changed
+    /// schema's own tab through a full `load_graph` (see that method's own
+    /// doc), a deletion included, immediately after this method returns.
+    /// An earlier revision (F11, `plans/plan-readiness-fixes-code-quality.md`
+    /// step 3) duplicated that detection here too, threading a
+    /// `previous_schemas` snapshot through this method solely to compare
+    /// it against the post-edit schema — a stage-2 review proved that
+    /// branch dead in the shipped binary: `restore_confirmed_workspace`'s
+    /// own `model_changed` check compares the exact same pre-/post-edit
+    /// schema pair, is necessarily `true` whenever a deletion would have
+    /// made the branch here true, and its own `load_graph` call —
+    /// cancelling any job this method's own tab may have just submitted
+    /// (`DiagramLayoutController::load_graph`'s own "Cancels a still-
+    /// running previous load_graph job ... first") — runs immediately
+    /// afterward. The real regression coverage for a deleted node/
+    /// connector leaving the diagram now lives on
+    /// `restore_confirmed_workspace` itself (this file's own test module).
     pub fn apply_model(
         mut self: Pin<&mut Self>,
         schemas: Vec<SchemaModel>,
@@ -764,6 +878,12 @@ impl qobject::WorkspaceModel {
         self.as_mut().sync_diagram_tabs_after_edit(added_ids);
     }
 
+    /// Refreshes each existing diagram tab whose own schema gained one of
+    /// `added_ids` — [`Self::apply_model`]'s own doc explains why no
+    /// removal-detection branch lives here: this method's own one
+    /// production caller, [`Self::restore_confirmed_workspace`], already
+    /// re-`load_graph`s every changed tab (deletions included) right after
+    /// this method returns.
     fn sync_diagram_tabs_after_edit(mut self: Pin<&mut Self>, added_ids: &[EntityId]) {
         let Some(submit) = self.diagram_layout_submit.clone() else {
             return;
@@ -779,14 +899,20 @@ impl qobject::WorkspaceModel {
             {
                 let mut tab = previous.remove(index);
                 let graph = layout_graph_for_schema(schema);
-                if added_ids.iter().any(|id| graph.node(id).is_some()) {
+                let gained = added_ids.iter().any(|id| graph.node(id).is_some());
+                if gained {
                     tab.controller
                         .pin_mut()
                         .apply_incremental_placement(graph, added_ids);
                 }
                 next_tabs.push(tab);
             } else {
-                next_tabs.push(build_diagram_tab(schema, submit.clone(), None));
+                next_tabs.push(build_diagram_tab(
+                    schema,
+                    submit.clone(),
+                    None,
+                    rust.confirmed_workspace.clone(),
+                ));
             }
         }
         if !previous.is_empty() {
@@ -978,6 +1104,7 @@ fn build_diagram_tab(
     schema: &SchemaModel,
     submit: LayoutJobSubmitter,
     pending_layout: Option<LayoutSnapshot>,
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
 ) -> DiagramTabResources {
     let graph = layout_graph_for_schema(schema);
     let mut controller = DiagramLayoutController::new();
@@ -988,6 +1115,11 @@ fn build_diagram_tab(
         table_model.pin_mut().qt_thread(),
         connector_model.pin_mut().qt_thread(),
     );
+    if let Some(workspace) = confirmed_workspace {
+        controller
+            .pin_mut()
+            .configure_confirmed_workspace(workspace, schema.id().clone());
+    }
     controller.pin_mut().load_graph(graph);
     if let Some(snapshot) = pending_layout {
         controller.pin_mut().restore_saved_layout(snapshot);
@@ -1081,12 +1213,429 @@ mod tests {
 
     use pg_schema_core::layout::{LayoutSnapshot, LayoutStore, LayoutStoreError};
     use pg_schema_core::model::{
-        AccessMethod, ColumnOrExpression, Constraint, ConstraintKind, Deferrability, EntityId,
-        Extension, ExtensionVersion, Index, IndexColumn, ObjectName, PartitionMembership,
-        PolicyCommand, Reference, RlsPolicy, RowSecurity, SchemaModel, Table, Trigger,
-        TriggerEvent, TriggerLevel, TriggerTiming,
+        AccessMethod, ColumnOrExpression, Constraint, ConstraintKind, Deferrability, DeleteAction,
+        EntityId, Extension, ExtensionVersion, Index, IndexColumn, MatchType, ObjectName,
+        PartitionMembership, PolicyCommand, Reference, ReferentialAction, RlsPolicy, RowSecurity,
+        SchemaModel, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming,
     };
     use pg_schema_core::ports::CancellationHandle;
+
+    #[test]
+    fn delayed_second_schema_restore_survives_first_schema_drag() {
+        use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QUrl};
+        use pg_schema_core::layout::{NodePosition, Position};
+        type Job = Box<dyn FnOnce() + Send>;
+        unsafe {
+            std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+        }
+        let mut app = QGuiApplication::new();
+        let mut timer = QQmlApplicationEngine::new();
+        timer.pin_mut().load_data(&QByteArray::from("import QtQuick\nTimer { interval: 1; running: true; repeat: true; onTriggered: Qt.quit() }"), &QUrl::from("file:///delayed_restore.qml"));
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queued = jobs.clone();
+        let schemas = vec![
+            schema_model("a", &["first"]),
+            schema_model("b", &["second"]),
+        ];
+        let first = schemas[0].tables()[0].id().clone();
+        let second = schemas[1].tables()[0].id().clone();
+        let mut layout = LayoutSnapshot::new();
+        for id in [&first, &second] {
+            layout.set_position(NodePosition::new(
+                id.clone(),
+                Position::new(50.0, 60.0),
+                false,
+            ));
+        }
+        let shared = crate::confirmed_workspace::ConfirmedWorkspace::default();
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_confirmed_workspace(shared.clone());
+        model
+            .pin_mut()
+            .configure_diagram_layout(Arc::new(move |compute, done| {
+                queued
+                    .lock()
+                    .unwrap()
+                    .push(Box::new(move || done(compute())));
+                Box::new(NoopHandle)
+            }));
+        model.pin_mut().set_model_with_layout(schemas, layout);
+        // Each schema submits initial placement followed by its saved restore.
+        let pending = std::mem::take(&mut *jobs.lock().unwrap());
+        let mut pending = pending.into_iter();
+        pending.next().unwrap()();
+        pending.next().unwrap()();
+        app.pin_mut().exec();
+        model
+            .pin_mut()
+            .diagram_layout_controller_mut(0)
+            .unwrap()
+            .commit_table_drag(&QString::from(first.as_str()), 300.0, 400.0);
+        for job in pending {
+            job();
+        }
+        app.pin_mut().exec();
+        assert_eq!(
+            model.diagram_tabs[1]
+                .table_model
+                .row_count(&cxx_qt_lib::QModelIndex::default()),
+            1,
+            "schema B's delayed saved rows must still reach the display"
+        );
+        model
+            .pin_mut()
+            .diagram_layout_controller_mut(1)
+            .unwrap()
+            .commit_table_drag(&QString::from(second.as_str()), 700.0, 800.0);
+        assert_eq!(
+            shared
+                .current()
+                .unwrap()
+                .layout
+                .position_of(&second)
+                .unwrap()
+                .position(),
+            Position::new(700.0, 800.0),
+            "schema B must retain its restored arrangement for the next drag"
+        );
+        let old = std::mem::take(&mut *jobs.lock().unwrap());
+        assert!(shared.undo());
+        assert!(shared.redo());
+        model.pin_mut().restore_confirmed_workspace();
+        assert_eq!(
+            jobs.lock().unwrap().len(),
+            1,
+            "undo/redo must replace B's stale job without rebuilding unchanged A"
+        );
+        for job in old {
+            job();
+        }
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        app.pin_mut().exec();
+        model.pin_mut().restore_confirmed_workspace();
+        assert!(
+            jobs.lock().unwrap().is_empty(),
+            "unchanged schema diagrams must not be rebuilt"
+        );
+    }
+
+    /// F11 (`plans/plan-readiness-fixes-code-quality.md` step 3): a
+    /// deleted table's diagram node *and* the connector routed to it must
+    /// both disappear immediately, and undo must restore both — unlike
+    /// [`schema_model`]'s own deliberately FK-free fixture, this test
+    /// needs a real internal foreign key so a real connector exists to
+    /// verify removal of. Mirrors `crate::layout::graph`'s own
+    /// `foreign_key`/`table_with_constraints` test fixtures (columns
+    /// stay empty; the graph builder resolves the edge from the
+    /// constraint's own `referenced_table` against the sibling table's
+    /// qualified name, never from real `Column`s).
+    fn schema_with_fk(schema_name: &str) -> SchemaModel {
+        let customers = Table::new(
+            EntityId::new(format!("tbl_{schema_name}_customers")).unwrap(),
+            ObjectName::new("customers").unwrap(),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let fk = Constraint::new(
+            EntityId::new(format!("con_{schema_name}_orders_customer_fk")).unwrap(),
+            ObjectName::new("orders_customer_fk").unwrap(),
+            ConstraintKind::ForeignKey {
+                columns: vec!["customer_id".to_string()],
+                referenced_table: Reference::new(format!("{schema_name}.customers"), false)
+                    .unwrap(),
+                referenced_columns: vec!["id".to_string()],
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        let orders = Table::new(
+            EntityId::new(format!("tbl_{schema_name}_orders")).unwrap(),
+            ObjectName::new("orders").unwrap(),
+            None,
+            false,
+            vec![],
+            vec![fk],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        SchemaModel::new(
+            EntityId::new(format!("sch_{schema_name}")).unwrap(),
+            ObjectName::new(schema_name).unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![customers, orders],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// F11 (`plans/plan-readiness-fixes-code-quality.md` step 3), proved at
+    /// the seam that actually ships. [`qobject::WorkspaceModel::apply_model`]'s
+    /// own doc has the full evidence trail: its one production caller,
+    /// [`qobject::WorkspaceModel::restore_confirmed_workspace`], is always
+    /// invoked with an empty `added_ids` — never the synthetic non-empty
+    /// call shape a direct `apply_model` call could otherwise exercise (an
+    /// earlier revision of this test did exactly that, and a stage-2
+    /// review found the call shape unreachable in the shipped binary).
+    /// Drives a real deletion through the two real methods production
+    /// calls, in the real order: [`crate::confirmed_workspace::
+    /// ConfirmedWorkspace::commit_model`] (what `EditSessionBridge::
+    /// hand_off_workspace_refresh` calls once a `confirmed_workspace` is
+    /// wired — `crates/app/src/project_wiring.rs`'s own
+    /// `wire_confirmed_workspace`, unconditional at the composition root)
+    /// then `restore_confirmed_workspace` (what its observer queues on
+    /// `restore = true`, `wire_confirmed_workspace`'s own doc) — and
+    /// proves both the deleted table's own node *and* its connector leave
+    /// the real, rendered `DiagramTableModel`/`DiagramConnectorModel`, not
+    /// merely a submit-count proxy, then that undoing the confirmed
+    /// workspace and restoring again brings both back.
+    /// `synchronous_submitter` computes real placement/routing inline;
+    /// `app.pin_mut().exec()` after each mutating call lets the resulting
+    /// queued `set_rows` calls actually land (`CxxQtThread::queue` needs a
+    /// pumped event loop — this file's own
+    /// `delayed_second_schema_restore_survives_first_schema_drag`
+    /// established the identical technique).
+    #[test]
+    fn confirmed_deletion_through_restore_confirmed_workspace_removes_the_node_and_connector_and_undo_restores_both()
+     {
+        use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QUrl};
+        unsafe {
+            std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+        }
+        let mut app = QGuiApplication::new();
+        let mut pump = QQmlApplicationEngine::new();
+        pump.pin_mut().load_data(
+            &QByteArray::from(
+                "import QtQuick\nTimer { interval: 1; running: true; repeat: true; \
+                 onTriggered: Qt.quit() }",
+            ),
+            &QUrl::from("file:///f11_confirmed_delete_undo_pump.qml"),
+        );
+
+        let both = schema_with_fk("hr");
+        let without_orders = schema_model("hr", &["customers"]);
+
+        let shared = crate::confirmed_workspace::ConfirmedWorkspace::default();
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model
+            .pin_mut()
+            .configure_confirmed_workspace(shared.clone());
+        model.pin_mut().set_model(vec![both]);
+        app.pin_mut().exec();
+
+        let index = cxx_qt_lib::QModelIndex::default();
+        assert_eq!(
+            model.diagram_tabs[0].table_model.row_count(&index),
+            2,
+            "precondition: both customers and orders are on the diagram"
+        );
+        assert_eq!(
+            model.diagram_tabs[0].connector_model.row_count(&index),
+            1,
+            "precondition: the orders -> customers FK is routed as a connector"
+        );
+
+        // The real seam: a confirmed edit pushes onto the shared
+        // ConfirmedWorkspace, then restore_confirmed_workspace -- never a
+        // direct apply_model call with a synthetic id list -- is what
+        // actually refreshes the diagram.
+        shared.commit_model(vec![without_orders], Vec::new(), &[]);
+        model.pin_mut().restore_confirmed_workspace();
+        app.pin_mut().exec();
+
+        assert_eq!(
+            model.diagram_tabs[0].table_model.row_count(&index),
+            1,
+            "F11: a confirmed deletion must drop the deleted table's own node from the diagram"
+        );
+        assert_eq!(
+            model.diagram_tabs[0].connector_model.row_count(&index),
+            0,
+            "F11: the deleted table's own connector must disappear alongside its node"
+        );
+
+        assert!(shared.undo());
+        model.pin_mut().restore_confirmed_workspace();
+        app.pin_mut().exec();
+
+        assert_eq!(
+            model.diagram_tabs[0].table_model.row_count(&index),
+            2,
+            "undo must restore the deleted table's own node"
+        );
+        assert_eq!(
+            model.diagram_tabs[0].connector_model.row_count(&index),
+            1,
+            "undo must restore the deleted table's own connector"
+        );
+    }
+
+    /// Plan step 3's other clause: "Preserve other schema tabs and
+    /// user-owned layout positions" — no test asserted this for a deletion
+    /// until now. Two schema tabs are open: "hr", where the delete
+    /// happens, and "sales", which the delete must leave untouched. "hr"'s
+    /// own surviving table ("customers") carries a real user drag,
+    /// committed through [`crate::diagram_layout_controller::qobject::
+    /// DiagramLayoutController::commit_table_drag`] — the same invokable a
+    /// live drag on the canvas calls — before the delete. Every assertion
+    /// reads a real model row count or a real committed position: the
+    /// sibling tab's own `DiagramTableModel::row_count`, and the dragged
+    /// table's position both on the shared `ConfirmedWorkspace`'s own
+    /// snapshot and on the deleting tab's own rendered
+    /// `DiagramLayoutController::layout_snapshot` — never an internal flag
+    /// or a job-submission count.
+    #[test]
+    fn confirmed_deletion_preserves_the_sibling_tab_and_the_deleting_tabs_own_dragged_position() {
+        use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QString, QUrl};
+        use pg_schema_core::layout::Position;
+        unsafe {
+            std::env::set_var("QT_QPA_PLATFORM", "offscreen");
+        }
+        let mut app = QGuiApplication::new();
+        let mut pump = QQmlApplicationEngine::new();
+        pump.pin_mut().load_data(
+            &QByteArray::from(
+                "import QtQuick\nTimer { interval: 1; running: true; repeat: true; \
+                 onTriggered: Qt.quit() }",
+            ),
+            &QUrl::from("file:///f11_confirmed_delete_preserves_sibling_pump.qml"),
+        );
+
+        let hr = schema_with_fk("hr");
+        let customers_id = hr.tables()[0].id().clone();
+        let sales = schema_model("sales", &["invoices"]);
+        let without_orders = schema_model("hr", &["customers"]);
+
+        let shared = crate::confirmed_workspace::ConfirmedWorkspace::default();
+        let mut model = qobject::WorkspaceModel::new();
+        model
+            .pin_mut()
+            .configure_diagram_layout(synchronous_submitter());
+        model
+            .pin_mut()
+            .configure_confirmed_workspace(shared.clone());
+        model.pin_mut().set_model(vec![hr, sales]);
+        app.pin_mut().exec();
+
+        model
+            .pin_mut()
+            .diagram_layout_controller_mut(0)
+            .unwrap()
+            .commit_table_drag(&QString::from(customers_id.as_str()), 321.0, 654.0);
+        app.pin_mut().exec();
+        assert_eq!(
+            shared
+                .current()
+                .unwrap()
+                .layout
+                .position_of(&customers_id)
+                .unwrap()
+                .position(),
+            Position::new(321.0, 654.0),
+            "precondition: the drag reached the confirmed workspace"
+        );
+
+        let index = cxx_qt_lib::QModelIndex::default();
+        assert_eq!(
+            model.diagram_tabs[1].table_model.row_count(&index),
+            1,
+            "precondition: the sibling schema has its own single table"
+        );
+
+        shared.commit_model(
+            vec![without_orders, schema_model("sales", &["invoices"])],
+            Vec::new(),
+            &[],
+        );
+        model.pin_mut().restore_confirmed_workspace();
+        app.pin_mut().exec();
+
+        assert_eq!(
+            model.diagram_tabs[0].table_model.row_count(&index),
+            1,
+            "the deleting tab must drop the deleted table's own node"
+        );
+        assert_eq!(
+            model.diagram_tabs[1].table_model.row_count(&index),
+            1,
+            "a sibling schema tab must be untouched by an unrelated deletion"
+        );
+        assert_eq!(
+            shared
+                .current()
+                .unwrap()
+                .layout
+                .position_of(&customers_id)
+                .unwrap()
+                .position(),
+            Position::new(321.0, 654.0),
+            "the deleting tab's own surviving table must keep its user-dragged position"
+        );
+        assert_eq!(
+            model.diagram_tabs[0]
+                .controller
+                .layout_snapshot()
+                .position_of(&customers_id)
+                .unwrap()
+                .position(),
+            Position::new(321.0, 654.0),
+            "the diagram's own rendered layout must keep the surviving table's dragged \
+             position too"
+        );
+
+        assert!(shared.undo());
+        model.pin_mut().restore_confirmed_workspace();
+        app.pin_mut().exec();
+
+        assert_eq!(
+            model.diagram_tabs[0].table_model.row_count(&index),
+            2,
+            "undo must restore the deleted table's own node"
+        );
+        assert_eq!(
+            model.diagram_tabs[1].table_model.row_count(&index),
+            1,
+            "the sibling schema tab must remain untouched after undo too"
+        );
+        assert_eq!(
+            shared
+                .current()
+                .unwrap()
+                .layout
+                .position_of(&customers_id)
+                .unwrap()
+                .position(),
+            Position::new(321.0, 654.0),
+            "undo must not disturb the surviving table's own dragged position"
+        );
+    }
 
     /// A schema with one table per name in `table_names`, no FKs, no other
     /// entity kinds — this module's own tests care about *how many* diagram

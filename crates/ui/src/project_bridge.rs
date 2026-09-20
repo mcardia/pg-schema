@@ -152,6 +152,7 @@ pub mod qobject {
 /// workspace without this QObject touching the undo QObject directly.
 #[derive(Default)]
 pub struct ProjectBridgeRust {
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
     project: Option<Arc<dyn ProjectPort>>,
     recents: Option<Arc<dyn RecentsPort>>,
     workspace_slot: Option<Arc<Mutex<WorkspaceState>>>,
@@ -171,6 +172,12 @@ pub struct ProjectBridgeRust {
 }
 
 impl qobject::ProjectBridge {
+    pub fn configure_confirmed_workspace(
+        mut self: Pin<&mut Self>,
+        workspace: crate::confirmed_workspace::ConfirmedWorkspace,
+    ) {
+        self.as_mut().rust_mut().confirmed_workspace = Some(workspace);
+    }
     pub fn new() -> cxx::UniquePtr<Self> {
         qobject::project_bridge_new()
     }
@@ -205,6 +212,13 @@ impl qobject::ProjectBridge {
     }
 
     fn current_workspace(&self) -> WorkspaceState {
+        if let Some(snapshot) = self
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current())
+        {
+            return snapshot.version;
+        }
         self.workspace_slot
             .as_ref()
             .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
@@ -226,6 +240,9 @@ impl qobject::ProjectBridge {
     }
 
     fn publish_live_layout(&self, project: &dyn ProjectPort) {
+        if self.confirmed_workspace.is_some() {
+            return;
+        }
         let Some(cell) = self.layout_cell.as_ref() else {
             return;
         };
@@ -236,7 +253,11 @@ impl qobject::ProjectBridge {
     }
 
     fn reset_undo_and_slot(self: Pin<&mut Self>, mark_saved: bool) {
-        let baseline = WorkspaceState::new();
+        let baseline = self
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current())
+            .map_or_else(WorkspaceState::new, |snapshot| snapshot.version);
         if let Some(slot) = self.workspace_slot.clone()
             && let Ok(mut guard) = slot.lock()
         {
@@ -244,6 +265,10 @@ impl qobject::ProjectBridge {
         }
         if mark_saved && let Some(project) = self.project.clone() {
             project.mark_saved(&baseline);
+        }
+        // The shared install already established the loaded baseline.
+        if self.confirmed_workspace.is_some() {
+            return;
         }
         if let Some(thread) = self.undo_thread.clone() {
             let _ = thread.queue(move |mut undo: Pin<&mut UndoHistoryBridge>| {
@@ -403,6 +428,9 @@ impl qobject::ProjectBridge {
     }
 
     pub fn notify_imported(mut self: Pin<&mut Self>) {
+        self.as_mut().cancel_in_flight();
+        self.as_mut().rust_mut().generation = self.generation.wrapping_add(1);
+        self.as_mut().set_busy(false);
         self.as_mut().rust_mut().closed = false;
         self.as_mut().set_has_project(true);
         self.as_mut().set_has_directory(false);
@@ -428,7 +456,7 @@ fn apply_save_outcome(
                 bridge.as_mut().set_has_directory(project.has_directory());
             }
             bridge.as_mut().set_has_project(true);
-            bridge.as_mut().set_dirty(false);
+            bridge.as_mut().refresh_dirty();
             record_current_directory(bridge.as_mut());
             bridge.as_mut().refresh_recents();
             tracing::info!("project saved");
@@ -470,6 +498,16 @@ fn apply_load_outcome(
             extensions,
             layout,
         } => {
+            // `ProjectService::load`'s own background-job completion has
+            // already installed this exact loaded baseline into the shared
+            // `ConfirmedWorkspace`, under the service's own generation gate
+            // (`crates/app/src/project_service.rs`) -- a second install
+            // here, on the Qt thread, would be redundant: two installs for
+            // one load, each bumping `generation()` and re-stamping every
+            // aggregate's version, racing under two independent gates.
+            // `reset_undo_and_slot`, below, already documents the
+            // resulting invariant: "the shared install already established
+            // the loaded baseline."
             if let Some(cell) = bridge.layout_cell.clone()
                 && let Ok(mut guard) = cell.lock()
             {

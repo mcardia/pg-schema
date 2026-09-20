@@ -145,6 +145,21 @@ impl<T> History<T> {
         self.entries.push(current);
         self.cursor = 0;
     }
+
+    /// Overwrites the entry the cursor currently points at, in place — not
+    /// a new step: the cursor does not move, nothing before or after it is
+    /// discarded, and `can_undo()`/`can_redo()` are unaffected. A caller
+    /// uses this to amend the current snapshot with data that completed
+    /// asynchronously (an initial placement job, for instance) and that
+    /// therefore must not itself become an undo-able entry — undoing must
+    /// still land on the previously committed state, not on "before this
+    /// amendment." A no-op on an empty history: there is no current entry
+    /// to overwrite.
+    pub fn replace_current(&mut self, value: T) {
+        if let Some(slot) = self.entries.get_mut(self.cursor) {
+            *slot = value;
+        }
+    }
 }
 
 impl<T> Default for History<T> {
@@ -615,5 +630,62 @@ mod tests {
         assert!(history.can_undo());
         assert_eq!(history.undo(), Some(&2), "the baseline is the new bottom");
         assert_eq!(history.undo(), None, "nothing precedes the baseline");
+    }
+
+    // -- replace_current --------------------------------------------------
+
+    #[test]
+    fn replace_current_overwrites_the_entry_at_the_cursor_without_moving_it() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+
+        history.replace_current(20);
+
+        assert_eq!(history.current(), Some(&20));
+        assert_eq!(history.len(), 2, "no entry was added or removed");
+    }
+
+    #[test]
+    fn replace_current_does_not_disturb_the_redo_branch() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+        history.push(3);
+        history.undo(); // cursor now points at 2, with 3 still a live redo branch
+
+        history.replace_current(20);
+
+        assert_eq!(history.current(), Some(&20));
+        assert_eq!(
+            history.redo(),
+            Some(&3),
+            "amending the current entry is not a new step: the redo branch survives"
+        );
+    }
+
+    #[test]
+    fn replace_current_leaves_undo_reaching_the_entry_below_unchanged() {
+        let mut history = History::new();
+        history.push(1);
+        history.push(2);
+
+        history.replace_current(20);
+
+        assert_eq!(
+            history.undo(),
+            Some(&1),
+            "the entry below the amended one is untouched"
+        );
+    }
+
+    #[test]
+    fn replace_current_on_an_empty_history_is_a_no_op() {
+        let mut history: History<i32> = History::new();
+
+        history.replace_current(1);
+
+        assert!(history.is_empty(), "there was no current entry to amend");
+        assert_eq!(history.current(), None);
     }
 }

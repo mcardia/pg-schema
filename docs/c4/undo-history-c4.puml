@@ -23,6 +23,7 @@ package "crates/core :: history" {
     + can_undo(&self) : bool
     + can_redo(&self) : bool
     + reset_to_baseline(&mut self)
+    + replace_current(&mut self, value : T)
   }
 }
 

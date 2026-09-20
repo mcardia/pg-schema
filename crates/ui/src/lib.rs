@@ -163,6 +163,7 @@
 //! `SecretStore`/`DefinitionStore` from the Qt thread, which is never inside
 //! either of those runtimes' contexts.
 
+pub mod confirmed_workspace;
 pub mod connection_manager;
 pub mod definitions_model;
 pub mod diagram_canvas_state;

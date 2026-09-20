@@ -200,6 +200,8 @@ pub enum ProjectLoadError {
 }
 
 struct ProjectInner {
+    generation: u64,
+    confirmed_workspace: Option<ui::confirmed_workspace::ConfirmedWorkspace>,
     directory: Option<PathBuf>,
     working: Option<WorkingProject>,
     dirty: DirtyState,
@@ -216,6 +218,37 @@ pub struct ProjectService {
 }
 
 impl ProjectService {
+    pub fn configure_confirmed_workspace(
+        &self,
+        workspace: ui::confirmed_workspace::ConfirmedWorkspace,
+    ) {
+        self.lock().confirmed_workspace = Some(workspace);
+    }
+
+    fn capture_confirmed(
+        &self,
+        fallback: WorkspaceState,
+    ) -> Option<(WorkingProject, WorkspaceState, u64, Option<PathBuf>)> {
+        let inner = self.lock();
+        let mut working = inner.working.clone()?;
+        let snapshot = inner
+            .confirmed_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.current());
+        if let Some(snapshot) = snapshot {
+            working.schemas = snapshot.schemas;
+            working.extensions = snapshot.extensions;
+            working.layout = snapshot.layout;
+            Some((
+                working,
+                snapshot.version,
+                inner.generation,
+                inner.directory.clone(),
+            ))
+        } else {
+            Some((working, fallback, inner.generation, inner.directory.clone()))
+        }
+    }
     /// Builds the service, starting its own dedicated background
     /// runtime — deliberately separate from `DbGateway`/`Introspector`
     /// and from [`crate::layout_jobs::LayoutJobRunner`] (module doc:
@@ -226,6 +259,8 @@ impl ProjectService {
             runtime: BackgroundRuntime::new()?,
             inner: Arc::new(Mutex::new(ProjectInner {
                 directory: None,
+                generation: 0,
+                confirmed_workspace: None,
                 working: None,
                 dirty: DirtyState::new(),
             })),
@@ -237,7 +272,16 @@ impl ProjectService {
     /// [`DirtyState::mark_saved`] — the workspace stays dirty until a
     /// successful save or load.
     pub fn set_working(&self, project: WorkingProject) {
-        self.lock().working = Some(project);
+        let mut inner = self.lock();
+        inner.generation += 1;
+        if let Some(workspace) = &inner.confirmed_workspace {
+            workspace.install(
+                project.schemas.clone(),
+                project.extensions.clone(),
+                project.layout.clone(),
+            );
+        }
+        inner.working = Some(project);
     }
 
     /// The currently-held working project, if any. A refused load
@@ -265,6 +309,7 @@ impl ProjectService {
     /// saved" — there is no open project to be dirty against.
     pub fn clear(&self) {
         let mut inner = self.lock();
+        inner.generation += 1;
         inner.directory = None;
         inner.working = None;
         inner.dirty = DirtyState::new();
@@ -298,19 +343,19 @@ impl ProjectService {
         workspace: WorkspaceState,
         on_complete: Box<dyn FnOnce(Result<(), ProjectSaveError>) + Send>,
     ) -> Box<dyn CancellationHandle> {
-        let snapshot = {
-            let inner = self.lock();
-            match (&inner.working, &inner.directory) {
-                (None, _) => Err(ProjectSaveError::NoWorkingProject),
-                (Some(_), None) => Err(ProjectSaveError::SaveAsRequired),
-                (Some(working), Some(directory)) => Ok((working.clone(), directory.clone())),
+        match self.capture_confirmed(workspace) {
+            None => self.complete_save_now(Err(ProjectSaveError::NoWorkingProject), on_complete),
+            Some((_, _, _, None)) => {
+                self.complete_save_now(Err(ProjectSaveError::SaveAsRequired), on_complete)
             }
-        };
-        match snapshot {
-            Err(error) => self.complete_save_now(Err(error), on_complete),
-            Ok((working, directory)) => {
-                self.submit_save(directory, working, workspace, false, on_complete)
-            }
+            Some((working, workspace, generation, Some(directory))) => self.submit_save(
+                directory,
+                working,
+                workspace,
+                generation,
+                false,
+                on_complete,
+            ),
         }
     }
 
@@ -332,10 +377,16 @@ impl ProjectService {
         workspace: WorkspaceState,
         on_complete: Box<dyn FnOnce(Result<(), ProjectSaveError>) + Send>,
     ) -> Box<dyn CancellationHandle> {
-        let working = self.lock().working.clone();
-        match working {
+        match self.capture_confirmed(workspace) {
             None => self.complete_save_now(Err(ProjectSaveError::NoWorkingProject), on_complete),
-            Some(working) => self.submit_save(target, working, workspace, !confirmed, on_complete),
+            Some((working, workspace, generation, _)) => self.submit_save(
+                target,
+                working,
+                workspace,
+                generation,
+                !confirmed,
+                on_complete,
+            ),
         }
     }
 
@@ -359,6 +410,7 @@ impl ProjectService {
     ) -> Box<dyn CancellationHandle> {
         let inner = Arc::clone(&self.inner);
         let path_for_io = path.clone();
+        let generation = self.lock().generation;
         self.submit(
             move || adapter_fs::load_project(&path_for_io).map_err(ProjectLoadError::from),
             Box::new(move |result: Result<LoadedProject, ProjectLoadError>| {
@@ -366,7 +418,11 @@ impl ProjectService {
                     let mut guard = inner.lock().expect(
                         "project service mutex poisoned — a prior job panicked while holding it",
                     );
+                    if guard.generation != generation {
+                        return;
+                    }
                     guard.working = Some(WorkingProject::from_loaded(loaded));
+                    guard.generation += 1;
                     guard.directory = Some(path);
                     // The caller’s pre-load `workspace` is the previous
                     // project (or empty). ADR-011 dirty derivation must
@@ -374,7 +430,21 @@ impl ProjectService {
                     // still the placeholder type, so that baseline is
                     // `WorkspaceState::new()`. The UI then publishes the
                     // same value into the shared slot.
-                    guard.dirty.mark_saved(&WorkspaceState::new());
+                    let version = if let Some(workspace) = &guard.confirmed_workspace {
+                        workspace.install(
+                            loaded.schemas().to_vec(),
+                            loaded.extensions().to_vec(),
+                            loaded.layout().clone(),
+                        );
+                        let installed = workspace.current().expect(
+                            "install() just set baseline unconditionally, so current() \
+                             (history.current().or(baseline.as_ref())) is Some",
+                        );
+                        installed.version
+                    } else {
+                        WorkspaceState::new()
+                    };
+                    guard.dirty.mark_saved(&version);
                     tracing::info!(schemas = loaded.schemas().len(), "project loaded");
                 });
                 on_complete(result);
@@ -420,6 +490,7 @@ impl ProjectService {
         target: PathBuf,
         working: WorkingProject,
         workspace: WorkspaceState,
+        generation: u64,
         require_empty_or_confirmed: bool,
         on_complete: Box<dyn FnOnce(Result<(), ProjectSaveError>) + Send>,
     ) -> Box<dyn CancellationHandle> {
@@ -432,6 +503,7 @@ impl ProjectService {
                     require_empty_or_confirmed,
                     &workspace,
                     &inner,
+                    generation,
                 )
             },
             on_complete,
@@ -468,6 +540,7 @@ fn save_blocking(
     require_empty_or_confirmed: bool,
     workspace: &WorkspaceState,
     inner: &Mutex<ProjectInner>,
+    generation: u64,
 ) -> Result<(), ProjectSaveError> {
     if require_empty_or_confirmed && target_is_non_empty(target)? {
         return Err(ProjectSaveError::ConfirmationRequired {
@@ -483,8 +556,10 @@ fn save_blocking(
     let mut guard = inner
         .lock()
         .expect("project service mutex poisoned — a prior job panicked while holding it");
-    guard.directory = Some(target.to_path_buf());
-    guard.dirty.mark_saved(workspace);
+    if guard.generation == generation {
+        guard.directory = Some(target.to_path_buf());
+        guard.dirty.mark_saved(workspace);
+    }
     tracing::info!(schemas = working.schemas.len(), "project saved");
     Ok(())
 }
@@ -702,6 +777,33 @@ mod tests {
             "expected SaveAsRequired, got {error:?}"
         );
         assert!(service.directory().is_none());
+    }
+
+    #[test]
+    fn an_old_save_completion_does_not_repoint_a_replacement_project() {
+        let service = ProjectService::new().unwrap();
+        let old = small_project();
+        service.set_working(old.clone());
+        let generation = service.lock().generation;
+        service.set_working(WorkingProject::new(
+            Vec::new(),
+            Vec::new(),
+            LayoutSnapshot::new(),
+        ));
+        let target = tempdir().unwrap();
+        super::save_blocking(
+            target.path(),
+            &old,
+            false,
+            &workspace(1),
+            &service.inner,
+            generation,
+        )
+        .unwrap();
+        assert!(
+            service.directory().is_none(),
+            "an old save must not install its path onto the replacement project"
+        );
     }
 
     #[test]

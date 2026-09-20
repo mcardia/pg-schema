@@ -176,7 +176,6 @@ use cxx_qt_lib::{
 use tracing_appender::non_blocking::WorkerGuard;
 
 use adapter_config::{JsonDefinitionStore, JsonLanguageOverrideStore};
-use pg_schema_core::editing::EditOperationService;
 use pg_schema_core::layout::LayoutSnapshot;
 use pg_schema_core::workspace_state::WorkspaceState;
 use ui::connection_manager::qobject::ConnectionManagerBridge;
@@ -363,21 +362,6 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
     // whatever schemas and extensions `set_model` just retained (import
     // and project load), without `workspace_model` depending on this type.
     let mut edit_session_bridge = EditSessionBridge::new();
-    {
-        let session_thread = edit_session_bridge.pin_mut().qt_thread();
-        workspace_model
-            .pin_mut()
-            .configure_edit_session_binder(Arc::new(move |schemas, extensions| {
-                let _ = session_thread.queue(move |mut session| {
-                    session
-                        .as_mut()
-                        .bind_service(EditOperationService::new(schemas, extensions));
-                });
-            }));
-    }
-    edit_session_bridge
-        .pin_mut()
-        .configure_workspace(workspace_model.pin_mut().qt_thread());
 
     // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
     // 21): reuses the exact `SessionRegistry` instance
@@ -421,6 +405,14 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
     project_bridge
         .pin_mut()
         .configure_undo(undo_history_bridge.pin_mut().qt_thread());
+
+    crate::project_wiring::wire_confirmed_workspace(
+        &composition.project,
+        edit_session_bridge.pin_mut(),
+        workspace_model.pin_mut(),
+        project_bridge.pin_mut(),
+        undo_history_bridge.pin_mut(),
+    );
 
     {
         let project = Arc::clone(&composition.project);

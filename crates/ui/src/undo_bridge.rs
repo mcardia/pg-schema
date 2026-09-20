@@ -195,6 +195,7 @@ fn aggregate_ids_to_qstringlist(ids: &BTreeSet<AggregateId>) -> QStringList {
 /// `Default`-constructible, no `configure` step (see the module doc).
 #[derive(Default)]
 pub struct UndoHistoryBridgeRust {
+    confirmed_workspace: Option<crate::confirmed_workspace::ConfirmedWorkspace>,
     state: UndoHistoryState,
     can_undo: bool,
     can_redo: bool,
@@ -205,6 +206,16 @@ pub struct UndoHistoryBridgeRust {
 }
 
 impl qobject::UndoHistoryBridge {
+    pub fn configure_confirmed_workspace(
+        mut self: Pin<&mut Self>,
+        workspace: crate::confirmed_workspace::ConfirmedWorkspace,
+    ) {
+        self.as_mut().rust_mut().confirmed_workspace = Some(workspace);
+    }
+
+    pub fn refresh_confirmed_workspace(self: Pin<&mut Self>) {
+        self.sync_availability();
+    }
     /// Constructs a new, immediately usable instance on the heap — see the
     /// module doc's "No `configure()` step" section.
     pub fn new() -> cxx::UniquePtr<Self> {
@@ -221,6 +232,10 @@ impl qobject::UndoHistoryBridge {
     /// confirmed model edit — logs its own INFO milestone upstream, per
     /// docs/standards/logging-errors.md).
     pub fn commit(mut self: Pin<&mut Self>, state: WorkspaceState) {
+        if self.confirmed_workspace.is_some() {
+            self.sync_availability();
+            return;
+        }
         self.as_mut().state_mut().commit(state);
         self.as_mut().publish_current();
         self.as_mut().sync_availability();
@@ -244,6 +259,28 @@ impl qobject::UndoHistoryBridge {
     /// counts `restored`'s own payload carries, not the ids themselves
     /// (never log user data at INFO or above).
     pub fn undo(mut self: Pin<&mut Self>) {
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            let previous = workspace.current().map(|snapshot| snapshot.version);
+            let restored = workspace.undo();
+            self.as_mut().sync_availability();
+            if restored {
+                let diff = workspace
+                    .current()
+                    .map(|snapshot| {
+                        snapshot
+                            .version
+                            .changed_since(&previous.unwrap_or_default())
+                    })
+                    .unwrap_or_default();
+                tracing::info!(
+                    changed_model = diff.model.len(),
+                    changed_layout = diff.layout.len(),
+                    "workspace undo"
+                );
+                self.as_mut().emit_restored(&diff);
+            }
+            return;
+        }
         let outcome = self.as_mut().state_mut().undo();
         self.as_mut().publish_current();
         self.as_mut().sync_availability();
@@ -260,6 +297,28 @@ impl qobject::UndoHistoryBridge {
     /// Moves one step forward — see [`Self::undo`]'s doc; symmetric at the
     /// top, including its logging.
     pub fn redo(mut self: Pin<&mut Self>) {
+        if let Some(workspace) = self.confirmed_workspace.clone() {
+            let previous = workspace.current().map(|snapshot| snapshot.version);
+            let restored = workspace.redo();
+            self.as_mut().sync_availability();
+            if restored {
+                let diff = workspace
+                    .current()
+                    .map(|snapshot| {
+                        snapshot
+                            .version
+                            .changed_since(&previous.unwrap_or_default())
+                    })
+                    .unwrap_or_default();
+                tracing::info!(
+                    changed_model = diff.model.len(),
+                    changed_layout = diff.layout.len(),
+                    "workspace redo"
+                );
+                self.as_mut().emit_restored(&diff);
+            }
+            return;
+        }
         let outcome = self.as_mut().state_mut().redo();
         self.as_mut().publish_current();
         self.as_mut().sync_availability();
@@ -280,6 +339,11 @@ impl qobject::UndoHistoryBridge {
     /// own composition wiring (a later feature) calls this directly on a
     /// successful apply (spec.md: "Reset on successful sync"), never QML.
     pub fn reset_to_baseline(mut self: Pin<&mut Self>) {
+        if let Some(workspace) = &self.confirmed_workspace {
+            workspace.reset_to_baseline();
+            self.sync_availability();
+            return;
+        }
         self.as_mut().state_mut().reset_to_baseline();
         self.as_mut().publish_current();
         self.as_mut().sync_availability();
@@ -310,8 +374,14 @@ impl qobject::UndoHistoryBridge {
     }
 
     fn sync_availability(mut self: Pin<&mut Self>) {
-        let can_undo = self.as_ref().state().can_undo();
-        let can_redo = self.as_ref().state().can_redo();
+        let can_undo = self.confirmed_workspace.as_ref().map_or_else(
+            || self.as_ref().state().can_undo(),
+            |workspace| workspace.can_undo(),
+        );
+        let can_redo = self.confirmed_workspace.as_ref().map_or_else(
+            || self.as_ref().state().can_redo(),
+            |workspace| workspace.can_redo(),
+        );
         self.as_mut().set_can_undo(can_undo);
         self.as_mut().set_can_redo(can_redo);
     }
@@ -542,5 +612,124 @@ mod tests {
             .expect("undo() must have fired restored synchronously before returning");
         assert_eq!(model_ids, vec!["t1".to_string()]);
         assert_eq!(layout_ids, vec!["n1".to_string()]);
+    }
+
+    // -- the `confirmed_workspace`-wired path (`bootstrap.rs`'s production
+    // configuration): `undo()`/`redo()` must emit `restored` here too, not
+    // only on the fallback `UndoHistoryState` path above — a stage-2
+    // cascade finding on `plans/plan-readiness-fixes-code-quality.md` step
+    // 1. ---------------------------------------------------------------
+
+    fn confirmed_workspace_with_one_model_change() -> crate::confirmed_workspace::ConfirmedWorkspace
+    {
+        use pg_schema_core::layout::LayoutSnapshot;
+        use pg_schema_core::model::{EntityId, ObjectName, RowSecurity, SchemaModel, Table};
+
+        let table = Table::new(
+            EntityId::new("table").unwrap(),
+            ObjectName::new("people").unwrap(),
+            None,
+            false,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let schema = SchemaModel::new(
+            EntityId::new("schema").unwrap(),
+            ObjectName::new("hr").unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![table],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let workspace = crate::confirmed_workspace::ConfirmedWorkspace::default();
+        workspace.install(vec![schema.clone()], Vec::new(), LayoutSnapshot::new());
+        // A second commit so undo() below has an actual step to restore —
+        // mirrors `crate::confirmed_workspace`'s own `baseline()` +
+        // `commit_model` fixtures.
+        workspace.commit_model(vec![schema], Vec::new(), &[]);
+        workspace
+    }
+
+    #[test]
+    fn a_confirmed_workspace_undo_still_emits_restored() {
+        let workspace = confirmed_workspace_with_one_model_change();
+        let mut bridge = qobject::UndoHistoryBridge::new();
+        bridge.pin_mut().configure_confirmed_workspace(workspace);
+
+        let captured: CapturedRestored = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let _guard = bridge
+            .pin_mut()
+            .on_restored(move |_, model_ids, layout_ids| {
+                let model: Vec<String> = model_ids.iter().map(|s| s.to_string()).collect();
+                let layout: Vec<String> = layout_ids.iter().map(|s| s.to_string()).collect();
+                *captured_clone.lock().unwrap() = Some((model, layout));
+            });
+
+        bridge.pin_mut().undo();
+
+        assert!(
+            captured.lock().unwrap().is_some(),
+            "the confirmed_workspace-wired undo() must still emit restored synchronously, \
+             exactly like the fallback UndoHistoryState path does"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_workspace_redo_still_emits_restored() {
+        let workspace = confirmed_workspace_with_one_model_change();
+        let mut bridge = qobject::UndoHistoryBridge::new();
+        bridge.pin_mut().configure_confirmed_workspace(workspace);
+        bridge.pin_mut().undo();
+
+        let captured: CapturedRestored = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let _guard = bridge
+            .pin_mut()
+            .on_restored(move |_, model_ids, layout_ids| {
+                let model: Vec<String> = model_ids.iter().map(|s| s.to_string()).collect();
+                let layout: Vec<String> = layout_ids.iter().map(|s| s.to_string()).collect();
+                *captured_clone.lock().unwrap() = Some((model, layout));
+            });
+
+        bridge.pin_mut().redo();
+
+        assert!(
+            captured.lock().unwrap().is_some(),
+            "the confirmed_workspace-wired redo() must still emit restored synchronously, \
+             exactly like the fallback UndoHistoryState path does"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_workspace_no_op_undo_never_emits_restored() {
+        let workspace = crate::confirmed_workspace::ConfirmedWorkspace::default();
+        let mut bridge = qobject::UndoHistoryBridge::new();
+        bridge.pin_mut().configure_confirmed_workspace(workspace);
+
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let emitted_clone = std::sync::Arc::clone(&emitted);
+        let _guard = bridge.pin_mut().on_restored(move |_, _, _| {
+            *emitted_clone.lock().unwrap() = true;
+        });
+
+        bridge.pin_mut().undo();
+
+        assert!(
+            !*emitted.lock().unwrap(),
+            "a no-op confirmed_workspace undo (nothing installed yet) must never emit restored"
+        );
     }
 }

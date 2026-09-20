@@ -21,6 +21,49 @@ use ui::project_ops::{
 use crate::project_service::{ProjectLoadError, ProjectSaveError, ProjectService, WorkingProject};
 use crate::recent_projects::RecentProjects;
 
+/// Wires the authoritative snapshot to the real editor, workspace and save service.
+pub fn wire_confirmed_workspace(
+    service: &ProjectService,
+    mut editor: std::pin::Pin<&mut ui::edit_session_bridge::qobject::EditSessionBridge>,
+    mut workspace: std::pin::Pin<&mut ui::workspace_model::qobject::WorkspaceModel>,
+    mut project: std::pin::Pin<&mut ui::project_bridge::qobject::ProjectBridge>,
+    mut undo: std::pin::Pin<&mut ui::undo_bridge::qobject::UndoHistoryBridge>,
+) -> ui::confirmed_workspace::ConfirmedWorkspace {
+    use cxx_qt::Threading;
+    let state = ui::confirmed_workspace::ConfirmedWorkspace::default();
+    service.configure_confirmed_workspace(state.clone());
+    editor.as_mut().configure_confirmed_workspace(state.clone());
+    workspace
+        .as_mut()
+        .configure_confirmed_workspace(state.clone());
+    project
+        .as_mut()
+        .configure_confirmed_workspace(state.clone());
+    undo.as_mut().configure_confirmed_workspace(state.clone());
+    let binder_thread = editor.as_mut().qt_thread();
+    workspace
+        .as_mut()
+        .configure_edit_session_binder(Arc::new(move |_, _| {
+            let _ = binder_thread.queue(move |session| session.refresh_confirmed_workspace(true));
+        }));
+    editor
+        .as_mut()
+        .configure_workspace(workspace.as_mut().qt_thread());
+    let editor_thread = editor.qt_thread();
+    let workspace_thread = workspace.qt_thread();
+    let project_thread = project.qt_thread();
+    let undo_thread = undo.qt_thread();
+    state.observe(Arc::new(move |restore| {
+        let _ = editor_thread.queue(move |editor| editor.refresh_confirmed_workspace(restore));
+        if restore {
+            let _ = workspace_thread.queue(|workspace| workspace.restore_confirmed_workspace());
+        }
+        let _ = project_thread.queue(|project| project.refresh_dirty());
+        let _ = undo_thread.queue(|undo| undo.refresh_confirmed_workspace());
+    }));
+    state
+}
+
 /// [`ProjectPort`] over a real [`ProjectService`].
 pub struct ProjectServicePort {
     service: Arc<ProjectService>,
@@ -279,5 +322,61 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
             ProjectSaveOutcome::SaveAsRequired
         );
+    }
+
+    #[test]
+    fn confirmed_edit_is_saved_by_the_real_project_service() {
+        use cxx_qt_lib::QString;
+        use pg_schema_core::editing::EditOperationService;
+        use ui::edit_session_bridge::qobject::EditSessionBridge;
+
+        let service = Arc::new(ProjectService::new().unwrap());
+        let original = small_working();
+        service.set_working(original.clone());
+        let mut editor = EditSessionBridge::new();
+        let mut workspace = ui::workspace_model::qobject::WorkspaceModel::new();
+        let mut project = ui::project_bridge::qobject::ProjectBridge::new();
+        let mut undo = ui::undo_bridge::qobject::UndoHistoryBridge::new();
+        let state = wire_confirmed_workspace(
+            &service,
+            editor.pin_mut(),
+            workspace.pin_mut(),
+            project.pin_mut(),
+            undo.pin_mut(),
+        );
+        state.install(
+            original.schemas().to_vec(),
+            original.extensions().to_vec(),
+            original.layout().clone(),
+        );
+        editor.pin_mut().bind_service(EditOperationService::new(
+            original.schemas().to_vec(),
+            original.extensions().to_vec(),
+        ));
+        assert!(editor.pin_mut().load_schema(&QString::from("hr")));
+        editor.pin_mut().set_name(QString::from("people"));
+        assert!(editor.pin_mut().confirm());
+        let target = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _handle = service.save_as(
+            target.path().to_path_buf(),
+            true,
+            WorkspaceState::new(),
+            Box::new(move |result| tx.send(result).unwrap()),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _handle = service.load(
+            target.path().to_path_buf(),
+            WorkspaceState::new(),
+            Box::new(move |result| tx.send(result).unwrap()),
+        );
+        let reopened = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.schemas()[0].name().as_str(), "people");
     }
 }
