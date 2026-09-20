@@ -756,48 +756,6 @@ impl qobject::WorkspaceModel {
         )
     }
 
-    /// FR-003 new-node handoff: for each `schemas` entry that already has
-    /// a diagram tab (matched by schema name) **and** whose rebuilt graph
-    /// contains at least one of `added_ids`, rebuilds that tab's graph
-    /// and applies incremental placement. Tabs whose graphs do not
-    /// contain the new ids are left alone so in-flight layout on
-    /// unrelated schemas is not cancelled. A newly created schema has no
-    /// tab yet — task 23 owns that refresh.
-    pub fn place_new_nodes(
-        mut self: Pin<&mut Self>,
-        schemas: &[SchemaModel],
-        added_ids: &[EntityId],
-    ) {
-        if added_ids.is_empty() {
-            return;
-        }
-        let names: Vec<String> = self.state.schema_names().map(ToString::to_string).collect();
-        for schema in schemas {
-            let Some(index) = names.iter().position(|name| name == schema.name().as_str()) else {
-                continue;
-            };
-            let Ok(index_i32) = i32::try_from(index) else {
-                continue;
-            };
-            let graph = LayoutGraph::from_schema_model(schema).unwrap_or_else(|error| {
-                tracing::warn!(
-                    %error,
-                    schema = %schema.name().as_str(),
-                    "place_new_nodes: LayoutGraph::from_schema_model failed"
-                );
-                LayoutGraph::new()
-            });
-            if added_ids.iter().all(|id| graph.node(id).is_none()) {
-                continue;
-            }
-            if let Some(tab) = diagram_tab_at(self.as_mut().rust_mut().get_mut(), index_i32) {
-                tab.controller
-                    .pin_mut()
-                    .apply_incremental_placement(graph, added_ids);
-            }
-        }
-    }
-
     /// (Re)builds `diagram_tabs` from scratch, one real, `configure`d,
     /// `load_graph`-loaded triple per schema `state` now retains — module
     /// doc's own "Task 24" section has the full design and its rationale.
@@ -2172,31 +2130,6 @@ mod tests {
             .set_model(vec![schema_model("hr", &["employees"])]);
         model.pin_mut().clear_model();
         assert_eq!(model.extension_names().len(), 0);
-    }
-
-    #[test]
-    fn place_new_nodes_only_touches_graphs_that_contain_the_added_ids() {
-        let submits = Arc::new(AtomicUsize::new(0));
-        let mut model = qobject::WorkspaceModel::new();
-        model
-            .pin_mut()
-            .configure_diagram_layout(counting_submitter(Arc::clone(&submits)));
-        let schemas = vec![
-            schema_model("hr", &["employees"]),
-            schema_model("sales", &["orders"]),
-        ];
-        model.pin_mut().set_model(schemas.clone());
-        let after_import = submits.load(Ordering::SeqCst);
-
-        model
-            .pin_mut()
-            .place_new_nodes(&schemas, &[EntityId::new("tbl_hr_employees").unwrap()]);
-
-        assert_eq!(
-            submits.load(Ordering::SeqCst),
-            after_import + 1,
-            "only the schema whose graph contains the added id must re-place"
-        );
     }
 
     fn tree_entity_texts(model: &qobject::WorkspaceModel) -> Vec<String> {

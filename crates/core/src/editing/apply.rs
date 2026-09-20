@@ -2476,7 +2476,13 @@ mod tests {
     }
 
     #[test]
-    fn rename_rejects_modeled_qualified_type_without_mutation_or_history() {
+    fn rename_retargets_modeled_qualified_type_naming_the_renamed_schema() {
+        // `schema_with_table` seeds an `EnumType` named "status" in this
+        // same schema (its own doc/fixture below) — "sales.status[]" is a
+        // genuine, valid reference to it, exactly the reverse-engineered
+        // "enum-typed column in the renamed schema" case the regression
+        // covers (R2): a qualified `dataType` is structured enough to
+        // retarget, not a reason to refuse the whole rename.
         let column = Column::new(
             id("col"),
             name("status"),
@@ -2492,20 +2498,24 @@ mod tests {
             simple_table("parent", "orders", vec![column]),
         )];
         let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
-        assert!(
-            service
-                .apply(&EditOperation::Update {
-                    target: EntityRef::for_schema(name("sales")),
-                    draft: EntityDraft::Schema(SchemaDraft::new(
-                        id("sales"),
-                        name("renamed"),
-                        None
-                    ))
-                })
-                .is_err()
+        service
+            .apply(&EditOperation::Update {
+                target: EntityRef::for_schema(name("sales")),
+                draft: EntityDraft::Schema(SchemaDraft::new(id("sales"), name("renamed"), None)),
+            })
+            .expect("a qualified dataType naming the renamed schema must retarget, not refuse");
+        let renamed_schemas = service.schemas().to_vec();
+        assert_eq!(
+            renamed_schemas[0].tables()[0].columns()[0]
+                .data_type()
+                .as_str(),
+            "renamed.status[]",
+            "the schema segment retargets; the type name and array suffix are preserved verbatim"
         );
+        assert!(service.undo());
         assert_eq!(service.schemas(), schemas);
-        assert!(!service.can_undo());
+        assert!(service.redo());
+        assert_eq!(service.schemas(), renamed_schemas);
     }
 
     #[test]

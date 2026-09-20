@@ -1258,6 +1258,16 @@ Window {
         repeat: false
         onTriggered: {
             root.probe.record("undo-enabled-fresh-load", canvas.undoButton.enabled.toString());
+            // R1 regression: this control now drives the same unified
+            // undo the Edit menu's own Undo entry drives (whatever entry
+            // -- model edit, layout move, or reset -- was committed most
+            // recently), never just a layout-scoped undo, so its label
+            // must read the identical, shared "Undo" text
+            // `undo-menu-undo-label` already renders for that Edit-menu
+            // entry (`crates/ui/qml/UndoRedoController.qml`) -- never a
+            // "layout"-qualified label implying a narrower scope than
+            // what a click actually undoes.
+            root.probe.record("undo-button-text", canvas.undoButton.text);
             // Nothing user-owned -- resetButton.clicked() performs the reset
             // directly, no dialog. This is the first reset, under the
             // default Preserve mode.
@@ -1367,6 +1377,12 @@ fn the_real_undo_button_reacts_to_layout_history_and_undoing_a_reset_also_resync
     // consequence of the reset committing to LayoutHistory, with no
     // interaction of its own -------------------------------------------------
     assert_eq!(recorded(&mut probe, "undo-enabled-fresh-load"), "false");
+    // R1: the button's own label is the shared "Undo" text
+    // (`undo-menu-undo-label`) the Edit-menu's own Undo entry already
+    // renders -- never the retired, layout-scoped
+    // "diagram-layout-undo-button" wording, since a click here can just
+    // as well undo a model edit as a layout move.
+    assert_eq!(recorded(&mut probe, "undo-button-text"), "Undo");
     assert_eq!(
         recorded(&mut probe, "undo-enabled-after-first-reset"),
         "true",

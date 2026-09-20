@@ -246,7 +246,6 @@ workspace-tree-group-procedures = Procedures
 
 diagram-layout-mode-preserve-label = Preserve my layout
 diagram-layout-mode-automatic-label = Accept automatic changes
-diagram-layout-undo-button = Undo layout
 diagram-layout-reset-button = Reset layout
 diagram-layout-reset-confirm-title = Reset layout?
 diagram-layout-reset-confirm-message = This replaces your current arrangement with a fresh automatic layout. Your manually placed tables will no longer be marked as manually placed. You can undo this afterward.
@@ -290,7 +289,7 @@ edit-table-remove-column = Remove column
 edit-editor-confirm = Confirm
 edit-editor-cancel = Cancel
 edit-delete-impact-title = Delete
-edit-delete-impact-dependents-heading = These objects depend on the target and will be removed:
+edit-delete-impact-dependents-heading = These objects depend on the target and will be affected by this deletion:
 edit-delete-impact-external-heading = External references (informational):
 edit-delete-impact-external-note = References from objects outside the model are listed only. They do not block deletion.
 edit-delete-confirm = Delete

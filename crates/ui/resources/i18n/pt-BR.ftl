@@ -209,7 +209,6 @@ workspace-tree-group-procedures = Procedimentos
 
 diagram-layout-mode-preserve-label = Preservar meu layout
 diagram-layout-mode-automatic-label = Aceitar alterações automáticas
-diagram-layout-undo-button = Desfazer layout
 diagram-layout-reset-button = Redefinir layout
 diagram-layout-reset-confirm-title = Redefinir o layout?
 diagram-layout-reset-confirm-message = Isso substitui seu arranjo atual por um layout automático novo. Suas tabelas posicionadas manualmente deixarão de ser marcadas como posicionadas manualmente. Você pode desfazer isso depois.
@@ -252,7 +251,7 @@ edit-table-remove-column = Remover coluna
 edit-editor-confirm = Confirmar
 edit-editor-cancel = Cancelar
 edit-delete-impact-title = Excluir
-edit-delete-impact-dependents-heading = Estes objetos dependem do alvo e serão removidos:
+edit-delete-impact-dependents-heading = Estes objetos dependem do alvo e serão afetados por esta exclusão:
 edit-delete-impact-external-heading = Referências externas (informativas):
 edit-delete-impact-external-note = Referências de objetos fora do modelo são apenas listadas. Elas não impedem a exclusão.
 edit-delete-confirm = Excluir

@@ -7416,7 +7416,13 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_rename_confirm_exposes_localized_diagnostic_and_keeps_input() {
+    fn rename_confirm_retargets_a_row_typed_column_naming_the_renamed_schema() {
+        // R2 regression (`plans/plan-readiness-fixes-code-quality.md`'s
+        // re-verification cycle): a qualified `dataType` naming the
+        // schema being renamed (here, "holder"'s row-typed reference to
+        // "orders") is structured enough to retarget, never a reason to
+        // refuse the whole rename -- this used to be, and must not again
+        // become, `ConfirmResult::Rejected`.
         let schemas = vec![schema_with_tables(
             "sales",
             "sales",
@@ -7436,6 +7442,68 @@ mod tests {
         let mut session = EditSessionState::new(EditOperationService::new(schemas.clone(), vec![]));
         assert!(session.load_schema("sales"));
         session.set_name("warehouse");
+
+        let result = session.confirm();
+
+        assert!(
+            matches!(result, ConfirmResult::Committed { .. }),
+            "expected Committed, got {result:?}"
+        );
+        assert!(session.diagnostic_for("name").is_none());
+        let holder = session.service().schemas()[0]
+            .tables()
+            .iter()
+            .find(|table| table.name().as_str() == "holder")
+            .expect("holder survives the rename, only its own schema renamed");
+        assert_eq!(
+            holder.columns()[0].data_type().as_str(),
+            "warehouse.orders",
+            "the schema segment retargets; the referenced table name is preserved verbatim"
+        );
+        assert_eq!(session.name(), "warehouse");
+        assert!(session.service().can_undo());
+        assert_eq!(session.apply_error_key(), None);
+    }
+
+    #[test]
+    fn unsupported_rename_confirm_exposes_localized_diagnostic_and_keeps_input() {
+        // A domain's own `baseType` is not retargeted (`checks.rs`'s
+        // `retarget_data_type` narrows to table-column `dataType` only,
+        // per R2's own reported scope) -- this scenario stays refused,
+        // proving the UI-level diagnostic-exposure/keeps-input surface
+        // this file owns still works once R2's narrower case above
+        // stopped exercising it.
+        let schemas = vec![SchemaModel::new(
+            id("sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            vec![EnumType::new(
+                id("enum_status"),
+                name("status"),
+                vec!["open".into(), "closed".into()],
+                None,
+            )],
+            vec![DomainType::new(
+                id("d_status"),
+                name("d_status"),
+                data_type("sales.status"),
+                None,
+                false,
+                None,
+                Vec::new(),
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let mut session = EditSessionState::new(EditOperationService::new(schemas.clone(), vec![]));
+        assert!(session.load_schema("sales"));
+        session.set_name("warehouse");
         assert_eq!(session.confirm(), ConfirmResult::Rejected);
         assert_eq!(
             session.diagnostic_key("name"),
@@ -7446,14 +7514,14 @@ mod tests {
                 .diagnostic_args("name")
                 .get("entity")
                 .map(String::as_str),
-            Some("holder_value")
+            Some("d_status")
         );
         assert_eq!(
             session
                 .diagnostic_args("name")
                 .get("field")
                 .map(String::as_str),
-            Some("dataType")
+            Some("baseType")
         );
         assert_eq!(session.name(), "warehouse");
         assert_eq!(session.service().schemas(), schemas);

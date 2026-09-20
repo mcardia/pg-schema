@@ -1,7 +1,7 @@
 //! Refuse a rename when an affected SQL field cannot be rebound safely.
 
 use super::Rename;
-use crate::model::{ColumnOrExpression, ConstraintKind, SchemaModel};
+use crate::model::{ColumnOrExpression, ConstraintKind, DataType, SchemaModel};
 
 impl Rename {
     /// The entity and field requiring a SQL-aware rewrite, before mutation.
@@ -68,7 +68,9 @@ impl Rename {
                     .collect();
                 let affected = |text: &str| self.sql(text, scope, &names);
                 for column in table.columns() {
-                    if self.data_type(column.data_type().as_str()) {
+                    if self.data_type(column.data_type().as_str())
+                        && self.retarget_data_type(column.data_type()).is_none()
+                    {
                         return Some((column.id().as_str().into(), "dataType".into()));
                     }
                     for (field, value) in [
@@ -300,6 +302,28 @@ impl Rename {
             .any(|(schema, name)| qualified(&tokens, schema, name))
     }
 
+    /// A qualified `dataType` naming the schema this rename targets is
+    /// structured enough to retarget rather than refuse (unlike a raw SQL
+    /// body: `dataType` is `format_type()` output — one type reference,
+    /// never decomposed — so the schema segment can be swapped in place,
+    /// per [`crate::model::DataType`]'s own doc). `None` when this is not
+    /// a schema rename (`Rename::table`/relation-rename callers never set
+    /// [`Rename::new_schema_name`], so a table/relation rename keeps
+    /// refusing a matching `dataType` exactly as before — narrowing this
+    /// to schema renames only, matching the reported regression) or when
+    /// `text` does not, at its very start, name one of `self.type_names`'
+    /// entries — every one of which shares this same renamed schema,
+    /// since `Rename::schema` is `type_names`' only populator on this
+    /// path.
+    pub(super) fn retarget_data_type(&self, text: &DataType) -> Option<DataType> {
+        let new_schema = self.new_schema_name.as_deref()?;
+        let text = text.as_str();
+        self.type_names.iter().find_map(|(schema, name)| {
+            let name_start = qualified_type_name_start(text, schema, name)?;
+            DataType::new(format!("{new_schema}.{}", &text[name_start..])).ok()
+        })
+    }
+
     fn sql(&self, text: &str, scope: &str, columns: &[&str]) -> bool {
         if self.sql_names.is_empty()
             && self.type_names.is_empty()
@@ -417,6 +441,44 @@ pub(super) fn references_sequence_default(
         };
         qualified(&names, schema, sequence) || (schema == scope && names == [sequence.to_owned()])
     })
+}
+
+/// The byte offset in `text` — a `dataType` field — where the unqualified
+/// type name begins, when `text` opens with a qualified reference to
+/// exactly `schema.name` (either segment bare or double-quoted, the same
+/// two identifier forms [`identifiers`]/[`qualified`] recognize). `None`
+/// when `text` does not open with that reference.
+///
+/// A dedicated, narrow parser rather than a reuse of [`identifiers`]:
+/// `dataType` never carries leading whitespace, a comment, or a string
+/// literal ([`crate::model::DataType`]'s own doc — `format_type()`
+/// output, never decomposed), so the general SQL scan's machinery (which
+/// exists to skip exactly those) does not apply here, and the qualified
+/// reference — when present — is always at the very start (never a
+/// later, unrelated occurrence the way a token could appear mid-SQL-body).
+/// Returning only the name's start, not a matched span, is deliberate:
+/// [`Rename::retarget_data_type`] grafts the renamed schema onto
+/// `&text[start..]` verbatim, which already carries the unqualified name
+/// exactly as written through to any trailing array-bracket suffix — only
+/// the schema segment is ever renamed.
+fn qualified_type_name_start(text: &str, schema: &str, name: &str) -> Option<usize> {
+    fn segment<'a>(text: &'a str, expected: &str) -> Option<&'a str> {
+        if let Some(rest) = text.strip_prefix('"') {
+            let (quoted, rest) = rest.split_once('"')?;
+            (quoted == expected).then_some(rest)
+        } else {
+            let rest = text.strip_prefix(expected)?;
+            let extends_the_identifier = rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+            (!extends_the_identifier).then_some(rest)
+        }
+    }
+    let after_schema = segment(text, schema)?;
+    let after_dot = after_schema.strip_prefix('.')?;
+    segment(after_dot, name)?;
+    Some(text.len() - after_dot.len())
 }
 
 fn qualified(tokens: &[String], schema: &str, name: &str) -> bool {

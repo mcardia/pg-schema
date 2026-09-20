@@ -718,7 +718,21 @@ Item {
             Button {
                 id: undoButton
 
-                text: root.tr("diagram-layout-undo-button")
+                // R1 fix: the unified paired history (spec.md's "Paired
+                // atomic restoration" -- undo/redo always restore the
+                // model and layout version together, structurally, never
+                // scoped to just one) means a click here can undo a model
+                // edit exactly as often as a layout move -- undoLayout()
+                // (below, and `crate::diagram_layout_controller`'s own
+                // doc) already delegates straight to the same workspace-
+                // wide undo the Edit menu's own Undo entry drives
+                // (`UndoRedoController.qml`) whenever a real project is
+                // open. The label must say so: it reuses that entry's own
+                // shared "Undo" catalog key rather than the retired,
+                // layout-scoped "diagram-layout-undo-button" wording
+                // (`docs/reference/translations.md`: "reuse existing
+                // message keys where the same UI text already has one").
+                text: root.tr("undo-menu-undo-label")
                 enabled: root.layoutController.canUndoLayout && !root.editingLocked
                 onClicked: root.layoutController.undoLayout()
             }

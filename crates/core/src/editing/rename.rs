@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 
 use crate::model::{
-    ColumnOrExpression, CompositeType, Constraint, ConstraintKind, ConstraintTriggerDetails,
-    Deferrability, DeleteAction, DomainType, EntityId, EnumType, ExclusionElement, Extension,
-    Function, Index, IndexColumn, MaterializedView, ObjectName, OperatorClass, PartitionMembership,
-    Partitioning, Procedure, Reference, SchemaModel, Sequence, Table, Trigger, View,
+    Column, ColumnOrExpression, CompositeType, Constraint, ConstraintKind,
+    ConstraintTriggerDetails, Deferrability, DeleteAction, DomainType, EntityId, EnumType,
+    ExclusionElement, Extension, Function, Index, IndexColumn, MaterializedView, ObjectName,
+    OperatorClass, PartitionMembership, Partitioning, Procedure, Reference, SchemaModel, Sequence,
+    Table, Trigger, View,
 };
 
 mod checks;
@@ -44,6 +45,12 @@ pub(super) struct Rename {
     sql_names: Vec<(String, String)>,
     type_names: Vec<(String, String)>,
     original_scopes: BTreeMap<EntityId, String>,
+    /// Set only by [`Rename::schema`], to that call's new schema name —
+    /// the schema-rename-only signal `checks.rs`'s own
+    /// `retarget_data_type` gates on, so a table/relation rename (which
+    /// never sets this) keeps refusing a matching `dataType` exactly as
+    /// before.
+    new_schema_name: Option<String>,
 }
 
 impl Rename {
@@ -54,6 +61,7 @@ impl Rename {
         if old_name == new_name {
             return rename;
         }
+        rename.new_schema_name = Some(new_name.to_owned());
         rename
             .original_scopes
             .insert(old.id().clone(), old_name.to_owned());
@@ -359,7 +367,11 @@ impl Rename {
             table.name().clone(),
             table.comment().map(str::to_owned),
             table.unlogged(),
-            table.columns().to_vec(),
+            table
+                .columns()
+                .iter()
+                .map(|c| self.rewrite_column(c))
+                .collect(),
             table
                 .constraints()
                 .iter()
@@ -387,6 +399,26 @@ impl Rename {
                     p.is_default(),
                 )
             }),
+        )
+    }
+
+    /// A schema-qualified `dataType` naming the schema being renamed is
+    /// retargeted to the new schema name (`checks.rs`'s
+    /// `retarget_data_type`); every other field, including a `dataType`
+    /// this rename cannot safely retarget (already refused earlier by
+    /// [`Self::unsupported`], never reached here), is preserved verbatim.
+    fn rewrite_column(&self, column: &Column) -> Column {
+        let Some(retargeted) = self.retarget_data_type(column.data_type()) else {
+            return column.clone();
+        };
+        Column::new(
+            column.id().clone(),
+            column.name().clone(),
+            retargeted,
+            column.collation().map(str::to_owned),
+            column.not_null(),
+            column.generation_rule().clone(),
+            column.comment().map(str::to_owned),
         )
     }
 

@@ -1672,13 +1672,35 @@ impl qobject::EditSessionBridge {
     }
 
     /// Hands this session a `CxxQtThread` for the workspace so a confirmed
-    /// create of a diagram-visible node can call
-    /// [`crate::workspace_model::qobject::WorkspaceModel::place_new_nodes`]
-    /// (FR-003). Plain Rust — the composition root wires it.
+    /// edit can queue [`WorkspaceModel::apply_model`] directly —
+    /// [`Self::hand_off_workspace_refresh`]'s own doc has the full account
+    /// of when this path actually runs today. Plain Rust — the
+    /// composition root wires it.
+    ///
+    /// [`WorkspaceModel::apply_model`]: crate::workspace_model::qobject::WorkspaceModel::apply_model
     pub fn configure_workspace(mut self: Pin<&mut Self>, thread: CxxQtThread<WorkspaceModel>) {
         self.as_mut().rust_mut().workspace_thread = Some(Box::new(thread));
     }
 
+    /// A confirmed edit reaches the diagram-visible `WorkspaceModel` one of
+    /// two ways. The real production composition
+    /// (`app::project_wiring::wire_confirmed_workspace`) always calls
+    /// [`Self::configure_confirmed_workspace`] before any edit can confirm,
+    /// so `self.confirmed_workspace` is always `Some` there and the first
+    /// branch — a direct, synchronous `ConfirmedWorkspace::commit_model`
+    /// call — always runs; `bootstrap::bootstrap`'s own composition is the
+    /// one site that wires it. The second branch (queuing
+    /// [`WorkspaceModel::apply_model`] over [`Self::configure_workspace`]'s
+    /// own `workspace_thread`) is consequently unreachable in production
+    /// today — R4 of `plans/plan-readiness-fixes-code-quality.md`'s
+    /// re-verification cycle confirmed this at source and left it in
+    /// place rather than deleting it, because
+    /// `crates/ui/tests/model_editing_propagation_qml.rs` (a
+    /// `specs/model-editing/tasks.md` task 24 acceptance suite proving
+    /// criteria 7–9 against the real, shipped QML) still constructs this
+    /// bridge through exactly this unwired path; migrating that suite onto
+    /// a full `ConfirmedWorkspace` composition was judged out of that
+    /// bounded repair task's own scope and reported instead.
     fn hand_off_workspace_refresh(self: Pin<&mut Self>) {
         if let Some(workspace) = &self.confirmed_workspace {
             workspace.commit_model(

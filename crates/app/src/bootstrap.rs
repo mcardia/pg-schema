@@ -356,11 +356,14 @@ pub fn bootstrap() -> anyhow::Result<Bootstrap> {
 
     // The edit-session bridge (`specs/model-editing/tasks.md` task 22):
     // constructed after `workspace_model` so both `qt_thread()` handles
-    // exist to cross-wire. `configure_workspace` lets a confirmed create
-    // of a diagram-visible node call `WorkspaceModel::place_new_nodes`
-    // (FR-003). The binder on `workspace_model` rebinds this session to
-    // whatever schemas and extensions `set_model` just retained (import
-    // and project load), without `workspace_model` depending on this type.
+    // exist to cross-wire. `configure_workspace` below is superseded in
+    // this real composition by `configure_confirmed_workspace`
+    // (`project_wiring::wire_confirmed_workspace`, called further down):
+    // `EditSessionBridge::hand_off_workspace_refresh`'s own doc has the
+    // full "which branch a confirmed edit actually takes here" account.
+    // The binder on `workspace_model` rebinds this session to whatever
+    // schemas and extensions `set_model` just retained (import and
+    // project load), without `workspace_model` depending on this type.
     let mut edit_session_bridge = EditSessionBridge::new();
 
     // The import wizard bridge (`specs/reverse-engineering/tasks.md` task
