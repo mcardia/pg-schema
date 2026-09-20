@@ -321,6 +321,7 @@ error-edit-serial-and-generated = Serial type { $dataType } cannot combine with 
 error-edit-missing-referenced-table = Referenced table { $qualifiedName } is not in the model.
 error-edit-missing-referenced-column = Referenced column { $column } is not on { $qualifiedName }.
 error-edit-missing-parent-column = Column { $column } is not on the parent table.
+error-edit-invalid-elsewhere = This change was rejected because it would leave something outside this editor pointing at what changed.
 error-edit-apply-failed = The edit could not be applied.
 error-edit-unsupported-rename = Cannot rename: entity { $entity }, field { $field }, contains a dependent SQL expression or type that cannot be updated safely.
 

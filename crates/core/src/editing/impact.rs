@@ -26,21 +26,27 @@
 //!
 //! ## Column dependents are a direct model walk, not a graph query
 //!
-//! A deleted column's local constraints/indexes/triggers/RLS policies and
-//! incoming FK columns (task 14's column-cascade requirement;
-//! specs/model-editing/spec.md:75 names triggers explicitly among a
-//! delete's model-internal dependents) are found by [`columns::collect`]
+//! A deleted column's local constraints/indexes/triggers/RLS
+//! policies/sibling-column expressions and incoming FK columns (task
+//! 14's column-cascade requirement; specs/model-editing/spec.md:75 names
+//! triggers explicitly among a delete's model-internal dependents; the
+//! sibling-column family is operator ruling D2, mirroring PostgreSQL's
+//! own `DROP COLUMN ... CASCADE`) are found by [`columns::collect`]
 //! walking `schemas` directly — [`CrossReferenceGraph`] only indexes
 //! whole-relation and whole-routine edges (module docs above), never a
-//! single column of a constraint's, index's, trigger's, or policy's own
-//! column list or expression, so there is no graph edge to query for this
-//! case. A trigger matches via its own `UPDATE OF` column list or its
-//! `WHEN` expression; an RLS policy matches via its `USING` or
-//! `WITH CHECK` expression — both expression checks reuse
-//! [`super::rename::references_column`]'s existing conservative,
-//! fail-open-on-unparseable-text behavior (same as a CHECK constraint or
-//! an index predicate above), so a policy whose `USING` clause does not
-//! parse is treated as a dependent rather than silently skipped.
+//! single column of a constraint's, index's, trigger's, policy's, or
+//! sibling column's own column list or expression, so there is no graph
+//! edge to query for this case. A trigger matches via its own
+//! `UPDATE OF` column list or its `WHEN` expression; an RLS policy
+//! matches via its `USING` or `WITH CHECK` expression; a sibling column
+//! matches via its own default or generated expression — all three
+//! expression checks reuse [`super::rename::references_column`]'s
+//! existing conservative, fail-open-on-unparseable-text behavior (same
+//! as a CHECK constraint or an index predicate above), so a policy whose
+//! `USING` clause, or a sibling's default/generated expression, does not
+//! parse is treated as a dependent rather than silently skipped — for
+//! the sibling-column family this fail-open is destructive rather than
+//! merely disclosive: the sibling is removed, not just reported.
 //!
 //! ## An unowned sequence's default is also a direct model walk
 //!
@@ -126,6 +132,10 @@ pub enum DependencyKind {
     Partition,
     SequenceDefault,
     RlsPolicy,
+    /// A sibling column in the same table whose default or generated
+    /// expression names the column being deleted — operator ruling D2,
+    /// mirroring PostgreSQL's own `DROP COLUMN ... CASCADE`.
+    ColumnExpression,
 }
 
 /// One object on an [`ImpactReport`] (C4 `Dependent`).
@@ -1885,6 +1895,151 @@ mod tests {
             schemas[0].tables()[0].rls_policies().is_empty(),
             "the fail-open match means the policy is silently deleted along with the column, \
              not merely reported"
+        );
+    }
+
+    /// Operator ruling D2: deleting a column said nothing about, and did
+    /// nothing to, a sibling column in the same table whose generated or
+    /// default expression names it — the panel's recommended fix
+    /// mirrors PostgreSQL's own `DROP COLUMN ... CASCADE` by reporting
+    /// the sibling as a dependent and letting the existing cascade
+    /// remove it, rather than leaving a column whose expression names a
+    /// column that no longer exists.
+    #[test]
+    fn column_cascade_reports_and_removes_a_sibling_column_whose_default_or_generated_expression_names_the_deleted_column()
+     {
+        let sibling_with_default = |key: &str, expression: &str| {
+            Column::new(
+                id(key),
+                name(key),
+                data_type("integer"),
+                None,
+                false,
+                ColumnGenerationRule::DefaultExpression(expression.to_string()),
+                None,
+            )
+        };
+        let sibling_with_generated = |key: &str, expression: &str| {
+            Column::new(
+                id(key),
+                name(key),
+                data_type("integer"),
+                None,
+                false,
+                ColumnGenerationRule::GeneratedExpression(expression.to_string()),
+                None,
+            )
+        };
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![
+                simple_column("id", "id"),
+                sibling_with_default("backup_id", "id"),
+                sibling_with_generated("doubled", "id * 2"),
+                sibling_with_default("unrelated", "42"),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        let mut names: Vec<_> = report
+            .dependents()
+            .iter()
+            .map(|d| d.entity().name().as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["backup_id", "doubled"]);
+        assert!(
+            report
+                .dependents()
+                .iter()
+                .all(|d| d.via() == DependencyKind::ColumnExpression)
+        );
+
+        cascade(&mut schemas, &target);
+        assert_eq!(
+            object_names(schemas[0].tables()[0].columns(), Column::name),
+            ["unrelated"]
+        );
+    }
+
+    /// Operator ruling D2, "pin the fail-open": [`references_column`]
+    /// already fails open for CHECK constraints, index predicates, and
+    /// (as of the test above) RLS policies; a sibling column's
+    /// unparseable default expression inherits the identical fail-open
+    /// behavior. That is a wider, more destructive consequence than the
+    /// SQL-text families it was already accepted for — a column can be
+    /// silently removed, not merely reported — so this pins it as a
+    /// decision rather than a surprise for the next reader.
+    #[test]
+    fn column_cascade_fail_open_removes_a_sibling_column_whose_default_expression_does_not_parse() {
+        let sibling = Column::new(
+            id("unparseable_backup"),
+            name("unparseable_backup"),
+            data_type("integer"),
+            None,
+            false,
+            ColumnGenerationRule::DefaultExpression("id > 0 AND note = 'unterminated".to_string()),
+            None,
+        );
+        let orders = Table::new(
+            id("orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("id", "id"), sibling],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+        let target = EntityRef::with_parent_table(
+            name("sales"),
+            name("orders"),
+            name("id"),
+            EntityKind::Column,
+        )
+        .unwrap();
+
+        let report = analyze(&schemas, &target);
+        assert_eq!(
+            report
+                .dependents()
+                .iter()
+                .map(|d| d.entity().name().as_str())
+                .collect::<Vec<_>>(),
+            ["unparseable_backup"],
+            "an unparseable default expression must fail open, exactly as it already does for a \
+             CHECK constraint, an index predicate, or an RLS USING clause"
+        );
+
+        cascade(&mut schemas, &target);
+        assert_eq!(
+            object_names(schemas[0].tables()[0].columns(), Column::name),
+            Vec::<&str>::new(),
+            "the fail-open match means the sibling column is silently removed along with the \
+             deleted column, not merely reported"
         );
     }
 

@@ -4060,7 +4060,7 @@ impl EditSessionState {
                 Err(CommitError::Invalid(report)) => {
                     self.diagnostics = report.diagnostics().to_vec();
                     self.last_outcome = None;
-                    self.apply_error_key = None;
+                    self.apply_error_key = unrendered_invalid_key(&operation, &self.diagnostics);
                     ConfirmResult::Rejected
                 }
                 Err(error) => {
@@ -7186,6 +7186,78 @@ fn parse_i64(value: &str, default: i64) -> i64 {
     value.parse().unwrap_or(default)
 }
 
+/// Operator ruling D1(b): a catalog key for a validation diagnostic the
+/// currently open editor has no field to show, or `None` when every
+/// diagnostic in `diagnostics` anchors to one it does. Two sources reach
+/// a table/partition `Update`, and this fallback covers both:
+///
+/// - D1(a)'s cross-table walk
+///   (`crates/core/src/editing/validation/contradictions.rs`'s
+///   `check_incoming_references`) reports a missing-referenced-column
+///   diagnostic against another table's foreign key, or a sequence's
+///   `ownedBy`, anchored at an unprefixed `referencedColumns[N]` /
+///   `referencedTable` / `ownedBy`.
+/// - The table's *own* constraint, index, RLS, or trigger diagnostics —
+///   e.g. a primary key still naming a column the same `Update` drops —
+///   anchor under `constraints` / `indexes` / `rlsPolicies` / `triggers`.
+///
+/// Neither family has a widget: `crates/ui/qml/TableEditor.qml` (its own
+/// header names constraints, indexes, triggers, RLS, and partition
+/// fields as later tasks) renders only the top-level `name`
+/// (`IdentifierField`, `fieldPath: "name"`) and, per column,
+/// `columns[N].name` / `columns[N].dataType`
+/// (`crates/ui/qml/ColumnEditor.qml`) — `columns` is the one root this
+/// list keeps, since those two sub-paths genuinely render;
+/// `crates/ui/qml/PartitionEditor.qml` adds nothing beyond `name`,
+/// `columns[N].…`, `partitionOf`, and `partitionBound` (no core
+/// validator emits an `Invalid` diagnostic at the latter two, so they
+/// need no entry here). Stage-2 finding 1: an earlier version of this
+/// list wrongly kept `constraints` / `indexes` / `rlsPolicies` /
+/// `triggers`, on a doc comment's claim — since corrected — that the
+/// table editor rendered diagnostics under all four; it renders none of
+/// them, so a table's own dangling-reference-after-drop committed
+/// silently, the same "Confirm does nothing visible" shape D1(b) exists
+/// to close. Without this fallback, `confirm()` rejects with a report
+/// the table editor shows nowhere and Confirm appears to do nothing —
+/// trading D1(a)'s silent bad save for an equally silent dead button.
+///
+/// Stage-2 finding 2: this scan must only consider [`Severity::Error`]
+/// diagnostics. `diagnostics` is the *whole* composed report
+/// (`crates/core/src/editing/commit.rs`'s `EditOperationService::apply`
+/// composes `identifier_report` — reserved-word checks over every
+/// identifier on the draft, including `constraints[N].name` /
+/// `indexes[N].name` — alongside the contradiction/uniqueness checks),
+/// and [`ValidationReport::is_valid`] already treats a
+/// [`Severity::Warning`] as non-blocking. A table carrying a
+/// reserved-word-named constraint or index always contributes such a
+/// warning, unprefixed under `constraints`/`indexes` — an unrendered
+/// root by design (Stage-2 finding 1, above). Scanning severity-blind
+/// let that warning alone raise the generic key even when the *actual*
+/// blocking `Error` sits under a root the editor does render
+/// (`columns`/`name`), pointing the user at "something outside this
+/// editor" when the real, on-screen cause was already there.
+fn unrendered_invalid_key(
+    operation: &EditOperation,
+    diagnostics: &[Diagnostic],
+) -> Option<&'static str> {
+    const TABLE_KNOWN_FIELD_ROOTS: &[&str] = &["name", "columns"];
+    let is_table_like_update = matches!(operation, EditOperation::Update { .. })
+        && matches!(operation.kind(), EntityKind::Table | EntityKind::Partition);
+    if !is_table_like_update {
+        return None;
+    }
+    let has_unrendered_diagnostic = diagnostics.iter().any(|diagnostic| {
+        if diagnostic.severity() != Severity::Error {
+            return false;
+        }
+        let root = diagnostic
+            .field()
+            .map(|field| field.split(['[', '.']).next().unwrap_or(field));
+        !matches!(root, Some(root) if TABLE_KNOWN_FIELD_ROOTS.contains(&root))
+    });
+    has_unrendered_diagnostic.then_some("error-edit-invalid-elsewhere")
+}
+
 fn collect_identifier_warnings(operation: &EditOperation, out: &mut Vec<Diagnostic>) {
     for (field, value) in identifier_warning_names(operation) {
         let report = validate_identifier(&field, &value);
@@ -7886,6 +7958,161 @@ mod tests {
         assert_eq!(session.apply_error_key(), Some("error-edit-apply-failed"));
         assert!(session.diagnostic_for("name").is_none());
         assert!(session.service().schemas().is_empty());
+    }
+
+    /// Operator ruling D1(a) + D1(b) together: part 1
+    /// (`crates/core/src/editing/validation/contradictions.rs`) now
+    /// refuses this Remove-column commit; part 2 makes that refusal
+    /// visible. Before D1(b), `CommitError::Invalid`'s arm always
+    /// cleared `apply_error_key`, and the table editor renders per-field
+    /// diagnostics only under its own `columns`/`constraints`/`indexes`/
+    /// `rlsPolicies`/`triggers`/`name` paths — never the unprefixed
+    /// `referencedColumns[0]` this new check emits (it belongs to
+    /// `order_items`'s foreign key, not to any field on the `orders`
+    /// draft) — so Confirm would reject with nothing on screen. This is
+    /// exactly the "Confirm does nothing" shape the ruling names.
+    #[test]
+    fn table_update_dropping_a_column_a_foreign_key_elsewhere_still_names_sets_a_generic_apply_error_key()
+     {
+        let orders = simple_table(
+            "tbl_orders",
+            "orders",
+            vec![simple_column("col_id", "id", "integer")],
+        );
+        let order_items = table_with_fk(
+            "tbl_order_items",
+            "order_items",
+            "con_order_items_order_fk",
+            "order_items_order_fk",
+            "sales.orders",
+            false,
+        );
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![orders, order_items],
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_table("sales", "orders"));
+        session.remove_column(0);
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.apply_error_key(),
+            Some("error-edit-invalid-elsewhere"),
+            "confirm must not silently do nothing when the only diagnostic is one this editor \
+             has no field for"
+        );
+        assert!(
+            session.diagnostic_for("referencedColumns[0]").is_some(),
+            "the diagnostic itself is still recorded, just rendered nowhere by this editor"
+        );
+        let orders_columns = session
+            .service()
+            .schemas()
+            .iter()
+            .flat_map(|schema| schema.tables())
+            .find(|table| table.name().as_str() == "orders")
+            .map(|table| table.columns().len());
+        assert_eq!(
+            orders_columns,
+            Some(1),
+            "the rejected update must not have mutated the model"
+        );
+    }
+
+    /// Stage-2 finding 1 repair: `TABLE_KNOWN_FIELD_ROOTS` used to
+    /// wrongly keep `constraints` / `indexes` / `rlsPolicies` /
+    /// `triggers`, on a doc comment's claim that the table editor
+    /// rendered diagnostics under all of them — it renders none. So a
+    /// table's own primary key still naming a column the same `Update`
+    /// drops committed with `apply_error_key` staying `None` and nothing
+    /// on screen: the same "Confirm does nothing visible" shape D1(b)
+    /// exists to close, reached here with no cross-table reference
+    /// involved at all. `table_with_constraint_and_index`'s `orders_pk`
+    /// names `id`; dropping column 0 ("id") leaves the PK naming a
+    /// column the draft no longer has.
+    #[test]
+    fn table_update_dropping_a_column_its_own_primary_key_still_lists_sets_a_generic_apply_error_key()
+     {
+        let mut session = session_with_orders();
+
+        assert!(session.load_table("sales", "orders"));
+        session.remove_column(0);
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.apply_error_key(),
+            Some("error-edit-invalid-elsewhere"),
+            "a diagnostic anchored under this table's own constraints/indexes/\
+             rlsPolicies/triggers is rendered nowhere by this editor either"
+        );
+        assert!(
+            session
+                .diagnostic_for("constraints[0].columns[0]")
+                .is_some()
+        );
+    }
+
+    /// Stage-2 finding 2 repair: `unrendered_invalid_key` used to scan
+    /// every diagnostic regardless of severity. `orders`'s primary key
+    /// is named "select" — a reserved word — so every apply of this
+    /// table draft carries a non-blocking `Severity::Warning` at
+    /// `constraints[0].name`, a root the table editor renders nowhere.
+    /// Setting column 0 to `serial` plus a generated expression raises
+    /// the actual blocking `Severity::Error`
+    /// (`DiagnosticKind::SerialAndGenerated`) at
+    /// `columns[0].generatedExpression`, under the `columns` root the
+    /// table editor does render — unlike a blank column name, this
+    /// combination passes the UI-side `assemble_columns` check
+    /// untouched, so the operation still reaches
+    /// `EditOperationService::apply` and its composed report. Before the
+    /// fix, the unrendered warning alone was enough to raise the generic
+    /// "error-edit-invalid-elsewhere" banner even though the real
+    /// rejection reason was already on screen — pointing the user away
+    /// from it.
+    #[test]
+    fn table_update_rejected_for_a_rendered_reason_ignores_an_unrendered_reserved_word_warning() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_reserved_word_constraint()],
+            )],
+            Vec::new(),
+        ));
+
+        assert!(session.load_table("sales", "orders"));
+        session.set_column_data_type(0, "serial");
+        session.set_column_generation_kind(0, "generated");
+        session.set_column_generated_expression(0, "1");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        assert_eq!(
+            session.apply_error_key(),
+            None,
+            "the real rejection reason (serial plus a generated expression) is \
+             already rendered under the columns root; an unrendered reserved-word \
+             warning elsewhere must not raise the generic banner"
+        );
+        let column_error = session
+            .diagnostic_for("columns[0].generatedExpression")
+            .expect("serial-plus-generated error");
+        assert_eq!(
+            column_error.kind(),
+            &DiagnosticKind::SerialAndGenerated {
+                data_type: "serial".into(),
+            }
+        );
+        assert_eq!(column_error.severity(), Severity::Error);
+        let constraint_warning = session
+            .diagnostic_for("constraints[0].name")
+            .expect("reserved-word warning on the constraint name");
+        assert_eq!(constraint_warning.kind(), &DiagnosticKind::ReservedWord);
+        assert_eq!(constraint_warning.severity(), Severity::Warning);
     }
 
     #[test]
@@ -8590,6 +8817,31 @@ mod tests {
             ],
             vec![primary_key("con_pk", "orders_pk", &["id"])],
             vec![btree_index("idx_label", "orders_label_idx", "label")],
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    /// Same shape as [`table_with_constraint_and_index`], but the
+    /// primary key's own name ("select") is a PostgreSQL reserved word
+    /// — a non-blocking [`Severity::Warning`] `constraints[0].name`
+    /// diagnostic every apply of this table draft carries, regardless
+    /// of whether the apply is otherwise valid.
+    fn table_with_reserved_word_constraint() -> Table {
+        Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![
+                simple_column("col_id", "id", "integer"),
+                simple_column("col_label", "label", "text"),
+            ],
+            vec![primary_key("con_pk", "select", &["id"])],
+            Vec::new(),
             Vec::new(),
             RowSecurity::new(false, false),
             Vec::new(),

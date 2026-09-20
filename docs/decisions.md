@@ -261,11 +261,23 @@ them is not a decision yet and does not belong here.
   `table.partitioning()`, so a column named only in its own table's
   partition key yields an empty dependent list while the cascade strips the
   key anyway. Its reachability is not: no shipped surface can invoke a
-  column delete. The entity tree offers Delete for nine top-level kinds and
+  column *delete*. The entity tree offers Delete for nine top-level kinds and
   `RowKind` carries no column row; the diagram offers table, view and
   materialized view. The dialog with an empty list is therefore something no
   user can open against a column target — the path exists for the bridge and
-  for Rust tests.
+  for Rust tests. This is true of the delete operation specifically and
+  stays true after operator ruling D1: the table editor's Remove-column
+  button removes a column through a plain `EditOperation::Update`, never
+  through `EditOperation::Delete`/`cascade` — a different code path this
+  walk is never consulted from — so a user-reachable *column removal* now
+  exists without making this entry's *column delete* premise false. D1
+  gates that Update path with its own, separate check
+  (`crates/core/src/editing/validation/contradictions.rs`'s
+  `check_incoming_references`) against two unrelated dependency families —
+  an incoming foreign key and a sequence's `ownedBy` — neither of which is
+  the `partitionKey` case this entry is about; the residue this entry KEEPs
+  (an empty dependent list, an unstripped disclosure gap) is unaffected and
+  unclosed by that ruling.
 - **Why they stand that way** — every row the walk emits goes through one
   closure that hardcodes `EntityRef::with_parent_table`, so by construction
   it can emit only table-scoped siblings of the deleted column, never the

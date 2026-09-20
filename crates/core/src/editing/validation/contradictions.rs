@@ -18,6 +18,43 @@
 //! does not fail solely because an external FK target is absent.
 //! Delete is a no-op (dangling-after-delete is the impact/cascade
 //! task). View / function / trigger source is not parsed.
+//!
+//! ## Operator ruling D1: an `Update` also checks incoming references
+//!
+//! An `Update` of a table/partition draft can drop a column while
+//! leaving another table's foreign key, or a sequence's `ownedBy`,
+//! still naming it — a shape the project-save-load loader hard-fails
+//! on. [`check_incoming_references`] walks exactly those two
+//! structured-[`crate::model::Reference`] families — never SQL text,
+//! for the same reason the rest of this module stays SQL-blind: the
+//! predicate that matches a column inside an expression fails *open*,
+//! so widening a commit refusal onto an unparseable check/index/
+//! trigger/RLS expression would block every column removal on that
+//! table with no way to un-block it from inside the app.
+//!
+//! Both families resolve the table being updated by [`crate::model::EntityId`]
+//! against the *committed* table still sitting in `schemas` — never by the
+//! draft's own (possibly just-renamed) name — because the other table's
+//! foreign key, or the sequence's `ownedBy`, still spells whatever name was
+//! current at their own last commit; only `apply`'s `Rename::table` rewrites
+//! that spelling, and only once this validation has already let the commit
+//! through. The same identity check also scopes each walk to references
+//! that actually name this table: a foreign key dangling at, or targeting,
+//! some other table entirely is that other table's own concern, not raised
+//! here.
+//!
+//! Each referenced or owned column is then resolved by
+//! [`column_identity_preserved`], which accepts either of two routes — not
+//! identity alone: a column that kept its id but changed name (`apply`
+//! rewrites the other side's spelling), or a column that lost its id but
+//! whose name is still spelled by *some* column in the draft (a
+//! drop-and-re-add under the same name; `apply` rewrites nothing here, but
+//! the loader resolves references by name, not identity, so a same-named
+//! replacement already satisfies it — stage-2 finding MISSED-1: identity
+//! alone rejected this shape, and it is the only route the shipped
+//! Remove-column button — last column only — leaves for removing a
+//! non-last column of a table with an incoming reference). Only an outright
+//! removal, where neither route holds, is "missing".
 
 use super::{Diagnostic, DiagnosticKind, FieldPath, ValidationReport};
 use crate::editing::{EditOperation, EntityDraft};
@@ -35,22 +72,21 @@ pub fn validate_contradictory_definitions(
 ) -> ValidationReport {
     match operation {
         EditOperation::Delete(_) => ValidationReport::default(),
-        EditOperation::Create(draft) | EditOperation::Update { draft, .. } => {
-            check_draft(schemas, draft)
-        }
+        EditOperation::Create(draft) => check_draft(schemas, draft, false),
+        EditOperation::Update { draft, .. } => check_draft(schemas, draft, true),
     }
 }
 
-fn check_draft(schemas: &[SchemaModel], draft: &EntityDraft) -> ValidationReport {
+fn check_draft(schemas: &[SchemaModel], draft: &EntityDraft, is_update: bool) -> ValidationReport {
     let mut report = ValidationReport::default();
     match draft {
         EntityDraft::Table { schema, table } => {
-            check_table_like(&mut report, schemas, schema, table);
+            check_table_like(&mut report, schemas, schema, table, is_update);
         }
         EntityDraft::Partition {
             schema, partition, ..
         } => {
-            check_table_like(&mut report, schemas, schema, partition);
+            check_table_like(&mut report, schemas, schema, partition, is_update);
         }
         EntityDraft::Column { column, .. } => {
             check_column(&mut report, column, None);
@@ -86,6 +122,7 @@ fn check_table_like(
     schemas: &[SchemaModel],
     schema: &ObjectName,
     table: &Table,
+    is_update: bool,
 ) {
     let draft = Some((schema, table));
     for (index, column) in table.columns().iter().enumerate() {
@@ -108,6 +145,206 @@ fn check_table_like(
         let prefix = FieldPath::new("indexes").at(index);
         check_index(report, Some(&names), index_def, Some(&prefix));
     }
+    // Operator ruling D1: only an `Update` can drop a column another
+    // entity still names — a `Create` draft is new, so nothing in the
+    // model can already reference one of its columns.
+    if is_update {
+        check_incoming_references(report, schemas, schema, table);
+    }
+}
+
+/// Operator ruling D1 ("refuse the column removals the loader would
+/// reject"): an `Update` of a table/partition draft can drop a column a
+/// foreign key elsewhere, or a sequence's `ownedBy`, still names — a
+/// shape `docs/reference/model-files.md`'s loader hard-fails on and the
+/// two families the panel verified are the *only* two the loader
+/// hard-fails on (module docs: structured [`Reference`]s only, no SQL
+/// text — the SQL-text families fail open by design and must stay
+/// non-blocking).
+///
+/// `committed_table` resolves `table` — the draft — against the same
+/// entity still sitting in `schemas`, by [`crate::model::EntityId`]; both
+/// walks below require a foreign key's `referencedTable` (or a
+/// sequence's `ownedBy` owner) to name *that* committed qualified name
+/// exactly, so a foreign key naming some other table, or a dangling one,
+/// is left alone — it is that other table's own concern, not this
+/// `Update`'s (stage-2 finding M2: the previous walk ran
+/// [`check_fk_target`] for every foreign key in the model, not only the
+/// ones targeting this table, and so could flag an unrelated table's own
+/// dangling reference against a byte-identical `Update`).
+///
+/// (a) walks every *other* table's foreign keys whose `referencedTable`
+/// names `committed_table`'s qualified name; each `referencedColumns`
+/// entry is resolved via [`column_identity_preserved`], not by a plain
+/// name lookup against the draft's *committed* spelling — a column that
+/// kept its id but changed name is not "missing" (stage-2 finding F1:
+/// the previous name-only comparison rejected every legitimate rename of
+/// a referenced column, since the other table's stored `referencedColumns`
+/// entry still spells the *old* name until `apply`'s `Rename::table`
+/// rewrites it, once this validation has already let the commit
+/// through), and neither is a column dropped and re-added under the same
+/// name (stage-2 finding MISSED-1: identity alone rejected this shape —
+/// see [`column_identity_preserved`]'s doc for why both routes are
+/// needed). The table being updated is excluded from this walk: its own
+/// outgoing references are already checked above, against the draft's
+/// own `constraints` array, and re-walking its *committed* array here
+/// (about to be replaced by the draft) would flag a constraint the same
+/// `Update` is also dropping — a false positive.
+///
+/// (b) walks every sequence's `ownedBy`, matched against
+/// `committed_table`'s name rather than the draft's own (stage-2 finding
+/// M1: matching the draft's possibly-just-renamed name let a table
+/// rename plus its sequence-owned column's removal, in the same
+/// `Update`, skip this check entirely) and resolved the same way as (a).
+fn check_incoming_references(
+    report: &mut ValidationReport,
+    schemas: &[SchemaModel],
+    schema: &ObjectName,
+    table: &Table,
+) {
+    // An `Update` always targets an entity already in `schemas`; absent
+    // that there is nothing to resolve identity against, so the walk has
+    // nothing safe to check.
+    let Some(committed) = committed_table(schemas, schema, table) else {
+        return;
+    };
+    let target_qualified = format!("{}.{}", schema.as_str(), committed.name().as_str());
+
+    for candidate_schema in schemas {
+        for other in candidate_schema.tables() {
+            if other.id() == table.id() {
+                continue;
+            }
+            for constraint in other.constraints() {
+                let ConstraintKind::ForeignKey {
+                    referenced_table,
+                    referenced_columns,
+                    ..
+                } = constraint.kind()
+                else {
+                    continue;
+                };
+                if referenced_table.external()
+                    || referenced_table.qualified_name() != target_qualified
+                {
+                    continue;
+                }
+                for (index, column) in referenced_columns.iter().enumerate() {
+                    if !column_identity_preserved(committed, table, column) {
+                        report.push(Diagnostic::at(
+                            &indexed(None, "referencedColumns", index),
+                            DiagnosticKind::MissingReferencedColumn {
+                                qualified_name: target_qualified.clone(),
+                                column: column.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for sequence in candidate_schema.sequences() {
+            let Some(owned_by) = sequence.owned_by() else {
+                continue;
+            };
+            if owned_by.external() {
+                continue;
+            }
+            let Some((owner_schema, owner_table, column)) =
+                owned_by_parts(owned_by.qualified_name())
+            else {
+                continue;
+            };
+            if owner_schema != schema.as_str() || owner_table != committed.name().as_str() {
+                continue;
+            }
+            if !column_identity_preserved(committed, table, column) {
+                report.push(Diagnostic::at(
+                    &FieldPath::new("ownedBy"),
+                    DiagnosticKind::MissingReferencedColumn {
+                        qualified_name: target_qualified.clone(),
+                        column: column.to_string(),
+                    },
+                ));
+            }
+        }
+    }
+}
+
+/// The currently committed counterpart of an `Update` draft, looked up
+/// by [`crate::model::EntityId`] within the schema named `schema` — the
+/// same lookup `apply_table`
+/// (`crates/core/src/editing/apply.rs::apply_table`) performs before
+/// replacing it, so identity here matches identity there.
+fn committed_table<'a>(
+    schemas: &'a [SchemaModel],
+    schema: &ObjectName,
+    table: &Table,
+) -> Option<&'a Table> {
+    schemas
+        .iter()
+        .find(|candidate| candidate.name() == schema)?
+        .tables()
+        .iter()
+        .find(|candidate| candidate.id() == table.id())
+}
+
+/// Whether the column named `name` on `committed` — the table's state
+/// before this `Update` — still has a place in `draft`, by either of two
+/// independent routes, matching the two ways `apply`/the loader make a
+/// stale-looking reference resolve again:
+///
+/// - **identity preserved**: `committed`'s column kept its
+///   [`crate::model::EntityId`] but was renamed in `draft`. This is not a
+///   "missing" reference because `apply`'s `Rename::table` rewrites the
+///   other table's `referencedColumns` entry, or the sequence's `ownedBy`
+///   spelling, to the new name in the same apply.
+/// - **name survives**: some column in `draft` — carrying any id, not
+///   necessarily `committed`'s — still spells `name`. This covers a
+///   drop-and-re-add of the same name (stage-2 finding MISSED-1: today's
+///   only route to removing a non-last column, since the shipped
+///   Remove-column button only ever removes the last one — the user
+///   removes columns down to the target, then re-adds everything after
+///   it, minting a fresh id for each). `apply` does not rewrite anything
+///   in this case, but it does not need to: the loader
+///   (`crates/core/src/project/semantic.rs`) resolves a foreign key's
+///   `referencedColumns` / a sequence's `ownedBy` purely by name against
+///   the table's *final* column set — never by identity — so a
+///   same-named replacement column already satisfies it.
+///
+/// A genuine removal (the id gone from `draft` *and* no draft column
+/// spells `name`) is the only "no"; `name` not existing on `committed` at
+/// all is treated the same way, defensively, though the model's own
+/// load-time invariants mean every committed structured reference already
+/// resolves.
+fn column_identity_preserved(committed: &Table, draft: &Table, name: &str) -> bool {
+    let identity_preserved = committed
+        .columns()
+        .iter()
+        .find(|column| column.name().as_str() == name)
+        .is_some_and(|column| {
+            let id = column.id();
+            draft.columns().iter().any(|column| column.id() == id)
+        });
+    identity_preserved
+        || draft
+            .columns()
+            .iter()
+            .any(|column| column.name().as_str() == name)
+}
+
+/// Splits `OWNED BY schema.table.column`'s three catalog-name segments.
+/// Same simplifying assumption [`lookup_table`] / [`table_matches_qualified`]
+/// already make for the two-segment `schema.table` grammar: a bare
+/// catalog name containing a literal `.` is out of reach (module docs:
+/// no SQL text, and this project's own [`Reference::qualified_name`]
+/// never encodes one for `ownedBy` — model-files.md's canonical
+/// `OWNED BY` form is always exactly three dot-separated segments).
+fn owned_by_parts(qualified: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = qualified.splitn(3, '.');
+    let schema = parts.next()?;
+    let table = parts.next()?;
+    let column = parts.next()?;
+    Some((schema, table, column))
 }
 
 fn check_materialized_view(report: &mut ValidationReport, view: &MaterializedView) {
@@ -392,7 +629,7 @@ mod tests {
     use crate::model::{
         AccessMethod, CheckConstraintDetails, ColumnOrExpression, Deferrability, Definition,
         DeleteAction, IdentityGeneration, IdentitySequence, MatchType, ReferentialAction,
-        RowSecurity, ViewColumn,
+        RowSecurity, Sequence, ViewColumn,
     };
 
     const SALES: &str = "sales";
@@ -425,6 +662,37 @@ mod tests {
     fn column(name: &str) -> Column {
         Column::new(
             id(&format!("col_{name}")),
+            obj(name),
+            data_type("integer"),
+            None,
+            true,
+            ColumnGenerationRule::None,
+            None,
+        )
+    }
+
+    /// Same [`crate::model::EntityId`] `column(old_name)` would produce,
+    /// but a different [`ObjectName`] — simulates a rename that keeps
+    /// identity, the shape stage-2 findings F1/M1 cover.
+    fn renamed_column(old_name: &str, new_name: &str) -> Column {
+        Column::new(
+            id(&format!("col_{old_name}")),
+            obj(new_name),
+            data_type("integer"),
+            None,
+            true,
+            ColumnGenerationRule::None,
+            None,
+        )
+    }
+
+    /// Same [`ObjectName`] as `column(name)`, but a different
+    /// [`crate::model::EntityId`] — simulates a drop-and-re-add of the
+    /// same column name (a fresh id, mirroring the shipped UI's
+    /// `col_draft_{seq}`), the shape stage-2 finding MISSED-1 covers.
+    fn readded_column(name: &str) -> Column {
+        Column::new(
+            id(&format!("col_{name}_readded")),
             obj(name),
             data_type("integer"),
             None,
@@ -485,6 +753,27 @@ mod tests {
         )
     }
 
+    /// Same [`crate::model::EntityId`] `table(old_name, ..)` would
+    /// produce, but a different [`ObjectName`] — simulates a table
+    /// rename that keeps identity, for the stage-2 finding M1 regression
+    /// test.
+    fn renamed_table(old_name: &str, new_name: &str, columns: Vec<Column>) -> Table {
+        Table::new(
+            id(&format!("tbl_{old_name}")),
+            obj(new_name),
+            None,
+            false,
+            columns,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
     fn schema_with_tables(name: &str, tables: Vec<Table>) -> SchemaModel {
         SchemaModel::new(
             id(&format!("sch_{name}")),
@@ -504,6 +793,44 @@ mod tests {
 
     fn empty_schema(name: &str) -> SchemaModel {
         schema_with_tables(name, vec![])
+    }
+
+    fn schema_with_tables_and_sequences(
+        name: &str,
+        tables: Vec<Table>,
+        sequences: Vec<Sequence>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(&format!("sch_{name}")),
+            obj(name),
+            None,
+            sequences,
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    fn sequence_owned_by(name: &str, owned_by_qualified: &str) -> Sequence {
+        Sequence::new(
+            id(&format!("seq_{name}")),
+            obj(name),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            9_223_372_036_854_775_807,
+            1,
+            false,
+            Some(Reference::new(owned_by_qualified, false).unwrap()),
+            None,
+        )
     }
 
     fn sales_orders() -> SchemaModel {
@@ -1127,6 +1454,325 @@ mod tests {
                 column: "email".into(),
             },
         );
+    }
+
+    /// Operator ruling D1(a): the table editor's Remove-column button
+    /// issues a plain `Update`, which never touched the delete cascade
+    /// before this ruling — so a column another table's foreign key
+    /// still names could be dropped silently, writing a project file
+    /// `docs/reference/model-files.md`'s loader then refuses to reopen.
+    /// `order_items.order_items_order_fk` names `sales.orders.id`; the
+    /// `orders` draft redefines the table with no columns at all.
+    #[test]
+    fn update_of_a_table_that_drops_a_column_a_foreign_key_elsewhere_still_names_is_rejected() {
+        let orders = table("orders", vec![column("id")]);
+        let order_items = table_with(
+            "order_items",
+            vec![column("id")],
+            vec![fk(
+                "order_items_order_fk",
+                &["id"],
+                "sales.orders",
+                &["id"],
+                false,
+            )],
+            vec![],
+        );
+        let schemas = [schema_with_tables(SALES, vec![orders, order_items])];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "referencedColumns[0]",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "sales.orders".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// Operator ruling D1(b): the same silent-bad-save shape, for a
+    /// standalone sequence's `OWNED BY` instead of a foreign key —
+    /// `docs/reference/model-file.schema.json` and the loader both treat
+    /// a dangling `ownedBy` the same way a dangling FK target is
+    /// treated.
+    #[test]
+    fn update_of_a_table_that_drops_a_column_a_sequence_ownership_still_names_is_rejected() {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("orders_id_seq", "sales.orders.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "ownedBy",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "sales.orders".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// Stage-2 finding F1 repair: renaming a column that an incoming
+    /// foreign key elsewhere still names by its old spelling must
+    /// commit. `EntityId` is preserved (only `ObjectName` changes) —
+    /// `apply`'s `Rename::table` rewrites `order_items_order_fk`'s
+    /// `referencedColumns` entry once the commit lands. Before the
+    /// repair, this was indistinguishable from an outright removal and
+    /// was rejected.
+    #[test]
+    fn update_of_a_table_that_renames_a_column_a_foreign_key_elsewhere_still_names_is_valid() {
+        let orders = table("orders", vec![column("id")]);
+        let order_items = table_with(
+            "order_items",
+            vec![column("id")],
+            vec![fk(
+                "order_items_order_fk",
+                &["id"],
+                "sales.orders",
+                &["id"],
+                false,
+            )],
+            vec![],
+        );
+        let schemas = [schema_with_tables(SALES, vec![orders, order_items])];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![renamed_column("id", "order_id")]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// Stage-2 finding F1 repair, sequence half: the same rename, now
+    /// with a sequence `OWNED BY` the renamed column instead of a
+    /// foreign key — must also commit.
+    #[test]
+    fn update_of_a_table_that_renames_a_column_a_sequence_ownership_still_names_is_valid() {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("orders_id_seq", "sales.orders.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![renamed_column("id", "order_id")]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// Stage-2 finding M1 repair: matching `ownedBy`'s owner table
+    /// against the draft's own (possibly just-renamed) name let a table
+    /// rename plus a removal of its sequence-owned column, in the same
+    /// `Update`, skip this check entirely — writing exactly the
+    /// unloadable-file shape ruling D1 exists to prevent. `ownedBy`
+    /// still spells the table's *committed* name ("orders") until
+    /// `apply` rewrites it, so the match must use that name, not the
+    /// draft's new one ("orders_v2").
+    #[test]
+    fn update_of_a_table_that_renames_itself_and_drops_the_sequence_owned_column_is_rejected() {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("orders_id_seq", "sales.orders.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: renamed_table("orders", "orders_v2", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "ownedBy",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "sales.orders".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// Stage-2 finding MISSED-1 repair: identity-only matching refused a
+    /// column dropped and re-added under the same name, even though the
+    /// loader (`crates/core/src/project/semantic.rs`'s
+    /// `validate_foreign_key_reference`) resolves `referencedColumns`
+    /// purely by name against the table's final column set — never by
+    /// identity — so this commit is not a shape the loader would reject.
+    /// Reachability is not theoretical: the shipped Remove-column button
+    /// (`TableEditor.qml`'s `removeColumn(columnCount - 1)`,
+    /// `ColumnEditor.qml` with no per-row remove or reorder) only ever
+    /// removes the *last* column, so removing a non-last column of a
+    /// table with an incoming reference means removing columns down to
+    /// the target and re-adding everything after it — minting a fresh
+    /// [`crate::model::EntityId`] for the re-added column.
+    #[test]
+    fn update_of_a_table_that_drops_and_readds_a_column_a_foreign_key_elsewhere_still_names_is_valid()
+     {
+        let orders = table("orders", vec![column("id")]);
+        let order_items = table_with(
+            "order_items",
+            vec![column("id")],
+            vec![fk(
+                "order_items_order_fk",
+                &["id"],
+                "sales.orders",
+                &["id"],
+                false,
+            )],
+            vec![],
+        );
+        let schemas = [schema_with_tables(SALES, vec![orders, order_items])];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![readded_column("id")]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// Stage-2 finding MISSED-1 repair, sequence half: the same
+    /// drop-and-re-add, now against a sequence's `OWNED BY` instead of a
+    /// foreign key — must also commit.
+    #[test]
+    fn update_of_a_table_that_drops_and_readds_a_column_a_sequence_ownership_still_names_is_valid()
+    {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("orders_id_seq", "sales.orders.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![readded_column("id")]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// A create can never trigger D1's incoming-reference walk: a brand
+    /// new table cannot yet be the target of any existing foreign key or
+    /// sequence ownership, so the same check running on `Create` would
+    /// be dead code exercised by nothing. Pinned so a future refactor
+    /// that merges the `Create`/`Update` arms does not silently widen
+    /// this walk onto `Create` without a reason.
+    #[test]
+    fn create_of_a_table_does_not_run_the_incoming_reference_walk() {
+        let orders = table("orders", vec![column("id")]);
+        let order_items = table_with(
+            "order_items",
+            vec![column("ref_id")],
+            vec![fk(
+                "order_items_order_fk",
+                &["ref_id"],
+                "sales.orders",
+                &["id"],
+                false,
+            )],
+            vec![],
+        );
+        let schemas = [schema_with_tables(SALES, vec![orders, order_items])];
+        // A brand-new "invoices" table, unrelated to the fixture above —
+        // proves the walk does not spuriously fire on every table in
+        // the model on a `Create`.
+        let operation = EditOperation::Create(EntityDraft::Table {
+            schema: obj(SALES),
+            table: table("invoices", vec![column("id")]),
+        });
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// Regression coverage for [`check_incoming_references`]'s scoping
+    /// guard, foreign-key half
+    /// (`referenced_table.qualified_name() != target_qualified`), on
+    /// the only path that can reach it: the test above proves `Create`
+    /// never runs the walk at all, so a scoping regression in this
+    /// guard can only be caught by an `Update`. `order_items_invoice_fk`
+    /// targets `sales.invoices`, not `orders` — the table this `Update`
+    /// targets — even though it happens to name the same column ("id")
+    /// `orders` is about to drop. A regression that dropped the
+    /// qualified-name filter would flag this drop anyway; the guard
+    /// must keep it out.
+    #[test]
+    fn update_of_an_unrelated_table_is_valid_when_a_foreign_key_elsewhere_names_a_different_table()
+    {
+        let orders = table("orders", vec![column("id")]);
+        let order_items = table_with(
+            "order_items",
+            vec![column("id")],
+            vec![fk(
+                "order_items_invoice_fk",
+                &["id"],
+                "sales.invoices",
+                &["id"],
+                false,
+            )],
+            vec![],
+        );
+        let schemas = [schema_with_tables(SALES, vec![orders, order_items])];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// Regression coverage for [`check_incoming_references`]'s scoping
+    /// guard, sequence half (`owner_table != committed.name().as_str()`
+    /// once `owned_by_parts` splits the qualified name): same reasoning
+    /// as the foreign-key half above — only an `Update` reaches this
+    /// guard. `invoices_id_seq` owns `sales.invoices.id`, not a column
+    /// of `orders` — the table this `Update` targets — even though it
+    /// names the same column ("id") `orders` is about to drop.
+    #[test]
+    fn update_of_an_unrelated_table_is_valid_when_a_sequence_ownership_names_a_different_table() {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("invoices_id_seq", "sales.invoices.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("orders", vec![]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
     }
 
     #[test]

@@ -35,7 +35,9 @@ domain seam types, not the internal fields of each entity type.
   spec names (FKs, views, triggers, partitions, sequence defaults), including
   local constraints, indexes, triggers, and RLS policies that depend on a
   deleted column (spec.md's own "FKs, views, triggers, partitions" phrasing
-  already names triggers explicitly).
+  already names triggers explicitly), plus a sibling column whose default or
+  generated expression names the deleted column (operator ruling D2,
+  mirroring PostgreSQL's own `DROP COLUMN ... CASCADE`).
 - **`EditOperationService` / `CommitOutcome`** — the apply seam: a failed
   validation returns the report and never mutates the model; a success yields a
   commit outcome whose `snapshot_id` is the single ADR-011 snapshot and whose

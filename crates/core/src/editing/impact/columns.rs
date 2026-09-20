@@ -1,7 +1,10 @@
-//! Column dependencies recorded directly in constraint, index, trigger, and
-//! RLS policy fields (specs/model-editing/spec.md:75 names triggers
-//! explicitly among a delete's model-internal dependents). The impact
-//! report is also the cascade's source of removal identities.
+//! Column dependencies recorded directly in constraint, index, trigger,
+//! RLS policy, and sibling-column fields (specs/model-editing/spec.md:75
+//! names triggers explicitly among a delete's model-internal dependents;
+//! the sibling-column family is operator ruling D2, mirroring
+//! PostgreSQL's own `DROP COLUMN ... CASCADE` for a default or generated
+//! expression naming the column being deleted). The impact report is
+//! also the cascade's source of removal identities.
 
 use super::{DependencyKind, Dependent, EntityKind, EntityRef, push_unique, table_scoped_parent};
 use crate::editing::rename::references_column;
@@ -34,8 +37,8 @@ pub(super) fn collect(
                             kind,
                         )
                         .expect(
-                            "constraint, index, trigger, and RLS policy identities are \
-                             table-scoped",
+                            "constraint, index, trigger, RLS policy, and column identities \
+                             are table-scoped",
                         ),
                         via,
                     ),
@@ -90,6 +93,28 @@ pub(super) fn collect(
                             policy.name(),
                             EntityKind::RlsPolicy,
                             DependencyKind::RlsPolicy,
+                        );
+                    }
+                }
+                // Operator ruling D2: a sibling column in the same
+                // table whose default or generated expression names
+                // the column being deleted — mirrors PostgreSQL's own
+                // `DROP COLUMN ... CASCADE`.
+                for sibling in table.columns() {
+                    if sibling.name() == target.name() {
+                        continue;
+                    }
+                    if sibling
+                        .default_expression()
+                        .is_some_and(|text| references_column(text, column))
+                        || sibling
+                            .generated_expression()
+                            .is_some_and(|text| references_column(text, column))
+                    {
+                        add(
+                            sibling.name(),
+                            EntityKind::Column,
+                            DependencyKind::ColumnExpression,
                         );
                     }
                 }
