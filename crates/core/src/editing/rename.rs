@@ -20,6 +20,20 @@ pub(super) fn references_column(text: &str, column: &str) -> bool {
     checks::references_column(text, column)
 }
 
+/// Conservative `nextval`/regclass sequence-reference check shared with
+/// deletion impact analysis. Consumed by `editing::impact::cascade`
+/// (model-editing cascade sequence-default requirement) to decide
+/// whether a sequence-removal detach actually clears a column's
+/// default.
+pub(super) fn references_sequence_default(
+    text: &str,
+    schema: &str,
+    sequence: &str,
+    scope: &str,
+) -> bool {
+    checks::references_sequence_default(text, schema, sequence, scope)
+}
+
 #[derive(Default)]
 pub(super) struct Rename {
     relations: BTreeMap<String, String>,

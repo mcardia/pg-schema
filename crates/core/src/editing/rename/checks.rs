@@ -377,6 +377,48 @@ pub(super) fn references_column(text: &str, column: &str) -> bool {
     identifiers(text).is_none_or(|tokens| tokens.iter().any(|token| token == column))
 }
 
+/// Whether `text` (a column's `defaultExpression`) is a genuine
+/// `nextval`/`currval`/`setval`/cast-to-`regclass` reference to
+/// `schema.sequence` — the same [`regclass_context`] literal-context
+/// check `Rename::sql`'s scan uses, reused rather than re-parsed, so a
+/// sequence name that merely appears inside an unrelated literal (a
+/// comment, a different default's string constant) does not match.
+/// `scope` is the schema the default expression itself lives in, so an
+/// unqualified `'sequence'::regclass` only matches when the sequence is
+/// local to that same schema — the identical rule [`Rename::sql`]
+/// applies to its own `sql_names` scope check.
+///
+/// Consumed by `editing::impact::cascade` (model-editing cascade
+/// sequence-default requirement) to detach only a default that truly
+/// names the sequence being removed — an `OWNED BY` link alone, with an
+/// absent or unrelated default, leaves the column untouched. Malformed
+/// SQL fails closed to "no match": unlike [`references_column`]'s
+/// rename-refusal use (where "maybe a dependency" safely blocks the
+/// rename), here a false positive would destructively clear a default,
+/// so ambiguity must never trigger a detach.
+pub(super) fn references_sequence_default(
+    text: &str,
+    schema: &str,
+    sequence: &str,
+    scope: &str,
+) -> bool {
+    let Some(tokens) = identifiers(text) else {
+        return false;
+    };
+    tokens.iter().enumerate().any(|(i, token)| {
+        let Some(literal) = token.strip_prefix("<literal>") else {
+            return false;
+        };
+        if !regclass_context(&tokens, i) {
+            return false;
+        }
+        let Some(names) = identifiers(literal) else {
+            return false;
+        };
+        qualified(&names, schema, sequence) || (schema == scope && names == [sequence.to_owned()])
+    })
+}
+
 fn qualified(tokens: &[String], schema: &str, name: &str) -> bool {
     tokens
         .windows(3)
@@ -524,6 +566,60 @@ mod tests {
         }
         assert!(!rename.sql("SELECT 'sales.seq'", "sales", &[]));
         assert!(!rename.sql("CAST('sales.seq' AS text)", "sales", &[]));
+    }
+
+    #[test]
+    fn references_sequence_default_matches_only_genuine_regclass_reference_context() {
+        for text in [
+            "nextval('sales.invoice_seq'::regclass)",
+            "nextval('sales.invoice_seq')",
+            "CAST('sales.invoice_seq' AS pg_catalog.regclass)",
+        ] {
+            assert!(
+                references_sequence_default(text, "sales", "invoice_seq", "sales"),
+                "{text}"
+            );
+        }
+        // Unqualified literal only resolves when the sequence's own
+        // schema matches the default expression's scope.
+        assert!(references_sequence_default(
+            "nextval('invoice_seq'::regclass)",
+            "sales",
+            "invoice_seq",
+            "sales",
+        ));
+        assert!(!references_sequence_default(
+            "nextval('invoice_seq'::regclass)",
+            "sales",
+            "invoice_seq",
+            "hr",
+        ));
+        // A different sequence, a non-reference context, and text that
+        // merely mentions the name never match.
+        assert!(!references_sequence_default(
+            "nextval('sales.other_seq'::regclass)",
+            "sales",
+            "invoice_seq",
+            "sales",
+        ));
+        assert!(!references_sequence_default(
+            "'sales.invoice_seq'",
+            "sales",
+            "invoice_seq",
+            "sales",
+        ));
+        assert!(!references_sequence_default(
+            "CAST('sales.invoice_seq' AS text)",
+            "sales",
+            "invoice_seq",
+            "sales",
+        ));
+        assert!(!references_sequence_default(
+            "0",
+            "sales",
+            "invoice_seq",
+            "sales",
+        ));
     }
 
     #[test]

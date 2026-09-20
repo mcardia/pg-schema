@@ -42,12 +42,26 @@
 //! occupants are not graph edges — callers key off `entity.kind()`.
 //! Cross-schema incoming edges are appended so a later cascade cannot
 //! leave dangling references.
+//!
+//! ## Removing a sequence detaches, rather than dangles, its default
+//!
+//! Spec Deletion with impact analysis lists "defaults using sequences"
+//! among model-internal dependents; cascading must leave none dangling.
+//! [`cascade`]'s `SequenceDefault` column leftover keeps the column, and
+//! [`should_detach_default`] additionally clears
+//! (`ColumnGenerationRule::None`) that column's default exactly when it
+//! is confirmed — via [`super::rename::references_sequence_default`],
+//! the same regclass-context tokenizer `rename` uses to refuse an unsafe
+//! rename — to actually name the sequence being removed. `OWNED BY`
+//! alone never clears a default naming something else, or none at all.
 
+use super::rename::references_sequence_default;
 use super::{EntityKind, EntityRef};
 use crate::model::{
-    Column, CompositeType, Constraint, ConstraintKind, CrossReferenceGraph, CrossReferenceKind,
-    DomainType, EntityNamespace, EnumType, Function, Index, MaterializedView, ObjectName,
-    Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
+    Column, ColumnGenerationRule, CompositeType, Constraint, ConstraintKind, CrossReferenceGraph,
+    CrossReferenceKind, DomainType, EntityNamespace, EnumType, Function, Index, MaterializedView,
+    ObjectName, Procedure, ResolvedReference, RlsPolicy, SchemaModel, Sequence, Table, Trigger,
+    View,
 };
 
 mod columns;
@@ -144,21 +158,27 @@ pub fn analyze(schemas: &[SchemaModel], target: &EntityRef) -> ImpactReport {
 /// A missing target is a no-op so the list is never half-mutated.
 /// [`ImpactReport::external`] entries are informational — deletion
 /// proceeds. A sequence → owned column listing is a detach: the column
-/// stays. Extensions are not on [`SchemaModel`]; an extension target is
-/// a no-op (apply still returns `ExtensionDeleteNotApplied`).
-/// A function or procedure `EntityRef` that matches more than one
-/// overload is also a no-op — catalog routine identity is name-only,
-/// so Delete must not resolve by name when overloads exist.
+/// stays, and [`detach_targets`]/[`should_detach_default`] clear its
+/// default expression exactly when it genuinely names the sequence
+/// being removed (`ColumnGenerationRule::None`), leaving an unrelated or
+/// absent default untouched. Extensions are not on [`SchemaModel`]; an
+/// extension target is a no-op (apply still returns
+/// `ExtensionDeleteNotApplied`). A function or procedure `EntityRef`
+/// that matches more than one overload is also a no-op — catalog
+/// routine identity is name-only, so Delete must not resolve by name
+/// when overloads exist.
 ///
 /// Returns the identities actually removed plus SequenceDefault column
-/// leftovers (the column stays; FR-003 still refreshes it). Empty when
-/// the target is missing, an extension, or an ambiguous overload.
+/// leftovers (the column stays, its default cleared or not per above;
+/// FR-003 still refreshes it either way). Empty when the target is
+/// missing, an extension, or an ambiguous overload.
 pub fn cascade(schemas: &mut Vec<SchemaModel>, target: &EntityRef) -> Vec<EntityRef> {
     if !target_exists(schemas, target) {
         return Vec::new();
     }
     let (drop, leftovers) = collect_cascade_set(schemas, target);
-    *schemas = apply_removals(schemas, &drop);
+    let detach = detach_targets(schemas, &drop, &leftovers);
+    *schemas = apply_removals(schemas, &drop, &detach);
     let mut changed = drop;
     for leftover in leftovers {
         if !changed.iter().any(|existing| existing == &leftover) {
@@ -328,11 +348,15 @@ fn index_exists(schemas: &[SchemaModel], target: &EntityRef) -> bool {
     })
 }
 
-fn apply_removals(schemas: &[SchemaModel], drop: &[EntityRef]) -> Vec<SchemaModel> {
+fn apply_removals(
+    schemas: &[SchemaModel],
+    drop: &[EntityRef],
+    detach: &[EntityRef],
+) -> Vec<SchemaModel> {
     schemas
         .iter()
         .filter(|schema| !named_dropped(drop, schema.name(), schema.name(), EntityKind::Schema))
-        .map(|schema| reconstruct_schema_without(schema, drop))
+        .map(|schema| reconstruct_schema_without(schema, drop, detach))
         .collect()
 }
 
@@ -366,7 +390,11 @@ fn table_dropped(drop: &[EntityRef], schema: &ObjectName, table: &Table) -> bool
         || named_dropped(drop, schema, table.name(), EntityKind::Partition)
 }
 
-fn reconstruct_schema_without(schema: &SchemaModel, drop: &[EntityRef]) -> SchemaModel {
+fn reconstruct_schema_without(
+    schema: &SchemaModel,
+    drop: &[EntityRef],
+    detach: &[EntityRef],
+) -> SchemaModel {
     let schema_name = schema.name();
     SchemaModel::new(
         schema.id().clone(),
@@ -404,7 +432,7 @@ fn reconstruct_schema_without(schema: &SchemaModel, drop: &[EntityRef]) -> Schem
             .tables()
             .iter()
             .filter(|table| !table_dropped(drop, schema_name, table))
-            .map(|table| reconstruct_table_without(schema_name, table, drop))
+            .map(|table| reconstruct_table_without(schema_name, table, drop, detach))
             .collect(),
         filter_named(
             schema.views(),
@@ -452,21 +480,19 @@ fn filter_named<T: Clone>(
         .collect()
 }
 
-fn reconstruct_table_without(schema: &ObjectName, table: &Table, drop: &[EntityRef]) -> Table {
+fn reconstruct_table_without(
+    schema: &ObjectName,
+    table: &Table,
+    drop: &[EntityRef],
+    detach: &[EntityRef],
+) -> Table {
     let parent = table.name();
     Table::new(
         table.id().clone(),
         table.name().clone(),
         table.comment().map(str::to_string),
         table.unlogged(),
-        filter_nested(
-            table.columns(),
-            drop,
-            schema,
-            parent,
-            EntityKind::Column,
-            Column::name,
-        ),
+        reconstruct_columns(table.columns(), drop, detach, schema, parent),
         filter_nested(
             table.constraints(),
             drop,
@@ -542,6 +568,122 @@ fn filter_nested<T: Clone>(
         .filter(|item| !nested_dropped(drop, schema, parent, name(item), kind))
         .cloned()
         .collect()
+}
+
+/// Drops columns in `drop` (unrelated to sequences: a table or column
+/// delete) and clears the default of a surviving column in `detach` — a
+/// [`DependencyKind::SequenceDefault`] leftover ([`collect_cascade_set`])
+/// whose default was confirmed ([`should_detach_default`]) to actually
+/// name the sequence being removed. Every other column, including one
+/// merely `OWNED BY` the removed sequence with an unrelated or absent
+/// default, is cloned unchanged.
+fn reconstruct_columns(
+    columns: &[Column],
+    drop: &[EntityRef],
+    detach: &[EntityRef],
+    schema: &ObjectName,
+    parent: &ObjectName,
+) -> Vec<Column> {
+    columns
+        .iter()
+        .filter(|column| !nested_dropped(drop, schema, parent, column.name(), EntityKind::Column))
+        .map(|column| {
+            if nested_dropped(detach, schema, parent, column.name(), EntityKind::Column) {
+                clear_default(column)
+            } else {
+                column.clone()
+            }
+        })
+        .collect()
+}
+
+fn clear_default(column: &Column) -> Column {
+    Column::new(
+        column.id().clone(),
+        column.name().clone(),
+        column.data_type().clone(),
+        column.collation().map(str::to_string),
+        column.not_null(),
+        ColumnGenerationRule::None,
+        column.comment().map(str::to_string),
+    )
+}
+
+/// The [`Dependent::entity`] leftovers ([`collect_cascade_set`]) whose
+/// current default is confirmed to genuinely name a sequence in `drop` —
+/// the subset [`reconstruct_columns`] actually clears.
+fn detach_targets(
+    schemas: &[SchemaModel],
+    drop: &[EntityRef],
+    leftovers: &[EntityRef],
+) -> Vec<EntityRef> {
+    leftovers
+        .iter()
+        .filter(|column| should_detach_default(schemas, drop, column))
+        .cloned()
+        .collect()
+}
+
+/// A leftover column detaches only when some sequence being removed
+/// both owns it (`OWNED BY`, structurally) and is the one its current
+/// default expression actually names (textually, via
+/// [`references_sequence_default`]) — an `OWNED BY` link alone never
+/// clears a default that names something else, or none at all (spec
+/// Deletion with impact analysis: cascade removes dangling references,
+/// not unrelated ones).
+fn should_detach_default(schemas: &[SchemaModel], drop: &[EntityRef], column: &EntityRef) -> bool {
+    let Some(default) = current_default(schemas, column) else {
+        return false;
+    };
+    drop.iter()
+        .filter(|entity| entity.kind() == EntityKind::Sequence)
+        .filter(|sequence| owns_column(schemas, sequence, column))
+        .any(|sequence| {
+            references_sequence_default(
+                default,
+                sequence.schema().as_str(),
+                sequence.name().as_str(),
+                column.schema().as_str(),
+            )
+        })
+}
+
+fn current_default<'a>(schemas: &'a [SchemaModel], column: &EntityRef) -> Option<&'a str> {
+    let table = table_scoped_parent(schemas, column)?;
+    table
+        .columns()
+        .iter()
+        .find(|candidate| candidate.name() == column.name())
+        .and_then(Column::default_expression)
+}
+
+fn owns_column(schemas: &[SchemaModel], sequence: &EntityRef, column: &EntityRef) -> bool {
+    let Some(schema) = schema_named(schemas, sequence.schema()) else {
+        return false;
+    };
+    let Some(sequence) = schema
+        .sequences()
+        .iter()
+        .find(|candidate| candidate.name() == sequence.name())
+    else {
+        return false;
+    };
+    let Some(owned_by) = sequence.owned_by() else {
+        return false;
+    };
+    !owned_by.external() && owned_by.qualified_name() == column_qualified_name(column)
+}
+
+fn column_qualified_name(column: &EntityRef) -> String {
+    format!(
+        "{}.{}.{}",
+        column.schema().as_str(),
+        column
+            .parent_table()
+            .expect("a SequenceDefault leftover is always a table-scoped column")
+            .as_str(),
+        column.name().as_str()
+    )
 }
 
 fn analyze_schema(schemas: &[SchemaModel], schema_name: &ObjectName) -> ImpactReport {
@@ -2540,6 +2682,135 @@ mod tests {
             object_names(orders.columns(), Column::name),
             vec!["order_id"]
         );
+    }
+
+    #[test]
+    fn cascade_of_a_sequence_detaches_the_owned_columns_nextval_default_and_undo_restores() {
+        let order_id = Column::new(
+            id("col_order_id"),
+            name("order_id"),
+            data_type("integer"),
+            None,
+            true,
+            ColumnGenerationRule::DefaultExpression(
+                "nextval('sales.invoice_number_seq'::regclass)".into(),
+            ),
+            None,
+        );
+        let created_at = Column::new(
+            id("col_created_at"),
+            name("created_at"),
+            data_type("timestamp"),
+            None,
+            false,
+            ColumnGenerationRule::DefaultExpression("now()".into()),
+            None,
+        );
+        let schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![simple_sequence(
+                "seq_invoice",
+                "invoice_number_seq",
+                Some("sales.orders.order_id"),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![order_id, created_at],
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+
+        let target = ref_of("sales", "invoice_number_seq", EntityKind::Sequence);
+        let report = analyze(&schemas, &target);
+        assert_eq!(report.dependents().len(), 1);
+        assert_eq!(
+            report.dependents()[0].via(),
+            DependencyKind::SequenceDefault
+        );
+        assert_eq!(report.dependents()[0].entity().kind(), EntityKind::Column);
+        assert_eq!(report.dependents()[0].entity().name().as_str(), "order_id");
+
+        let mut service = crate::editing::EditOperationService::new(schemas.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+
+        let orders = table_in(service.schemas(), "sales", "orders").expect("owned table stays");
+        assert_eq!(
+            object_names(orders.columns(), Column::name),
+            vec!["order_id", "created_at"]
+        );
+        let order_id_after = orders
+            .columns()
+            .iter()
+            .find(|column| column.name().as_str() == "order_id")
+            .expect("detached column stays");
+        assert_eq!(order_id_after.default_expression(), None);
+        let created_at_after = orders
+            .columns()
+            .iter()
+            .find(|column| column.name().as_str() == "created_at")
+            .expect("unrelated column stays");
+        assert_eq!(created_at_after.default_expression(), Some("now()"));
+
+        let after = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), after);
+    }
+
+    #[test]
+    fn cascade_of_a_sequence_preserves_an_owned_columns_unrelated_default() {
+        let order_id = Column::new(
+            id("col_order_id"),
+            name("order_id"),
+            data_type("integer"),
+            None,
+            true,
+            ColumnGenerationRule::DefaultExpression("0".into()),
+            None,
+        );
+        let mut schemas = vec![SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![simple_sequence(
+                "seq_invoice",
+                "invoice_number_seq",
+                Some("sales.orders.order_id"),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table("tbl_orders", "orders", vec![order_id])],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )];
+
+        cascade(
+            &mut schemas,
+            &ref_of("sales", "invoice_number_seq", EntityKind::Sequence),
+        );
+
+        let orders = table_in(&schemas, "sales", "orders").expect("owned table stays");
+        let order_id_after = orders
+            .columns()
+            .iter()
+            .find(|column| column.name().as_str() == "order_id")
+            .expect("owned column stays");
+        assert_eq!(order_id_after.default_expression(), Some("0"));
     }
 
     #[test]
