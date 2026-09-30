@@ -2730,4 +2730,919 @@ mod tests {
 
         assert_eq!(second_resave.manifest(), first_resave.manifest());
     }
+
+    // ---------------------------------------------------------------
+    // Negative regressions per identity family and per reference field
+    // (docs/reference/model-files.md: Identity and References between
+    // entities). Every expectation below is written from that document's
+    // JSON layout and namespaces, never from this module's own pointer
+    // formatting or index sets, so neutralizing any one loader check
+    // turns at least one of these cases red.
+    // ---------------------------------------------------------------
+
+    mod negative_regressions {
+        use super::*;
+        use crate::model::{
+            AccessMethod, CheckConstraintDetails, ColumnOrExpression, CompositeType,
+            ConstraintTriggerDetails, DataType, Definition, DomainType, EnumType, Function, Index,
+            IndexColumn, Language, MaterializedView, ParallelSafety, PartitionMembership,
+            PolicyCommand, Procedure, RlsPolicy, RoutineSecurity, Sequence, SourceCode, Trigger,
+            TriggerEvent, TriggerLevel, TriggerTiming, View, Volatility,
+        };
+
+        /// The 17 id-bearing families of model-files.md's Identity section.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum Family {
+            Extension,
+            Schema,
+            Sequence,
+            EnumType,
+            DomainType,
+            CompositeType,
+            Table,
+            Column,
+            Constraint,
+            TableIndex,
+            Trigger,
+            RlsPolicy,
+            View,
+            MaterializedView,
+            MaterializedViewIndex,
+            Function,
+            Procedure,
+        }
+
+        const FAMILIES: [Family; 17] = [
+            Family::Extension,
+            Family::Schema,
+            Family::Sequence,
+            Family::EnumType,
+            Family::DomainType,
+            Family::CompositeType,
+            Family::Table,
+            Family::Column,
+            Family::Constraint,
+            Family::TableIndex,
+            Family::Trigger,
+            Family::RlsPolicy,
+            Family::View,
+            Family::MaterializedView,
+            Family::MaterializedViewIndex,
+            Family::Function,
+            Family::Procedure,
+        ];
+
+        impl Family {
+            fn tag(self) -> &'static str {
+                match self {
+                    Family::Extension => "ext",
+                    Family::Schema => "sch",
+                    Family::Sequence => "seq",
+                    Family::EnumType => "enm",
+                    Family::DomainType => "dom",
+                    Family::CompositeType => "cmp",
+                    Family::Table => "tbl",
+                    Family::Column => "col",
+                    Family::Constraint => "con",
+                    Family::TableIndex => "idx",
+                    Family::Trigger => "trg",
+                    Family::RlsPolicy => "pol",
+                    Family::View => "vw",
+                    Family::MaterializedView => "mv",
+                    Family::MaterializedViewIndex => "mvi",
+                    Family::Function => "fn",
+                    Family::Procedure => "prc",
+                }
+            }
+        }
+
+        /// Where the entity of `family` in `slot` (0 or 1) sits in the
+        /// written project: the file and the JSON Pointer of its `id`.
+        fn id_location(family: Family, slot: usize) -> (&'static str, String) {
+            let alpha = "schemas/alpha.json";
+            match family {
+                Family::Extension => ("manifest.json", format!("/extensions/{slot}/id")),
+                Family::Schema => (
+                    ["schemas/alpha.json", "schemas/beta.json"][slot],
+                    "/id".to_string(),
+                ),
+                Family::Sequence => (alpha, format!("/sequences/{slot}/id")),
+                Family::EnumType => (alpha, format!("/enumTypes/{slot}/id")),
+                Family::DomainType => (alpha, format!("/domainTypes/{slot}/id")),
+                Family::CompositeType => (alpha, format!("/compositeTypes/{slot}/id")),
+                Family::Table => (alpha, format!("/tables/{slot}/id")),
+                Family::Column => (alpha, format!("/tables/0/columns/{slot}/id")),
+                Family::Constraint => (alpha, format!("/tables/0/constraints/{slot}/id")),
+                Family::TableIndex => (alpha, format!("/tables/0/indexes/{slot}/id")),
+                Family::Trigger => (alpha, format!("/tables/0/triggers/{slot}/id")),
+                Family::RlsPolicy => (alpha, format!("/tables/0/rlsPolicies/{slot}/id")),
+                Family::View => (alpha, format!("/views/{slot}/id")),
+                Family::MaterializedView => (alpha, format!("/materializedViews/{slot}/id")),
+                Family::MaterializedViewIndex => {
+                    (alpha, format!("/materializedViews/0/indexes/{slot}/id"))
+                }
+                Family::Function => (alpha, format!("/functions/{slot}/id")),
+                Family::Procedure => (alpha, format!("/procedures/{slot}/id")),
+            }
+        }
+
+        fn internal(qualified_name: &str) -> Reference {
+            Reference::new(qualified_name, false).unwrap()
+        }
+
+        /// One project holding two entities of every id-bearing family
+        /// (slots 0 and 1, named `<tag>_a` and `<tag>_b`) and one host of
+        /// every reference field. The baseline loads; a case overrides
+        /// one id or one reference.
+        struct ModelShape {
+            ids: HashMap<(Family, usize), String>,
+            install_schema: Reference,
+            owned_by: Reference,
+            partition_of: Reference,
+            foreign_key_table: Reference,
+            foreign_key_columns: Vec<String>,
+            trigger_function: Reference,
+            constraint_table: Reference,
+            view_dependency: Reference,
+            materialized_view_dependency: Reference,
+        }
+
+        impl ModelShape {
+            fn baseline() -> Self {
+                Self {
+                    ids: HashMap::new(),
+                    install_schema: internal("alpha"),
+                    owned_by: internal("alpha.tbl_a.col_a"),
+                    partition_of: internal("alpha.tbl_a"),
+                    foreign_key_table: internal("alpha.tbl_a"),
+                    foreign_key_columns: vec!["col_a".to_string()],
+                    trigger_function: internal("alpha.fn_a"),
+                    constraint_table: internal("alpha.tbl_a"),
+                    view_dependency: internal("alpha.tbl_a"),
+                    materialized_view_dependency: internal("alpha.tbl_a"),
+                }
+            }
+
+            fn id_of(&self, family: Family, slot: usize) -> String {
+                self.ids
+                    .get(&(family, slot))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}_{slot}", family.tag()))
+            }
+
+            fn entity_id(&self, family: Family, slot: usize) -> EntityId {
+                id(&self.id_of(family, slot))
+            }
+
+            fn object_name(family: Family, slot: usize) -> ObjectName {
+                name(&format!("{}_{}", family.tag(), ["a", "b"][slot]))
+            }
+
+            fn index_columns(target: &str) -> Vec<IndexColumn> {
+                vec![IndexColumn::new(
+                    ColumnOrExpression::Column(target.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )]
+            }
+
+            fn routine_function(&self, slot: usize) -> Function {
+                Function::new(
+                    self.entity_id(Family::Function, slot),
+                    Self::object_name(Family::Function, slot),
+                    vec![],
+                    DataType::new("trigger").unwrap(),
+                    false,
+                    Language::new("plpgsql").unwrap(),
+                    Volatility::Volatile,
+                    RoutineSecurity::Invoker,
+                    vec![],
+                    false,
+                    ParallelSafety::Unsafe,
+                    false,
+                    100.0,
+                    0.0,
+                    SourceCode::new("BEGIN RETURN NEW; END;").unwrap(),
+                    None,
+                )
+            }
+
+            fn host_table(&self) -> Table {
+                let columns = (0..2)
+                    .map(|slot| {
+                        Column::new(
+                            self.entity_id(Family::Column, slot),
+                            Self::object_name(Family::Column, slot),
+                            DataType::new("integer").unwrap(),
+                            None,
+                            false,
+                            ColumnGenerationRule::None,
+                            None,
+                        )
+                    })
+                    .collect();
+                let constraints = vec![
+                    Constraint::new(
+                        self.entity_id(Family::Constraint, 0),
+                        Self::object_name(Family::Constraint, 0),
+                        ConstraintKind::ForeignKey {
+                            columns: vec!["col_a".to_string()],
+                            referenced_table: self.foreign_key_table.clone(),
+                            referenced_columns: self.foreign_key_columns.clone(),
+                            on_delete: DeleteAction::NoAction,
+                            on_update: ReferentialAction::NoAction,
+                            match_type: MatchType::Simple,
+                            deferrability: Deferrability::NotDeferrable,
+                            not_valid: false,
+                        },
+                    ),
+                    Constraint::new(
+                        self.entity_id(Family::Constraint, 1),
+                        Self::object_name(Family::Constraint, 1),
+                        ConstraintKind::Check(
+                            CheckConstraintDetails::new("col_a > 0", false, false).unwrap(),
+                        ),
+                    ),
+                ];
+                let indexes = (0..2)
+                    .map(|slot| {
+                        Index::new(
+                            self.entity_id(Family::TableIndex, slot),
+                            Self::object_name(Family::TableIndex, slot),
+                            false,
+                            AccessMethod::new("btree").unwrap(),
+                            Self::index_columns("col_a"),
+                            vec![],
+                            false,
+                            None,
+                        )
+                    })
+                    .collect();
+                let trigger = |slot: usize, function: Reference, details| {
+                    Trigger::new(
+                        self.entity_id(Family::Trigger, slot),
+                        Self::object_name(Family::Trigger, slot),
+                        TriggerTiming::After,
+                        vec![TriggerEvent::Insert],
+                        TriggerLevel::Row,
+                        function,
+                        vec![],
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        details,
+                        None,
+                    )
+                };
+                let triggers = vec![
+                    trigger(
+                        0,
+                        self.trigger_function.clone(),
+                        Some(ConstraintTriggerDetails::new(
+                            Deferrability::NotDeferrable,
+                            Some(self.constraint_table.clone()),
+                        )),
+                    ),
+                    trigger(1, internal("alpha.fn_a"), None),
+                ];
+                let policies = (0..2)
+                    .map(|slot| {
+                        RlsPolicy::new(
+                            self.entity_id(Family::RlsPolicy, slot),
+                            Self::object_name(Family::RlsPolicy, slot),
+                            true,
+                            PolicyCommand::Select,
+                            vec!["public".to_string()],
+                            Some("true".to_string()),
+                            None,
+                            None,
+                        )
+                    })
+                    .collect();
+                Table::new(
+                    self.entity_id(Family::Table, 0),
+                    Self::object_name(Family::Table, 0),
+                    None,
+                    false,
+                    columns,
+                    constraints,
+                    indexes,
+                    triggers,
+                    RowSecurity::new(false, false),
+                    policies,
+                    None,
+                    None,
+                )
+            }
+
+            fn partition_table(&self) -> Table {
+                Table::new(
+                    self.entity_id(Family::Table, 1),
+                    Self::object_name(Family::Table, 1),
+                    None,
+                    false,
+                    vec![column("col_partition", "col_a")],
+                    vec![],
+                    vec![],
+                    vec![],
+                    RowSecurity::new(false, false),
+                    vec![],
+                    None,
+                    Some(PartitionMembership::new(
+                        self.partition_of.clone(),
+                        "FOR VALUES IN (1)",
+                        false,
+                    )),
+                )
+            }
+
+            fn alpha_schema(&self) -> SchemaModel {
+                let sequences = (0..2)
+                    .map(|slot| {
+                        Sequence::new(
+                            self.entity_id(Family::Sequence, slot),
+                            Self::object_name(Family::Sequence, slot),
+                            DataType::new("bigint").unwrap(),
+                            false,
+                            1,
+                            1,
+                            1,
+                            i64::MAX,
+                            1,
+                            false,
+                            (slot == 0).then(|| self.owned_by.clone()),
+                            None,
+                        )
+                    })
+                    .collect();
+                let enums = (0..2)
+                    .map(|slot| {
+                        EnumType::new(
+                            self.entity_id(Family::EnumType, slot),
+                            Self::object_name(Family::EnumType, slot),
+                            vec!["x".to_string()],
+                            None,
+                        )
+                    })
+                    .collect();
+                let domains = (0..2)
+                    .map(|slot| {
+                        DomainType::new(
+                            self.entity_id(Family::DomainType, slot),
+                            Self::object_name(Family::DomainType, slot),
+                            DataType::new("integer").unwrap(),
+                            None,
+                            false,
+                            None,
+                            vec![],
+                            None,
+                        )
+                    })
+                    .collect();
+                let composites = (0..2)
+                    .map(|slot| {
+                        CompositeType::new(
+                            self.entity_id(Family::CompositeType, slot),
+                            Self::object_name(Family::CompositeType, slot),
+                            vec![],
+                            None,
+                        )
+                    })
+                    .collect();
+                let views = (0..2)
+                    .map(|slot| {
+                        View::new(
+                            self.entity_id(Family::View, slot),
+                            Self::object_name(Family::View, slot),
+                            vec![],
+                            Definition::new("SELECT 1").unwrap(),
+                            if slot == 0 {
+                                vec![internal("alpha.tbl_a"), self.view_dependency.clone()]
+                            } else {
+                                vec![]
+                            },
+                            None,
+                            false,
+                            false,
+                            None,
+                        )
+                    })
+                    .collect();
+                let materialized_views = (0..2)
+                    .map(|slot| {
+                        let indexes = if slot == 0 {
+                            (0..2)
+                                .map(|index_slot| {
+                                    Index::new(
+                                        self.entity_id(Family::MaterializedViewIndex, index_slot),
+                                        Self::object_name(
+                                            Family::MaterializedViewIndex,
+                                            index_slot,
+                                        ),
+                                        false,
+                                        AccessMethod::new("btree").unwrap(),
+                                        Self::index_columns("n"),
+                                        vec![],
+                                        false,
+                                        None,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        MaterializedView::new(
+                            self.entity_id(Family::MaterializedView, slot),
+                            Self::object_name(Family::MaterializedView, slot),
+                            vec![],
+                            Definition::new("SELECT 1").unwrap(),
+                            if slot == 0 {
+                                vec![
+                                    internal("alpha.tbl_a"),
+                                    self.materialized_view_dependency.clone(),
+                                ]
+                            } else {
+                                vec![]
+                            },
+                            true,
+                            indexes,
+                            None,
+                        )
+                    })
+                    .collect();
+                let procedures = (0..2)
+                    .map(|slot| {
+                        Procedure::new(
+                            self.entity_id(Family::Procedure, slot),
+                            Self::object_name(Family::Procedure, slot),
+                            vec![],
+                            Language::new("plpgsql").unwrap(),
+                            RoutineSecurity::Invoker,
+                            vec![],
+                            SourceCode::new("BEGIN END;").unwrap(),
+                            None,
+                        )
+                    })
+                    .collect();
+                SchemaModel::new(
+                    self.entity_id(Family::Schema, 0),
+                    name("alpha"),
+                    None,
+                    sequences,
+                    enums,
+                    domains,
+                    composites,
+                    vec![self.host_table(), self.partition_table()],
+                    views,
+                    materialized_views,
+                    vec![self.routine_function(0), self.routine_function(1)],
+                    procedures,
+                )
+            }
+
+            fn beta_schema(&self) -> SchemaModel {
+                schema_with_tables(
+                    &self.id_of(Family::Schema, 1),
+                    "beta",
+                    vec![table(
+                        "tbl_beta",
+                        "tbl_a",
+                        vec![column("col_beta", "col_a")],
+                        vec![],
+                    )],
+                )
+            }
+
+            fn build(&self) -> (Vec<SchemaModel>, Vec<Extension>) {
+                let extensions = (0..2)
+                    .map(|slot| {
+                        Extension::new(
+                            self.entity_id(Family::Extension, slot),
+                            Self::object_name(Family::Extension, slot),
+                            ExtensionVersion::new("1.0").unwrap(),
+                            true,
+                            if slot == 0 {
+                                self.install_schema.clone()
+                            } else {
+                                internal("alpha")
+                            },
+                            None,
+                        )
+                    })
+                    .collect();
+                (vec![self.alpha_schema(), self.beta_schema()], extensions)
+            }
+
+            fn load(&self) -> Result<LoadedProject, ProjectSemanticError> {
+                let (schemas, extensions) = self.build();
+                let (manifest, schema_files, layout) =
+                    real_project_files(&schemas, &extensions, &LayoutSnapshot::new());
+                load_project(manifest, &schema_files, layout)
+            }
+        }
+
+        #[test]
+        fn the_baseline_project_holds_every_family_and_loads() {
+            let loaded = ModelShape::baseline().load().unwrap();
+            assert_eq!(loaded.schemas().len(), 2);
+            assert_eq!(loaded.extensions().len(), 2);
+            let alpha = &loaded.schemas()[0];
+            assert_eq!(alpha.sequences().len(), 2);
+            assert_eq!(alpha.tables().len(), 2);
+            assert_eq!(alpha.tables()[0].columns().len(), 2);
+            assert_eq!(alpha.tables()[0].constraints().len(), 2);
+            assert_eq!(alpha.tables()[0].indexes().len(), 2);
+            assert_eq!(alpha.tables()[0].triggers().len(), 2);
+            assert_eq!(alpha.tables()[0].rls_policies().len(), 2);
+            assert_eq!(alpha.materialized_views()[0].indexes().len(), 2);
+            assert_eq!(alpha.procedures().len(), 2);
+            assert_eq!(FAMILIES.len(), 17);
+        }
+
+        fn assert_duplicate_entity_id(
+            result: Result<LoadedProject, ProjectSemanticError>,
+            duplicate: (&str, String),
+            first: (&str, String),
+            duplicated_id: &str,
+            case: &str,
+        ) {
+            match result {
+                Err(ProjectSemanticError::DuplicateEntityId {
+                    file_path,
+                    json_path,
+                    id,
+                    first_file_path,
+                    first_json_path,
+                }) => {
+                    assert_eq!(
+                        (file_path.as_str(), json_path, id.as_str()),
+                        (duplicate.0, duplicate.1, duplicated_id),
+                        "{case}: duplicate"
+                    );
+                    assert_eq!(
+                        (first_file_path.as_str(), first_json_path),
+                        (first.0, first.1),
+                        "{case}: first occurrence"
+                    );
+                }
+                other => panic!("{case}: expected DuplicateEntityId, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_duplicate_id_inside_one_family_is_refused_at_its_second_occurrence() {
+            for family in FAMILIES {
+                let mut shape = ModelShape::baseline();
+                let first_id = shape.id_of(family, 0);
+                shape.ids.insert((family, 1), first_id.clone());
+                let case = format!("{family:?} slot 1 reuses slot 0");
+
+                let result = shape.load();
+                match family {
+                    // The manifest's own uniqueness invariants fire before
+                    // entity-id validation for these two.
+                    Family::Schema => assert_eq!(
+                        result.err(),
+                        Some(ProjectSemanticError::DuplicateSchemaId { id: first_id }),
+                        "{case}"
+                    ),
+                    Family::Extension => assert_eq!(
+                        result.err(),
+                        Some(ProjectSemanticError::DuplicateExtensionId { id: first_id }),
+                        "{case}"
+                    ),
+                    _ => {
+                        let (file, json) = id_location(family, 1);
+                        let (first_file, first_json) = id_location(family, 0);
+                        assert_duplicate_entity_id(
+                            result,
+                            (file, json),
+                            (first_file, first_json),
+                            &first_id,
+                            &case,
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_id_reused_by_a_different_family_is_refused_at_the_later_entity() {
+            for family in FAMILIES {
+                let mut shape = ModelShape::baseline();
+                // Extensions are recorded first, so every other family
+                // collides with the extension; the extension family itself
+                // collides with the first schema.
+                let (anchor_family, anchor_slot, reuser_slot) = if family == Family::Extension {
+                    (Family::Schema, 0, 1)
+                } else {
+                    (Family::Extension, 0, 1)
+                };
+                let shared_id = shape.id_of(anchor_family, anchor_slot);
+                shape.ids.insert((family, reuser_slot), shared_id.clone());
+                let case = format!("{family:?} slot 1 reuses the id of {anchor_family:?}");
+
+                let (duplicate, first) = if family == Family::Extension {
+                    (
+                        id_location(Family::Schema, 0),
+                        id_location(Family::Extension, 1),
+                    )
+                } else {
+                    (id_location(family, 1), id_location(Family::Extension, 0))
+                };
+                assert_duplicate_entity_id(shape.load(), duplicate, first, &shared_id, &case);
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Field {
+            InstallSchema,
+            OwnedBy,
+            PartitionOf,
+            ForeignKeyTable,
+            TriggerFunction,
+            ConstraintTable,
+            ViewDependency,
+            MaterializedViewDependency,
+        }
+
+        const FIELDS: [Field; 8] = [
+            Field::InstallSchema,
+            Field::OwnedBy,
+            Field::PartitionOf,
+            Field::ForeignKeyTable,
+            Field::TriggerFunction,
+            Field::ConstraintTable,
+            Field::ViewDependency,
+            Field::MaterializedViewDependency,
+        ];
+
+        /// What a named target is in the baseline project.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Target {
+            Schema,
+            Table,
+            View,
+            MaterializedView,
+            Sequence,
+            Function,
+            Procedure,
+            Enum,
+            Domain,
+            Composite,
+            Column,
+            Absent,
+        }
+
+        const NAMED_TARGETS: [(&str, Target); 19] = [
+            ("alpha", Target::Schema),
+            ("beta", Target::Schema),
+            ("alpha.tbl_a", Target::Table),
+            ("beta.tbl_a", Target::Table),
+            ("alpha.vw_a", Target::View),
+            ("alpha.mv_a", Target::MaterializedView),
+            ("alpha.seq_a", Target::Sequence),
+            ("alpha.fn_a", Target::Function),
+            ("alpha.prc_a", Target::Procedure),
+            ("alpha.enm_a", Target::Enum),
+            ("alpha.dom_a", Target::Domain),
+            ("alpha.cmp_a", Target::Composite),
+            ("alpha.tbl_a.col_a", Target::Column),
+            ("beta.tbl_a.col_a", Target::Column),
+            ("alpha.tbl_a.nope", Target::Absent),
+            ("alpha.nope", Target::Absent),
+            ("beta.nope", Target::Absent),
+            ("gamma", Target::Absent),
+            ("gamma.tbl_a", Target::Absent),
+        ];
+
+        /// Independent oracle: the namespace model-files.md assigns each
+        /// reference field, stated per target kind.
+        fn field_namespace_holds(field: Field, target: Target) -> bool {
+            match field {
+                Field::InstallSchema => target == Target::Schema,
+                Field::OwnedBy => target == Target::Column,
+                Field::PartitionOf | Field::ForeignKeyTable => target == Target::Table,
+                Field::TriggerFunction => target == Target::Function,
+                Field::ConstraintTable
+                | Field::ViewDependency
+                | Field::MaterializedViewDependency => matches!(
+                    target,
+                    Target::Table | Target::View | Target::MaterializedView | Target::Sequence
+                ),
+            }
+        }
+
+        /// The reported file, JSON Pointer and target kind of each field.
+        fn field_location(field: Field) -> (&'static str, &'static str, &'static str) {
+            let alpha = "schemas/alpha.json";
+            match field {
+                Field::InstallSchema => ("manifest.json", "/extensions/0/installSchema", "schema"),
+                Field::OwnedBy => (alpha, "/sequences/0/ownedBy", "column"),
+                Field::PartitionOf => (alpha, "/tables/1/partitionOf", "table"),
+                Field::ForeignKeyTable => {
+                    (alpha, "/tables/0/constraints/0/referencedTable", "table")
+                }
+                Field::TriggerFunction => (alpha, "/tables/0/triggers/0/function", "function"),
+                Field::ConstraintTable => {
+                    (alpha, "/tables/0/triggers/0/constraintTable", "relation")
+                }
+                Field::ViewDependency => (alpha, "/views/0/dependencies/1", "relation"),
+                Field::MaterializedViewDependency => {
+                    (alpha, "/materializedViews/0/dependencies/1", "relation")
+                }
+            }
+        }
+
+        fn shape_with(field: Field, reference: Reference) -> ModelShape {
+            let mut shape = ModelShape::baseline();
+            match field {
+                Field::InstallSchema => shape.install_schema = reference,
+                Field::OwnedBy => shape.owned_by = reference,
+                Field::PartitionOf => shape.partition_of = reference,
+                Field::ForeignKeyTable => shape.foreign_key_table = reference,
+                Field::TriggerFunction => shape.trigger_function = reference,
+                Field::ConstraintTable => shape.constraint_table = reference,
+                Field::ViewDependency => shape.view_dependency = reference,
+                Field::MaterializedViewDependency => shape.materialized_view_dependency = reference,
+            }
+            shape
+        }
+
+        #[test]
+        fn every_reference_field_agrees_with_the_namespace_oracle_over_every_target() {
+            let mut cases = 0;
+            for field in FIELDS {
+                let (file, json, kind) = field_location(field);
+                for (qualified, target) in NAMED_TARGETS {
+                    for external in [false, true] {
+                        let present = field_namespace_holds(field, target);
+                        let accepted = if external {
+                            external_reference_accepted(present)
+                        } else {
+                            present
+                        };
+                        let case =
+                            format!("{field:?} -> {qualified} ({target:?}), external {external}");
+                        let result =
+                            shape_with(field, Reference::new(qualified, external).unwrap()).load();
+                        cases += 1;
+                        if accepted {
+                            assert!(result.is_ok(), "{case}: {:?}", result.err());
+                        } else if external {
+                            assert_eq!(
+                                result.err(),
+                                Some(ProjectSemanticError::ExternalReferenceTargetsProject {
+                                    file_path: file.to_string(),
+                                    json_path: json.to_string(),
+                                    qualified_name: qualified.to_string(),
+                                    target_kind: kind,
+                                }),
+                                "{case}"
+                            );
+                        } else if field == Field::ForeignKeyTable {
+                            assert_eq!(
+                                result.err(),
+                                Some(ProjectSemanticError::MissingForeignKeyTargetTable {
+                                    file_path: file.to_string(),
+                                    json_path: json.to_string(),
+                                    qualified_name: qualified.to_string(),
+                                }),
+                                "{case}"
+                            );
+                        } else {
+                            assert_eq!(
+                                result.err(),
+                                Some(ProjectSemanticError::MissingInternalReference {
+                                    file_path: file.to_string(),
+                                    json_path: json.to_string(),
+                                    qualified_name: qualified.to_string(),
+                                    target_kind: kind,
+                                }),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(cases, FIELDS.len() * NAMED_TARGETS.len() * 2);
+            assert_eq!(cases, 304);
+        }
+
+        #[test]
+        fn the_oracle_decides_the_named_namespace_examples_as_the_loader_contract_states() {
+            // (field, name, external, loads)
+            let examples = [
+                // A procedure never satisfies a trigger function.
+                (Field::TriggerFunction, "alpha.prc_a", false, false),
+                (Field::TriggerFunction, "alpha.fn_a", false, true),
+                // A view is not a partition parent nor a foreign-key target.
+                (Field::PartitionOf, "alpha.vw_a", false, false),
+                (Field::ForeignKeyTable, "alpha.vw_a", false, false),
+                // A table name is not a schema.
+                (Field::InstallSchema, "alpha.tbl_a", false, false),
+                // A sequence and a view are relations a view may depend on.
+                (Field::ViewDependency, "alpha.seq_a", false, true),
+                (
+                    Field::MaterializedViewDependency,
+                    "alpha.seq_a",
+                    false,
+                    true,
+                ),
+                // A view, a matview and a sequence are constraint-trigger relations.
+                (Field::ConstraintTable, "alpha.vw_a", false, true),
+                (Field::ConstraintTable, "alpha.mv_a", false, true),
+                (Field::ConstraintTable, "alpha.seq_a", false, true),
+                // A table is not a column key, and a column key is not a table.
+                (Field::OwnedBy, "alpha.tbl_a", false, false),
+                (Field::OwnedBy, "alpha.tbl_a.col_a", false, true),
+            ];
+            for (field, qualified, external, loads) in examples {
+                let result = shape_with(field, Reference::new(qualified, external).unwrap()).load();
+                assert_eq!(
+                    result.is_ok(),
+                    loads,
+                    "{field:?} -> {qualified}, external {external}: {:?}",
+                    result.err()
+                );
+            }
+        }
+
+        #[test]
+        fn foreign_key_columns_resolve_against_the_target_table_at_their_own_index() {
+            // (target table, referenced columns, first missing index)
+            type Case = (
+                &'static str,
+                &'static [&'static str],
+                Option<(usize, &'static str)>,
+            );
+            let cases: [Case; 9] = [
+                ("alpha.tbl_a", &["col_a"], None),
+                ("alpha.tbl_a", &["col_b"], None),
+                ("alpha.tbl_a", &["col_a", "col_b"], None),
+                ("alpha.tbl_a", &["nope"], Some((0, "nope"))),
+                ("alpha.tbl_a", &["col_a", "nope"], Some((1, "nope"))),
+                (
+                    "alpha.tbl_a",
+                    &["col_a", "col_b", "nope"],
+                    Some((2, "nope")),
+                ),
+                ("alpha.tbl_a", &["nope_0", "nope_1"], Some((0, "nope_0"))),
+                // `col_b` exists on alpha.tbl_a only.
+                ("beta.tbl_a", &["col_b"], Some((0, "col_b"))),
+                ("beta.tbl_a", &["col_a", "col_b"], Some((1, "col_b"))),
+            ];
+            for (target, columns, missing) in cases {
+                let mut shape = ModelShape::baseline();
+                shape.foreign_key_table = internal(target);
+                shape.foreign_key_columns = columns.iter().map(|c| c.to_string()).collect();
+                let result = shape.load();
+                let case = format!("{target} {columns:?}");
+                match missing {
+                    None => assert!(result.is_ok(), "{case}: {:?}", result.err()),
+                    Some((index, column)) => assert_eq!(
+                        result.err(),
+                        Some(ProjectSemanticError::MissingForeignKeyTargetColumn {
+                            file_path: "schemas/alpha.json".to_string(),
+                            json_path: format!("/tables/0/constraints/0/referencedColumns/{index}"),
+                            qualified_name: target.to_string(),
+                            column: column.to_string(),
+                        }),
+                        "{case}"
+                    ),
+                }
+            }
+        }
+
+        #[test]
+        fn an_external_foreign_key_is_decided_on_its_table_alone() {
+            // The referenced columns of an external target are not
+            // resolvable, so they are never checked: a column no table
+            // holds changes neither verdict.
+            for (qualified, present) in [("gamma.tbl_a", false), ("alpha.tbl_a", true)] {
+                let mut shape = ModelShape::baseline();
+                shape.foreign_key_table = Reference::new(qualified, true).unwrap();
+                shape.foreign_key_columns = vec!["nope".to_string()];
+                let result = shape.load();
+                if external_reference_accepted(present) {
+                    assert!(result.is_ok(), "{qualified}: {:?}", result.err());
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(ProjectSemanticError::ExternalReferenceTargetsProject {
+                            file_path: "schemas/alpha.json".to_string(),
+                            json_path: "/tables/0/constraints/0/referencedTable".to_string(),
+                            qualified_name: qualified.to_string(),
+                            target_kind: "table",
+                        }),
+                        "{qualified}"
+                    );
+                }
+            }
+        }
+    }
 }
