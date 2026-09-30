@@ -596,6 +596,34 @@ mod tests {
     }
 
     #[test]
+    fn extract_when_expression_reads_standard_conforming_deparser_output() {
+        // Captured from disposable postgres:14 and postgres:17 containers
+        // under the default `standard_conforming_strings = on`:
+        // `SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE ...`.
+        let with_arguments = "CREATE TRIGGER t4 BEFORE INSERT ON rv.t FOR EACH ROW WHEN \
+                    (POSITION(('\\'::text) IN (new.name)) > 0) EXECUTE FUNCTION \
+                    rv.audit('--strict')";
+        assert_eq!(
+            extract_when_expression(with_arguments),
+            Some("POSITION(('\\'::text) IN (new.name)) > 0".to_string())
+        );
+        let without_arguments = "CREATE TRIGGER t5 BEFORE UPDATE ON rv.t FOR EACH ROW WHEN \
+                    (new.name <> '\\'::text AND new.name !~ '--'::text) EXECUTE FUNCTION \
+                    rv.audit()";
+        assert_eq!(
+            extract_when_expression(without_arguments),
+            Some("new.name <> '\\'::text AND new.name !~ '--'::text".to_string())
+        );
+    }
+
+    #[test]
+    fn when_extraction_ignores_text_after_the_balancing_paren() {
+        let def = "CREATE TRIGGER t AFTER INSERT ON rv.t FOR EACH ROW WHEN (new.a > 0) \
+                    EXECUTE FUNCTION rv.audit('unterminated)";
+        assert_eq!(extract_when_expression(def), Some("new.a > 0".to_string()));
+    }
+
+    #[test]
     fn extract_when_expression_is_none_when_no_when_clause_is_present() {
         let def = "CREATE TRIGGER trg_plain AFTER UPDATE ON t1 FOR EACH ROW EXECUTE FUNCTION \
                     audit_fn()";

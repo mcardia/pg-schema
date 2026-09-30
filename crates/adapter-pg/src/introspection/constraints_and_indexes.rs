@@ -1795,6 +1795,32 @@ mod tests {
     }
 
     #[test]
+    fn to_check_kind_reads_standard_conforming_deparser_output_exactly() {
+        // Captured from disposable postgres:14 and postgres:17 containers
+        // under the default `standard_conforming_strings = on`:
+        // `SELECT pg_get_constraintdef(oid, true) FROM pg_constraint ...`.
+        let expression = r"POSITION(('\'::text) IN (name)) = 0 AND name !~~ '%--%'::text";
+        for (suffix, not_valid, no_inherit) in [
+            ("", false, false),
+            (" NOT VALID", true, false),
+            (" NO INHERIT", false, true),
+        ] {
+            let mut row = constraint_row(1, "t", "chk", "c");
+            row.check_definition = Some(format!("CHECK ({expression}){suffix}"));
+            row.convalidated = !not_valid;
+            row.connoinherit = no_inherit;
+            match to_check_kind(&row).unwrap() {
+                ConstraintKind::Check(details) => {
+                    assert_eq!(details.expression(), expression, "suffix: {suffix:?}");
+                    assert_eq!(details.not_valid(), not_valid);
+                    assert_eq!(details.no_inherit(), no_inherit);
+                }
+                _ => panic!("expected Check"),
+            }
+        }
+    }
+
+    #[test]
     fn to_check_kind_reports_not_valid_and_no_inherit() {
         let mut row = constraint_row(1, "customers", "chk", "c");
         row.check_definition = Some("CHECK (x > 0) NO INHERIT".to_string());

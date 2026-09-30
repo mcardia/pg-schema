@@ -713,6 +713,41 @@ mod tests {
     }
 
     #[test]
+    fn maps_standard_conforming_deparser_partition_keys_exactly() {
+        // Captured from disposable postgres:14 and postgres:17 containers
+        // under the default `standard_conforming_strings = on`:
+        // `SELECT pg_get_partkeydef(oid) FROM pg_class WHERE relkind = 'p'`.
+        for (code, definition, key) in [
+            (
+                "r",
+                r"RANGE (replace(a, '\'::text, '/'::text), ((b || '--'::text)))",
+                vec![r"replace(a, '\'::text, '/'::text)", "((b || '--'::text))"],
+            ),
+            (
+                "r",
+                r"RANGE (((a || '\'::text)), b, ((b || '-- x'::text)))",
+                vec![r"((a || '\'::text))", "b", "((b || '-- x'::text))"],
+            ),
+            (
+                "h",
+                r"HASH (((a <> '\'::text)), ((b <> '--'::text)))",
+                vec![r"((a <> '\'::text))", "((b <> '--'::text))"],
+            ),
+            (
+                "r",
+                r"RANGE (((a || '\'::text)), ((b || '--'::text)), a)",
+                vec![r"((a || '\'::text))", "((b || '--'::text))", "a"],
+            ),
+        ] {
+            let mut row = table_row("rv", 1, "p");
+            row.partition_strategy = Some(code.to_string());
+            row.partition_key_def = Some(definition.to_string());
+            let partitioning = to_partitioning(&row).expect("a partitioned parent");
+            assert_eq!(partitioning.key(), key, "definition: {definition}");
+        }
+    }
+
+    #[test]
     fn maps_a_partitioned_parent_with_a_multi_part_expression_key() {
         // Confirmed live: RANGE (a, EXTRACT(year FROM c), b) -- tables.rs's
         // own module doc has the derivation.

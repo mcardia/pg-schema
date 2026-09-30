@@ -222,6 +222,17 @@
 //! module, rather than the whole file the way every sibling integration
 //! file does.
 //!
+//! ## Deparsed text and the session's string setting
+//!
+//! [`backslash_terminated_literals_import_exactly_under_both_string_settings_on_pg_14_through_17`]
+//! imports a schema whose CHECK, domain-check, partition-key, index-list
+//! and trigger `WHEN` texts end a literal in a backslash and carry a later
+//! `--`, on all four majors under `standard_conforming_strings = on` (the
+//! default) and database-level `off`. `introspection::paren_text` reads
+//! ordinary `'...'` strings in standard-conforming form only; that is
+//! exact under either setting because PostgreSQL's deparser doubles every
+//! `'` (and, under `off`, every `\`) in a rendered literal.
+//!
 //! ```sh
 //! cargo nextest run -p adapter-pg --features postgres-integration-tests
 //! ```
@@ -392,7 +403,8 @@ mod docker_gated {
         ConnectionDefinition, ConnectionName, DatabaseName, Host, Port, TlsMode, Username,
     };
     use pg_schema_core::model::{
-        ConstraintKind, MaterializedView, ObjectName, ReferentialAction, Table,
+        ColumnOrExpression, ConstraintKind, MaterializedView, ObjectName, PartitionStrategy,
+        ReferentialAction, Table,
     };
     use pg_schema_core::ports::{DbGateway, DbSession, Secret};
     use pg_schema_core::reverse_engineering::{ExtractionCallbacks, ExtractionOutcome};
@@ -760,5 +772,332 @@ mod docker_gated {
              a PG15 server, proving views.rs's own separate V15-plus query text, not only \
              constraints_and_indexes.rs's"
         );
+    }
+    /// Query helper for the oracle reads below: every column is cast to
+    /// `text` by the caller.
+    impl Control {
+        fn texts(&self, sql: &str) -> Vec<Vec<String>> {
+            self.runtime
+                .block_on(self.client.query(sql, &[]))
+                .expect("oracle query must succeed")
+                .iter()
+                .map(|row| {
+                    (0..row.len())
+                        .map(|i| row.get::<_, Option<String>>(i).unwrap_or_default())
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn text(&self, sql: &str) -> String {
+            self.texts(sql)
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .unwrap_or_else(|| panic!("oracle query returned no row: {sql}"))
+        }
+    }
+
+    /// Literals that end in a backslash, carry a `--`, or hold a delimiter
+    /// (`)`, `(`, `,`) inside a quote, in CHECK, domain, partition-key,
+    /// index-list and trigger `WHEN` texts, plus a balanced `ARRAY[...]`
+    /// inside a CHECK. The objects are created under the default
+    /// `standard_conforming_strings = on`, so their literals below are
+    /// standard-form SQL.
+    const BACKSLASH_LITERAL_SCHEMA: &str = r#"
+        CREATE SCHEMA rv;
+        CREATE FUNCTION rv.audit() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+        CREATE TABLE rv.t ("a,b" text, "c)d" text, name text, path text, note text);
+        ALTER TABLE rv.t ADD CONSTRAINT c_valid
+            CHECK (position('\' in name) = 0 AND name NOT LIKE '%--%');
+        ALTER TABLE rv.t ADD CONSTRAINT c_not_valid
+            CHECK (position('\' in name) = 0 AND name NOT LIKE '%--%') NOT VALID;
+        ALTER TABLE rv.t ADD CONSTRAINT c_no_inherit
+            CHECK (position('\' in name) = 0 AND name NOT LIKE '%--%') NO INHERIT;
+        ALTER TABLE rv.t ADD CONSTRAINT c_path
+            CHECK (path LIKE '%\' AND note NOT LIKE '%--%');
+        ALTER TABLE rv.t ADD CONSTRAINT c_delims
+            CHECK (name <> ')' AND path <> ',' AND "a,b" <> '(' AND "c)d" <> '\');
+        ALTER TABLE rv.t ADD CONSTRAINT c_array
+            CHECK (name = ANY (ARRAY['\', '--', 'x)']));
+        CREATE DOMAIN rv.d AS text CHECK (strpos(VALUE, '\') = 0 AND VALUE <> '--');
+        ALTER DOMAIN rv.d ADD CONSTRAINT d_not_valid
+            CHECK (VALUE <> '\' AND VALUE <> '--x') NOT VALID;
+        CREATE TABLE rv.p_range1 (a text, b text)
+            PARTITION BY RANGE (replace(a, '\', '/'), ((b || '--')));
+        CREATE TABLE rv.p_range2 (a text, b text)
+            PARTITION BY RANGE (((a || '\')), b, ((b || '-- x')));
+        CREATE TABLE rv.p_range3 (a text, b text)
+            PARTITION BY RANGE (((a || '\')), ((b || '--')), a);
+        CREATE TABLE rv.p_hash (a text, b text)
+            PARTITION BY HASH (((a <> '\')), ((b <> '--')));
+        CREATE TABLE rv.p_list (a text, b text) PARTITION BY LIST (((a || '\')));
+        CREATE TABLE rv.p_quoted ("a,b" text, "c)d" text)
+            PARTITION BY RANGE ("a,b", "c)d");
+        CREATE TABLE rv.p_delims (a text, b text)
+            PARTITION BY RANGE (((a || ')')), ((b || ',')), a);
+        CREATE INDEX ix_two ON rv.t ((name || '\'), (note || '--'), lower(name), note);
+        CREATE INDEX ix_delims ON rv.t ((name || ')'), (note || ','));
+        CREATE MATERIALIZED VIEW rv.mv AS SELECT name, note FROM rv.t;
+        CREATE INDEX mv_ix ON rv.mv ((name || '\'), (note || '--'));
+        CREATE TRIGGER t_position BEFORE INSERT ON rv.t FOR EACH ROW
+            WHEN (position('\' in new.name) > 0) EXECUTE FUNCTION rv.audit('--strict');
+        CREATE TRIGGER t_compare BEFORE INSERT ON rv.t FOR EACH ROW
+            WHEN (new.name <> '\' AND new.name !~ '--') EXECUTE FUNCTION rv.audit();
+        CREATE TRIGGER t_delims BEFORE INSERT ON rv.t FOR EACH ROW
+            WHEN (new.name <> ')' AND new.note <> ',') EXECUTE FUNCTION rv.audit(',)');
+    "#;
+
+    /// Partition parents, with the column list a clone needs and the
+    /// element count the schema above constructs.
+    const PARTITION_PARENTS: [(&str, &str, usize); 7] = [
+        ("p_range1", "a text, b text", 2),
+        ("p_range2", "a text, b text", 3),
+        ("p_range3", "a text, b text", 3),
+        ("p_hash", "a text, b text", 2),
+        ("p_list", "a text, b text", 1),
+        ("p_quoted", r#""a,b" text, "c)d" text"#, 2),
+        ("p_delims", "a text, b text", 3),
+    ];
+
+    /// `(trigger name, arguments the schema above passes it)`; the `WHEN`
+    /// clause text comes from the extracted model.
+    const TRIGGERS: [(&str, &[&str]); 3] = [
+        ("t_position", &["--strict"]),
+        ("t_compare", &[]),
+        ("t_delims", &[",)"]),
+    ];
+
+    fn literal(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "''"))
+    }
+
+    fn assert_backslash_literals_import_exactly(tag: &str, host: &str, port: u16, setting: &str) {
+        let context = format!("postgres:{tag}, standard_conforming_strings = {setting}");
+        let control = Control::connect(host, port);
+        assert_eq!(
+            control.text("SHOW standard_conforming_strings"),
+            setting,
+            "{context}: the leg's session setting"
+        );
+
+        let gateway = TokioPostgresDbGateway::new().unwrap();
+        let introspector = PgIntrospector::new().unwrap();
+        let session = open_session(&gateway, &definition(host, port));
+        let outcome = run_extract(&introspector, session.as_ref(), &[schema("rv")]);
+        gateway.disconnect(session);
+
+        let extracted = outcome
+            .schemas()
+            .iter()
+            .find(|extracted| extracted.name().as_str() == "rv")
+            .expect("schema rv must be extracted");
+        let table = |name: &str| {
+            extracted
+                .tables()
+                .iter()
+                .find(|table| table.name().as_str() == name)
+                .unwrap_or_else(|| panic!("{context}: table {name} must be extracted"))
+        };
+
+        // Table CHECKs: the expression equals `pg_get_expr(conbin, conrelid, true)`.
+        let t = table("t");
+        let mut checks = 0;
+        for constraint in t.constraints() {
+            let ConstraintKind::Check(details) = constraint.kind() else {
+                continue;
+            };
+            let name = constraint.name().as_str();
+            let expected = control.text(&format!(
+                "SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint \
+                 WHERE conrelid = 'rv.t'::regclass AND conname = {}",
+                literal(name)
+            ));
+            assert_eq!(details.expression(), expected, "{context}: check {name}");
+            assert_eq!(
+                details.not_valid(),
+                name == "c_not_valid",
+                "{context}: check {name} notValid"
+            );
+            assert_eq!(
+                details.no_inherit(),
+                name == "c_no_inherit",
+                "{context}: check {name} noInherit"
+            );
+            checks += 1;
+        }
+        assert_eq!(checks, 6, "{context}: table check count");
+
+        // Domain CHECKs.
+        let domain = extracted
+            .domain_types()
+            .iter()
+            .find(|domain| domain.name().as_str() == "d")
+            .expect("domain rv.d must be extracted");
+        assert_eq!(
+            domain.check_constraints().len(),
+            2,
+            "{context}: domain checks"
+        );
+        for check in domain.check_constraints() {
+            let name = check.name().expect("every domain check is named").as_str();
+            let expected = control.text(&format!(
+                "SELECT pg_get_expr(conbin, 0, true) FROM pg_constraint \
+                 WHERE contypid = 'rv.d'::regtype AND conname = {}",
+                literal(name)
+            ));
+            assert_eq!(
+                check.expression(),
+                expected,
+                "{context}: domain check {name}"
+            );
+            assert_eq!(
+                check.not_valid(),
+                name == "d_not_valid",
+                "{context}: {name}"
+            );
+        }
+
+        // Partition keys: constructed element count, and a byte-identical recreate.
+        for (name, columns, elements) in PARTITION_PARENTS {
+            let partitioning = table(name)
+                .partitioning()
+                .unwrap_or_else(|| panic!("{context}: {name} must be partitioned"));
+            assert_eq!(
+                partitioning.key().len(),
+                elements,
+                "{context}: {name} key: {:?}",
+                partitioning.key()
+            );
+            let strategy = match partitioning.strategy() {
+                PartitionStrategy::Range => "RANGE",
+                PartitionStrategy::List => "LIST",
+                PartitionStrategy::Hash => "HASH",
+            };
+            let clone = format!("{name}_clone");
+            control.batch_execute(&format!(
+                "CREATE TABLE rv.{clone} ({columns}) PARTITION BY {strategy} ({})",
+                partitioning.key().join(", ")
+            ));
+            let original =
+                control.text(&format!("SELECT pg_get_partkeydef('rv.{name}'::regclass)"));
+            let recreated =
+                control.text(&format!("SELECT pg_get_partkeydef('rv.{clone}'::regclass)"));
+            assert_eq!(recreated, original, "{context}: {name} key recreate");
+        }
+
+        // Index expression lists, table and materialized view: per-column recreate.
+        let matview = extracted
+            .materialized_views()
+            .iter()
+            .find(|matview| matview.name().as_str() == "mv")
+            .expect("rv.mv must be extracted");
+        let index_cases = [
+            ("ix_two", "t", t.indexes(), 4usize),
+            ("ix_delims", "t", t.indexes(), 2),
+            ("mv_ix", "mv", matview.indexes(), 2),
+        ];
+        for (index_name, relation, indexes, columns) in index_cases {
+            let index = indexes
+                .iter()
+                .find(|index| index.name().as_str() == index_name)
+                .unwrap_or_else(|| panic!("{context}: index {index_name} must be extracted"));
+            assert_eq!(
+                index.columns().len(),
+                columns,
+                "{context}: {index_name} columns"
+            );
+            let targets: Vec<String> = index
+                .columns()
+                .iter()
+                .map(|column| match column.target() {
+                    ColumnOrExpression::Column(name) => format!(r#""{name}""#),
+                    ColumnOrExpression::Expression(text) => format!("({text})"),
+                })
+                .collect();
+            let clone = format!("{index_name}_clone");
+            control.batch_execute(&format!(
+                "CREATE INDEX {clone} ON rv.{relation} ({})",
+                targets.join(", ")
+            ));
+            for n in 1..=columns {
+                let original = control.text(&format!(
+                    "SELECT pg_get_indexdef('rv.{index_name}'::regclass, {n}, false)"
+                ));
+                let recreated = control.text(&format!(
+                    "SELECT pg_get_indexdef('rv.{clone}'::regclass, {n}, false)"
+                ));
+                assert_eq!(recreated, original, "{context}: {index_name} column {n}");
+            }
+        }
+
+        // Trigger WHEN clauses: present, and a clone built from them deparses alike.
+        control.batch_execute(
+            "CREATE TABLE rv.tc (\"a,b\" text, \"c)d\" text, name text, path text, note text)",
+        );
+        for (name, arguments) in TRIGGERS {
+            let trigger = t
+                .triggers()
+                .iter()
+                .find(|trigger| trigger.name().as_str() == name)
+                .unwrap_or_else(|| panic!("{context}: trigger {name} must be extracted"));
+            assert_eq!(
+                trigger.arguments(),
+                arguments,
+                "{context}: {name} arguments"
+            );
+            let when = trigger
+                .when_expression()
+                .unwrap_or_else(|| panic!("{context}: trigger {name} must carry its WHEN clause"));
+            let rendered: Vec<String> =
+                arguments.iter().map(|argument| literal(argument)).collect();
+            control.batch_execute(&format!(
+                "CREATE TRIGGER {name}_clone BEFORE INSERT ON rv.tc FOR EACH ROW \
+                 WHEN ({when}) EXECUTE FUNCTION rv.audit({})",
+                rendered.join(", ")
+            ));
+            let original = control.text(&format!(
+                "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger \
+                 WHERE tgrelid = 'rv.t'::regclass AND tgname = {}",
+                literal(name)
+            ));
+            let recreated = control.text(&format!(
+                "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger \
+                 WHERE tgrelid = 'rv.tc'::regclass AND tgname = {}",
+                literal(&format!("{name}_clone"))
+            ));
+            assert_eq!(
+                recreated,
+                original
+                    .replace(
+                        &format!("TRIGGER {name} "),
+                        &format!("TRIGGER {name}_clone ")
+                    )
+                    .replace(" ON rv.t ", " ON rv.tc "),
+                "{context}: trigger {name} recreate"
+            );
+        }
+    }
+
+    #[test]
+    fn backslash_terminated_literals_import_exactly_under_both_string_settings_on_pg_14_through_17()
+    {
+        for tag in ["14", "15", "16", "17"] {
+            let (host, port, _container) = start_bare_container(tag);
+            Control::connect(&host, port).batch_execute(BACKSLASH_LITERAL_SCHEMA);
+
+            assert_backslash_literals_import_exactly(tag, &host, port, "on");
+
+            // Database-level `off`: applies to every session opened after
+            // the statement, control and extraction alike.
+            let control = Control::connect(&host, port);
+            control.batch_execute("ALTER DATABASE postgres SET standard_conforming_strings = off");
+            control.batch_execute(
+                "DROP TABLE rv.p_range1_clone, rv.p_range2_clone, rv.p_range3_clone, \
+                 rv.p_hash_clone, rv.p_list_clone, rv.p_quoted_clone, rv.p_delims_clone, rv.tc; \
+                 DROP INDEX rv.ix_two_clone, rv.ix_delims_clone, rv.mv_ix_clone",
+            );
+            assert_backslash_literals_import_exactly(tag, &host, port, "off");
+        }
     }
 }

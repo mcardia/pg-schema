@@ -372,6 +372,30 @@ mod tests {
     }
 
     #[test]
+    fn unwraps_standard_conforming_deparser_output_exactly() {
+        // Captured from disposable postgres:14 and postgres:17 containers
+        // under the default `standard_conforming_strings = on`:
+        // `SELECT pg_get_constraintdef(oid, true) FROM pg_constraint
+        // WHERE contypid = 'rv.d'::regtype`.
+        let expression = r"strpos(VALUE, '\'::text) = 0 AND VALUE <> '--'::text";
+        for (suffix, validated) in [("", true), (" NOT VALID", false)] {
+            let mapped = to_domain_types(
+                vec![domain_row("rv", 7, "d", "text", false)],
+                vec![check_row(
+                    7,
+                    "d_check",
+                    &format!("CHECK ({expression}){suffix}"),
+                    validated,
+                )],
+            );
+            let checks = mapped[0].1.check_constraints();
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].expression(), expression, "suffix: {suffix:?}");
+            assert_eq!(checks[0].not_valid(), !validated);
+        }
+    }
+
+    #[test]
     fn attaches_a_valid_check_and_unwraps_its_expression() {
         let mapped = to_domain_types(
             vec![domain_row(

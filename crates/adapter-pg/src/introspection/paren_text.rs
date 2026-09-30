@@ -1,9 +1,11 @@
 //! Two small, pure text helpers this task's own `pg_catalog` deparse
 //! output needs to decompose further than the deparser itself produces --
-//! shared by [`super::tables`]'s partition-key decomposition and
-//! [`super::domain_types`]'s `CHECK` expression extraction, rather than
-//! duplicated in both (both need the identical "walk past balanced
-//! parentheses" primitive, only the surrounding strip differs).
+//! shared by [`super::tables`]'s partition-key decomposition,
+//! [`super::domain_types`]'s and [`super::constraints_and_indexes`]'s
+//! `CHECK` expression extraction, [`super::triggers`]'s `WHEN` extraction
+//! and the index-expression lists, rather than duplicated in each (all
+//! need the identical "walk past balanced parentheses" primitive, only the
+//! surrounding strip differs).
 //!
 //! ## Why a hand-rolled scanner, not a naive string split
 //!
@@ -29,20 +31,33 @@
 //! Both cases are solved the same way: find the `)` that balances the
 //! `(` immediately after a known prefix, tracking nesting depth as the
 //! scan proceeds, and treat everything from there onward (a trailing
-//! `NOT VALID`, or nothing at all) as not part of the clause being
-//! extracted. Both helpers share a scanner that skips quoted identifiers,
-//! strings, and comments before interpreting delimiters. Array brackets
-//! also protect commas. The session setting that controls ordinary-string
-//! backslash escapes is not available to this reader, so it accepts either
-//! lexical mode when only one is valid and preserves input when both modes
-//! disagree. Malformed input is never partially decomposed.
+//! `NOT VALID`, a trigger's `EXECUTE FUNCTION ...` arguments, or nothing
+//! at all) as not part of the clause being extracted: the scan returns at
+//! the balancing parenthesis and never reads past it.
+//!
+//! ## Lexical form: ordinary strings are standard-conforming
+//!
+//! The shared scanner skips quoted identifiers, strings, dollar-quoted
+//! bodies and comments before interpreting delimiters, and array brackets
+//! protect commas. An ordinary `'...'` string ends at the first `'` that
+//! is not doubled, and a backslash inside it is an ordinary character (the
+//! `standard_conforming_strings = on` reading of PostgreSQL's `scan.l`).
+//! That single reading is exact under either session setting, because
+//! PostgreSQL 14-17's deparser (`ruleutils.c` `simple_quote_literal`, with
+//! `SQL_STR_DOUBLE` in `c.h`) renders every constant with each `'` doubled
+//! and, under `standard_conforming_strings = off`, each `\` doubled as
+//! well: a backslash-escape reading of the `off` text and the standard
+//! reading of the same text find the same token boundaries, so the session
+//! setting, which this reader cannot see, never has to be guessed. An
+//! `E'...'` string keeps its backslash escapes. Malformed input (an
+//! unterminated quote or comment, mismatched delimiters) is never
+//! partially decomposed.
 
 /// Visits only unquoted punctuation. Byte scanning is safe here: all
 /// delimiters are ASCII, so every returned offset is a UTF-8 boundary.
 struct SqlScanner<'a> {
     bytes: &'a [u8],
     offset: usize,
-    ordinary_string_backslash_escapes: bool,
 }
 
 fn identifier_start(byte: u8) -> bool {
@@ -54,11 +69,10 @@ fn identifier_continue(byte: u8) -> bool {
 }
 
 impl<'a> SqlScanner<'a> {
-    fn new(text: &'a str, ordinary_string_backslash_escapes: bool) -> Self {
+    fn new(text: &'a str) -> Self {
         Self {
             bytes: text.as_bytes(),
             offset: 0,
-            ordinary_string_backslash_escapes,
         }
     }
 
@@ -112,7 +126,7 @@ impl<'a> SqlScanner<'a> {
                 self.offset += 1;
                 self.quoted(b'\'', true)?;
             } else if byte == b'\'' {
-                self.quoted(b'\'', self.ordinary_string_backslash_escapes)?;
+                self.quoted(b'\'', false)?;
             } else if byte == b'"' {
                 self.quoted(b'"', false)?;
             } else if identifier_start(byte) {
@@ -158,68 +172,47 @@ impl<'a> SqlScanner<'a> {
 
 /// Scans `rest` -- text immediately following an already-consumed opening
 /// `(` -- for the byte offset of the `)` that balances it, tracking
-/// nested parentheses and brackets along the way. Returns `None` if a
-/// quote/comment is unterminated or delimiters are unbalanced. These cases
-/// never happen against well-formed
-/// PostgreSQL deparser output (every `(` the deparser emits is always
-/// eventually balanced) -- callers still handle `None` explicitly rather
-/// than assuming it, per this codebase's "verify live, do not assume an
-/// unverified invariant" discipline (`schemas::to_schema_names`'s own doc
-/// has the precedent this follows).
-fn matching_close_paren_with_mode(
-    rest: &str,
-    ordinary_string_backslash_escapes: bool,
-) -> Result<Option<usize>, ()> {
+/// nested parentheses and brackets along the way, and returns at that
+/// offset without reading anything after it. Returns `None` if a
+/// quote/comment is unterminated, a `)` or `]` does not match its opener,
+/// or the input ends with an opener still open. These cases never happen
+/// against well-formed PostgreSQL deparser output (every `(` the deparser
+/// emits is always eventually balanced) -- callers still handle `None`
+/// explicitly rather than assuming it, per this codebase's "verify live,
+/// do not assume an unverified invariant" discipline
+/// (`schemas::to_schema_names`'s own doc has the precedent this follows).
+fn matching_close_paren(rest: &str) -> Option<usize> {
     let mut delimiters = vec![b'('];
-    let mut matching_close = None;
-    let mut scanner = SqlScanner::new(rest, ordinary_string_backslash_escapes);
-    while let Some((offset, byte)) = scanner.next()? {
-        if matching_close.is_some() {
-            continue;
-        }
+    let mut scanner = SqlScanner::new(rest);
+    loop {
+        let (offset, byte) = match scanner.next() {
+            Ok(Some(punctuation)) => punctuation,
+            Ok(None) | Err(()) => return None,
+        };
         match byte {
             b'(' | b'[' => delimiters.push(byte),
             b')' | b']' => {
                 let expected = if byte == b')' { b'(' } else { b'[' };
                 if delimiters.pop() != Some(expected) {
-                    return Ok(None);
+                    return None;
                 }
                 if delimiters.is_empty() {
-                    matching_close = Some(offset);
+                    return Some(offset);
                 }
             }
             _ => {}
         }
     }
-    Ok(matching_close)
-}
-
-fn resolve_ordinary_string_mode<T>(standard: Result<T, ()>, legacy: Result<T, ()>) -> Option<T>
-where
-    T: PartialEq,
-{
-    match (standard, legacy) {
-        (Ok(standard), Ok(legacy)) if standard == legacy => Some(standard),
-        (Ok(result), Err(())) | (Err(()), Ok(result)) => Some(result),
-        _ => None,
-    }
-}
-
-fn matching_close_paren(rest: &str) -> Option<usize> {
-    resolve_ordinary_string_mode(
-        matching_close_paren_with_mode(rest, false),
-        matching_close_paren_with_mode(rest, true),
-    )
-    .flatten()
 }
 
 /// Strips `prefix` (which must end in `(`) from the front of `text`, then
 /// returns the substring up to -- but not including -- the `)` that
 /// balances that opening paren. Any text after that closing paren (a
-/// trailing `NOT VALID`, module docs above) is discarded, not appended.
-/// Returns `None` when `text` does not start with `prefix` at all, or
-/// when the scan never finds a balancing close paren (module docs above:
-/// never observed live, but not assumed).
+/// trailing `NOT VALID`, a trigger's `EXECUTE FUNCTION ...` arguments;
+/// module docs above) is not read and not returned. Returns `None` when
+/// `text` does not start with `prefix` at all, or when the scan never
+/// finds a balancing close paren (module docs above: never observed live,
+/// but not assumed).
 pub fn unwrap_after_prefix(text: &str, prefix: &str) -> Option<String> {
     debug_assert!(
         prefix.ends_with('('),
@@ -231,20 +224,13 @@ pub fn unwrap_after_prefix(text: &str, prefix: &str) -> Option<String> {
 }
 
 /// Splits `text` on every top-level comma -- one at nesting depth zero,
-/// i.e. outside parentheses, brackets, quotes, and comments -- trimming surrounding whitespace
-/// from each resulting part. An empty or whitespace-only `text` yields no
-/// parts at all (an empty partition-key list is not a shape
-/// `pg_get_partkeydef` ever produces, since `PARTITION BY` always names
-/// at least one column or expression, but this function makes no
-/// assumption about that either way). Malformed input yields one unsplit,
-/// trimmed part.
-fn split_top_level_commas_with_mode(
-    text: &str,
-    ordinary_string_backslash_escapes: bool,
-) -> Result<Vec<String>, ()> {
+/// i.e. outside parentheses, brackets, quotes, and comments -- or
+/// `Err(())` on malformed input (an unterminated quote or comment,
+/// mismatched or unclosed delimiters, an empty field between commas).
+fn try_split_top_level_commas(text: &str) -> Result<Vec<String>, ()> {
     let mut parts = Vec::new();
     let mut delimiters = Vec::new();
-    let mut scanner = SqlScanner::new(text, ordinary_string_backslash_escapes);
+    let mut scanner = SqlScanner::new(text);
     let mut start = 0;
     while let Some((offset, byte)) = scanner.next()? {
         match byte {
@@ -277,12 +263,16 @@ fn split_top_level_commas_with_mode(
     Ok(parts)
 }
 
+/// Splits `text` on every top-level comma -- one at nesting depth zero,
+/// i.e. outside parentheses, brackets, quotes, and comments -- trimming
+/// surrounding whitespace from each resulting part. An empty or
+/// whitespace-only `text` yields no parts at all (an empty partition-key
+/// list is not a shape `pg_get_partkeydef` ever produces, since
+/// `PARTITION BY` always names at least one column or expression, but this
+/// function makes no assumption about that either way). Malformed input
+/// yields one unsplit, trimmed part.
 pub fn split_top_level_commas(text: &str) -> Vec<String> {
-    resolve_ordinary_string_mode(
-        split_top_level_commas_with_mode(text, false),
-        split_top_level_commas_with_mode(text, true),
-    )
-    .unwrap_or_else(|| vec![text.trim().to_string()])
+    try_split_top_level_commas(text).unwrap_or_else(|()| vec![text.trim().to_string()])
 }
 
 #[cfg(test)]
@@ -332,9 +322,162 @@ mod tests {
         }
     }
 
+    // Every deparser text below was captured from disposable `postgres:14`
+    // and `postgres:17` containers under the default
+    // `standard_conforming_strings = on`, with
+    // `psql -c "SELECT pg_get_constraintdef(oid, true) FROM pg_constraint ..."`,
+    // `pg_get_partkeydef(oid)` and `pg_get_triggerdef(oid, true)`; both majors
+    // render each text byte for byte alike.
     #[test]
-    fn legacy_regular_strings_keep_check_delimiters_quoted() {
-        let expression = r"value <> 'it\'s ), ('::text";
+    fn standard_conforming_deparser_output_is_extracted() {
+        let position = r"POSITION(('\'::text) IN (name)) = 0 AND name !~~ '%--%'::text";
+        for suffix in ["", " NOT VALID", " NO INHERIT"] {
+            assert_eq!(
+                unwrap_after_prefix(&format!("CHECK ({position}){suffix}"), "CHECK ("),
+                Some(position.to_string()),
+                "suffix: {suffix:?}"
+            );
+        }
+        for expression in [
+            r"strpos(VALUE, '\'::text) = 0 AND VALUE <> '--'::text",
+            r"path ~~ '%\'::text AND note !~~ '%--%'::text",
+        ] {
+            assert_eq!(
+                unwrap_after_prefix(&format!("CHECK ({expression})"), "CHECK ("),
+                Some(expression.to_string()),
+                "expression: {expression}"
+            );
+        }
+        for (definition, prefix, parts) in [
+            (
+                r"RANGE (replace(a, '\'::text, '/'::text), ((b || '--'::text)))",
+                "RANGE (",
+                vec![r"replace(a, '\'::text, '/'::text)", "((b || '--'::text))"],
+            ),
+            (
+                r"RANGE (((a || '\'::text)), b, ((b || '-- x'::text)))",
+                "RANGE (",
+                vec![r"((a || '\'::text))", "b", "((b || '-- x'::text))"],
+            ),
+            (
+                r"HASH (((a <> '\'::text)), ((b <> '--'::text)))",
+                "HASH (",
+                vec![r"((a <> '\'::text))", "((b <> '--'::text))"],
+            ),
+            (
+                r"RANGE (((a || '\'::text)), ((b || '--'::text)), a)",
+                "RANGE (",
+                vec![r"((a || '\'::text))", "((b || '--'::text))", "a"],
+            ),
+        ] {
+            let inner = unwrap_after_prefix(definition, prefix)
+                .unwrap_or_else(|| panic!("the key clause must unwrap: {definition}"));
+            assert_eq!(split_top_level_commas(&inner), parts, "key: {definition}");
+        }
+    }
+
+    #[test]
+    fn balanced_brackets_inside_a_check_are_extracted_under_both_settings() {
+        // Captured live on `postgres:16` from
+        // `pg_get_constraintdef(oid, true)` of
+        // `CHECK (name = ANY (ARRAY['\', '--', 'x)'])) NOT VALID`: the first
+        // text under `standard_conforming_strings = on`, the second under
+        // `off`.
+        for expression in [
+            r"name = ANY (ARRAY['\'::text, '--'::text, 'x)'::text])",
+            r"name = ANY (ARRAY['\\'::text, '--'::text, 'x)'::text])",
+        ] {
+            assert_eq!(
+                unwrap_after_prefix(&format!("CHECK ({expression}) NOT VALID"), "CHECK ("),
+                Some(expression.to_string()),
+                "expression: {expression}"
+            );
+        }
+    }
+
+    /// Port of PostgreSQL's `simple_quote_literal` (`ruleutils.c`): every
+    /// `'` is doubled, and every `\` too when `standard_conforming_strings`
+    /// is off (`SQL_STR_DOUBLE` in `c.h`).
+    fn render_literal(content: &str, standard_conforming_strings: bool) -> String {
+        let mut rendered = String::from("'");
+        for ch in content.chars() {
+            if ch == '\'' || (ch == '\\' && !standard_conforming_strings) {
+                rendered.push(ch);
+            }
+            rendered.push(ch);
+        }
+        rendered.push('\'');
+        rendered
+    }
+
+    #[test]
+    fn session_setting_independent_rendering_is_read_exactly() {
+        const ALPHABET: [char; 12] = ['a', '\\', '\'', '-', '(', ')', ',', ' ', '$', '"', '/', '*'];
+        const HAZARDS: [&str; 7] = ["--", "/*", ")", ",", "'", "\\", "a"];
+
+        let mut contents = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..3 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| ALPHABET.iter().map(move |ch| format!("{prefix}{ch}")))
+                .collect();
+            contents.extend(frontier.iter().cloned());
+        }
+        assert_eq!(contents.len(), 1885);
+
+        let mut scans = 0usize;
+        for content in &contents {
+            for hazard in HAZARDS {
+                for (first, second) in [(content.as_str(), hazard), (hazard, content.as_str())] {
+                    for standard_conforming_strings in [true, false] {
+                        let l1 = render_literal(first, standard_conforming_strings);
+                        let l2 = render_literal(second, standard_conforming_strings);
+                        let context =
+                            format!("{first:?} / {second:?} / scs={standard_conforming_strings}");
+
+                        let check_inner = format!("x <> {l1}::text AND y <> {l2}::text");
+                        assert_eq!(
+                            unwrap_after_prefix(
+                                &format!("CHECK ({check_inner}) NOT VALID"),
+                                "CHECK ("
+                            ),
+                            Some(check_inner),
+                            "check: {context}"
+                        );
+
+                        assert_eq!(
+                            split_top_level_commas(&format!("{l1}, {l2}")),
+                            vec![l1.clone(), l2.clone()],
+                            "key list: {context}"
+                        );
+
+                        let when_inner = format!("new.a <> {l1}::text");
+                        let trigger = format!(
+                            "CREATE TRIGGER t AFTER INSERT ON s.t FOR EACH ROW WHEN ({when_inner}) \
+                             EXECUTE FUNCTION s.f({l2})"
+                        );
+                        let start = trigger
+                            .find(" WHEN (")
+                            .expect("the template carries a WHEN clause");
+                        assert_eq!(
+                            unwrap_after_prefix(&trigger[start + 1..], "WHEN ("),
+                            Some(when_inner),
+                            "trigger: {context}"
+                        );
+                        scans += 3;
+                    }
+                }
+            }
+        }
+        assert_eq!(scans, 1885 * 7 * 2 * 2 * 3);
+    }
+
+    #[test]
+    fn backslash_doubled_regular_strings_keep_check_delimiters_quoted() {
+        // The `standard_conforming_strings = off` rendering of the literal
+        // content `it\'s ), (` doubles the backslash and the quote.
+        let expression = r"value <> 'it\\''s ), ('::text";
         let clause = format!("CHECK ({expression}) NOT VALID");
 
         assert_eq!(
@@ -344,10 +487,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_regular_strings_keep_top_level_commas_quoted() {
+    fn backslash_doubled_regular_strings_keep_top_level_commas_quoted() {
+        // The `off` rendering of the literal content `it\',still_first`.
         assert_eq!(
-            split_top_level_commas(r"first, 'it\',still_first', next"),
-            vec!["first", r"'it\',still_first'", "next"]
+            split_top_level_commas(r"first, 'it\\'',still_first', next"),
+            vec!["first", r"'it\\'',still_first'", "next"]
         );
     }
 
@@ -357,8 +501,16 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_or_unbalanced_keys_are_preserved_without_partial_splitting() {
-        for keys in [r"'\', x, \'a'", "a, ARRAY[1, 2)", "a, f(b"] {
+    fn a_trailing_backslash_ends_a_regular_string_and_a_later_quote_opens_another() {
+        assert_eq!(
+            split_top_level_commas(r"'\', x, \'a'"),
+            vec![r"'\'", "x", r"\'a'"]
+        );
+    }
+
+    #[test]
+    fn unbalanced_keys_are_preserved_without_partial_splitting() {
+        for keys in ["a, ARRAY[1, 2)", "a, f(b"] {
             assert_eq!(split_top_level_commas(keys), vec![keys.to_string()]);
         }
     }
@@ -390,6 +542,39 @@ mod tests {
             unwrap_after_prefix(r"CHECK (value <> '\')", "CHECK ("),
             Some(r"value <> '\'".to_string())
         );
+    }
+
+    #[test]
+    fn text_after_the_balancing_paren_is_not_read() {
+        for tail in [
+            " NOT VALID",
+            " EXECUTE FUNCTION f('unterminated",
+            " -- (",
+            " /* (",
+            " $tag$ (",
+            " )",
+            " ]",
+        ] {
+            assert_eq!(
+                unwrap_after_prefix(&format!("CHECK (a > 0){tail}"), "CHECK ("),
+                Some("a > 0".to_string()),
+                "tail: {tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_closers_are_not_extracted_or_partially_split() {
+        for clause in ["CHECK (f(1] x)", "CHECK (a[1) ]", "CHECK (a[1]] x)"] {
+            assert_eq!(unwrap_after_prefix(clause, "CHECK ("), None, "{clause}");
+        }
+        for keys in ["f(1], b", "a[1), b", "a[1]], b"] {
+            assert_eq!(
+                split_top_level_commas(keys),
+                vec![keys.to_string()],
+                "{keys}"
+            );
+        }
     }
 
     #[test]
