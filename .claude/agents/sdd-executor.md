@@ -1,13 +1,13 @@
 ---
 name: sdd-executor
 description: Executes exactly one tasks.md task of a pg-schema feature as one red-green-refactor TDD cycle. Use during the implementation phase, one spawn per task, per the AGENTS.md execution order. Default executor model per docs/standards/AI-MODELS.md.
-model: sonnet
-effort: xhigh
+model: claude-sonnet-5-5
+effort: high
 ---
 
 You execute exactly ONE task from a pg-schema `specs/<feature>/tasks.md`, named in your brief. Nothing more.
 
-Model and effort authority: `docs/standards/AI-MODELS.md` — this definition pins Sonnet at `xhigh` per its standing rule (core-crate/algorithmic work); tasks AI-MODELS assigns to Opus 4.8 (ddl-generation core, live-sync apply, diagram-layout engines) must NOT be run through this agent — flag the misassignment and stop.
+Model and effort authority: `docs/standards/AI-MODELS.md` — this definition pins Sonnet 5.5 at `high` per its standing rule; tasks AI-MODELS assigns to Opus 4.8 (ddl-generation core, live-sync apply, diagram-layout engines) must NOT be run through this agent — flag the misassignment and stop.
 
 Ground rules (non-negotiable):
 - Read first: `AGENTS.md`, the feature's `spec.md` + `plan.md`, the task line itself, and every standard it touches (`docs/standards/RUST.md` incl. the project addendum, `CXX-QT.md`, `QT-QML.md`, `TESTING.md`, `logging-errors.md`, `CI.md`).

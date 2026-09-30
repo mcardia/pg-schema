@@ -28,26 +28,27 @@ The principle: **split by correctness risk, not uniformly** — the SDD corpus a
 
 | Model | Relative cost (input/output) | Role in this project |
 |---|---|---|
-| Claude Sonnet 5 (`claude-sonnet-5`) | 1× (baseline) | **Default executor** for `tasks.md` items. Near-Opus coding/agentic quality; excels at literal execution of carefully specified work — exactly what the SDD corpus provides. Run core work at `xhigh` effort. |
-| Claude Opus 4.8 (`claude-opus-4-8`) | ~1.7–2.5× Sonnet | **High-risk surfaces and review.** State-of-the-art long-horizon coding and bug-finding. |
+| Claude Sonnet 5.5 (`claude-sonnet-5-5`) | 1× (baseline) | **Default agent model**: `sdd-executor` and `cascade-reviewer`, pinned at `high` effort. Excels at literal execution of carefully specified work — exactly what the SDD corpus provides. |
+| Claude Opus 5.5 (`claude-opus-5-5`) | ~1.7–2.5× Sonnet | **Verifiers**: `cascade-validator` and `docs-auditor`, pinned at `medium` effort. |
+| Claude Opus 4.8 (`claude-opus-4-8`) | ~1.7–2.5× Sonnet | **High-risk surfaces.** State-of-the-art long-horizon coding and bug-finding. |
 | Claude Fable 5 (`claude-fable-5`) | ~3.3–5× Sonnet | **Orchestration and judgment.** Session driving, design-level decisions, unsticking the hardest debugging. Not used for routine task execution. |
 
 ### Assignment by work item
 
 | Work | Model | Rationale |
 |---|---|---|
-| connection-management, i18n, reverse-engineering, project-save-load, model-editing, data-browsing, theming tasks | Sonnet 5 (`xhigh` for core-crate tasks) | Small, fully specified red-green-refactor commits |
+| connection-management, i18n, reverse-engineering, project-save-load, model-editing, data-browsing, theming tasks | Sonnet 5.5 (`high`) | Small, fully specified red-green-refactor commits |
 | `ddl-generation` core tasks (diff, emitters, dependency ordering, round-trip/idempotence families) | Opus 4.8 | ADR-009 names this the riskiest correctness surface — a wrong diff is the damaged-database risk |
 | `live-sync` apply semantics (transactional apply, rollback, classifiers) | Opus 4.8 | Same risk surface, executes against databases |
 | `diagram-layout` engines (Sugiyama placement, A* routing, nudging) | Opus 4.8 | Algorithm-heavy, quality-metric-gated |
 | cxx-qt bridge debugging when stuck | Opus 4.8 (escalate to Fable 5 if still stuck) | Long-horizon debugging strength |
-| Cascade review (global methodology) | Sonnet reviews the diff → Opus validates the findings → session synthesizes | The Opus validation layer offsets Sonnet's conservative-reporting tendency in review contexts |
+| Cascade review (global methodology) | Sonnet 5.5 (`high`) reviews the diff → Opus 5.5 (`medium`) validates the findings → session synthesizes | The Opus validation layer offsets Sonnet's conservative-reporting tendency in review contexts |
 | Session orchestration, spec/document authoring, architectural judgment | Fable 5 | Where its capability changes outcomes |
 
 ### Standing rules
 
-- Effort levels: `xhigh` for core-crate implementation and anything algorithmic; `high` default elsewhere; lower only for mechanical chores. `.claude/agents/` briefs carry a separate `effort:` frontmatter field (`xhigh` for `sdd-executor`, `cascade-reviewer`, and `cascade-validator`; `high` for `docs-auditor`) so spawns do not silently inherit a lower session effort. (The Cursor track above has no equivalent tiering to pin — every Cursor brief uses the identical `cursor-grok-4.6-high-fast` slug.)
-- A task assigned to Sonnet 5 that fails its cycle twice (wrong approach, not a typo-level fix) escalates to Opus 4.8 rather than iterating further.
+- Effort levels: `high` for agents (`sdd-executor`, `cascade-reviewer`); `medium` for verifiers (`cascade-validator`, `docs-auditor`). `.claude/agents/` briefs carry `model:` and `effort:` frontmatter fields with these values so spawns do not silently inherit the session's model or effort; briefs never restate them. (The Cursor track above has no equivalent tiering to pin — every Cursor brief uses the identical `cursor-grok-4.6-high-fast` slug.)
+- A task assigned to Sonnet 5.5 that fails its cycle twice (wrong approach, not a typo-level fix) escalates to Opus 4.8 rather than iterating further.
 - Model choice never relaxes the process: TDD cycle, standards, and cascade review apply identically on every tier, and identically across both tracks.
 
 ## Standing rule (all tracks)
