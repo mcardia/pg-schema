@@ -310,3 +310,63 @@ them is not a decision yet and does not belong here.
   it is read-only and the sandbox denies writes — so every verdict in it is
   a source trace rather than a compiled result, and is recorded here as
   such.
+
+## `partition-column-delete-cascade`
+
+- **Decision** — whether the column-delete cascade should reach the
+  same-named column, and its dependents, on every partition of a partitioned
+  parent, as PostgreSQL's `DROP COLUMN` does, or whether today's behavior is
+  kept until a column-delete surface exists.
+- **How things stand** — `columns::collect`
+  (`crates/core/src/editing/impact/columns.rs:26-123`) computes `local` per
+  table and never reads `partition_of()`. Deleting a partitioned parent's
+  column through the bridge or a Rust test removes it from the parent only;
+  every partition keeps the column and its partition-local CHECKs, indexes
+  and policies. The project saves and reloads, because the reader checks only
+  that `partitionOf` names an existing table (`semantic.rs:646-654`). A
+  partition-direct column delete is accepted where PostgreSQL 17 refuses it
+  ("cannot drop inherited column"); `ImpactReport` has no refusal channel
+  (`impact.rs:162-178`). No shipped surface invokes a column delete (see
+  `partition-key-delete-disclosure`). The table editor's Remove-column button
+  is a plain `EditOperation::Update` and diverges identically, under the
+  operator's ruling D1 (`909e373`: "Those two families and no others"). Import
+  keeps each partition's full column set (`tables.rs:165-190`), and
+  `fixtures/acme.sql:147-161` partitions `sales.orders` three ways. Nothing
+  consumes the diverged model yet: `ddl-generation` tasks 5 and 13 and
+  `live-sync` are unchecked.
+- **Why they stand that way** — the walk covers the families the repair plan
+  enumerated, widened by the operator's rulings only to same-table families
+  (`5d86026`, `909e373`, `ad5a0c7`). The model carries no inherited-versus-
+  local column distinction. `specs/model-editing/spec.md:43` and `:75`
+  ("cascades consistently") concern dependents of a deleted entity and never
+  name a partition's column set; a partition keeping its own copy is not a
+  dangling reference.
+- **Recommendation** — KEEP, and record the constraint. `ddl-generation`
+  (tasks 5 and 13) and `live-sync` must not assume a partition's column set
+  equals its parent's, in either direction. The cascade becomes work in the
+  same stage that lands a column-delete control, the condition
+  `partition-key-delete-disclosure` already carries, because the dialog rows
+  it would add can only be worded together with the surface that opens them.
+  Refused remedies: refusing a parent delete while partitions exist; refusing
+  the partition-direct delete; adding an `attislocal` field to the model-file
+  shape, which is an operator-owned reference doc. The CHANGE design, for
+  whoever lands the control, is one branch in `columns::collect` outside the
+  `if local` block: a table whose non-external `partitionOf` equals the
+  target's parent and which has a same-named column contributes that column
+  as a dependent, and the shared transitive walk recurses. It needs a
+  partition-forest strategy in `proptest_validity.rs`, which does not exist.
+  Reaching a partition's column is an `EntityKind::Column` row, so
+  `DependencyKind::Partition` is not byte-identical to a partition removal
+  here, and is not a trap in this design. Choosing CHANGE, when the control
+  exists, is the operator's: it adds dialog rows and wording, which is
+  product behavior he has not decided.
+- **Grade** — minor, weighing what KEEP changes: one register entry and no
+  code. The CHANGE alternative would be major.
+- **Where verified** — `od-gate` panel, three lenses and a critic. Cause read
+  at source in `columns.rs`, `semantic.rs:643-654`, `tables.rs:165-190`,
+  `impact.rs:126-139,262-305`, `proptest_validity.rs` (no partition
+  strategy) and the `QML` callers of `openDelete`. PostgreSQL 17's refusal of
+  a partition-direct drop rests on a disposable-container run recorded in the
+  re-verification and on recall, and is not driven by this record; the
+  recursion of `ATTACH`-created partitions is recalled, not driven. The panel
+  ran no build and no test, so every verdict is a source trace.
