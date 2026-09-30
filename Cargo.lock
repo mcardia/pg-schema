@@ -36,6 +36,7 @@ dependencies = [
  "rstest",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
  "testcontainers",
  "testcontainers-modules",
  "thiserror 2.0.20",

@@ -89,6 +89,10 @@ rustls-native-certs = "0.8.4"
 # doc has the full rationale) -- no separate justification needed here.
 rcgen = "0.14.8"
 rstest = "0.26.1"
+# The round-trip integration file's independent reference walk reads the
+# written project files as `serde_json::Value`s (a workspace dependency
+# already locked for core, adapter-fs and adapter-config).
+serde_json = { workspace = true }
 # "blocking" (this crate's own opt-in): `SyncRunner`/`Container`, the
 # plain-synchronous container API `tests/postgres_integration.rs` uses --
 # see that file's own doc for why these tests are sync `#[test]`s rather
