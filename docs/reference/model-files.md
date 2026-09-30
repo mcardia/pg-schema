@@ -1110,7 +1110,7 @@ one place above exists to prevent.
 | `timing` | string enum | yes | `"before"`, `"after"`, or `"insteadOf"`. |
 | `events` | array of string enum | yes | One or more of `"insert"`, `"update"`, `"delete"`, `"truncate"`. |
 | `level` | string enum | yes | `"row"` or `"statement"`. |
-| `function` | reference | yes | The trigger function — often cross-schema (`fixtures/acme.sql`'s `audit.log_change()` fired from triggers on `sales.customers` and `inventory.stock`). |
+| `function` | reference | yes | The trigger function, always a function (PostgreSQL never binds a trigger to a procedure) — often cross-schema (`fixtures/acme.sql`'s `audit.log_change()` fired from triggers on `sales.customers` and `inventory.stock`). |
 | `arguments` | array of string | yes | Literal arguments from `EXECUTE FUNCTION fn(arg1, arg2, ...)`, in declaration order, readable inside the function body via `TG_ARGV` (`pg_trigger.tgargs`, a `NUL`-separated byte sequence decoded to one string per argument — confirmed live: `EXECUTE FUNCTION audit_fn('arg_one', 'arg two')` stores `arg_one\0arg two\0`). May be empty. |
 | `columns` | array of string, nullable | yes | Column names for `UPDATE OF col1, col2, ...`; `null` when the trigger is not column-specific. |
 | `whenExpression` | string, nullable | yes | The `WHEN (...)` condition, or `null`. |

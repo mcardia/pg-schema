@@ -65,7 +65,7 @@
 //! does with what extraction reported: [`Extension::install_schema`]'s
 //! `external` flag is corrected too, but *not* through
 //! [`CrossReferenceGraph`] — that graph only registers relations
-//! ([`EntityNamespace::Relation`]) and routines ([`EntityNamespace::Routine`]),
+//! ([`EntityNamespace::Relation`]) and functions ([`EntityNamespace::Routine`]),
 //! never schemas themselves, so a schema-naming reference has nothing to
 //! resolve against there. model-files.md's own rule is simpler than any
 //! graph lookup needs to be: "`false` when that schema has its own entry
@@ -79,8 +79,9 @@
 //! membership — which is both correct and simpler (KISS) than reusing
 //! machinery built for a different kind of pointer.
 //!
-//! Every relation (table, view, materialized view, sequence) and routine
-//! (function, procedure) the whole selection extracted is registered
+//! Every relation (table, view, materialized view, sequence) and function
+//! the whole selection extracted is registered (procedures are not: a
+//! trigger is bound to a function only, `pg_trigger.tgfoid`)
 //! before any edge is recorded or any entity corrected, so resolution
 //! never depends on visiting order across schemas —
 //! [`crate::model::CrossReferenceGraph`]'s own docs guarantee
@@ -409,6 +410,12 @@ fn build_cross_reference_graph(schemas: &[ExtractedSchema]) -> CrossReferenceGra
     graph
 }
 
+/// Registers every relation (table, view, materialized view, sequence)
+/// and every function of `schema`. Procedures are deliberately not
+/// registered: [`EntityNamespace::Routine`] is the trigger-function
+/// namespace, and PostgreSQL binds a trigger to a function only
+/// (`pg_trigger.tgfoid`), so a procedure named like an unmodeled trigger
+/// function must not make that function look modeled.
 fn register_relations_and_routines(graph: &mut CrossReferenceGraph, schema: &ExtractedSchema) {
     for table in schema.tables() {
         register(
@@ -444,14 +451,6 @@ fn register_relations_and_routines(graph: &mut CrossReferenceGraph, schema: &Ext
             EntityNamespace::Routine,
             schema.name(),
             function.name(),
-        );
-    }
-    for procedure in schema.procedures() {
-        register(
-            graph,
-            EntityNamespace::Routine,
-            schema.name(),
-            procedure.name(),
         );
     }
 }
@@ -854,9 +853,9 @@ mod tests {
     use crate::model::{
         Column, ColumnGenerationRule, Constraint, ConstraintTriggerDetails, DataType,
         Deferrability, Definition, DeleteAction, ExtensionVersion, Function, Language, MatchType,
-        MaterializedView, ParallelSafety, PartitionMembership, Reference, ReferentialAction,
-        RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent,
-        TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+        MaterializedView, ParallelSafety, PartitionMembership, Procedure, Reference,
+        ReferentialAction, RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger,
+        TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
     use crate::ports::fakes::Delivery;
     use crate::reverse_engineering::fakes::FakeIntrospector;
@@ -1052,8 +1051,12 @@ mod tests {
     }
 
     fn function_named(function_name: &str) -> Function {
+        function_with_id(&format!("fn_{function_name}"), function_name)
+    }
+
+    fn function_with_id(entity_id: &str, function_name: &str) -> Function {
         Function::new(
-            id(&format!("fn_{function_name}")),
+            id(entity_id),
             name(function_name),
             vec![],
             DataType::new("trigger").unwrap(),
@@ -1068,6 +1071,19 @@ mod tests {
             100.0,
             0.0,
             SourceCode::new("BEGIN RETURN NEW; END;").unwrap(),
+            None,
+        )
+    }
+
+    fn procedure_with_id(entity_id: &str, procedure_name: &str) -> Procedure {
+        Procedure::new(
+            id(entity_id),
+            name(procedure_name),
+            vec![],
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new("SELECT 1").unwrap(),
             None,
         )
     }
@@ -1169,6 +1185,27 @@ mod tests {
         )
     }
 
+    fn extracted_schema_with_routines(
+        schema_name: &str,
+        tables: Vec<Table>,
+        functions: Vec<Function>,
+        procedures: Vec<Procedure>,
+    ) -> ExtractedSchema {
+        ExtractedSchema::new(
+            name(schema_name),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            functions,
+            procedures,
+        )
+    }
+
     /// An extension row as `extensions::discover` (adapter-pg) would
     /// build it: `install_schema` always `external: false`, the
     /// established placeholder every adapter-pg query module uses
@@ -1217,6 +1254,56 @@ mod tests {
             on_warning: Box::new(|_| {}),
             on_complete,
         }
+    }
+
+    /// Runs `outcome` through a scripted import and returns the assembled
+    /// [`ImportOutcome`].
+    fn import_assembled(outcome: ExtractionOutcome) -> ImportOutcome {
+        let (orchestrator, fake) =
+            orchestrator_with_scripted_extraction(Ok(outcome), Delivery::Immediate);
+        let (captured, on_complete) = capture_complete();
+
+        let _handle = orchestrator.import(&NullSession, &[], callbacks(on_complete));
+        drop(fake);
+
+        captured.lock().unwrap().take().unwrap().unwrap()
+    }
+
+    /// Saves `import_outcome` through the canonical writer and reopens it
+    /// through pass 1 and the loader, the path a fresh import takes before
+    /// it can be reopened (`specs/project-save-load/spec.md` criterion 5).
+    fn save_and_reload(
+        import_outcome: &ImportOutcome,
+    ) -> Result<crate::project::LoadedProject, crate::project::ProjectSemanticError> {
+        use crate::layout::LayoutSnapshot;
+        use crate::project::{FileKind, ProjectWriteInput, validate_project_file, write_project};
+
+        let layout = LayoutSnapshot::new();
+        let input = ProjectWriteInput::new(
+            import_outcome.schemas(),
+            import_outcome.extensions(),
+            &layout,
+        );
+        let file_set = write_project(&input).unwrap();
+        let manifest =
+            validate_project_file("manifest.json", FileKind::Manifest, file_set.manifest())
+                .unwrap();
+        let schema_files = file_set
+            .schemas()
+            .iter()
+            .map(|schema_file| {
+                let value = validate_project_file(
+                    schema_file.path(),
+                    FileKind::ModelFile,
+                    schema_file.contents(),
+                )
+                .unwrap();
+                (schema_file.path().to_string(), value)
+            })
+            .collect();
+        let layout_value =
+            validate_project_file("layout.json", FileKind::LayoutFile, file_set.layout()).unwrap();
+        crate::project::load_project(manifest, &schema_files, layout_value)
     }
 
     #[test]
@@ -1423,6 +1510,164 @@ mod tests {
             import_outcome.external_reference_notices().is_empty(),
             "audit.log_change was extracted as part of the same whole selection"
         );
+    }
+
+    #[test]
+    fn trigger_function_named_only_by_a_procedure_is_recorded_external() {
+        // PostgreSQL binds a trigger to a function (`pg_trigger.tgfoid`),
+        // never to a procedure. `x.p` is an unmodeled extension function
+        // that shares its name with the user procedure `x.p`, so the
+        // trigger's function is not among the modeled functions.
+        let outcome = ExtractionOutcome::new(vec![extracted_schema_with_routines(
+            "x",
+            vec![table_with_trigger("t", "x.p")],
+            vec![],
+            vec![procedure_with_id("prc_p", "p")],
+        )]);
+
+        let import_outcome = import_assembled(outcome);
+
+        let trigger = &import_outcome.schemas()[0].tables()[0].triggers()[0];
+        assert_eq!(trigger.function().qualified_name(), "x.p");
+        assert!(
+            trigger.function().external(),
+            "a procedure is not a trigger function"
+        );
+        let notices = import_outcome.external_reference_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind(), CrossReferenceKind::TriggerFunction);
+        assert_eq!(notices[0].target_qualified_name(), "x.p");
+        save_and_reload(&import_outcome).expect("the fresh import must reopen");
+    }
+
+    #[test]
+    fn trigger_function_named_by_a_modeled_function_is_internal() {
+        let outcome = ExtractionOutcome::new(vec![extracted_schema_with_routines(
+            "x",
+            vec![table_with_trigger("t", "x.p")],
+            vec![function_with_id("fn_p", "p")],
+            vec![procedure_with_id("prc_p", "p")],
+        )]);
+
+        let import_outcome = import_assembled(outcome);
+
+        let trigger = &import_outcome.schemas()[0].tables()[0].triggers()[0];
+        assert!(!trigger.function().external());
+        assert!(import_outcome.external_reference_notices().is_empty());
+        save_and_reload(&import_outcome).expect("the fresh import must reopen");
+    }
+
+    /// The independent oracle for the driven test below, computed from the
+    /// scripted inputs alone: a trigger function is modeled exactly when a
+    /// selected schema holds a function of that name.
+    fn modeled_function_exists(
+        functions_by_schema: &[(&str, &[&str])],
+        schema_name: &str,
+        function_name: &str,
+    ) -> bool {
+        functions_by_schema
+            .iter()
+            .any(|(schema, functions)| *schema == schema_name && functions.contains(&function_name))
+    }
+
+    #[test]
+    fn trigger_function_resolution_follows_modeled_functions_over_every_routine_layout() {
+        // Two selected schemas, `a` and `b`, and a third, `c`, that is
+        // never selected. `a` holds every subset of the function names
+        // {f, g} crossed with every subset of the procedure names {f, g}
+        // (16 layouts); `b` holds one of four layouts (nothing, both names
+        // as functions, both as procedures, both as each). One trigger in
+        // `a` names each of `a.f`, `a.g`, `b.f`, `b.g`, `c.f`, `c.g`:
+        // 16 * 4 * 6 = 384 cases, each imported, saved and reloaded.
+        const NAMES: [&str; 2] = ["f", "g"];
+        let subsets: Vec<Vec<&str>> = (0..4)
+            .map(|mask| {
+                NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1 << bit) != 0)
+                    .map(|(_, name)| *name)
+                    .collect()
+            })
+            .collect();
+        let b_layouts: [(Vec<&str>, Vec<&str>); 4] = [
+            (vec![], vec![]),
+            (NAMES.to_vec(), vec![]),
+            (vec![], NAMES.to_vec()),
+            (NAMES.to_vec(), NAMES.to_vec()),
+        ];
+        let targets: Vec<(&str, &str)> = ["a", "b", "c"]
+            .iter()
+            .flat_map(|schema| NAMES.iter().map(move |name| (*schema, *name)))
+            .collect();
+        let routines = |schema: &str, functions: &[&str], procedures: &[&str]| {
+            (
+                functions
+                    .iter()
+                    .map(|n| function_with_id(&format!("fn_{schema}_{n}"), n))
+                    .collect::<Vec<_>>(),
+                procedures
+                    .iter()
+                    .map(|n| procedure_with_id(&format!("prc_{schema}_{n}"), n))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let mut cases = 0;
+        for a_functions in &subsets {
+            for a_procedures in &subsets {
+                for (b_functions, b_procedures) in &b_layouts {
+                    for (target_schema, target_name) in &targets {
+                        cases += 1;
+                        let (a_fns, a_prcs) = routines("a", a_functions, a_procedures);
+                        let (b_fns, b_prcs) = routines("b", b_functions, b_procedures);
+                        let trigger_function = format!("{target_schema}.{target_name}");
+                        let outcome = ExtractionOutcome::new(vec![
+                            extracted_schema_with_routines(
+                                "a",
+                                vec![table_with_trigger("t", &trigger_function)],
+                                a_fns,
+                                a_prcs,
+                            ),
+                            extracted_schema_with_routines("b", vec![], b_fns, b_prcs),
+                        ]);
+                        let case = format!(
+                            "a.functions={a_functions:?} a.procedures={a_procedures:?} \
+                             b.functions={b_functions:?} b.procedures={b_procedures:?} \
+                             trigger function={trigger_function}"
+                        );
+
+                        let import_outcome = import_assembled(outcome);
+
+                        let expect_external = !modeled_function_exists(
+                            &[("a", a_functions), ("b", b_functions)],
+                            target_schema,
+                            target_name,
+                        );
+                        let schema_a = import_outcome
+                            .schemas()
+                            .iter()
+                            .find(|schema| schema.name().as_str() == "a")
+                            .unwrap();
+                        let trigger = &schema_a.tables()[0].triggers()[0];
+                        assert_eq!(
+                            trigger.function().external(),
+                            expect_external,
+                            "external flag, {case}"
+                        );
+                        assert_eq!(
+                            import_outcome.external_reference_notices().len(),
+                            usize::from(expect_external),
+                            "notice count, {case}"
+                        );
+                        if let Err(error) = save_and_reload(&import_outcome) {
+                            panic!("the fresh import must reopen ({error:?}), {case}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 384);
     }
 
     #[test]
