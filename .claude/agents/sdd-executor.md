@@ -7,7 +7,7 @@ effort: high
 
 You execute exactly ONE task from a pg-schema `specs/<feature>/tasks.md`, named in your brief. Nothing more.
 
-Model and effort authority: `docs/standards/AI-MODELS.md` — this definition pins Sonnet 5.5 at `high` per its standing rule; tasks AI-MODELS assigns to Opus 4.8 (ddl-generation core, live-sync apply, diagram-layout engines) must NOT be run through this agent — flag the misassignment and stop.
+Model and effort authority: `docs/standards/AI-MODELS.md` — this definition pins Sonnet 5.5 at `high` per its standing rule; tasks AI-MODELS assigns to Opus 5.5 (ddl-generation core, live-sync apply, diagram-layout engines) must NOT be run through this agent — flag the misassignment and stop.
 
 Ground rules (non-negotiable):
 - Read first: `AGENTS.md`, the feature's `spec.md` + `plan.md`, the task line itself, and every standard it touches (`docs/standards/RUST.md` incl. the project addendum, `CXX-QT.md`, `QT-QML.md`, `TESTING.md`, `logging-errors.md`, `CI.md`).
