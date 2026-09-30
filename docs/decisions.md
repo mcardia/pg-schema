@@ -370,3 +370,46 @@ them is not a decision yet and does not belong here.
   re-verification and on recall, and is not driven by this record; the
   recursion of `ATTACH`-created partitions is recalled, not driven. The panel
   ran no build and no test, so every verdict is a source trace.
+
+## `partition-key-expression-entry-on-column-delete`
+
+- **Decision** — whether a column delete should also strip a `partitionKey`
+  expression entry that names the deleted column, such as
+  `date_trunc('day'::text, created)`, given that operator ruling (c)
+  (`ad5a0c7`) covers only "the column's entry".
+- **How things stand** — `reconstruct_partitioning`
+  (`crates/core/src/editing/impact.rs:693-712`) filters by exact string
+  equality on the entry, so an expression entry that contains the column's
+  name is kept and the strategy is passed through unchanged. The model still
+  reloads, because the reader does no `partitionKey` validation. The delete
+  dialog says nothing about the key (`partition-key-delete-disclosure`). No
+  user can reach the path today: the entity tree has no column row, and the
+  table editor's Remove-column button is a plain update that never calls the
+  cascade. It surfaces only when the `ddl-generation` `CREATE TABLE ... PARTITION
+  BY` emitter (task 13) renders the stale expression, or when a server rejects
+  it with a missing-column error.
+- **Why they stand that way** — ruling (c) says to strip "the column's entry
+  from the key", and the implementation applies that literally. Matching an
+  expression entry needs a fail-closed tokenizer variant, because
+  `references_column` (`rename/checks.rs:414-416`) is fail-open, and it would
+  act inside a mutation the dialog does not disclose. The shape extends the
+  `partitionkey-empty-residue` family (an empty, blank or nonexistent-column
+  entry) with a fourth, expression-shaped entry: it is not already inside it.
+- **Recommendation** — KEEP. The constraint `partitionkey-empty-residue`
+  routes to `ddl-generation` task 13 widens to cover expression entries that
+  name a column the table does not have: the emitter must either tokenise the
+  expression text or defer to the server's error. Revisit in the stage that
+  lands a column-delete control, per `partition-key-delete-disclosure`. The
+  preserved CHANGE design is a fail-closed sibling of `references_column` in
+  `rename/checks.rs` used by the strip; choosing it is the operator's, as a new
+  strip inside an undisclosed mutation. PostgreSQL's refusal to drop any
+  partition-key column is recalled from its source, not driven.
+- **Grade** — minor. No reserved category is engaged: the recommendation
+  changes no shipped behavior, and the sibling KEEP
+  `partitionkey-empty-residue` carries the same grade for the same family.
+- **Where verified** — `od-gate` panel, three lenses and a critic. Cause read
+  at `impact.rs:677-714` and `rename/checks.rs:412-416`; scope read in full
+  from `partitionkey-empty-residue` and `partition-key-delete-disclosure`;
+  the `ddl-generation` task 13 checkbox read in
+  `specs/ddl-generation/tasks.md`. The panel ran no build and no test, so
+  every verdict is a source trace.
