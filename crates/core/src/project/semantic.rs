@@ -683,11 +683,11 @@ fn validate_references(
                     validate_reference(
                         constraint_table,
                         index
-                            .table_columns
-                            .contains_key(constraint_table.qualified_name()),
+                            .relation_names
+                            .contains(constraint_table.qualified_name()),
                         file_path,
                         &format!("{trigger_path}/constraintTable"),
-                        "table",
+                        "relation",
                     )?;
                 }
             }
@@ -1417,6 +1417,401 @@ mod tests {
         let (manifest, schema_files, layout) =
             real_project_files(&[schema], &[], &LayoutSnapshot::new());
         assert!(load_project(manifest, &schema_files, layout).is_ok());
+    }
+
+    /// What a constraint trigger's `constraintTable` names in the
+    /// constraint-table tests below. The first five are the relkinds
+    /// `CREATE CONSTRAINT TRIGGER ... FROM` accepts (`pg_class.relkind`
+    /// `r`, `p`, `v`, `m`, `S`); the rest are names no relation holds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ConstraintTarget {
+        Table,
+        PartitionedTable,
+        View,
+        MaterializedView,
+        Sequence,
+        FunctionOnly,
+        ProcedureOnly,
+        EnumOnly,
+        DomainOnly,
+        CompositeOnly,
+        ColumnKey,
+        Absent,
+    }
+
+    const CONSTRAINT_TARGETS: [ConstraintTarget; 12] = [
+        ConstraintTarget::Table,
+        ConstraintTarget::PartitionedTable,
+        ConstraintTarget::View,
+        ConstraintTarget::MaterializedView,
+        ConstraintTarget::Sequence,
+        ConstraintTarget::FunctionOnly,
+        ConstraintTarget::ProcedureOnly,
+        ConstraintTarget::EnumOnly,
+        ConstraintTarget::DomainOnly,
+        ConstraintTarget::CompositeOnly,
+        ConstraintTarget::ColumnKey,
+        ConstraintTarget::Absent,
+    ];
+
+    /// Where the named target lives relative to the trigger's own schema
+    /// `sales`: in it, in another selected schema `ops`, or in `arch`,
+    /// which the project does not hold.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ConstraintTargetSchema {
+        Same,
+        OtherSelected,
+        Unselected,
+    }
+
+    const CONSTRAINT_TARGET_SCHEMAS: [ConstraintTargetSchema; 3] = [
+        ConstraintTargetSchema::Same,
+        ConstraintTargetSchema::OtherSelected,
+        ConstraintTargetSchema::Unselected,
+    ];
+
+    /// The standing rule for an `external: true` reference: accepted
+    /// exactly when its target is not in the project.
+    fn external_reference_accepted(target_present: bool) -> bool {
+        !target_present
+    }
+
+    /// Independent oracle, written from `pg_class.relkind` semantics and
+    /// not from the loader: the relations `FROM` accepts.
+    fn is_constraint_relation(target: ConstraintTarget) -> bool {
+        matches!(
+            target,
+            ConstraintTarget::Table
+                | ConstraintTarget::PartitionedTable
+                | ConstraintTarget::View
+                | ConstraintTarget::MaterializedView
+                | ConstraintTarget::Sequence
+        )
+    }
+
+    /// Builds the project holding one constraint trigger on `sales.a_host`
+    /// whose `constraintTable` names `<schema>.tgt` (or, for
+    /// [`ConstraintTarget::ColumnKey`], the column key `<schema>.a_host.id`),
+    /// and returns the schemas plus whether the named target is present
+    /// as a relation of the project.
+    fn constraint_trigger_project(
+        target: ConstraintTarget,
+        location: ConstraintTargetSchema,
+        external: bool,
+    ) -> (Vec<SchemaModel>, bool) {
+        use crate::model::{
+            CompositeType, ConstraintTriggerDetails, DomainType, EnumType, Function, Language,
+            MaterializedView, ParallelSafety, PartitionStrategy, Partitioning, Procedure,
+            RoutineSecurity, Sequence, SourceCode, Trigger, TriggerEvent, TriggerLevel,
+            TriggerTiming, View, Volatility,
+        };
+        use crate::model::{DataType, Definition};
+
+        let target_schema = match location {
+            ConstraintTargetSchema::Same => "sales",
+            ConstraintTargetSchema::OtherSelected => "ops",
+            ConstraintTargetSchema::Unselected => "arch",
+        };
+        let qualified = if target == ConstraintTarget::ColumnKey {
+            format!("{target_schema}.a_host.id")
+        } else {
+            format!("{target_schema}.tgt")
+        };
+        let trigger = Trigger::new(
+            id("trg_ct"),
+            name("ct"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new("sales.trg_fn", false).unwrap(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(ConstraintTriggerDetails::new(
+                Deferrability::NotDeferrable,
+                Some(Reference::new(qualified, external).unwrap()),
+            )),
+            None,
+        );
+        let host = Table::new(
+            id("tbl_host"),
+            name("a_host"),
+            None,
+            false,
+            vec![column("col_host_id", "id")],
+            vec![],
+            vec![],
+            vec![trigger],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let trigger_function = |entity_id: &str, function_name: &str| {
+            Function::new(
+                id(entity_id),
+                name(function_name),
+                vec![],
+                DataType::new("trigger").unwrap(),
+                false,
+                Language::new("plpgsql").unwrap(),
+                Volatility::Volatile,
+                RoutineSecurity::Invoker,
+                vec![],
+                false,
+                ParallelSafety::Unsafe,
+                false,
+                100.0,
+                0.0,
+                SourceCode::new("BEGIN RETURN NEW; END;").unwrap(),
+                None,
+            )
+        };
+
+        let mut tables = vec![];
+        let mut views = vec![];
+        let mut materialized_views = vec![];
+        let mut sequences = vec![];
+        let mut enums = vec![];
+        let mut domains = vec![];
+        let mut composites = vec![];
+        let mut functions = vec![];
+        let mut procedures = vec![];
+        match target {
+            ConstraintTarget::Table => {
+                tables.push(table("tbl_tgt", "tgt", vec![], vec![]));
+            }
+            ConstraintTarget::PartitionedTable => {
+                tables.push(Table::new(
+                    id("tbl_tgt"),
+                    name("tgt"),
+                    None,
+                    false,
+                    vec![column("col_tgt_id", "id")],
+                    vec![],
+                    vec![],
+                    vec![],
+                    RowSecurity::new(false, false),
+                    vec![],
+                    Some(Partitioning::new(
+                        PartitionStrategy::Range,
+                        vec!["id".to_string()],
+                    )),
+                    None,
+                ));
+            }
+            ConstraintTarget::View => views.push(View::new(
+                id("vw_tgt"),
+                name("tgt"),
+                vec![],
+                Definition::new("SELECT 1").unwrap(),
+                vec![],
+                None,
+                false,
+                false,
+                None,
+            )),
+            ConstraintTarget::MaterializedView => {
+                materialized_views.push(MaterializedView::new(
+                    id("mv_tgt"),
+                    name("tgt"),
+                    vec![],
+                    Definition::new("SELECT 1").unwrap(),
+                    vec![],
+                    true,
+                    vec![],
+                    None,
+                ));
+            }
+            ConstraintTarget::Sequence => sequences.push(Sequence::new(
+                id("seq_tgt"),
+                name("tgt"),
+                DataType::new("bigint").unwrap(),
+                false,
+                1,
+                1,
+                1,
+                i64::MAX,
+                1,
+                false,
+                None,
+                None,
+            )),
+            ConstraintTarget::FunctionOnly => functions.push(trigger_function("fn_tgt", "tgt")),
+            ConstraintTarget::ProcedureOnly => procedures.push(Procedure::new(
+                id("prc_tgt"),
+                name("tgt"),
+                vec![],
+                Language::new("plpgsql").unwrap(),
+                RoutineSecurity::Invoker,
+                vec![],
+                SourceCode::new("BEGIN END;").unwrap(),
+                None,
+            )),
+            ConstraintTarget::EnumOnly => enums.push(EnumType::new(
+                id("enm_tgt"),
+                name("tgt"),
+                vec!["a".to_string()],
+                None,
+            )),
+            ConstraintTarget::DomainOnly => domains.push(DomainType::new(
+                id("dom_tgt"),
+                name("tgt"),
+                DataType::new("integer").unwrap(),
+                None,
+                false,
+                None,
+                vec![],
+                None,
+            )),
+            ConstraintTarget::CompositeOnly => {
+                composites.push(CompositeType::new(id("cmp_tgt"), name("tgt"), vec![], None));
+            }
+            ConstraintTarget::ColumnKey | ConstraintTarget::Absent => {}
+        }
+
+        let mut schemas = vec![];
+        // `sales` always holds the host table and the trigger function;
+        // the target object joins whichever selected schema it lives in.
+        let holds_target = |schema_name: &str| {
+            location != ConstraintTargetSchema::Unselected && schema_name == target_schema
+        };
+        let build = |schema_id: &str, schema_name: &str, is_sales: bool| {
+            let with_target = holds_target(schema_name);
+            let mut schema_tables = if is_sales { vec![host.clone()] } else { vec![] };
+            let mut schema_functions = if is_sales {
+                vec![trigger_function("fn_trg", "trg_fn")]
+            } else {
+                vec![]
+            };
+            if with_target {
+                schema_tables.extend(tables.iter().cloned());
+                schema_functions.extend(functions.iter().cloned());
+            }
+            SchemaModel::new(
+                id(schema_id),
+                name(schema_name),
+                None,
+                if with_target {
+                    sequences.clone()
+                } else {
+                    vec![]
+                },
+                if with_target { enums.clone() } else { vec![] },
+                if with_target { domains.clone() } else { vec![] },
+                if with_target {
+                    composites.clone()
+                } else {
+                    vec![]
+                },
+                schema_tables,
+                if with_target { views.clone() } else { vec![] },
+                if with_target {
+                    materialized_views.clone()
+                } else {
+                    vec![]
+                },
+                schema_functions,
+                if with_target {
+                    procedures.clone()
+                } else {
+                    vec![]
+                },
+            )
+        };
+        schemas.push(build("sch_sales", "sales", true));
+        schemas.push(build("sch_ops", "ops", false));
+
+        let target_present =
+            is_constraint_relation(target) && location != ConstraintTargetSchema::Unselected;
+        (schemas, target_present)
+    }
+
+    fn load_constraint_trigger_project(
+        schemas: &[SchemaModel],
+    ) -> Result<LoadedProject, ProjectSemanticError> {
+        let (manifest, schema_files, layout) =
+            real_project_files(schemas, &[], &LayoutSnapshot::new());
+        load_project(manifest, &schema_files, layout)
+    }
+
+    #[test]
+    fn a_constraint_trigger_from_a_view_a_materialized_view_or_a_sequence_resolves_internally() {
+        for target in [
+            ConstraintTarget::View,
+            ConstraintTarget::MaterializedView,
+            ConstraintTarget::Sequence,
+        ] {
+            let (schemas, _) =
+                constraint_trigger_project(target, ConstraintTargetSchema::Same, false);
+            let loaded = load_constraint_trigger_project(&schemas);
+            assert!(loaded.is_ok(), "{target:?}: {:?}", loaded.err());
+        }
+    }
+
+    #[test]
+    fn an_internal_constraint_table_naming_no_relation_is_refused() {
+        for target in [ConstraintTarget::Absent, ConstraintTarget::FunctionOnly] {
+            let (schemas, _) =
+                constraint_trigger_project(target, ConstraintTargetSchema::Same, false);
+            let error = load_constraint_trigger_project(&schemas).unwrap_err();
+            assert!(
+                matches!(&error, ProjectSemanticError::MissingInternalReference {
+                    file_path,
+                    json_path,
+                    target_kind: "relation",
+                    ..
+                } if file_path == "schemas/sales.json"
+                    && json_path == "/tables/0/triggers/0/constraintTable"),
+                "{target:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_constraint_table_verdict_matches_the_relkind_oracle_over_the_target_range() {
+        let mut cases = 0;
+        for target in CONSTRAINT_TARGETS {
+            for location in CONSTRAINT_TARGET_SCHEMAS {
+                for external in [false, true] {
+                    let (schemas, target_present) =
+                        constraint_trigger_project(target, location, external);
+                    let accepted = if external {
+                        external_reference_accepted(target_present)
+                    } else {
+                        target_present
+                    };
+                    let result = load_constraint_trigger_project(&schemas);
+                    let case = format!("{target:?} in {location:?}, external {external}");
+                    if accepted {
+                        assert!(result.is_ok(), "{case}: {:?}", result.err());
+                    } else if external {
+                        assert!(
+                            matches!(&result, Err(ProjectSemanticError::ExternalReferenceTargetsProject {
+                                json_path,
+                                target_kind: "relation",
+                                ..
+                            }) if json_path == "/tables/0/triggers/0/constraintTable"),
+                            "{case}: {result:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(&result, Err(ProjectSemanticError::MissingInternalReference {
+                                json_path,
+                                target_kind: "relation",
+                                ..
+                            }) if json_path == "/tables/0/triggers/0/constraintTable"),
+                            "{case}: {result:?}"
+                        );
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 72);
     }
 
     #[test]

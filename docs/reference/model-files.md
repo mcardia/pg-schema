@@ -1120,7 +1120,7 @@ one place above exists to prevent.
 | `isConstraintTrigger` | boolean | yes | `CREATE CONSTRAINT TRIGGER` (`pg_trigger.tgconstraint <> 0`, among the already-`tgisinternal = false` population this section's own selection rule admits) — `true` when this trigger also owns a `pg_constraint` row (`contype = 't'`), which this document does not separately model (One object, one place above). Confirmed live against `fixtures/acme.sql`: a bare `tgconstraint <> 0` check, without the section-level `tgisinternal` filter above, would instead match all 52 internal FK-enforcement triggers and misreport every one of them as `isConstraintTrigger: true`. |
 | `deferrable` | boolean | yes | `DEFERRABLE` — meaningful only when `isConstraintTrigger` is `true`; PostgreSQL rejects `DEFERRABLE` on an ordinary trigger, so this is `false` whenever `isConstraintTrigger` is `false`. |
 | `initiallyDeferred` | boolean | yes | `INITIALLY DEFERRED`; meaningful only when `deferrable` is `true`. |
-| `constraintTable` | reference, nullable | yes | `pg_trigger.tgconstrrelid` when non-zero — the second table of a legacy two-table referential-integrity constraint trigger pair; `null` for the ordinary case (including every non-constraint trigger). |
+| `constraintTable` | reference, nullable | yes | `pg_trigger.tgconstrrelid` when non-zero — the relation (table, partitioned table, view, materialized view or sequence) given in `CREATE CONSTRAINT TRIGGER ... FROM`; `null` for the ordinary case (including every non-constraint trigger). |
 | `comment` | string, nullable | yes | `COMMENT ON TRIGGER`, or `null`. |
 
 ```json
