@@ -8,6 +8,8 @@
 //! - Cancel (`Dialog.reject`) does not call confirm.
 //! - Confirm inserts the entity into the session.
 //! - `openDelete` opens the existing `DeleteImpactDialog`.
+//! - A confirm the commit gate refuses with a diagnostic that names no field
+//!   shows its banner text in the editor that is open.
 //!
 //! Tree/tab/diagram refresh after the commit is task 23 — this file does
 //! not assert those surfaces. FR-003 placement is unit-tested on
@@ -71,8 +73,12 @@ fn name(value: &str) -> ObjectName {
 }
 
 fn table(value: &str) -> Table {
+    table_with_id(&format!("tbl_{value}"), value)
+}
+
+fn table_with_id(table_id: &str, value: &str) -> Table {
     Table::new(
-        id(&format!("tbl_{value}")),
+        id(table_id),
         name(value),
         None,
         false,
@@ -181,24 +187,20 @@ fn recorded(probe: &mut cxx::UniquePtr<QmlSmokeProbe>, key: &str) -> String {
         .unwrap_or_else(|| panic!("probe never recorded a value for {key:?}"))
 }
 
-#[test]
-fn create_flow_opens_the_table_editor_cancel_skips_confirm_and_delete_opens_impact() {
-    // SAFETY: this is the only `#[test]` in this file, so exactly one
-    // process runs it under `cargo-nextest` (TESTING.md's primary runner)
-    // regardless — mirrors every sibling QML test file's own identical
-    // `QT_QPA_PLATFORM` note.
+/// Runs `wrapper_qml` against the given bridges under the offscreen platform
+/// and returns the probe it recorded into. Every `#[test]` of this file runs
+/// alone in its own process under `cargo-nextest` (TESTING.md's runner; a
+/// single filtered `cargo test` is the other valid form), so each creates the
+/// one `QGuiApplication` its process may hold.
+fn run_wrapper(
+    wrapper_qml: &str,
+    workspace_model: &mut cxx::UniquePtr<WorkspaceModel>,
+    edit_session: &mut cxx::UniquePtr<EditSessionBridge>,
+) -> cxx::UniquePtr<QmlSmokeProbe> {
+    // SAFETY: see the function documentation: one process per test.
     unsafe {
         std::env::set_var("QT_QPA_PLATFORM", "offscreen");
     }
-
-    let schema = hr_schema();
-    let mut workspace_model = WorkspaceModel::new();
-    workspace_model.pin_mut().set_model(vec![schema.clone()]);
-
-    let mut edit_session = EditSessionBridge::new();
-    edit_session
-        .pin_mut()
-        .bind_service(EditOperationService::new(vec![schema], Vec::new()));
 
     let mut translation_bridge = configured_translation_bridge();
     let mut probe = QmlSmokeProbe::new();
@@ -240,7 +242,7 @@ fn create_flow_opens_the_table_editor_cancel_skips_confirm_and_delete_opens_impa
             *loaded_flag.lock().unwrap() = !qobject.is_null();
         });
     engine.as_mut().load_data(
-        &QByteArray::from(WRAPPER_QML.as_bytes()),
+        &QByteArray::from(wrapper_qml.as_bytes()),
         &QUrl::from("file:///model_editing_entry_points_wrapper.qml"),
     );
     assert!(
@@ -253,8 +255,23 @@ fn create_flow_opens_the_table_editor_cancel_skips_confirm_and_delete_opens_impa
 
     assert!(
         probe.pin_mut().recorded("timed-out").is_none(),
-        "the create/cancel/confirm/delete sequence must finish well within the 5 s backstop"
+        "the scripted sequence must finish well within the 5 s backstop"
     );
+    probe
+}
+
+#[test]
+fn create_flow_opens_the_table_editor_cancel_skips_confirm_and_delete_opens_impact() {
+    let schema = hr_schema();
+    let mut workspace_model = WorkspaceModel::new();
+    workspace_model.pin_mut().set_model(vec![schema.clone()]);
+
+    let mut edit_session = EditSessionBridge::new();
+    edit_session
+        .pin_mut()
+        .bind_service(EditOperationService::new(vec![schema], Vec::new()));
+
+    let mut probe = run_wrapper(WRAPPER_QML, &mut workspace_model, &mut edit_session);
 
     assert_eq!(recorded(&mut probe, "host-ready"), "true");
     assert_eq!(recorded(&mut probe, "menu-ready"), "true");
@@ -271,4 +288,135 @@ fn create_flow_opens_the_table_editor_cancel_skips_confirm_and_delete_opens_impa
     assert_eq!(recorded(&mut probe, "after-confirm-flag"), "true");
     assert_eq!(recorded(&mut probe, "after-confirm-exists"), "true");
     assert_eq!(recorded(&mut probe, "delete-visible"), "true");
+}
+
+/// The commit gate refuses a create whose draft id the model came to hold,
+/// with a diagnostic that names no field; the editor the draft opened in must
+/// show that cause in its banner, not leave Confirm silent.
+const REFUSED_CONFIRM_WRAPPER_QML: &str = r#"
+import QtQuick
+import QtQuick.Controls
+import PgSchema.ConnectionManagement 1.0
+
+Window {
+    id: root
+    visible: true
+    width: 800
+    height: 600
+
+    required property WorkspaceModel workspaceModel
+    required property TranslationBridge translationBridge
+    required property EditSessionBridge editSession
+    required property QmlSmokeProbe probe
+
+    Timer {
+        interval: 5000
+        running: true
+        onTriggered: {
+            root.probe.record("timed-out", "true");
+            Qt.quit();
+        }
+    }
+
+    SchemaWorkspace {
+        id: workspace
+        anchors.fill: parent
+        workspaceModel: root.workspaceModel
+        translationBridge: root.translationBridge
+        editSession: root.editSession
+    }
+
+    // Every visible item under `item` that carries a text, in tree order.
+    function visibleTexts(item, out) {
+        if (item === null || item === undefined)
+            return out;
+        if (item.visible === true && typeof item.text === "string" && item.text.length > 0)
+            out.push(item.text);
+        const children = item.children;
+        for (let index = 0; children !== undefined && index < children.length; ++index)
+            visibleTexts(children[index], out);
+        if (item.contentItem !== undefined && item.contentItem !== null && item.contentItem !== item)
+            visibleTexts(item.contentItem, out);
+        return out;
+    }
+
+    Timer {
+        id: afterLoadTimer
+        interval: 80
+        running: false
+        repeat: false
+        onTriggered: {
+            const host = workspace.editorHost;
+            host.tableEditor.open();
+            root.probe.record("editor-visible", host.tableEditor.visible ? "true" : "false");
+
+            const confirmed = root.editSession.confirm();
+            root.probe.record("confirm-ok", confirmed ? "true" : "false");
+            root.probe.record("apply-error-key", root.editSession.applyErrorKey);
+            root.probe.record("expected-text", root.translationBridge.tr(root.editSession.applyErrorKey));
+            root.probe.record("banner-texts", root.visibleTexts(host.tableEditor.contentItem, []).join("\n"));
+            Qt.quit();
+        }
+    }
+
+    Component.onCompleted: afterLoadTimer.running = true
+}
+"#;
+
+#[test]
+fn a_refused_create_shows_its_banner_text_in_the_open_editor() {
+    let schema = hr_schema();
+    let mut workspace_model = WorkspaceModel::new();
+    workspace_model.pin_mut().set_model(vec![schema.clone()]);
+
+    // The draft is minted as `tbl_draft_1`; the model then comes to hold a
+    // table with that id (as a model replaced under an open draft would).
+    let mut edit_session = EditSessionBridge::new();
+    edit_session
+        .pin_mut()
+        .bind_service(EditOperationService::new(vec![schema], Vec::new()));
+    assert!(
+        edit_session
+            .pin_mut()
+            .load_create_table(&QString::from("hr"))
+    );
+    let holder = table_with_id("tbl_draft_1", "other");
+    edit_session.pin_mut().apply_live_model(
+        vec![SchemaModel::new(
+            id("sch_hr"),
+            name("hr"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![holder],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )],
+        Vec::new(),
+    );
+
+    let mut probe = run_wrapper(
+        REFUSED_CONFIRM_WRAPPER_QML,
+        &mut workspace_model,
+        &mut edit_session,
+    );
+
+    assert_eq!(recorded(&mut probe, "editor-visible"), "true");
+    assert_eq!(recorded(&mut probe, "confirm-ok"), "false");
+    let key = recorded(&mut probe, "apply-error-key");
+    assert_eq!(key, "error-edit-duplicate-id-elsewhere");
+    let expected = recorded(&mut probe, "expected-text");
+    assert!(
+        !expected.is_empty() && expected != key,
+        "the key resolves to catalog text, not to itself: {expected:?}"
+    );
+    let banner_texts = recorded(&mut probe, "banner-texts");
+    assert!(
+        banner_texts.lines().any(|text| text == expected),
+        "the editor shows the banner text {expected:?}; its visible texts are {banner_texts:?}"
+    );
 }

@@ -287,6 +287,8 @@ error-edit-missing-reference = { $qualifiedName } não está no modelo.
 error-edit-duplicate-entity-id = O id { $id } já é usado por outro objeto do projeto.
 error-edit-external-reference-resolves = { $qualifiedName } está no modelo, então esta referência não pode ser marcada como externa.
 error-edit-invalid-elsewhere = Esta alteração foi rejeitada porque deixaria algo fora deste editor apontando para o que foi alterado.
+error-edit-duplicate-id-elsewhere = Esta alteração foi rejeitada porque daria a um objeto um id que outro objeto do projeto já usa.
+error-edit-external-resolves-elsewhere = Esta alteração foi rejeitada porque deixaria uma referência marcada como externa apontando para um objeto que faz parte do projeto.
 error-edit-apply-failed = A edição não pôde ser aplicada.
 error-edit-unsupported-rename = Não é possível renomear: a entidade { $entity }, campo { $field }, contém uma expressão SQL ou tipo dependente que não pode ser atualizado com segurança.
 

@@ -4040,7 +4040,8 @@ impl EditSessionState {
         let Some(target) = self.delete_target.clone() else {
             return ConfirmResult::Idle;
         };
-        match self.service.apply(&EditOperation::Delete(target)) {
+        let operation = EditOperation::Delete(target);
+        match self.service.apply(&operation) {
             Ok(outcome) => {
                 self.diagnostics = Vec::new();
                 self.apply_error_key = None;
@@ -4049,7 +4050,12 @@ impl EditSessionState {
             Err(CommitError::Invalid(report)) => {
                 self.diagnostics = report.diagnostics().to_vec();
                 self.last_outcome = None;
-                self.apply_error_key = None;
+                // The delete dialog renders no field, so a refused delete is
+                // always told by its banner, whatever the diagnostic carries.
+                self.apply_error_key = Some(
+                    unrendered_invalid_key(&operation, &self.diagnostics)
+                        .unwrap_or(INVALID_ELSEWHERE_KEY),
+                );
                 ConfirmResult::Rejected
             }
             Err(error) => {
@@ -7289,18 +7295,21 @@ fn parse_i64(value: &str, default: i64) -> i64 {
 /// A [`Severity::Error`] diagnostic with no field at all is unrendered by
 /// every editor, whatever the operation: the commit raises one only for a
 /// cause outside the drafted entity (a foreign key elsewhere that the
-/// operation made resolve to a table lacking a referenced column, plan step
-/// 20), so any operation, not only a table-like `Update`, raises the key.
+/// operation made resolve to a table lacking a referenced column, a reference
+/// held by another entity that the project reader refuses) or for an id that
+/// sits in no field an editor renders. Any operation, not only a table-like
+/// `Update`, raises the key of the first such diagnostic, chosen by its kind
+/// ([`fieldless_refusal_key`]).
 fn unrendered_invalid_key(
     operation: &EditOperation,
     diagnostics: &[Diagnostic],
 ) -> Option<&'static str> {
     const TABLE_KNOWN_FIELD_ROOTS: &[&str] = &["name", "columns"];
-    if diagnostics
+    if let Some(diagnostic) = diagnostics
         .iter()
-        .any(|diagnostic| diagnostic.severity() == Severity::Error && diagnostic.field().is_none())
+        .find(|diagnostic| diagnostic.severity() == Severity::Error && diagnostic.field().is_none())
     {
-        return Some("error-edit-invalid-elsewhere");
+        return Some(fieldless_refusal_key(diagnostic.kind()));
     }
     let is_table_like_update = matches!(operation, EditOperation::Update { .. })
         && matches!(operation.kind(), EntityKind::Table | EntityKind::Partition);
@@ -7316,7 +7325,24 @@ fn unrendered_invalid_key(
             .map(|field| field.split(['[', '.']).next().unwrap_or(field));
         !matches!(root, Some(root) if TABLE_KNOWN_FIELD_ROOTS.contains(&root))
     });
-    has_unrendered_diagnostic.then_some("error-edit-invalid-elsewhere")
+    has_unrendered_diagnostic.then_some(INVALID_ELSEWHERE_KEY)
+}
+
+/// The generic banner: the cause lies outside the editor that is open.
+const INVALID_ELSEWHERE_KEY: &str = "error-edit-invalid-elsewhere";
+
+/// The banner key for a refusal whose diagnostic names no field, chosen by
+/// the diagnostic's kind. The generic text states a dangling reference
+/// outside the editor; it would misstate an id another object already holds,
+/// and a reference marked external whose target now resolves.
+fn fieldless_refusal_key(kind: &DiagnosticKind) -> &'static str {
+    match kind {
+        DiagnosticKind::DuplicateEntityId { .. } => "error-edit-duplicate-id-elsewhere",
+        DiagnosticKind::ExternalReferenceResolves { .. } => {
+            "error-edit-external-resolves-elsewhere"
+        }
+        _ => INVALID_ELSEWHERE_KEY,
+    }
 }
 
 fn collect_identifier_warnings(operation: &EditOperation, out: &mut Vec<Diagnostic>) {
@@ -9959,6 +9985,107 @@ mod tests {
             session.service().schemas()[0].tables()[0].triggers().len(),
             triggers_before
         );
+    }
+
+    #[test]
+    fn a_field_less_refusal_picks_its_banner_key_by_the_diagnostic_kind() {
+        assert_eq!(
+            fieldless_refusal_key(&DiagnosticKind::DuplicateEntityId { id: "t".into() }),
+            "error-edit-duplicate-id-elsewhere"
+        );
+        assert_eq!(
+            fieldless_refusal_key(&DiagnosticKind::ExternalReferenceResolves {
+                qualified_name: "public".into(),
+                target_kind: "schema".into(),
+            }),
+            "error-edit-external-resolves-elsewhere"
+        );
+        for kind in [
+            DiagnosticKind::MissingReference {
+                qualified_name: "sales.fn".into(),
+                target_kind: "function".into(),
+            },
+            DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "hr.employees".into(),
+                column: "badge".into(),
+            },
+        ] {
+            assert_eq!(
+                fieldless_refusal_key(&kind),
+                "error-edit-invalid-elsewhere",
+                "{kind:?}: the generic text states a dangling reference outside the editor"
+            );
+        }
+    }
+
+    /// `sales` holding one table that carries `id`, so a draft minted with
+    /// that same id collides with it.
+    fn sales_holding_the_id(id: &str) -> SchemaModel {
+        schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![simple_table(
+                id,
+                "other",
+                vec![simple_column("col_other", "k", "integer")],
+            )],
+        )
+    }
+
+    /// A create draft is minted with `{prefix}_draft_{seq}` and keeps that id
+    /// when the model is replaced under it, so a model that holds the id by
+    /// then makes the commit gate refuse the create. The id sits in no field
+    /// any editor renders, so the diagnostic carries none.
+    #[test]
+    fn a_table_create_whose_id_the_model_now_holds_is_refused_with_the_duplicate_id_key() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_table_in("sales"));
+        session.apply_live_model(vec![sales_holding_the_id("tbl_draft_1")], Vec::new());
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+
+        assert_eq!(
+            session.apply_error_key(),
+            Some("error-edit-duplicate-id-elsewhere")
+        );
+        let diagnostic = session
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity() == Severity::Error)
+            .expect("the gate refuses with an error diagnostic");
+        assert_eq!(diagnostic.field(), None);
+        assert_eq!(
+            diagnostic.kind(),
+            &DiagnosticKind::DuplicateEntityId {
+                id: "tbl_draft_1".into()
+            }
+        );
+        assert_eq!(session.service().schemas()[0].tables().len(), 1);
+        assert!(!session.service().can_undo());
+    }
+
+    /// The same refusal for an operation that is neither a table nor an
+    /// Update: the banner is chosen by the diagnostic, not by the kind of
+    /// draft that raised it.
+    #[test]
+    fn a_sequence_create_whose_id_the_model_now_holds_is_refused_with_the_duplicate_id_key() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![empty_schema("sch_sales", "sales")],
+            Vec::new(),
+        ));
+        assert!(session.load_create_sequence("sales"));
+        session.apply_live_model(vec![sales_holding_the_id("seq_draft_1")], Vec::new());
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+
+        assert_eq!(
+            session.apply_error_key(),
+            Some("error-edit-duplicate-id-elsewhere")
+        );
+        assert!(session.service().schemas()[0].sequences().is_empty());
     }
 
     #[test]

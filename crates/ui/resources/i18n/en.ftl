@@ -325,6 +325,8 @@ error-edit-missing-reference = { $qualifiedName } is not in the model.
 error-edit-duplicate-entity-id = The id { $id } is already used by another object in the project.
 error-edit-external-reference-resolves = { $qualifiedName } is in the model, so this reference cannot be marked as external.
 error-edit-invalid-elsewhere = This change was rejected because it would leave something outside this editor pointing at what changed.
+error-edit-duplicate-id-elsewhere = This change was rejected because it would give an object an id that another object in the project already uses.
+error-edit-external-resolves-elsewhere = This change was rejected because it would leave a reference marked as external pointing at an object that is part of the project.
 error-edit-apply-failed = The edit could not be applied.
 error-edit-unsupported-rename = Cannot rename: entity { $entity }, field { $field }, contains a dependent SQL expression or type that cannot be updated safely.
 
