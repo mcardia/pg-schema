@@ -420,3 +420,952 @@ them is not a decision yet and does not belong here.
   the `ddl-generation` task 13 checkbox read in
   `specs/ddl-generation/tasks.md`. The panel ran no build and no test, so
   every verdict is a source trace.
+
+## `rename-and-delete-tokenizer-class`
+
+- **Decision** — whether to schedule a repair of the places where the shared
+  SQL-text tokenizer diverges from PostgreSQL's lexer, or to leave them
+  unscheduled.
+- **How things stand** — `identifiers`
+  (`crates/core/src/editing/rename/checks.rs:785-901`) feeds three consumers:
+  `Rename::sql`'s refusal scan, `references_column` (`:438-440`; the column
+  delete's sibling, index, trigger and policy walk) and
+  `references_sequence_default` over `regclass_context` (`:410-434`; the
+  sequence delete's default detach). Six divergences are recorded.
+  (1) Unquoted identifiers fold with Unicode `to_lowercase` (`:894`);
+  PostgreSQL in a UTF-8 database folds ASCII only. A hand-typed unquoted
+  `Ärea` naming the column `"Ärea"` is not detected, so a rename is accepted
+  and a delete leaves the text dangling, and unquoted `Ärea` is matched
+  against `"ärea"`. (2) Punctuation is emitted as one-character tokens
+  (`:896`) and `references_column` matches any token equal to the column
+  name, so a column named `.`, `(`, `>` or `new` is reported against
+  unrelated expressions. (3) Type and function-name tokens match the deleted
+  column: deleting a column named `date`, `text`, `length`, `name`, `now`,
+  `lower` or `integer` removes sibling defaults and CHECKs that only use that
+  type or function, where PostgreSQL 17 keeps them (`DROP COLUMN "date"` keeps
+  `DEFAULT '2020-01-01'::date`). The dialog lists the siblings and undo
+  restores them. (4) `regclass_context` accepts `to_regclass` (`:415`) and
+  any literal that directly follows `nextval(`, so
+  `COALESCE(((to_regclass('s.q'::text))::oid)::bigint, (0)::bigint)`, which
+  is the form PostgreSQL itself deparses, and `nextval('s.q'::text)` are
+  reported and cleared on a sequence delete although PostgreSQL records no
+  dependency for them. (5) The hand-typed regclass spellings
+  `nextval(('s.q')::regclass)`, `nextval(('s.q'))` and
+  `nextval(regclass 's.q')` are not recognised, so the sequence delete
+  neither reports nor clears a default PostgreSQL does depend on, and the
+  default is left naming a removed sequence; PostgreSQL deparses all three to
+  `'s.q'::regclass`, so only hand-typed text reaches this. (6) `U&"..."`
+  identifiers and numeric escapes are not decoded: `identifiers` has no
+  branch for them.
+- **Why they stand that way** — the tokenizer serves rename
+  detection, where an over-approximation is safe: a false "may mention"
+  refuses and never corrupts. The column-delete walk (operator ruling D2,
+  `909e373`) and the sequence-delete detach reuse it, and `909e373` accepted
+  its fail-open only for text the tokenizer cannot read. Imported expressions
+  are PostgreSQL's deparser output, which quotes non-ASCII names, qualifies
+  every object and normalises regclass constants, so divergences (1), (5) and
+  (6) need hand-typed text, and (2) needs an exotic column name. Divergences
+  (2) to (4) over-report, which the dialog discloses and undo reverses;
+  (1), (5) and (6) leave stale text.
+- **Recommendation** — KEEP. Nothing changes. The validators group the
+  regclass items and the case fold as one question to decide once, not shape
+  by shape: whether the detach predicate follows PostgreSQL's parse-time
+  regclass-constant rule and whether unquoted identifiers fold ASCII only.
+  A change to the shared tokenizer reaches all three consumers, so a proposal
+  to schedule one gets its own graded decision; this entry grades none.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification units `editing-rename` (D6),
+  `editing-column` (D-5, D-6, D-7) and `editing-sequence` (D2, D3 and both
+  missed items). Each reviewer finding was reproduced by its validator on
+  inputs the reviewer did not use, and PostgreSQL's behavior was read from a
+  disposable PostgreSQL 17 container (unquoted `Ärea` resolves to `"Ärea"` and
+  `ärea` is rejected; `DROP SEQUENCE` succeeds for the `to_regclass` and
+  `::text` defaults and fails for the three hand-typed spellings). The causes
+  were re-read at the lines cited above. The deferral has no remedy to
+  verify.
+
+## `malformed-sql-rename-lockout`
+
+- **Decision** — whether to schedule a repair of the refusal that malformed
+  SQL text anywhere in the model causes for every table, column and schema
+  rename, or to leave it unscheduled.
+- **How things stand** — `Rename::sql` returns "possible dependency" when
+  `identifiers` cannot read the text (`rename/checks.rs:370-372`), and
+  `references_column` does the same (`:438-440`, documented at `:436-437`).
+  `identifiers` returns `None` on an unterminated string, quoted identifier,
+  block comment or dollar quote (`:815`, `:827`, `:830`, `:859`, `:874`).
+  Validation accepts malformed SQL because the model has no SQL parser, so
+  one hand-typed CHECK with an unterminated literal in one table refuses
+  every table, column and schema rename whose detection lists are non-empty,
+  wherever the rename is; the refusal names the unrelated constraint
+  (`Unsupported("kB", "expression")` in the validator's probe).
+  A `partitionKey` typed as free text with an unbalanced quote reaches the
+  same lockout without any rename. The committed driven matrices of the
+  schema-rename detection pin the lockout as expected behavior.
+- **Why they stand that way** — a rename that cannot read an expression
+  cannot rule out that it names the renamed object, so it refuses. This is
+  the lockout class that `909e373` kept out of the column-removal guard,
+  because one unparseable check would otherwise block every removal on its
+  table with no in-app way to remove the blocker; the rename scan applies the
+  same conservative reading model-wide, and the model has no way to repair or
+  reject the malformed text at authoring time.
+- **Recommendation** — KEEP. Nothing changes. Scheduling a repair would
+  change the refusal set of every rename (the change that widened the
+  schema-rename refusal set was itself graded `moderate`). This entry does
+  not grade it: a proposal to schedule it gets its own graded decision.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `editing-rename`, validator
+  missed item 1, probe `v12` (rename of `q.other_t` and of its column refused
+  by the malformed CHECK in `p.bad`, driven); the unbalanced `partitionKey`
+  route driven in the same unit (finding D3). Cause re-read at
+  `rename/checks.rs:360-372` and `:436-440`. The deferral has no remedy to
+  verify.
+
+## `rename-rewrite-coverage`
+
+- **Decision** — whether to schedule tests for the rename rewrite branches
+  that no test pins, and a repair for the precise refusal of a quoted
+  partition-key column's rename, or to leave both unscheduled.
+- **How things stand** — three rewrite branches in `crates/core/src/editing/
+  rename.rs` have no test that fails when they break: the foreign key's
+  `ON DELETE SET NULL` and `SET DEFAULT` column list (`:499-508`), the
+  primary-key and unique `INCLUDE` list (`:476-482`) and the index `INCLUDE`
+  list (`:658`). Removing all three leaves the whole `pg-schema-core` suite
+  green; the code handles each correctly, as the reviewer's driven range
+  shows. The `dependencies` rewrite
+  of views and materialized views (`:336-338`, `:359-361`) is dead code:
+  `dependent` (`rename/checks.rs:278`) refuses first whenever a dependency
+  name would change, so the mapping is always the identity. Separately, a
+  partition-key column whose entry is quoted, which is how import stores a
+  name that needs quoting, cannot be renamed: the entry is not an exact raw
+  name, so the `None => affected(key)` arm (`rename/checks.rs:170-191`)
+  refuses it as `UnsupportedRename partitionKey[i]`. The refusal is precise
+  and fail-closed, and asymmetric with bare entries, which are rewritten.
+- **Why they stand that way** — the rewrite tests cover the local
+  constraint and index families the plan named, and these three sub-lists are
+  protected only by a driven range, not by a committed test; the dead branch
+  cannot be tested because the refusal in front of it is the contract. Import keeps
+  `pg_get_partkeydef` text verbatim, and the rename rewrites only an entry
+  that equals the column's raw name; unquoting a quoted entry is a second
+  parser the editor does not have.
+- **Recommendation** — KEEP. Nothing changes. A test for each branch, the
+  removal of the dead mapping and the unquoting of a quoted entry are each
+  separate work that gets its own graded decision when proposed.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `editing-rename`, D7 (mutation
+  runs by the reviewer, repeated by the validator with all three branches
+  removed at once against the whole core suite, 1,223 tests in that run,
+  `git diff` empty afterwards) and D9 (driven: renaming
+  `"Region"` to `region2` is refused on `partitionKey[0]`). Causes re-read at
+  the lines cited above. The deferral has no remedy to verify.
+
+## `column-delete-dependents-not-reported`
+
+- **Decision** — whether to leave unscheduled the repair that would make a
+  column delete report and remove the dependents PostgreSQL's
+  `DROP COLUMN ... CASCADE` removes and the model does not. This entry
+  decides only that deferral; whether to schedule the repair stays open as a
+  separate decision, the operator's by weight at the grade stated below.
+- **How things stand** — three dependents are missed. (1) A view or
+  materialized view whose definition selects the deleted column is neither
+  listed nor removed: a view's `dependencies` are relation-level references
+  (`docs/reference/model-files.md:911`), so
+  `crates/core/src/editing/impact/columns.rs` has no column-level edge for
+  it. (2) An RLS policy on another table whose subquery reads the deleted
+  column is neither listed nor removed: the policy loop runs only for the
+  deleted column's own table (`columns.rs:28`, `:59`, `:84`). (3) Deleting a
+  column that appears only in a primary-key or unique `INCLUDE` list removes
+  that constraint but keeps the incoming foreign keys that rely on its index,
+  because `target_lookup_keys` returns no key for a `Constraint`
+  (`impact.rs:1342-1349`), so a removed constraint has no dependents; the
+  project still loads and a direct constraint delete has the same gap.
+  PostgreSQL 17 refuses each `DROP COLUMN` without `CASCADE` and drops the
+  view, the policy and the foreign key with it. No shipped surface invokes a
+  column delete (`partition-key-delete-disclosure`); the bridge and Rust
+  callers reach it.
+- **Why they stand that way** — the walk covers the families the repair plan
+  enumerated and the operator's rulings (`5d86026`, `909e373`, `ad5a0c7`)
+  widened only to same-table families; a view's column use is SQL text with
+  no structured edge, and the loader does not require one.
+- **Recommendation** — KEEP the deferral. Nothing changes, and this entry
+  schedules nothing: whether to schedule the repair is not decided here and
+  stays open as the operator's decision at grade major (below). What a column
+  delete removes, and what its dialog lists, is user-visible.
+- **Grade** — low for the deferral, because nothing changes. Scheduling the
+  repair is graded major and is the operator's by weight, on the register's
+  own grade for the sibling change in `partition-column-delete-cascade`: a
+  repair that adds dependents to a column delete's dialog has that reach,
+  which is above `moderate`.
+- **Where verified** — re-verification unit `editing-column` (D-8, missed
+  items 2 and 3). The validator drove the view case (`SELECT orders.id AS x
+  FROM sales.orders` absent from the report after the delete) and confirmed
+  each PostgreSQL 17 behavior in a disposable container (`DROP COLUMN`
+  refused with `constraint fk_u ... depends on index orders_pk` and
+  `policy p_docs ... depends on column name`, dropped on `CASCADE`). Causes
+  re-read at the lines cited above. The deferral has no remedy to verify.
+
+## `delete-coverage-gaps`
+
+- **Decision** — whether to schedule the tests the delete cascade lacks, or
+  to leave them unscheduled.
+- **How things stand** — (1) No test pins `analyze` equalling `cascade` over a
+  chain of removed siblings: a mutant that makes `analyze` follow one hop
+  fails only `analyze_discloses_the_same_transitive_closure_cascade_removes_
+  and_undo_restores_it`, the view-chain test. (2) No service-level test
+  deletes a compound incoming foreign key through `EditOperationService` with
+  undo; the compound test drives `analyze` and `cascade` directly. (3) In
+  `sequence_defaults::collect` (`impact/sequence_defaults.rs:32-37`), passing
+  the sequence's schema instead of the column's schema as the unqualified-name
+  scope survives the whole `pg-schema-core` suite, and no committed table, column or schema delete test carries a
+  cross-schema `nextval` default; `proptest_validity` generates no sequences.
+  Its only effect is an over-report for an unqualified regclass literal,
+  which introspection under an empty `search_path` never produces.
+- **Why they stand that way** — `analyze` and `cascade` share one walk
+  (`transitive_impact`) and undo restores a whole snapshot, so a divergence
+  would still be caught by the view-chain test; the two scope computations
+  agree for every default introspection can write.
+- **Recommendation** — KEEP. Nothing changes. Each missing test is separate
+  work that gets its own graded decision when proposed.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification units `editing-column` (D-10: mutation
+  M15 run by the reviewer, the missing service-level test confirmed by the
+  validator with `grep`) and `editing-sequence` (D6(b): mutant run by the
+  validator against the whole core suite, 1,224 tests in that run, tracked
+  tree restored afterwards).
+  The deferral has no remedy to verify.
+
+## `partition-key-strip-residue`
+
+- **Decision** — whether to schedule a repair of the partition-key entries
+  that the column delete's strip leaves in place, or to leave them
+  unscheduled.
+- **How things stand** — `reconstruct_partitioning`
+  (`crates/core/src/editing/impact.rs:702-723`) strips an entry that equals
+  the deleted column's raw name or its quoted SQL spelling (`names_column`,
+  `:729-731`: exact, case-sensitive, no parsing). Three residues remain.
+  (1) An entry decorated with a collation or an operator class (for example
+  `col COLLATE "C"`) is not the column's own entry and is kept; how
+  `pg_get_partkeydef` renders such an element is unverified here. (2) A
+  hand-typed bare entry that differs from the column's name only in case is
+  kept, where PostgreSQL would fold an unquoted entry to lower case. (3) A
+  table holding a column `x` and a column literally named `"x"` makes the
+  entry `"x"` ambiguous between the quoted spelling of the first and the raw
+  name of the second; the corpus holds no such pair. Expression entries are
+  recorded separately in `partition-key-expression-entry-on-column-delete`.
+- **Why they stand that way** — the strip is the operator's ruling
+  (`partitionkey-empty-residue`) applied to the column's own entry in the two
+  spellings the editor, rename and import write; matching more needs a parser
+  for key elements, which the entries named above keep out of scope.
+- **Recommendation** — KEEP. Nothing changes. The residues join the unguarded
+  `partitionKey` shapes that `partitionkey-empty-residue` routes to
+  `specs/ddl-generation/tasks.md` task 13.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `editing-column` (D-4), driven by
+  the validator over the raw and deparsed spellings; the residues are read
+  from `impact.rs:679-731` and from the unlisted-mutant and ambiguity
+  observations of the per-step review of that strip. No remedy is proposed,
+  so none is verified.
+
+## `default-trigger-draft-function`
+
+- **Decision** — whether to schedule a different default for a new trigger
+  draft's function reference, or to leave the default unscheduled.
+- **How things stand** — `default_new_trigger`
+  (`crates/ui/src/edit_session_state.rs:6469`) names the function
+  `{schema}.fn` (`:6476`) as an internal reference (`external` false) to a
+  function no model contains. The editor commits it, and the project reader refuses the
+  saved project on load with `MissingInternalReference` at
+  `/tables/N/triggers/M/function` (driven by the validator through the
+  editing layer). Where the editor's commit gate refuses what the reader
+  refuses, an untouched Confirm of the default draft is refused at
+  `function`.
+- **Why they stand that way** — the field is free text in the editor
+  (`TriggerEditor.qml`) and the default is a placeholder name: the draft
+  opens before the user has chosen a function. A different default changes
+  what the editor offers: an empty field, the first modeled function, or an
+  external reference each decide a different behavior.
+- **Recommendation** — KEEP. Nothing changes. This entry does not grade a
+  different default: a proposal to schedule it gets its own graded decision.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `project` (D3: the default
+  trigger draft confirmed, saved and refused on load, driven by the
+  validator) and `ui-state` (D8 for the extension counterpart). Cause re-read
+  at `edit_session_state.rs:6469` and `:6476`. The deferral has no remedy to
+  verify.
+
+## `rename-and-load-message-quality`
+
+- **Decision** — whether to schedule a repair of two refusal messages the
+  user cannot act on, or to leave them unscheduled.
+- **How things stand** — (1) The `UnsupportedRename` message
+  (`crates/ui/resources/i18n/en.ftl:326`, filled at
+  `crates/ui/src/edit_session_state.rs:7491`) interpolates the raw entity id,
+  which for an imported project is OID-derived (`fn_17421`, `vw_17432`,
+  `mvw_17437`, `con_17219`, `col_<oid>_<attnum>`), and the refused entity is
+  often not the one being renamed. On imported `acme`, 107 of 377
+  rename and delete scenarios are refused, every one as `UnsupportedRename`.
+  One refusal is a false positive: renaming `inventory.warehouses` is
+  blocked by `mv_stock_summary`, whose only mention is the output alias
+  `AS warehouses`. (2) A load-time semantic error renders one generic key,
+  `error-project-load-semantic`, with the reader's English text as its detail
+  (`crates/app/src/project_wiring.rs:266-277`), so a user of the `pt-BR`
+  catalog reads English.
+- **Why they stand that way** — the conservative refusal is the documented
+  outcome of the rename scan; the message carries the structured diagnostic
+  rather than a rendered name. The reader's errors are typed diagnostics
+  with English detail, and the catalog maps one key per error family.
+- **Recommendation** — KEEP. Nothing changes. This entry does not grade the
+  repairs: a proposal to schedule one gets its own graded decision.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — audit defect 5 (driven on imported `acme` in a
+  disposable PostgreSQL 17 container) and re-verification unit `editing-rename`
+  (missed item 3, the shipped test at `edit_session_state.rs` asserting the id).
+  Causes re-read at the lines cited above. The deferral has no remedy to
+  verify.
+
+## `reader-invariants-the-reference-does-not-define`
+
+- **Decision** — whether to leave unscheduled the reader checks for
+  name-level uniqueness and for a table's own column lists, neither of which
+  `docs/reference/model-files.md` defines as a reader invariant. This entry
+  decides only that deferral; whether to schedule either check stays open as
+  a separate decision, the operator's by weight at the grade stated below.
+- **How things stand** — the project reader checks neither.
+  `ProjectReferenceIndex` (`crates/core/src/project/semantic.rs:297-304`)
+  collapses names into sets, `reference_index` (`:344-`) builds them without a
+  uniqueness check, and `validate_assembled_project` (`:724-`) carries no name
+  check. On a hand-edited project, two entities with one qualified name make
+  every reference that resolves by name ambiguous, and a table's own
+  constraint, index or key column list that names a column the table lacks is
+  accepted. The reference defines no such invariant: its uniqueness
+  invariants are the manifest's and the layout's
+  (`docs/reference/model-files.md:1346-1348`, `:1436-1438`).
+- **Why they stand that way** — the reader enforces the identity and
+  reference contract the reference documents, and name-level uniqueness and
+  own-column lists are outside it. Adding either is a change to a published
+  file-format contract (`docs/reference/model-files.md`, ADR-007), not a
+  reader-local check.
+- **Recommendation** — KEEP the deferral. Nothing changes, and this entry
+  schedules nothing: whether to schedule either check is not decided here and
+  stays open as the operator's decision at the grade stated below.
+- **Grade** — low for the deferral, because nothing changes. Scheduling
+  either check is graded above `moderate` on reach, because it changes a
+  published file-format contract, and is the operator's by weight.
+- **Where verified** — re-verification unit `project` (D5): driven by the
+  reviewer's probes `f08_names_probe_clean` and
+  `f08_names_and_own_column_lists_probe`, and confirmed by the validator by
+  reading `semantic.rs` and the reference's invariant lists (the validator did
+  not re-drive it). The deferral has no remedy to verify.
+
+## `migration-and-uncalled-code`
+
+- **Decision** — whether to schedule a migration for saved projects the
+  reader refuses, and a repair or removal for `merge_schemas`, or to leave
+  them unscheduled.
+- **How things stand** — (1) A project saved with a trigger function written
+  as `external:false` whose only namesake is a procedure stays refused, as
+  `MissingInternalReference` on the trigger's `function`, until it is
+  re-imported or hand-edited; no migration exists. (2) A project saved after
+  deleting a schema that hosts an extension, while the extension's
+  `installSchema` stayed internal, is refused with `MissingInternalReference`
+  naming `manifest.json /extensions/0/installSchema`. (3) A project saved
+  after creating a schema, or a table, over an `external:true` reference is
+  refused with `ExternalReferenceTargetsProject` naming the reference's
+  pointer, for example `manifest.json /extensions/0/installSchema`. For (2)
+  and (3) the refusal names the path, and the exit is to hand-edit that file:
+  point the reference at a present target, or set its `external` flag to match
+  the project. Nothing is lost; the files are intact. (4) `merge_schemas`
+  (re-exported at `crates/core/src/reverse_engineering.rs:61`) can mint
+  duplicate ids and has no production caller.
+- **Why they stand that way** — the reader's refusals are the documented
+  contract: an external reference has no entry anywhere in the project and an
+  internal one resolves to an entity (`docs/reference/model-files.md:201`,
+  `:1339`). A migration would rewrite a user's saved project, where the
+  hand-edit exit is lossless and names the path. `merge_schemas` is unused
+  until the re-import merge is wired (`unplanned-items-left-unscheduled`).
+- **Recommendation** — KEEP. Nothing changes; accepted with this recorded
+  line.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `project` (D1, D3 and missed
+  item 1: the refusal variants and their pointers driven by the validator,
+  through the editing layer and the importer) and unit `ui-lifecycle` (missed item 1: the validator found no
+  production call of `merge_schemas` in `crates/app` or `crates/ui`). The
+  duplicate-id minting of `merge_schemas` is recorded from the finding, not
+  driven. The deferral has no remedy to verify.
+
+## `load-window-race`
+
+- **Decision** — whether to schedule a repair of the race between a project
+  load's background install and its completion hand-off, or to leave it
+  unscheduled. This is the explicit deferral that, with the late-placement
+  re-stamp repair, closes finding F03 (dirty state follows every confirmed
+  change and undo to the saved state clears it).
+- **How things stand** — an edit confirmed on the Qt thread after
+  `ProjectService::load`'s background install
+  (`crates/app/src/project_service.rs:433-446`) and before the queued
+  `apply_load_outcome` runs is discarded: `reset_undo_and_slot(true)`
+  (`crates/ui/src/project_bridge.rs:537`) marks the current version saved,
+  and the queued `set_model` then re-installs the loaded model under a
+  different version (`crates/ui/src/workspace_model.rs:628-629`). The unedited project
+  then reads dirty after the next refresh. Editing is not gated on
+  `ProjectBridge.busy`; only project actions are (`ProjectController.qml:46-74`).
+  An edit on an entity missing from the loaded project is refused, because
+  confirm re-syncs from `current()` (`edit_session_bridge.rs:3545-3553`).
+- **Why they stand that way** — the load installs the loaded model in a
+  background task and replaces the confirmed workspace as a whole when the
+  completion hand-off runs; an edit confirmed between the two is not carried
+  across the replacement, and editing is not held back while a load runs.
+- **Recommendation** — KEEP. Nothing changes. The ui-state validator's
+  recommendation allows the race to be reported without scheduling or
+  recorded as a deferral; this entry is that deferral.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `ui-state` (missed item 2): driven
+  by the validator (`window confirm committed=true`, then after the load
+  completes the tables read their loaded names, `refreshed_dirty=true`,
+  `can_undo=false`; control `v2_load_control_is_clean` clean; the refused
+  variant committed false and clean). Causes re-read at the lines cited
+  above. The deferral has no remedy to verify.
+
+## `edit-menu-milestone-logging`
+
+- **Decision** — whether to schedule the `restored` signal and the INFO
+  milestone on the Edit-menu undo and redo path, or to leave them
+  unscheduled.
+- **How things stand** — `UndoRedoController.qml:91-95` and `:114-118`
+  prefer `editSession.undo()` and `redo()` whenever `editSession.canUndo` or
+  `canRedo` holds, and
+  `EditSessionBridge` returns `workspace.undo()` and `workspace.redo()` with
+  no log and no signal (`crates/ui/src/edit_session_bridge.rs:3599`, `:3617`).
+  `UndoHistoryBridge.restored` and the INFO milestone fire only from
+  `UndoHistoryBridge::undo` and `redo`, which the QML reaches only when
+  `editSession.canUndo` (respectively `canRedo`) is false. `docs/standards/logging-errors.md` wants a
+  user-action milestone at INFO in `crates/ui`, and the undo-history spec
+  names the bridge as the way views learn of a restore.
+- **Why they stand that way** — the only consumer of `restored`
+  (`main.qml:376-378`) calls `projectBridge.refreshDirty()`, which the
+  confirmed workspace's observer already queues
+  (`crates/app/src/project_wiring.rs:56-63`, the call at `:61`), so the
+  signal is redundant and
+  its absence has no functional effect. The edit-session path emits no
+  milestone either.
+- **Recommendation** — KEEP. Nothing changes.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — audit defect 4 (read-only trace) and re-verification
+  unit `ui-state` (D7: the validator drove an editor undo with a
+  `Connections` on `UndoHistoryBridge.restored` and recorded nothing). The
+  deferral has no remedy to verify.
+
+## `ui-lifecycle-coverage`
+
+- **Decision** — whether to schedule two tests the confirmed-deletion refresh
+  and the shipped construction order lack, or to leave them unscheduled.
+- **How things stand** — (1) With `model_changed`
+  (`crates/ui/src/workspace_model.rs:594`) forced false, all three
+  `confirmed_deletion` tests pass; they fail only when the whole
+  `restore_saved_layout` refresh is disabled (`:605-607`), although the doc at
+  `:548-566` credits `model_changed` as the mechanism that delivers a
+  deletion. The real `EditSessionBridge.confirm_delete` path still removes and
+  restores rows, and the integration test
+  (`crates/app/tests/confirmed_workspace_integration.rs:199-222`) asserts only
+  the confirmed layout, never diagram rows. (2) No test mounts
+  `DiagramCanvas` in `main.qml`'s construction order:
+  `crates/app/tests/diagram_layout_real_workspace_integration.rs:269-288`
+  mounts `SchemaWorkspace` only after the import, where `main.qml:414-422`
+  mounts it unconditionally, and that test is one of the three recorded in
+  `container-test-hang`.
+- **Why they stand that way** — the shipped deletion behavior is correct, so
+  (1) is a test and doc accuracy gap. (2) is the consequence of the canvas
+  mounting item in `unplanned-items-left-unscheduled`, whose coverage belongs
+  with that item's repair.
+- **Recommendation** — KEEP. Nothing changes.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `ui-lifecycle` (F11-gap: the
+  mutation re-run by the validator, three tests passing, and the real
+  delete path driven; missed item 2: read from the test and `main.qml`). The
+  deferral has no remedy to verify.
+
+## `undo-history-documentation-drift`
+
+- **Decision** — whether to schedule a documentation repair for the
+  undo-history spec, plan, C4 and a code comment, or to leave it unscheduled.
+- **How things stand** — `ConfirmedWorkspace` appears in no spec, plan, C4
+  or Mermaid file. `docs/c4/undo-history-c4.md:45` cites the plan and the spec
+  as sources for `replace_current`, and neither contains it
+  (`specs/undo-history/plan.md:10` lists push, undo, redo and clear).
+  `docs/c4/undo-history-c4.md:57` says `History<WorkspaceState>` is what the
+  workspace composition instantiates, while the paired instantiation,
+  `History<ConfirmedSnapshot>`, lives in `crates/ui/src/confirmed_workspace.rs`
+  (the history field at `:29`, owned by `ConfirmedWorkspace` at `:36`).
+  The load comment at `crates/app/src/project_service.rs:427-432` describes a
+  placeholder baseline, `WorkspaceState::new()`, that the wired production path
+  does not use (`:433-446`).
+- **Why they stand that way** — the undo-history documents describe the
+  generic ADR-011 service; the paired-snapshot owner lives in `crates/ui`
+  and the documents do not name it.
+- **Recommendation** — KEEP. Nothing changes. A repair is documentation and
+  one comment, and runs the amendment protocol (docs lint, diagram sync,
+  traceability) when it is scheduled.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `ui-state` (D10) and the audit
+  (defect 6(a)): the validator ran `grep` for `replace_current` and
+  `ConfirmedWorkspace` over `specs`, `docs` and `AGENTS.md` and read the cited
+  lines. The deferral has no remedy to verify.
+
+## `recovery-residue`
+
+- **Decision** — whether to schedule the follow-ups of the interrupted-save
+  recovery that the re-verification left open, or to leave them unscheduled.
+- **How things stand** — (1) No in-tree test makes `recover()` meet a stale
+  unpublished `.pg-schema-save-preparing` directory: deleting
+  `remove_preparing(dir)?` (`crates/adapter-fs/src/recovery.rs:104`) leaves
+  all 32 adapter-fs tests green, and recovery interruption is exercised at one
+  restore boundary only (`save.rs:532-570`). The code is correct; the
+  validator's chained SIGKILL campaign (4,800 kills) found no mixed or
+  unloadable state. (2) Recovery rolls back or finalizes silently: the only
+  tracing call in the module is the rollback-failure ERROR (`recovery.rs:249`),
+  where `docs/standards/logging-errors.md:22`, `:30` and `:50` ask for WARN on
+  degraded paths and corrupt-file recoveries and for adapter file-write
+  outcomes. (3) A failure after the manifest commit (retire rename, removal of
+  the preparing directory) returns `Err` although the staged file set is committed and
+  complete; the UI reports `error-project-write-temp` and keeps the project
+  dirty (`crates/app/src/project_service.rs:554` propagates before
+  `mark_saved`). A manifest-directory fsync failure is defensibly an `Err`,
+  because the commit rename is then unconfirmed. (4) The 200-table
+  performance test saves only into an empty directory
+  (`project_service.rs:1144-1167`), so it never pays the resave cost: a
+  preflight read of every original and a journal that stores the bytes as a
+  JSON number array (4.0 times their size). The reviewer measured, in the
+  unoptimized profile, a 16 MB resave at 3.9 s against 15.9 ms for a first
+  save, and in release 84 ms; the spec target holds for realistic payloads.
+  (5) The "Interrupted-save recovery artifacts" section of
+  `docs/reference/model-files.md` sits between the
+  H1 and the file's scope paragraph (`:3-11` against `:13`), so the
+  introduction reads as part of the recovery section. (6) A destination that
+  is a directory is reported as a `Rename` error whose `from` is the never-
+  created `.pg-schema-save-preparing` path (`recovery.rs:194-199`).
+- **Why they stand that way** — the recovery's contract is that the
+  directory holds either the whole original file set or the whole staged one,
+  which holds in every driven case; these items concern its
+  diagnostics, its coverage and its documentation placement, not its
+  outcome. `save.rs:145-146` maps every recovery and directory-fsync failure
+  to `WriteTemp` deliberately, and its display text is the misleading part.
+- **Recommendation** — KEEP. Nothing changes. Item (1) is closed by the test
+  that pins the read-only-directory behavior when that pinning lands (step 25
+  of `plans/plan-readiness-fixes-reverification.md`, the OD-6 KEEP, if it
+  runs: its test of a writable directory with a stale preparing directory
+  fails the deletion of `remove_preparing(dir)?` at `recovery.rs:104`);
+  otherwise it stays here.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `fs` (D1, D2, D3, D5, D7 and
+  missed item 2). The validator drove (1) by deleting the line and running the
+  adapter-fs suite (tree restored, `git diff` clean), (3) with a racer thread
+  (5 of 5 `WriteTemp`/`ENOTEMPTY`, staged set byte-identical), and (6); (4) is a
+  coverage claim, with the timings the reviewer's, not re-measured. The
+  deferral has no remedy to verify.
+
+## `connection-residue`
+
+- **Decision** — whether to schedule the follow-ups of the early-disconnect
+  delivery, or to leave them unscheduled.
+- **How things stand** — (1) Three comments describe a design the code does not use:
+  `crates/adapter-pg/src/gateway/session.rs:36-38` names `Inner::client` as
+  the discriminator where the driver decides on `Inner::closed`;
+  `crates/adapter-pg/src/gateway/test_support.rs:289-296` cites a
+  "deliberately unhandled" window in `session.rs`'s module doc that does not
+  exist; the `DbGateway::disconnect` doc
+  (`crates/adapter-pg/src/gateway.rs:254-260`) says the driver "still finds
+  `client` `Some`". (2) The port doc
+  (`crates/core/src/ports/db_gateway.rs:213-240`) states only "at most once"
+  and "replaces"; the rule that a disconnect detected before registration is
+  retained and delivered once, asynchronously, and that a registration after
+  delivery is ignored, lives in the adapter
+  (`crates/adapter-pg/src/gateway/session.rs:46-50`, `:187-195`).
+  (3) `SessionRegistry::connect`'s listener captures an `Arc` clone of
+  `entries` (`crates/core/src/session.rs:231-248`) and is stored in a session
+  that lives in `entries`: a reference cycle, so dropping a registry that
+  still holds a connected session neither drops the session nor closes its
+  connection (`SessionRegistry` has no `Drop`). (4) The early notice is
+  emitted from the driver thread and can race `ConnectResult::Connected`
+  (`crates/ui/src/view_model.rs:894-897`;
+  `crates/ui/src/connection_manager.rs:442`, `:466`): in the inverted order the
+  editor ends `sessionConnected=true` while the registry is `Disconnected`.
+  (5) `registry_observes_disconnect_before_connect_registration`
+  (`crates/adapter-pg/src/gateway/session.rs:306-344`) calls
+  `registry.connect` unbounded, so if synchronous
+  re-entry returned it would deadlock on the non-reentrant `entries` lock and
+  hang rather than fail.
+- **Why they stand that way** — (1) and (2) are comment-only and
+  documentation gaps behind code that is correct. (3) is the registry's
+  design and is independent of the early-disconnect delivery. (4) needs a
+  drop within tens of microseconds of the handshake completing; the validator
+  drove the production placement (inversions: 0 of 300 at 0 µs, 287 of 300 at
+  100 µs, 300 of 300 at 2 ms of delay) and a real PostgreSQL death about 1 ms
+  after `ReadyForQuery` gave 0 inversions in 80 runs on PostgreSQL 14 and 17;
+  the same window exists for drops after registration. (5) is caught
+  deterministically by its sibling test's thread-id assertion; the validator's
+  recommendation is a local bound like the one at `gateway.rs:730-734`, not
+  a repository-wide timeout, which `container-test-hang` settles.
+- **Recommendation** — KEEP. Nothing changes.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `connection` (D1 to D5, D3's
+  bound, and missed item 1). Items (1), (2) and (3) were read at the cited
+  lines, with (3) driven by the validator against the real gateway and a
+  hanging-after-handshake fixture (no close within 1.5 s without an explicit
+  disconnect); (4) was driven as stated; (5) was verified by reading the lock
+  structure, not re-run. The deferral has no remedy to verify.
+
+## `sequence-delete-residue`
+
+- **Decision** — whether to schedule repairs for two residues of the sequence
+  delete, or to leave them unscheduled.
+- **How things stand** — (1) `collect_outgoing`
+  (`crates/core/src/editing/impact.rs:893-906`) lists every column a removed
+  sequence owns as a `SequenceDefault` dependent without reading the column's
+  default, so a column that `cascade` leaves byte-identical (no default, an
+  unrelated default, an identity column, an owner in another schema) is
+  listed as "will be affected" (`crates/ui/resources/i18n/en.ftl:292`).
+  The module contract at `impact.rs:84-97` says `analyze` discloses exactly
+  what `cascade` destroys, and a test pins the listing of a column with no
+  default. The reviewer counted 75,880 over-reported-but-unchanged columns in
+  122,920 cases and 0 changed-but-unreported. (2) `docs/reference/model-files.md:593`
+  says an owned sequence "cannot be dropped independently while the ownership
+  holds". Every modeled sequence is an owned one (identity sequences are
+  excluded at introspection, `crates/adapter-pg/src/introspection/sequences.rs:81-96`),
+  and PostgreSQL 17 drops an owned sequence on its own when no column default
+  names it; a serial sequence is blocked only by its column default, which
+  `CASCADE` detaches.
+- **Why they stand that way** — the cascade clears only a default that
+  genuinely names the sequence, while the report lists every column the
+  sequence owns; the dialog discloses a superset and undo restores. The
+  reference sentence states the ownership lifecycle without the
+  default-dependency case.
+- **Recommendation** — KEEP. Nothing changes. Item (2) is a one-sentence
+  correction on the documentation path when it is scheduled.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification unit `editing-sequence` (D4 and D8):
+  the validator drove the over-report (`column_after_equal=true`) and ran the
+  PostgreSQL 17 cases in a disposable container. Causes re-read at the lines
+  cited above. The deferral has no remedy to verify.
+
+## `corpus-documentation-drift`
+
+- **Decision** — whether to schedule three documentation and comment
+  repairs the audit found, or to leave them unscheduled.
+- **How things stand** — (1) "Operator ruling D1" and "D2" are cited in
+  `docs/c4/model-editing-c4.md:39` and in the `partition-key-delete-disclosure`
+  and `partition-column-delete-cascade` entries of this register, but the
+  rulings are recorded only in the message of commit `909e373`. (2)
+  `docs/decisions.md` is absent from `AGENTS.md`'s repository-structure table;
+  the file is named only in the "Operator decisions" section. (3) The comments
+  at `crates/ui/resources/i18n/en.ftl:244-245` and `pt-BR.ftl:207` name
+  an "undo control" of the diagram that does not exist.
+- **Why they stand that way** — the rulings' record is the message of commit
+  `909e373`, which the citing documents name only as "D1" and "D2"; the table
+  lists the repository's files without the register; and the comments describe
+  a control that does not exist.
+- **Recommendation** — KEEP. Nothing changes. Item (2) is an `AGENTS.md`
+  keep-current edit and items (1) and (3) are a document and a comment; each
+  is scheduled, when proposed, by its own decision.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — audit defect 6 (b), (c) and (d), read by the audit
+  with `grep` over `docs`, `specs` and `AGENTS.md` and re-read at the cited
+  lines. The deferral has no remedy to verify.
+
+## `production-lock-unwrap`
+
+- **Decision** — whether to schedule the replacement of the `unwrap()` calls
+  on the session's mutex with `expect` messages that state the invariant, or
+  to leave them unscheduled.
+- **How things stand** — `drive`
+  (`crates/adapter-pg/src/gateway/session.rs:139`, `:149`) calls
+  `inner.lock().unwrap()` on a production path, and so do the module's other
+  production lock sites (`:182`, `:188`, `:200`).
+  `docs/standards/logging-errors.md:20` permits `expect` only for a true
+  invariant with a message that states why it holds, and no `unwrap` on a
+  production path.
+- **Why they stand that way** — the calls are `std::sync::Mutex` locks whose
+  only failure is poisoning by a panic inside a critical section, and the
+  same call is used at every lock site of the module.
+- **Recommendation** — KEEP. Nothing changes.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — audit defect 7, read at the cited lines. The deferral
+  has no remedy to verify.
+
+## `unplanned-items-left-unscheduled`
+
+- **Decision** — whether to schedule a repair of any of the thirteen items
+  below, each adjacent to the repairs of the re-verification findings and
+  outside the findings those repairs address, or to leave them unscheduled.
+- **How things stand** — (1) **Canvas mounting.** `workspace_model.rs:648`
+  publishes `schemaNames` before `rebuild_diagram_tabs` (`:653`), and the
+  Loader binding at `SchemaWorkspace.qml:319` short-circuits on
+  `hasDiagramTab`, so it never gains a dependency on `currentIndex` or
+  `everActivated`: no `DiagramCanvas` mounts after a live import. After a
+  replacement the tab-0 canvas binds once to the retired controller
+  (`SchemaWorkspace.qml:357`, `:359`;
+  `diagram_layout_controller.rs:852-853`) and renders the old project's
+  diagram with every drag dropped. Driven on the shipped `main.qml`; the
+  validators grade it major. (2) **Import over an open saved project.**
+  `set_working` (`crates/app/src/project_service.rs:274-285`) keeps the
+  open project's directory, `notify_imported` clears `hasDirectory` and
+  `refresh_dirty` sets it again (`project_bridge.rs:451`, `:403`), and
+  Database > Import is always enabled (`main.qml:281`), so a plain Save
+  writes the imported model into the old project's directory with no prompt
+  (driven: the old directory then loads as the imported schema). (3)
+  **Re-import never merges.** `merge_schemas` has no production caller
+  (`crates/core/src/reverse_engineering.rs:61`), and the import sink passes an
+  empty layout (`crates/app/src/bootstrap.rs:425-431`), against
+  `specs/reverse-engineering/spec.md:47`: re-importing an identical schema
+  replaces the saved positions (driven). (4) **A layout missing one table's
+  position** loads with that table undrawn
+  (`diagram_layout_controller.rs:1263-1269`,
+  `diagram_canvas_state.rs:972-982`), against `specs/diagram-layout/spec.md:47`
+  and `:82` (driven). (5) **The namespace-blind impact graph.**
+  `target_lookup_keys` (`impact.rs:1300-1331`) and the trigger-function arm of
+  `dependents_for_incoming` (`:1418-1429`) match on `schema.name` alone, so
+  deleting a function removes a same-named relation's foreign keys and views,
+  and deleting a table or sequence removes the triggers of a same-named
+  trigger function (driven; the comment at `:1312-1326` records only the
+  routine-to-relation half). (6) **The renaming-refusal class**: a column
+  named by its own table's primary key, unique constraint, index or
+  self-foreign-key is refused on a table-draft rename with
+  `MissingParentColumn` or `MissingReferencedColumn` (`909e373`; driven).
+  (7) **The dotted-identifier class.** `qualifiedName` is an unescaped dot
+  join (`docs/reference/model-files.md:200`) and several sites split at the
+  first `.`: `impact.rs:1114-1126`, `:1279-1289`, `:1355`, `:1504`;
+  `validation/contradictions.rs:551`, `:561`;
+  `edit_session_state.rs:5027`; `Rename::table`'s shared table-and-column key
+  map; the importer's `Relation` namespace; and the collision-world residue of
+  the schema rename's detection (224 committed-but-unloadable apply-side
+  rewrite mismatches). A column delete in a schema named `a.b` commits and the
+  project does not reload (driven). The choice is to escape the format, which
+  is a shape change, to forbid `.`, or to accept it. (8) **A schema name with
+  `/` or `\`** is accepted on rename and create
+  (`crates/core/src/editing/validation.rs:173-183`) and refused by
+  `write_project` (`crates/core/src/project/manifest.rs:123-129`) (driven).
+  (9) **A schema name with a newline** saves and fails the manifest path
+  pattern on load (`docs/reference/manifest.schema.json:37`; driven).
+  (10) **The Partition entry point** requires the parent in the partition's own
+  schema (`apply.rs:1480-1501`); a table draft updates it (read, not
+  driven). (11) **`DROP SEQUENCE ... CASCADE`** drops the domains, columns,
+  functions and constraints that name the sequence, where the model detaches
+  only column defaults (`impact/sequence_defaults.rs:19-56`), so a domain
+  default or CHECK, a function argument default, a table CHECK, a policy
+  expression, a trigger `WHEN` and a view text keep naming it and the model
+  still loads; whether to detach is undecided product behavior. (12) **Three
+  introspection defects.** `routines::split_default_expressions`
+  (`routines.rs:313-360`) mis-splits defaults that call a quoted function name
+  holding a comma or parenthesis (3 parts for 2 defaults);
+  `triggers::extract_when_expression` (`triggers.rs:308-311`) searches for
+  ` WHEN (` without regard to quotes and drops the real `WHEN` of a trigger
+  whose quoted name contains it; `reconstruct_partitioning` compares raw
+  entries, whose quoted half `names_column` covers and whose residue is
+  `partition-key-strip-residue`. (13) **Routine-comment drift**
+  (`routines.rs:71-90`, `:311-312`) quotes a passage of `paren_text`
+  that `paren_text` does not carry and calls it not quote-aware; comment-only.
+  Not recorded here: the symbolic-link refusal, the free-text `partitionKey`
+  authoring, the model-file string-literal convention and the red
+  dependency-currency gate, which are the operator's (the security surface, or
+  graded above `moderate`) and are recorded when ruled; the inherited-column
+  rename on a partition and a parent column rename that leaves its partitions'
+  columns, which belong to `partition-column-delete-cascade`; and the entries
+  this register already holds.
+- **Why they stand that way** — each lies outside the findings that the
+  re-verification repairs address; several are product behavior (1, 2, 3, 11) or a file-format choice (7)
+  that no ruling covers.
+- **Recommendation** — KEEP. Nothing changes: every item stays unscheduled.
+  This entry grades none of their repairs. A proposal to schedule one gets its
+  own graded decision: the session's at `moderate` or below, the operator's
+  above it or where the repair touches the security surface, money or
+  `AGENTS.md`. Item (13) is comment-only.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — re-verification units `ui-state` (D1, D2, missed item
+  1), `ui-lifecycle` (ADJ-1, ADJ-2, F04-b, missed item 1), `editing-column`
+  (D-1, D-3, D-9, missed item 4), `editing-sequence` (D1, D5, D7),
+  `editing-rename` (D5, D10, D12, D13, D14, the inherited-column rename),
+  `fs` (D6) and `introspection` (F12-A1, F12-A2, F12-A3, F12-D1), each
+  reproduced by a validator on inputs the reviewer did not use, except where
+  the validator read the code without driving it (item 10 and the
+  dotted-name splits of `editing-rename` D12 and `editing-column` missed
+  item 4). The string-literal convention and the other operator items are not
+  verified here. The deferral has no remedy to verify.
+
+## `function-rename-onto-an-overload-family`
+
+- **Decision** — whether to schedule a repair for a function rename onto a
+  name that already has an overload family in the same schema, which can
+  change which function a name-only trigger reference binds to, or to leave
+  it unscheduled.
+- **How things stand** — a trigger's function reference carries a schema and
+  a name only (`docs/reference/model-files.md:1206-1213`), and the loader
+  resolves it by name against the set of function names
+  (`crates/core/src/project/semantic.rs:301`, `:675`). PostgreSQL binds a
+  trigger to the overload that takes no input arguments, else to the sole
+  function of that name. `Rename::function`
+  (`crates/core/src/editing/rename.rs:199-210`) rebinds a reference only when
+  the renamed function is the one the reference binds to, judged against the
+  schema as it stands before the rename applies; it does not consider that the
+  target name may already belong to an overload family. Renaming a function onto a family's name can
+  therefore change which function an existing name-only reference binds to.
+  Measured on 10,000 generated colliding-name worlds, not committed: 763
+  mismatches in 3,443 completed renames to `notify` and 723 in 3,463 to
+  `audit`. The result loads, because a name-only reference cannot say which
+  overload it means.
+- **Why they stand that way** — the remedy needs one of three things: a
+  signature-carrying trigger reference, which changes the published model-file
+  shape; a signature-aware loader, which a name-only reference cannot feed; or
+  a new refusal of every such rename, which over-refuses the cases the guard
+  can decide. The guard in `Rename::function` implements none of them, and its
+  driven range renames to a fresh name only.
+- **Recommendation** — KEEP. Nothing changes. Scheduling a repair is graded
+  in its own decision; its weight is not sized here, and the shape-change
+  option touches a published contract.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — the measurement is the executor's of the function
+  rename guard, which lists the three remedies above as refused for that
+  change; the cause was re-read at the lines cited above. No second pass
+  re-drove the measurement. The deferral has no remedy to verify.
+
+## `schema-rename-and-external-references`
+
+- **Decision** — whether to schedule the rewrite of an `external:true`
+  reference qualified by the old schema when a schema is renamed, or to leave
+  it unscheduled.
+- **How things stand** — `mapped_reference`
+  (`crates/core/src/editing/rename.rs:604-613`) maps a reference only when it
+  is not external, so a schema rename leaves an `external:true` reference
+  qualified by the old schema as it was. An external reference names an object
+  the project has no entry for; one that names an object of the renamed
+  schema, such as an extension-member trigger function or a trigger function
+  that only a procedure names (the importer records both as external), points
+  after the rename at a schema qualifier PostgreSQL has moved. The result
+  loads, and the stored qualifier is stale. The schema rename's detection
+  scans SQL text and modeled references and does not rewrite structured
+  external references. The finding is real and minor.
+- **Why they stand that way** — the structured rewrite is keyed on internal
+  references, which the model can resolve to an entity; an external reference
+  is outside the project and the rename has no entry for its target.
+- **Recommendation** — KEEP. Nothing changes. Scheduling a repair gets its own
+  graded decision.
+- **Grade** — low: the deferral changes nothing; the finding itself is minor.
+- **Where verified** — the reviewer and the validator of the schema-rename
+  detection change reported it and ruled it real, minor and outside that
+  change; the cause was re-read at `rename.rs:604-613`. Neither pass drove a
+  schema rename over an external reference. The deferral has no remedy to
+  verify.
+
+## `minor-review-items-left-unscheduled`
+
+- **Decision** — whether to schedule the minor items the per-step reviews of
+  the repairs raised that map to no other entry, or to leave them
+  unscheduled. Steps are those of
+  `plans/plan-readiness-fixes-reverification.md`.
+- **How things stand** — by step.
+  Step 2, a trigger's `constraintTable`: doc comments at
+  `crates/core/src/model/trigger.rs:63`, `:83` and `:458` call it the "second"
+  constraint table; PostgreSQL also accepts a composite type (relkind `c`) or an index
+  after `CREATE CONSTRAINT TRIGGER ... FROM`, while the reference sentence and
+  the oracle list five relkinds.
+  Step 3, a trigger's function in the importer: a doc comment says procedures
+  are registered (the `register_columns` doc lists view, sequence, function and
+  procedure, and a module-doc sentence reads awkwardly); the plan asked for at
+  least 20 randomized name sets and the executor enumerated a two-name
+  alphabet exhaustively (384 cases).
+  Step 4, the loader's negative regressions: one named-examples test asserts
+  accept or refuse only, not the variant or path; the `file_path` assertions
+  of the identity tests cannot catch a wrong-file report for any family except
+  `Schema`, because all 15 nested families sit in `schemas/alpha.json`.
+  Step 5, the full-fixture round trip: the `round_trip` call-site equality and
+  the per-family id checks (indexes, triggers, `rlsPolicies`, functions,
+  procedures) have no negative test of their own; the oracle resolves view
+  and materialized-view dependencies against relations, wider than
+  `docs/reference/model-files.md:911` ("table or view"), which is itself
+  narrower than the importer and loader (sequence dependencies); the `\`
+  literals in the synthetic CHECK and WHEN text are decoration; a cross-schema
+  `ownedBy` is unsatisfiable in PostgreSQL, so the plan's input does not
+  exist. The `serde_json` dev-dependency of `adapter-pg` is covered by that
+  step's commit body. The plan text that says "No step adds a dev-dependency"
+  (its Style paragraph) and that "no `Cargo.toml` or `Cargo.lock` changed" (its
+  closeout check) is corrected by a plan-text documentation stage, the
+  follow-up that amends `plans/plan-readiness-fixes-reverification.md`; that
+  stage tracks the correction.
+  Step 6, draft-id seeding: `draft_suffix` caps at `u32`, so seeding is not
+  monotone above `u32::MAX` (reachable only by a hand-edited id, since
+  `draft_seq` is `u64`); the driven range omits the partition create; the
+  oracle is a hand-rolled walk because `ui` has no `serde_json`.
+  Step 7, a partition's copied columns: the committed driven range is 336
+  generated tables, not the imported fixtures (the 510-table fixture run was
+  scratch); the `col_draft_{seq}` literal is written in two places; the
+  per-family seed test's partition row follows that step's minting order.
+  Step 8, the extension draft's flag: the reviewer did not drive `ui-state`
+  test `t19` through the bridge Save path (the validator did); the step edited
+  two step-6 test generators. Its interim reach, a stale flag when a modeled
+  schema is typed over a model without `public` (80 of 448 driven cases), is
+  covered by the external-flag and commit-gate repairs of steps 20 to 22.
+  Step 9, the function-rename guard: the committed driven test drives 3,826 of
+  5,000 generated worlds (floor 2,500, below the plan's 5,000) and renames to a
+  fresh name only; the executor used Python for several edits and mutation
+  runs, a deviation from the editing rules with no effect on the tree. The
+  colliding-name case is `function-rename-onto-an-overload-family`.
+  Step 10, the partition-key rename refusal: the `None => affected(key)` arm
+  of the partition-key loop (`rename/checks.rs:183`, an expression entry naming
+  a renamed column) is pinned by no test. The malformed-key
+  lockout is `malformed-sql-rename-lockout`. The driven test takes about 13 s
+  in the debug profile.
+  Step 11, the schema rename's detection: the committed driven matrices pin
+  the malformed-text lockout as expected behavior; 40 unqualified-mention
+  false negatives inside routines of other schemas occur with and without the
+  step's change; a few early read-only commands of the executor ran in the
+  primary tree and wrote nothing. The stale external
+  references are `schema-rename-and-external-references`.
+  Step 12, the removal guard: its driven range (194,256 cases) ran as a
+  scratch harness, not a committed test; collision worlds, where a joined
+  `schema.table.column` string is shared by distinct entities, show apply-side
+  rewrite mismatches that the step does not cause (224
+  committed-but-unloadable).
+  Step 13, the quoted partition-key strip: an unlisted mutant, which also
+  accepts `entry.replace("\"\"", "\"") == name`, survives the driven range
+  because its decoys never pair a name containing a double quote with its own
+  doubled raw form; the quoted-versus-raw ambiguity is
+  `partition-key-strip-residue`.
+  Step 14, the confirmed save's layout half: plain save (Ctrl+S to the known
+  directory) is never driven by that step's tests (mutant M15 survives, outside the
+  `save_as` scope); the deterministic halves use a test-side copy of
+  `save_as`'s capture-then-save sequence; the seeded test takes about 8 s in
+  the app lib loop.
+  Step 15, the observer notification on install: the integration test takes
+  about 35 s in the default workspace loop (offscreen Qt, no container, so the
+  gating rule of `TESTING.md` for container-backed tests does not apply);
+  `restore=true` and the lock and ordering mutants are killed by the unit test
+  only.
+  Step 16, the loaded-edits regression: the matrix is 218 cases (208
+  distinct); the module header claims no `InMemoryProject` while the recents
+  port uses it; two further equivalent mutants skip `captureLayout` and
+  `publish_live_layout`; the equivalent mutant M-c
+  (`reset_undo_and_slot(false)` in `apply_load_outcome`) is covered by that
+  step's commit body, and the plan's mutation list is wrong on that item.
+  Step 17, the late initial placement: the partial-layout reopen leg is
+  omitted, on the premise that adding a table places the whole schema, with no
+  named probe test pinning the premise; the baseline re-stamp mutant is killed
+  only by the seeded walk; `initialize_layout` notifies no observer, so the
+  bridge's dirty property is not re-derived after a late placement until
+  `refresh_dirty`; `bump_schema_revisions` inside `ConfirmedWorkspace::restore`
+  sees no revision change for a restored entry whose layout was filled in
+  late. Before the late placement, a clean state could differ from an empty
+  saved layout (5,182 clean states in 20,000 seeds; reopen auto-places), which
+  is covered by that step's commit body.
+- **Why they stand that way** — each is a test-gap, wording, runtime,
+  driven-range-scope or equivalent-mutant item, or a deviation in file scope,
+  that a per-step reviewer or validator raised, that no validator ruled
+  over-flagged, and that was rated minor; none changes shipped behavior, and
+  the arm named under step 10 is not part of that step's change. Items a
+  validator ruled over-flagged get no entry, and for an item a validator ruled
+  half true only the true half is recorded.
+- **Recommendation** — KEEP. Nothing changes: every item stays unscheduled.
+- **Grade** — low: the deferral changes nothing.
+- **Where verified** — the per-step review cascade of each step: a fresh
+  reviewer on the step's diff and a fresh validator re-driving its inputs, the
+  coordinating session synthesising. The evidence of each item is the
+  reviewer's or validator's own (counts, runtimes, mutants and line cites
+  above); no item was re-driven for this entry. The deferral has no remedy to
+  verify.
