@@ -13,6 +13,8 @@ use crate::model::{
 
 mod checks;
 
+use super::validation::input_argument_types;
+
 /// Conservative column dependency check shared with deletion impact
 /// analysis. Consumed by `editing::impact::columns` (model-editing task 14)
 /// to find CHECK/exclusion/index-predicate expressions that mention a
@@ -184,11 +186,28 @@ impl Rename {
         Self::relation_rename(schema, old.name(), new.name())
     }
 
-    /// A routine renamed on its own (function): a trigger's structured
-    /// [`Reference`] to it is rewritten via `routines`; raw SQL calling
-    /// it elsewhere is detected and refused via `sql_names`.
-    pub(super) fn function(schema: &ObjectName, old: &Function, new: &Function) -> Self {
-        Self::routine_rename(schema, old.name(), new.name())
+    /// A function renamed on its own. Raw SQL calling it elsewhere is
+    /// detected and refused via `sql_names`.
+    ///
+    /// A trigger's structured [`Reference`] names a function by schema and
+    /// name only, and PostgreSQL binds a trigger to the overload that takes
+    /// no input arguments. The reference is rewritten via `routines` only
+    /// when the renamed function is the function the reference binds to:
+    /// when no other function in `functions` (the schema's functions before
+    /// the edit) carries the old name, or when the renamed function takes
+    /// no input arguments. Otherwise the reference names a sibling overload
+    /// and stays as it is.
+    pub(super) fn function(
+        schema: &ObjectName,
+        old: &Function,
+        new: &Function,
+        functions: &[Function],
+    ) -> Self {
+        let has_namesake = functions
+            .iter()
+            .any(|other| other.id() != old.id() && other.name() == old.name());
+        let rebinds_triggers = !has_namesake || input_argument_types(old.arguments()).is_empty();
+        Self::routine_rename(schema, old.name(), new.name(), rebinds_triggers)
     }
 
     /// A procedure renamed on its own: nothing in the model holds a
@@ -239,7 +258,12 @@ impl Rename {
         rename
     }
 
-    fn routine_rename(schema: &ObjectName, old_name: &ObjectName, new_name: &ObjectName) -> Self {
+    fn routine_rename(
+        schema: &ObjectName,
+        old_name: &ObjectName,
+        new_name: &ObjectName,
+        rebinds_triggers: bool,
+    ) -> Self {
         let mut rename = Self::default();
         if old_name == new_name {
             return rename;
@@ -248,10 +272,12 @@ impl Rename {
         rename
             .sql_names
             .push((scope.to_owned(), old_name.as_str().to_owned()));
-        rename.routines.insert(
-            format!("{scope}.{}", old_name.as_str()),
-            format!("{scope}.{}", new_name.as_str()),
-        );
+        if rebinds_triggers {
+            rename.routines.insert(
+                format!("{scope}.{}", old_name.as_str()),
+                format!("{scope}.{}", new_name.as_str()),
+            );
+        }
         rename
     }
 

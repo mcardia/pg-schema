@@ -570,7 +570,7 @@ struct RoutineNamed {
     input_types: Vec<String>,
 }
 
-fn input_argument_types(arguments: &[Argument]) -> Vec<&str> {
+pub(in crate::editing) fn input_argument_types(arguments: &[Argument]) -> Vec<&str> {
     arguments
         .iter()
         .filter(|argument| {

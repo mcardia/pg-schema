@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 82cdd4df70ef9beaa09e3a8be12f183a7fe00617107bef61a9b19b0dc24639a8 # shrinks to spec = WorldSpec { functions: [FunctionSpec { schema: 0, name: 1, arguments: [] }, FunctionSpec { schema: 0, name: 1, arguments: [(0, 0)] }], triggers: [TriggerSpec { reference_schema: 0, reference_name: 1, constraint: false, on_other_table: false }], pick: 153702409089466895 }
+cc 51d668c2eda21832a2d267f0e0579246a58e2fb37c3925cd29c79a482dcee3b5 # shrinks to spec = WorldSpec { functions: [FunctionSpec { schema: 1, name: 0, arguments: [(2, 0)] }], triggers: [TriggerSpec { reference_schema: 1, reference_name: 0, constraint: false, on_other_table: false }], pick: 0 }
+cc 9baa8af0b7eac0ea66fc04ba7a778b37d44fa6c63c3205168ad8a0c5d034e931 # shrinks to spec = WorldSpec { functions: [FunctionSpec { schema: 0, name: 0, arguments: [(4, 0)] }, FunctionSpec { schema: 1, name: 0, arguments: [] }, FunctionSpec { schema: 1, name: 0, arguments: [(2, 0)] }, FunctionSpec { schema: 0, name: 0, arguments: [(0, 0)] }], triggers: [TriggerSpec { reference_schema: 0, reference_name: 0, constraint: false, on_other_table: false }], pick: 2867860223171341472 }

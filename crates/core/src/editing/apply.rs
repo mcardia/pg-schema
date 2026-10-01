@@ -871,8 +871,12 @@ pub fn apply_function(
                 .ok_or_else(|| ApplyFunctionError::FunctionNotFound {
                     id: function.id().as_str().to_string(),
                 })?;
-            let rename =
-                super::rename::Rename::function(schema, &functions[function_position], function);
+            let rename = super::rename::Rename::function(
+                schema,
+                &functions[function_position],
+                function,
+                &functions,
+            );
             functions[function_position] = function.clone();
             let updated = with_functions(&schemas[position], functions);
             rename
@@ -6120,10 +6124,24 @@ mod tests {
         arg_types: &[&str],
         body: &str,
     ) -> Function {
+        function_with_arguments(
+            function_id,
+            function_name,
+            arg_types.iter().copied().map(arg).collect(),
+            body,
+        )
+    }
+
+    fn function_with_arguments(
+        function_id: &str,
+        function_name: &str,
+        arguments: Vec<Argument>,
+        body: &str,
+    ) -> Function {
         Function::new(
             id(function_id),
             name(function_name),
-            arg_types.iter().copied().map(arg).collect(),
+            arguments,
             data_type("integer"),
             false,
             Language::new("sql").unwrap(),
@@ -6493,6 +6511,573 @@ mod tests {
         assert_eq!(service.schemas(), original);
         assert!(service.redo());
         assert_eq!(service.schemas(), changed);
+    }
+
+    fn trigger_bound_to(
+        trigger_id: &str,
+        function_reference: &str,
+        constraint_table: Option<&str>,
+    ) -> Trigger {
+        Trigger::new(
+            id(trigger_id),
+            name(trigger_id),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new(function_reference, false).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            constraint_table.map(|table| {
+                crate::model::ConstraintTriggerDetails::new(
+                    Deferrability::NotDeferrable,
+                    Some(Reference::new(table, false).unwrap()),
+                )
+            }),
+            None,
+        )
+    }
+
+    /// Two schemas: `app` holds the functions and table `t`, `other` holds
+    /// table `u`; each table carries the triggers given for it.
+    fn trigger_function_world(
+        app_functions: Vec<Function>,
+        other_functions: Vec<Function>,
+        triggers_on_app_table: Vec<Trigger>,
+        triggers_on_other_table: Vec<Trigger>,
+    ) -> Vec<SchemaModel> {
+        let app_table = table_with_triggers(
+            "tbl_t",
+            "t",
+            vec![simple_column("col_t", "id")],
+            triggers_on_app_table,
+        );
+        let other_table = table_with_triggers(
+            "tbl_u",
+            "u",
+            vec![simple_column("col_u", "id")],
+            triggers_on_other_table,
+        );
+        vec![
+            with_functions(
+                &with_tables(&empty_schema_model("sch_app", "app", None), vec![app_table]),
+                app_functions,
+            ),
+            with_functions(
+                &with_tables(
+                    &empty_schema_model("sch_other", "other", None),
+                    vec![other_table],
+                ),
+                other_functions,
+            ),
+        ]
+    }
+
+    fn trigger_function_references(schemas: &[SchemaModel]) -> Vec<(String, String)> {
+        let mut references: Vec<(String, String)> = schemas
+            .iter()
+            .flat_map(SchemaModel::tables)
+            .flat_map(Table::triggers)
+            .map(|trigger| {
+                (
+                    trigger.id().as_str().to_string(),
+                    trigger.function().qualified_name().to_string(),
+                )
+            })
+            .collect();
+        references.sort();
+        references
+    }
+
+    /// Write the model as a project and read it back through the project
+    /// reader, so every cross-reference rule of the loader is exercised.
+    fn write_then_load(schemas: &[SchemaModel]) -> Result<(), String> {
+        let layout = crate::layout::LayoutSnapshot::new();
+        let file_set = crate::project::write_project(&crate::project::ProjectWriteInput::new(
+            schemas,
+            &[],
+            &layout,
+        ))
+        .map_err(|error| format!("write_project refused the model: {error}"))?;
+        let manifest: serde_json::Value =
+            serde_json::from_str(file_set.manifest()).map_err(|error| error.to_string())?;
+        let layout_value: serde_json::Value =
+            serde_json::from_str(file_set.layout()).map_err(|error| error.to_string())?;
+        let mut schema_files = std::collections::HashMap::new();
+        for file in file_set.schemas() {
+            let value: serde_json::Value =
+                serde_json::from_str(file.contents()).map_err(|error| error.to_string())?;
+            schema_files.insert(file.path().to_string(), value);
+        }
+        crate::project::load_project(manifest, &schema_files, layout_value)
+            .map(|_| ())
+            .map_err(|error| format!("load_project refused the saved model: {error}"))
+    }
+
+    /// Apply the function update, require the result to write and load, and
+    /// require exact undo and redo. Returns the model after the edit.
+    fn apply_function_update_through_service(
+        original: &[SchemaModel],
+        old_name: &str,
+        renamed: Function,
+    ) -> Vec<SchemaModel> {
+        let mut service = crate::editing::EditOperationService::new(original.to_vec(), vec![]);
+        service
+            .apply(&function_update(old_name, "app", renamed))
+            .unwrap();
+        let changed = service.schemas().to_vec();
+        write_then_load(&changed).unwrap();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), original);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), changed);
+        changed
+    }
+
+    fn three_triggers_on(function_reference: &str) -> (Vec<Trigger>, Vec<Trigger>) {
+        (
+            vec![
+                trigger_bound_to("trg_plain", function_reference, None),
+                trigger_bound_to("trg_constraint", function_reference, Some("app.t")),
+            ],
+            vec![trigger_bound_to("trg_other", function_reference, None)],
+        )
+    }
+
+    fn references_all(schemas: &[SchemaModel], expected: &str) {
+        assert_eq!(
+            trigger_function_references(schemas),
+            ["trg_constraint", "trg_other", "trg_plain"]
+                .map(|trigger| (trigger.to_string(), expected.to_string())),
+        );
+    }
+
+    #[test]
+    fn rename_function_overload_keeps_triggers_bound_to_the_no_argument_overload() {
+        let (on_app, on_other) = three_triggers_on("app.notify");
+        let original = trigger_function_world(
+            vec![
+                simple_function("fn_notify", "notify", &[], "SELECT 1"),
+                simple_function("fn_notify_text", "notify", &["text"], "SELECT 2"),
+            ],
+            Vec::new(),
+            on_app,
+            on_other,
+        );
+        let changed = apply_function_update_through_service(
+            &original,
+            "notify",
+            simple_function("fn_notify_text", "notify_text", &["text"], "SELECT 2"),
+        );
+        references_all(&changed, "app.notify");
+    }
+
+    #[test]
+    fn rename_the_trigger_overload_rebinds_triggers_while_a_sibling_keeps_the_name() {
+        let (on_app, on_other) = three_triggers_on("app.notify");
+        let original = trigger_function_world(
+            vec![
+                simple_function("fn_notify", "notify", &[], "SELECT 1"),
+                simple_function("fn_notify_text", "notify", &["text"], "SELECT 2"),
+            ],
+            Vec::new(),
+            on_app,
+            on_other,
+        );
+        let changed = apply_function_update_through_service(
+            &original,
+            "notify",
+            simple_function("fn_notify", "notify_trigger", &[], "SELECT 1"),
+        );
+        references_all(&changed, "app.notify_trigger");
+        assert_eq!(changed[0].functions()[1].name().as_str(), "notify");
+    }
+
+    #[test]
+    fn rename_the_sole_function_with_arguments_still_rebinds_its_triggers() {
+        let (on_app, on_other) = three_triggers_on("app.notify");
+        let original = trigger_function_world(
+            vec![simple_function(
+                "fn_notify_text",
+                "notify",
+                &["text"],
+                "SELECT 2",
+            )],
+            Vec::new(),
+            on_app,
+            on_other,
+        );
+        let changed = apply_function_update_through_service(
+            &original,
+            "notify",
+            simple_function("fn_notify_text", "notify_text", &["text"], "SELECT 2"),
+        );
+        references_all(&changed, "app.notify_text");
+    }
+
+    #[test]
+    fn zero_input_overload_is_identified_by_input_arguments_not_all_arguments() {
+        let out_only = || {
+            function_with_arguments(
+                "fn_audit_out",
+                "audit",
+                vec![Argument::new(
+                    Some(name("r")),
+                    data_type("integer"),
+                    ArgumentMode::Out,
+                    None,
+                )],
+                "SELECT 1",
+            )
+        };
+        let in_overload = || simple_function("fn_audit_in", "audit", &["integer"], "SELECT 2");
+        let (on_app, on_other) = three_triggers_on("app.audit");
+        let original = trigger_function_world(
+            vec![out_only(), in_overload()],
+            Vec::new(),
+            on_app,
+            on_other,
+        );
+
+        let renamed_out = function_with_arguments(
+            "fn_audit_out",
+            "audit_out",
+            out_only().arguments().to_vec(),
+            "SELECT 1",
+        );
+        let after_out = apply_function_update_through_service(&original, "audit", renamed_out);
+        references_all(&after_out, "app.audit_out");
+
+        let after_in = apply_function_update_through_service(
+            &original,
+            "audit",
+            simple_function("fn_audit_in", "audit_in", &["integer"], "SELECT 2"),
+        );
+        references_all(&after_in, "app.audit");
+    }
+
+    /// Driven range for the function rename: generated worlds of overloaded
+    /// functions in two schemas, with plain and constraint triggers that
+    /// name them, checked against PostgreSQL's binding rule (the unique
+    /// zero-input overload of that name, else the sole function of that
+    /// name, else nothing).
+    mod function_rename_driven {
+        use super::*;
+        use crate::editing::validate_name_uniqueness;
+        use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::{Config, TestCaseError, TestRunner};
+
+        const SCHEMAS: [&str; 2] = ["app", "other"];
+        const NAMES: [&str; 2] = ["notify", "audit"];
+        const MODES: [ArgumentMode; 5] = [
+            ArgumentMode::In,
+            ArgumentMode::Out,
+            ArgumentMode::InOut,
+            ArgumentMode::Variadic,
+            ArgumentMode::Table,
+        ];
+        const TYPES: [&str; 3] = ["integer", "text", "boolean"];
+        const FRESH_NAME: &str = "renamed_fn";
+
+        #[derive(Debug, Clone)]
+        struct FunctionSpec {
+            schema: usize,
+            name: usize,
+            arguments: Vec<(usize, usize)>,
+        }
+
+        #[derive(Debug, Clone)]
+        struct TriggerSpec {
+            reference_schema: usize,
+            reference_name: usize,
+            constraint: bool,
+            on_other_table: bool,
+        }
+
+        #[derive(Debug, Clone)]
+        struct WorldSpec {
+            functions: Vec<FunctionSpec>,
+            triggers: Vec<TriggerSpec>,
+            pick: usize,
+        }
+
+        #[derive(Debug, Default, Clone, Copy)]
+        struct Tally {
+            driven: usize,
+            rewritten: usize,
+            kept_bound: usize,
+            unbound: usize,
+        }
+
+        fn world_strategy() -> impl Strategy<Value = WorldSpec> {
+            let function = (
+                0..4usize,
+                0..NAMES.len(),
+                prop::collection::vec((0..MODES.len(), 0..TYPES.len()), 0..=3),
+            )
+                .prop_map(|(schema_roll, name, arguments)| FunctionSpec {
+                    schema: usize::from(schema_roll == 0),
+                    name,
+                    arguments,
+                });
+            let trigger = (0..2usize, 0..NAMES.len(), any::<bool>(), any::<bool>()).prop_map(
+                |(reference_schema, reference_name, constraint, on_other_table)| TriggerSpec {
+                    reference_schema,
+                    reference_name,
+                    constraint,
+                    on_other_table,
+                },
+            );
+            (
+                prop::collection::vec(function, 1..=4),
+                prop::collection::vec(trigger, 1..=6),
+                any::<usize>(),
+            )
+                .prop_map(|(functions, triggers, pick)| WorldSpec {
+                    functions,
+                    triggers,
+                    pick,
+                })
+        }
+
+        fn build_function(index: usize, spec: &FunctionSpec, function_name: &str) -> Function {
+            function_with_arguments(
+                &format!("fn_{index}"),
+                function_name,
+                spec.arguments
+                    .iter()
+                    .map(|&(mode, ty)| Argument::new(None, data_type(TYPES[ty]), MODES[mode], None))
+                    .collect(),
+                "SELECT 1",
+            )
+        }
+
+        fn worlds_schemas(
+            accepted: &[(usize, usize, Function)],
+            triggers: &[Trigger],
+            on_other: &[Trigger],
+        ) -> Vec<SchemaModel> {
+            let in_schema = |schema: usize| {
+                accepted
+                    .iter()
+                    .filter(|(_, owner, _)| *owner == schema)
+                    .map(|(_, _, function)| function.clone())
+                    .collect::<Vec<_>>()
+            };
+            trigger_function_world(
+                in_schema(0),
+                in_schema(1),
+                triggers.to_vec(),
+                on_other.to_vec(),
+            )
+        }
+
+        /// PostgreSQL's rule, written from the mode of each argument rather
+        /// than from the code under test.
+        fn bound_function(schemas: &[SchemaModel], reference: &str) -> Option<String> {
+            let (schema_name, function_name) = reference.split_once('.')?;
+            let schema = schemas
+                .iter()
+                .find(|schema| schema.name().as_str() == schema_name)?;
+            let named: Vec<&Function> = schema
+                .functions()
+                .iter()
+                .filter(|function| function.name().as_str() == function_name)
+                .collect();
+            let zero_input: Vec<&&Function> = named
+                .iter()
+                .filter(|function| {
+                    function.arguments().iter().all(|argument| {
+                        matches!(argument.mode(), ArgumentMode::Out | ArgumentMode::Table)
+                    })
+                })
+                .collect();
+            match (zero_input.len(), named.len()) {
+                (1, _) => Some(zero_input[0].id().as_str().to_string()),
+                (_, 1) => Some(named[0].id().as_str().to_string()),
+                _ => None,
+            }
+        }
+
+        fn all_triggers(schemas: &[SchemaModel]) -> Vec<(String, String)> {
+            trigger_function_references(schemas)
+        }
+
+        fn drive_world(spec: &WorldSpec, tally: &mut Tally) -> Result<(), String> {
+            let mut accepted: Vec<(usize, usize, Function)> = Vec::new();
+            for (index, function_spec) in spec.functions.iter().enumerate() {
+                let function = build_function(index, function_spec, NAMES[function_spec.name]);
+                let report = validate_name_uniqueness(
+                    &worlds_schemas(&accepted, &[], &[]),
+                    &[],
+                    &EditOperation::Create(EntityDraft::Function {
+                        schema: name(SCHEMAS[function_spec.schema]),
+                        function: function.clone(),
+                    }),
+                );
+                if report.is_valid() {
+                    accepted.push((index, function_spec.schema, function));
+                }
+            }
+            let mut on_app_table = Vec::new();
+            let mut on_other_table = Vec::new();
+            for (index, trigger) in spec.triggers.iter().enumerate() {
+                let reference = format!(
+                    "{}.{}",
+                    SCHEMAS[trigger.reference_schema], NAMES[trigger.reference_name]
+                );
+                let resolvable = accepted.iter().any(|(_, owner, function)| {
+                    *owner == trigger.reference_schema
+                        && function.name().as_str() == NAMES[trigger.reference_name]
+                });
+                if !resolvable {
+                    continue;
+                }
+                let built = trigger_bound_to(
+                    &format!("trg_{index}"),
+                    &reference,
+                    trigger.constraint.then_some("app.t"),
+                );
+                if trigger.on_other_table {
+                    on_other_table.push(built);
+                } else {
+                    on_app_table.push(built);
+                }
+            }
+            if on_app_table.is_empty() && on_other_table.is_empty() {
+                return Ok(());
+            }
+            let original = worlds_schemas(&accepted, &on_app_table, &on_other_table);
+            write_then_load(&original).map_err(|error| format!("original world: {error}"))?;
+
+            let (_, owner, target) = &accepted[spec.pick % accepted.len()];
+            let renamed = function_with_arguments(
+                target.id().as_str(),
+                FRESH_NAME,
+                target.arguments().to_vec(),
+                "SELECT 1",
+            );
+            let bound_before: Vec<(String, String, Option<String>)> = all_triggers(&original)
+                .into_iter()
+                .map(|(trigger, reference)| {
+                    let bound = bound_function(&original, &reference);
+                    (trigger, reference, bound)
+                })
+                .collect();
+
+            let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+            let operation = EditOperation::Update {
+                target: EntityRef::new(
+                    name(SCHEMAS[*owner]),
+                    target.name().clone(),
+                    EntityKind::Function,
+                )
+                .unwrap(),
+                draft: EntityDraft::Function {
+                    schema: name(SCHEMAS[*owner]),
+                    function: renamed,
+                },
+            };
+            if service.apply(&operation).is_err() {
+                return Err("a rename to a fresh name was refused".to_string());
+            }
+            tally.driven += 1;
+            let changed = service.schemas().to_vec();
+            let after: std::collections::BTreeMap<String, String> =
+                all_triggers(&changed).into_iter().collect();
+            for (trigger, reference_before, bound) in &bound_before {
+                let reference_after = &after[trigger];
+                match bound {
+                    Some(function_id) => {
+                        let bound_after = bound_function(&changed, reference_after);
+                        if bound_after.as_ref() != Some(function_id) {
+                            return Err(format!(
+                                "trigger {trigger}: {reference_before} bound {function_id}, \
+                                 {reference_after} now binds {bound_after:?}"
+                            ));
+                        }
+                        if reference_after == reference_before {
+                            tally.kept_bound += 1;
+                        } else {
+                            tally.rewritten += 1;
+                        }
+                    }
+                    None => {
+                        tally.unbound += 1;
+                        let still_resolves = reference_after.split_once('.').is_some_and(
+                            |(schema_name, function_name)| {
+                                changed.iter().any(|schema| {
+                                    schema.name().as_str() == schema_name
+                                        && schema
+                                            .functions()
+                                            .iter()
+                                            .any(|f| f.name().as_str() == function_name)
+                                })
+                            },
+                        );
+                        if reference_after != reference_before || !still_resolves {
+                            return Err(format!(
+                                "trigger {trigger}: unbound {reference_before} became \
+                                 {reference_after} (resolves: {still_resolves})"
+                            ));
+                        }
+                    }
+                }
+            }
+            write_then_load(&changed).map_err(|error| format!("renamed world: {error}"))?;
+            if !service.undo() || service.schemas() != original {
+                return Err("undo did not restore the exact original".to_string());
+            }
+            if !service.redo() || service.schemas() != changed {
+                return Err("redo did not restore the exact renamed state".to_string());
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+            #[test]
+            fn renamed_function_keeps_every_trigger_bound_to_its_function(
+                spec in world_strategy(),
+            ) {
+                let mut tally = Tally::default();
+                drive_world(&spec, &mut tally)
+                    .map_err(TestCaseError::fail)?;
+            }
+        }
+
+        fn drive_deterministic(count: usize) -> (Tally, Vec<String>) {
+            let mut runner = TestRunner::new_with_rng(
+                Config::default(),
+                proptest::test_runner::TestRng::deterministic_rng(
+                    proptest::test_runner::RngAlgorithm::ChaCha,
+                ),
+            );
+            let strategy = world_strategy();
+            let mut tally = Tally::default();
+            let mut mismatches = Vec::new();
+            for _ in 0..count {
+                let spec = strategy.new_tree(&mut runner).unwrap().current();
+                if let Err(message) = drive_world(&spec, &mut tally) {
+                    mismatches.push(message);
+                }
+            }
+            (tally, mismatches)
+        }
+
+        #[test]
+        fn fresh_name_range_has_no_mismatch_and_exercises_every_outcome() {
+            let (tally, mismatches) = drive_deterministic(5000);
+            assert!(mismatches.is_empty(), "{mismatches:#?}");
+            assert!(tally.driven > 2500, "{tally:?}");
+            assert!(tally.rewritten > 0, "{tally:?}");
+            assert!(tally.kept_bound > 0, "{tally:?}");
+            assert!(tally.unbound > 0, "{tally:?}");
+        }
     }
 
     #[test]
