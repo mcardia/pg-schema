@@ -24,6 +24,7 @@
 //! not a history step.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use pg_schema_core::editing::{
     CommitError, CommitOutcome, Diagnostic, DiagnosticKind, EditOperation, EditOperationService,
@@ -41,6 +42,7 @@ use pg_schema_core::model::{
     ReferentialAction, RlsPolicy, RoutineSecurity, SchemaModel, Sequence, SortOrder, SourceCode,
     Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
+use pg_schema_core::project::visit_entity_ids;
 
 /// Built-in PostgreSQL types the type picker offers. Owned here so QML
 /// never invents the list (plan.md shared field components). User-defined
@@ -662,13 +664,14 @@ impl Default for EditSessionState {
 
 impl EditSessionState {
     pub fn new(service: EditOperationService) -> Self {
+        let draft_seq = highest_draft_suffix(service.schemas(), service.extensions());
         Self {
             service,
             pending: None,
             diagnostics: Vec::new(),
             last_outcome: None,
             apply_error_key: None,
-            draft_seq: 0,
+            draft_seq,
             delete_target: None,
             impact_dependents: Vec::new(),
             impact_external: Vec::new(),
@@ -686,7 +689,14 @@ impl EditSessionState {
     /// Replaces the live service with `schemas` + `extensions` and
     /// dismisses an open editor whose loaded target is gone (undo /
     /// workspace restore). Create drafts (`target` is `None`) stay open.
+    ///
+    /// The draft-id counter rises to the highest draft id the new model
+    /// holds and never falls, so a model loaded from a saved project
+    /// cannot receive an id it already contains.
     pub fn apply_live_model(&mut self, schemas: Vec<SchemaModel>, extensions: Vec<Extension>) {
+        self.draft_seq = self
+            .draft_seq
+            .max(highest_draft_suffix(&schemas, &extensions));
         self.service = EditOperationService::new(schemas, extensions);
         self.dismiss_if_target_missing();
     }
@@ -7473,6 +7483,38 @@ fn args_for_kind(kind: &DiagnosticKind) -> BTreeMap<String, String> {
     args
 }
 
+/// The number `N` of the `…_draft_N` id `id`, or 0 when `id` is not a
+/// draft id this state could have minted. It reads the digits after the
+/// last `_draft_` (`tbl_part_draft_7` is 7; `a1_draft_5` is 5), and only
+/// a suffix that fits `u32` counts: a larger one can never be reached by
+/// a session that mints one id per user action, and capping it keeps
+/// `draft_seq += 1` from overflowing on a hand-edited id.
+fn draft_suffix(id: &str) -> u64 {
+    let Some((_, tail)) = id.rsplit_once("_draft_") else {
+        return 0;
+    };
+    if tail.is_empty() || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 0;
+    }
+    tail.parse::<u32>().map_or(0, u64::from)
+}
+
+/// The highest draft-id number any entity of the model holds, over every
+/// id-bearing family the project reader checks
+/// ([`pg_schema_core::project::visit_entity_ids`] owns that list). A
+/// minted id is `{prefix}_draft_{seq}` (the `default_new_*` functions),
+/// so seeding `draft_seq` with this value keeps every id a session mints
+/// clear of every id the model it edits already holds.
+fn highest_draft_suffix(schemas: &[SchemaModel], extensions: &[Extension]) -> u64 {
+    let labels = vec![String::new(); schemas.len()];
+    let mut highest = 0;
+    let Ok(()) = visit_entity_ids::<Infallible>(schemas, &labels, extensions, |id, _, _| {
+        highest = highest.max(draft_suffix(id.as_str()));
+        Ok(())
+    });
+    highest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10764,5 +10806,679 @@ mod tests {
         assert!(session.confirm().is_committed());
         assert!(session.load_partition("sales", "customers", "orders_2024"));
         assert!(!session.load_partition("sales", "orders", "orders_2024"));
+    }
+
+    /// Draft-id minting over a model that already holds draft ids (a
+    /// reopened project): `docs/reference/model-files.md` makes ids
+    /// stable and opaque, and the project reader refuses a duplicate, so
+    /// every id a session mints must be clear of every id the model it
+    /// edits holds.
+    mod draft_id_seeding {
+        use super::*;
+        use pg_schema_core::layout::LayoutSnapshot;
+        use pg_schema_core::project::{
+            FileKind, LAYOUT_FILE_PATH, LoadedProject, MANIFEST_FILE_NAME, ProjectSemanticError,
+            ProjectWriteInput, load_project, validate_project_file, write_project,
+        };
+        use std::collections::HashMap;
+
+        /// Every create kind a generated script draws, less the partition
+        /// (it copies its parent's column ids, which this seeding does not
+        /// own).
+        const CREATE_KINDS: usize = 15;
+        const KIND_LABELS: [&str; CREATE_KINDS] = [
+            "schema",
+            "table",
+            "constraint",
+            "index",
+            "view",
+            "materialized view",
+            "function",
+            "procedure",
+            "trigger",
+            "sequence",
+            "enum",
+            "domain",
+            "composite",
+            "extension",
+            "policy",
+        ];
+
+        // ---- an oracle that is not the project reader ------------------
+
+        fn skip_whitespace(chars: &[char], at: &mut usize) {
+            while chars.get(*at).is_some_and(|c| c.is_whitespace()) {
+                *at += 1;
+            }
+        }
+
+        fn read_string(chars: &[char], at: &mut usize) -> String {
+            assert_eq!(chars[*at], '"');
+            *at += 1;
+            let mut out = String::new();
+            loop {
+                match chars[*at] {
+                    '\\' => {
+                        out.push(chars[*at]);
+                        out.push(chars[*at + 1]);
+                        *at += 2;
+                    }
+                    '"' => {
+                        *at += 1;
+                        return out;
+                    }
+                    c => {
+                        out.push(c);
+                        *at += 1;
+                    }
+                }
+            }
+        }
+
+        /// Walks one JSON text and records every string value held by a
+        /// key named `id`, with the key path that leads to it.
+        fn walk(
+            chars: &[char],
+            at: &mut usize,
+            path: &mut Vec<String>,
+            out: &mut Vec<(Vec<String>, String)>,
+        ) {
+            skip_whitespace(chars, at);
+            match chars[*at] {
+                '{' => {
+                    *at += 1;
+                    loop {
+                        skip_whitespace(chars, at);
+                        match chars[*at] {
+                            '}' => {
+                                *at += 1;
+                                return;
+                            }
+                            ',' => {
+                                *at += 1;
+                            }
+                            _ => {
+                                let key = read_string(chars, at);
+                                skip_whitespace(chars, at);
+                                assert_eq!(chars[*at], ':');
+                                *at += 1;
+                                skip_whitespace(chars, at);
+                                path.push(key.clone());
+                                if key == "id" && chars[*at] == '"' {
+                                    let value = read_string(chars, at);
+                                    out.push((path.clone(), value));
+                                } else {
+                                    walk(chars, at, path, out);
+                                }
+                                path.pop();
+                            }
+                        }
+                    }
+                }
+                '[' => {
+                    *at += 1;
+                    let mut index = 0usize;
+                    loop {
+                        skip_whitespace(chars, at);
+                        match chars[*at] {
+                            ']' => {
+                                *at += 1;
+                                return;
+                            }
+                            ',' => {
+                                *at += 1;
+                            }
+                            _ => {
+                                path.push(index.to_string());
+                                walk(chars, at, path, out);
+                                path.pop();
+                                index += 1;
+                            }
+                        }
+                    }
+                }
+                '"' => {
+                    read_string(chars, at);
+                }
+                _ => {
+                    while !matches!(chars.get(*at), Some(',' | '}' | ']') | None) {
+                        *at += 1;
+                    }
+                }
+            }
+        }
+
+        fn ids_held_by(json: &str) -> Vec<(Vec<String>, String)> {
+            let chars: Vec<char> = json.chars().collect();
+            let mut out = Vec::new();
+            let mut at = 0;
+            walk(&chars, &mut at, &mut Vec::new(), &mut out);
+            out
+        }
+
+        /// Writes the model, walks the written manifest's extension ids and
+        /// every written schema file's ids with the lexer above, asserts no
+        /// id repeats, then runs the project reader over the same files.
+        fn write_walk_and_load(
+            schemas: &[SchemaModel],
+            extensions: &[Extension],
+            context: &str,
+        ) -> Result<LoadedProject, ProjectSemanticError> {
+            let layout = LayoutSnapshot::new();
+            let files = write_project(&ProjectWriteInput::new(schemas, extensions, &layout))
+                .expect("generated names are path-safe");
+
+            let mut seen: HashMap<String, String> = HashMap::new();
+            let mut held = Vec::new();
+            for (path, id) in ids_held_by(files.manifest()) {
+                if path.first().map(String::as_str) == Some("extensions") {
+                    held.push((MANIFEST_FILE_NAME.to_string(), path.join("/"), id));
+                }
+            }
+            for file in files.schemas() {
+                for (path, id) in ids_held_by(file.contents()) {
+                    held.push((file.path().to_string(), path.join("/"), id));
+                }
+            }
+            for (file, path, id) in held {
+                let place = format!("{file}#{path}");
+                if let Some(first) = seen.insert(id.clone(), place.clone()) {
+                    panic!("{context}: id {id} is held at {first} and again at {place}");
+                }
+            }
+
+            let manifest =
+                validate_project_file(MANIFEST_FILE_NAME, FileKind::Manifest, files.manifest())
+                    .unwrap_or_else(|error| panic!("{context}: manifest invalid: {error:?}"));
+            let mut schema_files = HashMap::new();
+            for file in files.schemas() {
+                let value =
+                    validate_project_file(file.path(), FileKind::ModelFile, file.contents())
+                        .unwrap_or_else(|error| {
+                            panic!("{context}: {} invalid: {error:?}", file.path())
+                        });
+                schema_files.insert(file.path().to_string(), value);
+            }
+            let layout_value =
+                validate_project_file(LAYOUT_FILE_PATH, FileKind::LayoutFile, files.layout())
+                    .unwrap_or_else(|error| panic!("{context}: layout invalid: {error:?}"));
+            load_project(manifest, &schema_files, layout_value)
+        }
+
+        // ---- the reported scenario -------------------------------------
+
+        fn committed_table_then_column(session: &mut EditSessionState) {
+            assert!(session.load_create_table_in("sales"));
+            session.set_name("orders");
+            assert!(session.confirm().is_committed());
+            assert!(session.load_table("sales", "orders"));
+            session.add_column();
+            assert!(session.confirm().is_committed());
+        }
+
+        #[test]
+        fn a_second_session_over_a_saved_model_mints_ids_the_model_does_not_hold() {
+            let mut first = EditSessionState::default();
+            first.apply_live_model(vec![empty_schema("sch_sales", "sales")], Vec::new());
+            committed_table_then_column(&mut first);
+            let saved = write_walk_and_load(
+                first.service().schemas(),
+                first.service().extensions(),
+                "session 1",
+            )
+            .expect("session 1's model loads");
+
+            // A restart: a fresh state over the model the project reloaded.
+            let mut second = EditSessionState::default();
+            second.apply_live_model(saved.schemas().to_vec(), saved.extensions().to_vec());
+            assert!(second.load_create_table_in("sales"));
+            second.set_name("customers");
+            assert!(second.confirm().is_committed());
+
+            write_walk_and_load(
+                second.service().schemas(),
+                second.service().extensions(),
+                "session 2",
+            )
+            .expect("session 2's model loads");
+        }
+
+        // ---- the seed ---------------------------------------------------
+
+        #[test]
+        fn a_draft_suffix_is_the_digits_after_the_last_draft_marker() {
+            let cases: [(&str, u64); 14] = [
+                ("tbl_draft_12", 12),
+                ("tbl_part_draft_7", 7),
+                ("col_draft_0", 0),
+                ("a1_draft_5", 5),
+                ("x7_draft_9", 9),
+                ("a_draft_3_draft_9", 9),
+                ("a_draft_9_draft_3", 3),
+                ("sch_sales", 0),
+                ("x_draft_", 0),
+                ("x_draft_abc", 0),
+                ("x_draft_+5", 0),
+                ("x_draft_4294967295", 4_294_967_295),
+                ("x_draft_4294967296", 0),
+                ("7_draft_x", 0),
+            ];
+            for (id, expected) in cases {
+                assert_eq!(draft_suffix(id), expected, "suffix of {id}");
+            }
+        }
+
+        /// A model whose only entity holding the highest draft id is the
+        /// one `create` makes, at number 40, over a base every other id of
+        /// which is below 10.
+        fn model_with_one_entity_at_forty(
+            create: impl FnOnce(&mut EditSessionState),
+        ) -> (Vec<SchemaModel>, Vec<Extension>) {
+            let mut builder = EditSessionState::default();
+            builder.apply_live_model(vec![empty_schema("sch_sales", "sales")], Vec::new());
+            assert!(builder.load_create_table_in("sales"));
+            builder.set_name("orders");
+            assert!(builder.confirm().is_committed());
+            assert!(builder.load_create_materialized_view("sales"));
+            builder.set_name("totals");
+            assert!(builder.confirm().is_committed());
+            assert!(builder.draft_seq < 10);
+
+            builder.draft_seq = 39;
+            create(&mut builder);
+            assert_eq!(builder.draft_seq, 40);
+            (
+                builder.service().schemas().to_vec(),
+                builder.service().extensions().to_vec(),
+            )
+        }
+
+        #[test]
+        fn a_session_seeds_its_counter_from_the_highest_draft_id_in_every_family() {
+            type Create = fn(&mut EditSessionState);
+            let families: [(&str, Create); 18] = [
+                ("extension", |s| {
+                    s.load_create_extension();
+                    s.set_install_schema("sales");
+                    assert!(s.confirm().is_committed());
+                }),
+                ("schema", |s| {
+                    s.load_create_schema();
+                    s.set_name("other");
+                    assert!(s.confirm().is_committed());
+                }),
+                ("sequence", |s| {
+                    assert!(s.load_create_sequence("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("enum", |s| {
+                    assert!(s.load_create_enum("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("domain", |s| {
+                    assert!(s.load_create_domain("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("composite", |s| {
+                    assert!(s.load_create_composite("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("table", |s| {
+                    assert!(s.load_create_table_in("sales"));
+                    s.set_name("second");
+                    assert!(s.confirm().is_committed());
+                }),
+                ("column", |s| {
+                    assert!(s.load_table("sales", "orders"));
+                    s.add_column();
+                    assert!(s.confirm().is_committed());
+                }),
+                ("constraint", |s| {
+                    assert!(s.load_create_constraint("sales", "orders"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("table index", |s| {
+                    assert!(s.load_create_index("sales", "orders"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("trigger", |s| {
+                    assert!(s.load_create_trigger("sales", "orders"));
+                    s.set_trigger_function_external(true);
+                    assert!(s.confirm().is_committed());
+                }),
+                ("policy", |s| {
+                    assert!(s.load_create_rls_policy("sales", "orders"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("view", |s| {
+                    assert!(s.load_create_view("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("materialized view", |s| {
+                    assert!(s.load_create_materialized_view("sales"));
+                    s.set_name("other_totals");
+                    assert!(s.confirm().is_committed());
+                }),
+                ("materialized view index", |s| {
+                    assert!(s.load_materialized_view("sales", "totals"));
+                    s.add_mat_view_index();
+                    assert!(s.confirm().is_committed());
+                }),
+                ("function", |s| {
+                    assert!(s.load_create_function("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("procedure", |s| {
+                    assert!(s.load_create_procedure("sales"));
+                    assert!(s.confirm().is_committed());
+                }),
+                ("partition", |s| {
+                    assert!(s.load_create_partition("sales", "orders"));
+                    assert!(s.confirm().is_committed());
+                }),
+            ];
+
+            for (family, create) in families {
+                let (schemas, extensions) = model_with_one_entity_at_forty(create);
+                assert_eq!(
+                    highest_draft_suffix(&schemas, &extensions),
+                    40,
+                    "{family}: the helper reads the family's id"
+                );
+
+                let mut via_new = EditSessionState::new(EditOperationService::new(
+                    schemas.clone(),
+                    extensions.clone(),
+                ));
+                assert_eq!(via_new.draft_seq, 40, "{family}: seeded by new()");
+                via_new.load_create_schema();
+                assert_eq!(via_new.draft_seq, 41, "{family}: the next id is 41");
+
+                let mut via_apply = EditSessionState::default();
+                via_apply.apply_live_model(schemas, extensions);
+                assert_eq!(
+                    via_apply.draft_seq, 40,
+                    "{family}: seeded by apply_live_model()"
+                );
+                via_apply.load_create_schema();
+                assert_eq!(via_apply.draft_seq, 41, "{family}: the next id is 41");
+            }
+        }
+
+        #[test]
+        fn seeding_never_lowers_the_counter() {
+            let (schemas, extensions) = model_with_one_entity_at_forty(|s| {
+                assert!(s.load_create_sequence("sales"));
+                assert!(s.confirm().is_committed());
+            });
+            let mut session = EditSessionState {
+                draft_seq: 75,
+                ..EditSessionState::default()
+            };
+            session.apply_live_model(schemas.clone(), extensions.clone());
+            assert_eq!(session.draft_seq, 75);
+
+            let mut lower = EditSessionState::new(EditOperationService::new(schemas, extensions));
+            lower.draft_seq = 75;
+            lower.apply_live_model(Vec::new(), Vec::new());
+            assert_eq!(lower.draft_seq, 75);
+        }
+
+        // ---- the driven range ------------------------------------------
+
+        struct Rng(u64);
+
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next() % bound as u64) as usize
+            }
+        }
+
+        #[derive(Default)]
+        struct Tally {
+            sessions: usize,
+            creates: usize,
+            by_kind: [usize; CREATE_KINDS],
+        }
+
+        impl Tally {
+            fn absorb(&mut self, other: Tally) {
+                self.sessions += other.sessions;
+                self.creates += other.creates;
+                for (total, count) in self.by_kind.iter_mut().zip(other.by_kind) {
+                    *total += count;
+                }
+            }
+        }
+
+        /// A script's model never holds more than this many schemas, which
+        /// keeps every project reload (one schema file each) cheap.
+        const MAX_SCHEMAS: usize = 3;
+
+        fn fresh_name(counter: &mut u64) -> String {
+            *counter += 1;
+            format!("n{counter}")
+        }
+
+        fn tables_of(session: &EditSessionState) -> Vec<(String, String)> {
+            session
+                .service()
+                .schemas()
+                .iter()
+                .flat_map(|schema| {
+                    schema.tables().iter().map(|table| {
+                        (
+                            schema.name().as_str().to_string(),
+                            table.name().as_str().to_string(),
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        fn schema_names_of(session: &EditSessionState) -> Vec<String> {
+            session
+                .service()
+                .schemas()
+                .iter()
+                .map(|schema| schema.name().as_str().to_string())
+                .collect()
+        }
+
+        /// One random create of `kind`. `None` when the live model has no
+        /// parent for it; otherwise whether the commit went through.
+        fn create_of_kind(
+            session: &mut EditSessionState,
+            kind: usize,
+            rng: &mut Rng,
+            counter: &mut u64,
+        ) -> Option<bool> {
+            let schemas = schema_names_of(session);
+            let tables = tables_of(session);
+            let schema = (!schemas.is_empty()).then(|| schemas[rng.below(schemas.len())].clone());
+            let table = (!tables.is_empty()).then(|| tables[rng.below(tables.len())].clone());
+            let opened = match kind {
+                0 => {
+                    if schemas.len() >= MAX_SCHEMAS {
+                        return None;
+                    }
+                    session.load_create_schema();
+                    true
+                }
+                1 => session.load_create_table_in(&schema?),
+                2 => {
+                    let (s, t) = table?;
+                    session.load_create_constraint(&s, &t)
+                }
+                3 => {
+                    let (s, t) = table?;
+                    session.load_create_index(&s, &t)
+                }
+                4 => session.load_create_view(&schema?),
+                5 => session.load_create_materialized_view(&schema?),
+                6 => session.load_create_function(&schema?),
+                7 => session.load_create_procedure(&schema?),
+                8 => {
+                    let (s, t) = table?;
+                    let opened = session.load_create_trigger(&s, &t);
+                    // The default function names nothing in the model, so the
+                    // reference is an external one the model does not hold.
+                    session.set_trigger_function_external(true);
+                    opened
+                }
+                9 => session.load_create_sequence(&schema?),
+                10 => session.load_create_enum(&schema?),
+                11 => session.load_create_domain(&schema?),
+                12 => session.load_create_composite(&schema?),
+                13 => {
+                    let install_schema = schema?;
+                    session.load_create_extension();
+                    session.set_install_schema(install_schema);
+                    true
+                }
+                14 => {
+                    let (s, t) = table?;
+                    session.load_create_rls_policy(&s, &t)
+                }
+                _ => unreachable!("kind is below CREATE_KINDS"),
+            };
+            if !opened {
+                return None;
+            }
+            session.set_name(fresh_name(counter));
+            Some(session.confirm().is_committed())
+        }
+
+        fn add_column_to_a_table(session: &mut EditSessionState, rng: &mut Rng, counter: &mut u64) {
+            let tables = tables_of(session);
+            if tables.is_empty() {
+                return;
+            }
+            let (schema, table) = &tables[rng.below(tables.len())];
+            if !session.load_table(schema, table) {
+                return;
+            }
+            session.add_column();
+            let last = session.column_count() - 1;
+            session.set_column_name(last, fresh_name(counter));
+            let _ = session.confirm();
+        }
+
+        fn run_script(seed: u64, tally: &mut Tally) {
+            let mut rng = Rng(seed);
+            let mut counter = 0u64;
+            let mut schemas = vec![empty_schema("sch_seed", "seed")];
+            let mut extensions = Vec::new();
+            let sessions = 2 + rng.below(4);
+            for session_number in 0..sessions {
+                let context = format!("seed {seed}, session {}", session_number + 1);
+                let mut session = EditSessionState::default();
+                session.apply_live_model(schemas, extensions);
+                let wanted = 10 + rng.below(4);
+                let mut created = 0;
+                let mut attempts = 0;
+                while created < wanted {
+                    attempts += 1;
+                    assert!(attempts < 500, "{context}: creates keep failing");
+                    match rng.below(CREATE_KINDS + 3) {
+                        kind if kind < CREATE_KINDS => {
+                            if let Some(true) =
+                                create_of_kind(&mut session, kind, &mut rng, &mut counter)
+                            {
+                                created += 1;
+                                tally.creates += 1;
+                                tally.by_kind[kind] += 1;
+                            }
+                        }
+                        kind if kind == CREATE_KINDS => {
+                            add_column_to_a_table(&mut session, &mut rng, &mut counter);
+                        }
+                        kind if kind == CREATE_KINDS + 1 => {
+                            session.undo();
+                        }
+                        _ => {
+                            session.redo();
+                        }
+                    }
+                }
+                let loaded = write_walk_and_load(
+                    session.service().schemas(),
+                    session.service().extensions(),
+                    &context,
+                )
+                .unwrap_or_else(|error| panic!("{context}: the project is refused: {error:?}"));
+                schemas = loaded.schemas().to_vec();
+                extensions = loaded.extensions().to_vec();
+                tally.sessions += 1;
+            }
+        }
+
+        #[test]
+        fn every_session_over_a_reloaded_model_mints_unique_ids_over_a_seeded_range() {
+            const SCRIPTS: u64 = 1_000;
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |count| count.get())
+                .min(8) as u64;
+            let mut tally = Tally::default();
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|worker| {
+                        scope.spawn(move || {
+                            let mut part = Tally::default();
+                            for script in (worker..SCRIPTS).step_by(threads as usize) {
+                                run_script(0x5EED_0000 + script, &mut part);
+                            }
+                            part
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    tally.absorb(worker.join().expect("a script panicked"));
+                }
+            });
+            assert!(tally.sessions >= 2_000, "sessions: {}", tally.sessions);
+            assert!(tally.creates >= 20_000, "creates: {}", tally.creates);
+            for (kind, count) in tally.by_kind.iter().enumerate() {
+                assert!(*count > 0, "no {} create ever committed", KIND_LABELS[kind]);
+            }
+        }
+
+        #[test]
+        fn the_walk_reports_a_duplicate_id_the_oracle_is_built_to_see() {
+            let mut first = EditSessionState::default();
+            first.apply_live_model(vec![empty_schema("sch_sales", "sales")], Vec::new());
+            committed_table_then_column(&mut first);
+            let mut second = EditSessionState::default();
+            second.apply_live_model(
+                first.service().schemas().to_vec(),
+                first.service().extensions().to_vec(),
+            );
+            // Force the collision the seeding prevents.
+            second.draft_seq = 0;
+            assert!(second.load_create_table_in("sales"));
+            second.set_name("customers");
+            assert!(second.confirm().is_committed());
+
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_walk_and_load(
+                    second.service().schemas(),
+                    second.service().extensions(),
+                    "forced",
+                )
+                .map(|_| ())
+            }));
+            assert!(
+                outcome.is_err(),
+                "a model holding tbl_draft_1 twice must fail the walk"
+            );
+        }
     }
 }

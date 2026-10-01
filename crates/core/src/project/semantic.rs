@@ -463,16 +463,28 @@ fn validate_foreign_key_reference(
     Ok(())
 }
 
-fn validate_entity_ids(
+/// Visits every id-bearing entity of a project once, in the loader's
+/// order: extensions first (located in `manifest.json`), then per schema
+/// (located in its file label) the schema itself, its sequences, enum,
+/// domain and composite types, its tables with their columns,
+/// constraints, indexes, triggers and RLS policies, its views, its
+/// materialized views with their indexes, its functions and its
+/// procedures. `visitor` receives the id, the file label and the JSON
+/// pointer of the `id` field; the first `Err` it returns stops the walk
+/// and is returned.
+///
+/// This is the one place the id-bearing families are listed. The loader's
+/// duplicate check (`validate_entity_ids`) and the editor's draft-id
+/// minting both walk through it, so a family added to the model is added
+/// here once.
+pub fn visit_entity_ids<E>(
     schemas: &[SchemaModel],
     schema_file_paths: &[String],
     extensions: &[Extension],
-) -> Result<(), ProjectSemanticError> {
-    let mut locations = HashMap::new();
-
+    mut visitor: impl FnMut(&EntityId, &str, String) -> Result<(), E>,
+) -> Result<(), E> {
     for (extension_index, extension) in extensions.iter().enumerate() {
-        record_entity_id(
-            &mut locations,
+        visitor(
             extension.id(),
             "manifest.json",
             format!("/extensions/{extension_index}/id"),
@@ -480,35 +492,31 @@ fn validate_entity_ids(
     }
 
     for (schema, file_path) in schemas.iter().zip(schema_file_paths) {
-        record_entity_id(&mut locations, schema.id(), file_path, "/id".to_string())?;
+        visitor(schema.id(), file_path, "/id".to_string())?;
 
         for (sequence_index, sequence) in schema.sequences().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 sequence.id(),
                 file_path,
                 format!("/sequences/{sequence_index}/id"),
             )?;
         }
         for (enum_index, enum_type) in schema.enum_types().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 enum_type.id(),
                 file_path,
                 format!("/enumTypes/{enum_index}/id"),
             )?;
         }
         for (domain_index, domain_type) in schema.domain_types().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 domain_type.id(),
                 file_path,
                 format!("/domainTypes/{domain_index}/id"),
             )?;
         }
         for (composite_index, composite_type) in schema.composite_types().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 composite_type.id(),
                 file_path,
                 format!("/compositeTypes/{composite_index}/id"),
@@ -516,47 +524,37 @@ fn validate_entity_ids(
         }
         for (table_index, table) in schema.tables().iter().enumerate() {
             let table_path = format!("/tables/{table_index}");
-            record_entity_id(
-                &mut locations,
-                table.id(),
-                file_path,
-                format!("{table_path}/id"),
-            )?;
+            visitor(table.id(), file_path, format!("{table_path}/id"))?;
             for (column_index, column) in table.columns().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     column.id(),
                     file_path,
                     format!("{table_path}/columns/{column_index}/id"),
                 )?;
             }
             for (constraint_index, constraint) in table.constraints().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     constraint.id(),
                     file_path,
                     format!("{table_path}/constraints/{constraint_index}/id"),
                 )?;
             }
             for (index_index, index) in table.indexes().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     index.id(),
                     file_path,
                     format!("{table_path}/indexes/{index_index}/id"),
                 )?;
             }
             for (trigger_index, trigger) in table.triggers().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     trigger.id(),
                     file_path,
                     format!("{table_path}/triggers/{trigger_index}/id"),
                 )?;
             }
             for (policy_index, policy) in table.rls_policies().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     policy.id(),
                     file_path,
                     format!("{table_path}/rlsPolicies/{policy_index}/id"),
@@ -564,24 +562,13 @@ fn validate_entity_ids(
             }
         }
         for (view_index, view) in schema.views().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
-                view.id(),
-                file_path,
-                format!("/views/{view_index}/id"),
-            )?;
+            visitor(view.id(), file_path, format!("/views/{view_index}/id"))?;
         }
         for (view_index, materialized_view) in schema.materialized_views().iter().enumerate() {
             let view_path = format!("/materializedViews/{view_index}");
-            record_entity_id(
-                &mut locations,
-                materialized_view.id(),
-                file_path,
-                format!("{view_path}/id"),
-            )?;
+            visitor(materialized_view.id(), file_path, format!("{view_path}/id"))?;
             for (index_index, index) in materialized_view.indexes().iter().enumerate() {
-                record_entity_id(
-                    &mut locations,
+                visitor(
                     index.id(),
                     file_path,
                     format!("{view_path}/indexes/{index_index}/id"),
@@ -589,16 +576,14 @@ fn validate_entity_ids(
             }
         }
         for (function_index, function) in schema.functions().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 function.id(),
                 file_path,
                 format!("/functions/{function_index}/id"),
             )?;
         }
         for (procedure_index, procedure) in schema.procedures().iter().enumerate() {
-            record_entity_id(
-                &mut locations,
+            visitor(
                 procedure.id(),
                 file_path,
                 format!("/procedures/{procedure_index}/id"),
@@ -607,6 +592,20 @@ fn validate_entity_ids(
     }
 
     Ok(())
+}
+
+fn validate_entity_ids(
+    schemas: &[SchemaModel],
+    schema_file_paths: &[String],
+    extensions: &[Extension],
+) -> Result<(), ProjectSemanticError> {
+    let mut locations = HashMap::new();
+    visit_entity_ids(
+        schemas,
+        schema_file_paths,
+        extensions,
+        |id, file_path, json_path| record_entity_id(&mut locations, id, file_path, json_path),
+    )
 }
 
 fn validate_references(
