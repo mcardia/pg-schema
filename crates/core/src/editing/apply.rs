@@ -10057,4 +10057,461 @@ mod tests {
         );
         assert!(schemas[0].tables().is_empty());
     }
+
+    /// PostgreSQL 17's `pg_get_keywords()` as `word:catcode` pairs, dumped
+    /// from a live server (`U` unreserved, `C` column name, `T` type or
+    /// function name, `R` reserved).
+    const PG17_KEYWORDS: &str = "abort:U absent:U absolute:U access:U action:U add:U admin:U after:U aggregate:U \
+         all:R also:U alter:U always:U analyse:R analyze:R and:R any:R array:R as:R asc:R \
+         asensitive:U assertion:U assignment:U asymmetric:R at:U atomic:U attach:U \
+         attribute:U authorization:T backward:U before:U begin:U between:C bigint:C binary:T \
+         bit:C boolean:C both:R breadth:U by:U cache:U call:U called:U cascade:U cascaded:U \
+         case:R cast:R catalog:U chain:U char:C character:C characteristics:U check:R \
+         checkpoint:U class:U close:U cluster:U coalesce:C collate:R collation:T column:R \
+         columns:U comment:U comments:U commit:U committed:U compression:U concurrently:T \
+         conditional:U configuration:U conflict:U connection:U constraint:R constraints:U \
+         content:U continue:U conversion:U copy:U cost:U create:R cross:T csv:U cube:U \
+         current:U current_catalog:R current_date:R current_role:R current_schema:T \
+         current_time:R current_timestamp:R current_user:R cursor:U cycle:U data:U \
+         database:U day:U deallocate:U dec:C decimal:C declare:U default:R defaults:U \
+         deferrable:R deferred:U definer:U delete:U delimiter:U delimiters:U depends:U \
+         depth:U desc:R detach:U dictionary:U disable:U discard:U distinct:R do:R document:U \
+         domain:U double:U drop:U each:U else:R empty:U enable:U encoding:U encrypted:U \
+         end:R enum:U error:U escape:U event:U except:R exclude:U excluding:U exclusive:U \
+         execute:U exists:C explain:U expression:U extension:U external:U extract:C false:R \
+         family:U fetch:R filter:U finalize:U first:U float:C following:U for:R force:U \
+         foreign:R format:U forward:U freeze:T from:R full:T function:U functions:U \
+         generated:U global:U grant:R granted:U greatest:C group:R grouping:C groups:U \
+         handler:U having:R header:U hold:U hour:U identity:U if:U ilike:T immediate:U \
+         immutable:U implicit:U import:U in:R include:U including:U increment:U indent:U \
+         index:U indexes:U inherit:U inherits:U initially:R inline:U inner:T inout:C input:U \
+         insensitive:U insert:U instead:U int:C integer:C intersect:R interval:C into:R \
+         invoker:U is:T isnull:T isolation:U join:T json:C json_array:C json_arrayagg:C \
+         json_exists:C json_object:C json_objectagg:C json_query:C json_scalar:C \
+         json_serialize:C json_table:C json_value:C keep:U key:U keys:U label:U language:U \
+         large:U last:U lateral:R leading:R leakproof:U least:C left:T level:U like:T \
+         limit:R listen:U load:U local:U localtime:R localtimestamp:R location:U lock:U \
+         locked:U logged:U mapping:U match:U matched:U materialized:U maxvalue:U merge:U \
+         merge_action:C method:U minute:U minvalue:U mode:U month:U move:U name:U names:U \
+         national:C natural:T nchar:C nested:U new:U next:U nfc:U nfd:U nfkc:U nfkd:U no:U \
+         none:C normalize:C normalized:U not:R nothing:U notify:U notnull:T nowait:U null:R \
+         nullif:C nulls:U numeric:C object:U of:U off:U offset:R oids:U old:U omit:U on:R \
+         only:R operator:U option:U options:U or:R order:R ordinality:U others:U out:C \
+         outer:T over:U overlaps:T overlay:C overriding:U owned:U owner:U parallel:U \
+         parameter:U parser:U partial:U partition:U passing:U password:U path:U placing:R \
+         plan:U plans:U policy:U position:C preceding:U precision:C prepare:U prepared:U \
+         preserve:U primary:R prior:U privileges:U procedural:U procedure:U procedures:U \
+         program:U publication:U quote:U quotes:U range:U read:U real:C reassign:U recheck:U \
+         recursive:U ref:U references:R referencing:U refresh:U reindex:U relative:U \
+         release:U rename:U repeatable:U replace:U replica:U reset:U restart:U restrict:U \
+         return:U returning:R returns:U revoke:U right:T role:U rollback:U rollup:U \
+         routine:U routines:U row:C rows:U rule:U savepoint:U scalar:U schema:U schemas:U \
+         scroll:U search:U second:U security:U select:R sequence:U sequences:U \
+         serializable:U server:U session:U session_user:R set:U setof:C sets:U share:U \
+         show:U similar:T simple:U skip:U smallint:C snapshot:U some:R source:U sql:U \
+         stable:U standalone:U start:U statement:U statistics:U stdin:U stdout:U storage:U \
+         stored:U strict:U string:U strip:U subscription:U substring:C support:U symmetric:R \
+         sysid:U system:U system_user:R table:R tables:U tablesample:T tablespace:U target:U \
+         temp:U template:U temporary:U text:U then:R ties:U time:C timestamp:C to:R \
+         trailing:R transaction:U transform:U treat:C trigger:U trim:C true:R truncate:U \
+         trusted:U type:U types:U uescape:U unbounded:U uncommitted:U unconditional:U \
+         unencrypted:U union:R unique:R unknown:U unlisten:U unlogged:U until:U update:U \
+         user:R using:R vacuum:U valid:U validate:U validator:U value:U values:C varchar:C \
+         variadic:R varying:U verbose:T version:U view:U views:U volatile:U when:R where:R \
+         whitespace:U window:R with:R within:U without:U work:U wrapper:U write:U xml:U \
+         xmlattributes:C xmlconcat:C xmlelement:C xmlexists:C xmlforest:C xmlnamespaces:C \
+         xmlparse:C xmlpi:C xmlroot:C xmlserialize:C xmltable:C year:U yes:U zone:U ";
+
+    /// Whether PostgreSQL's `quote_identifier()` prints `candidate` bare,
+    /// written from that function's rule and the keyword dump above rather
+    /// than from the production predicate: a leading `a-z` or `_`, then only
+    /// `a-z`, `0-9` and `_`, and not a keyword of any category but `U`.
+    fn quote_ident_leaves_bare(candidate: &str) -> bool {
+        let mut chars = candidate.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        let lexically_safe = (first.is_ascii_lowercase() || first == '_')
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        lexically_safe
+            && !PG17_KEYWORDS.split_whitespace().any(|entry| {
+                entry
+                    .split_once(':')
+                    .is_some_and(|(word, category)| word == candidate && category != "U")
+            })
+    }
+
+    const PARTITION_KEY_COLUMNS: [&str; 3] = ["region", "created_on", "tenant"];
+
+    fn partition_key_membership() -> PartitionMembership {
+        PartitionMembership::new(
+            Reference::new("sales.orders", false).unwrap(),
+            "FOR VALUES FROM (0) TO (100)",
+            false,
+        )
+    }
+
+    /// A table with the columns `region`, `created_on`, `tenant` and `id`,
+    /// partitioned by the first `key_len` of them. `renamed` gives the new
+    /// name of one key column, by position.
+    fn partition_keyed_table(
+        table_id: &str,
+        table_name: &str,
+        key_len: usize,
+        renamed: Option<(usize, &str)>,
+        membership: Option<PartitionMembership>,
+    ) -> Table {
+        let mut columns: Vec<Column> = PARTITION_KEY_COLUMNS
+            .iter()
+            .enumerate()
+            .map(|(position, original)| {
+                let column_name = match renamed {
+                    Some((renamed_position, new_name)) if renamed_position == position => new_name,
+                    _ => original,
+                };
+                simple_column(&format!("{table_id}_col{position}"), column_name)
+            })
+            .collect();
+        columns.push(simple_column(&format!("{table_id}_col_id"), "id"));
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            columns,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            Some(crate::model::Partitioning::new(
+                crate::model::PartitionStrategy::Range,
+                PARTITION_KEY_COLUMNS[..key_len]
+                    .iter()
+                    .map(|entry| (*entry).to_owned())
+                    .collect(),
+            )),
+            membership,
+        )
+    }
+
+    /// A partitioned parent, a sub-partitioned partition of it, and an
+    /// unrelated table, all in schema `sales`.
+    fn partition_key_world(key_len: usize) -> Vec<SchemaModel> {
+        vec![with_tables(
+            &empty_schema_model("sch_sales", "sales", None),
+            vec![
+                partition_keyed_table("tbl_orders", "orders", key_len, None, None),
+                partition_keyed_table(
+                    "tbl_orders_p",
+                    "orders_p",
+                    key_len,
+                    None,
+                    Some(partition_key_membership()),
+                ),
+                simple_table(
+                    "tbl_invoices",
+                    "invoices",
+                    vec![simple_column("tbl_invoices_col_id", "id")],
+                ),
+            ],
+        )]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PartitionKeyEntryPoint {
+        Column,
+        Table,
+        Partition,
+    }
+
+    const PARTITION_KEY_ENTRY_POINTS: [PartitionKeyEntryPoint; 3] = [
+        PartitionKeyEntryPoint::Column,
+        PartitionKeyEntryPoint::Table,
+        PartitionKeyEntryPoint::Partition,
+    ];
+
+    /// The operation renaming key column `position`, and the id of the
+    /// entity that owns the partition key it names.
+    fn partition_key_rename_operation(
+        entry_point: PartitionKeyEntryPoint,
+        key_len: usize,
+        position: usize,
+        new_name: &str,
+    ) -> (EditOperation, &'static str) {
+        let renamed = Some((position, new_name));
+        match entry_point {
+            PartitionKeyEntryPoint::Column => (
+                column_update(
+                    PARTITION_KEY_COLUMNS[position],
+                    "sales",
+                    "orders",
+                    simple_column(&format!("tbl_orders_col{position}"), new_name),
+                ),
+                "tbl_orders",
+            ),
+            PartitionKeyEntryPoint::Table => (
+                table_update(
+                    "orders",
+                    "sales",
+                    partition_keyed_table("tbl_orders", "orders", key_len, renamed, None),
+                ),
+                "tbl_orders",
+            ),
+            PartitionKeyEntryPoint::Partition => (
+                partition_update(
+                    "orders_p",
+                    "sales",
+                    "orders",
+                    partition_keyed_table(
+                        "tbl_orders_p",
+                        "orders_p",
+                        key_len,
+                        renamed,
+                        Some(partition_key_membership()),
+                    ),
+                ),
+                "tbl_orders_p",
+            ),
+        }
+    }
+
+    fn partition_key_of<'a>(schemas: &'a [SchemaModel], table_name: &str) -> &'a [String] {
+        schemas[0]
+            .tables()
+            .iter()
+            .find(|table| table.name().as_str() == table_name)
+            .and_then(Table::partition_key)
+            .unwrap()
+    }
+
+    fn rename_unrelated_invoices_table(service: &mut crate::editing::EditOperationService) {
+        service
+            .apply(&table_update(
+                "invoices",
+                "sales",
+                simple_table(
+                    "tbl_invoices",
+                    "billing",
+                    vec![simple_column("tbl_invoices_col_id", "id")],
+                ),
+            ))
+            .expect("an unrelated table rename must commit");
+    }
+
+    /// Drive one rename of key column `position` and compare the editor's
+    /// verdict with `bare`: a refusal is `UnsupportedRename` on that
+    /// partition-key entry with nothing changed and no history entry; a
+    /// commit rewrites exactly that entry, writes and loads, and undoes and
+    /// redoes exactly. Either way an unrelated rename still commits after.
+    fn drive_partition_key_rename(
+        entry_point: PartitionKeyEntryPoint,
+        key_len: usize,
+        position: usize,
+        new_name: &str,
+        bare: bool,
+    ) {
+        let context =
+            || format!("{entry_point:?} key_len={key_len} position={position} {new_name:?}");
+        let original = partition_key_world(key_len);
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let (operation, owner) =
+            partition_key_rename_operation(entry_point, key_len, position, new_name);
+        let result = service.apply(&operation);
+        let owner_name = if owner == "tbl_orders" {
+            "orders"
+        } else {
+            "orders_p"
+        };
+        if bare {
+            result.unwrap_or_else(|error| panic!("{}: {error:?}", context()));
+            let changed = service.schemas().to_vec();
+            let mut expected: Vec<String> = PARTITION_KEY_COLUMNS[..key_len]
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect();
+            expected[position] = new_name.to_owned();
+            assert_eq!(
+                partition_key_of(&changed, owner_name),
+                expected,
+                "{}",
+                context()
+            );
+            if let Err(error) = write_then_load(&changed) {
+                panic!("{}: {error}", context());
+            }
+            assert!(service.undo(), "{}", context());
+            assert_eq!(service.schemas(), original, "{}", context());
+            assert!(service.redo(), "{}", context());
+            assert_eq!(service.schemas(), changed, "{}", context());
+        } else {
+            let Err(crate::editing::CommitError::Invalid(report)) = result else {
+                panic!("{}: expected a refusal, got {result:?}", context());
+            };
+            assert_eq!(
+                report.diagnostics()[0].kind(),
+                &crate::editing::DiagnosticKind::UnsupportedRename {
+                    entity: owner.into(),
+                    field: format!("partitionKey[{position}]"),
+                },
+                "{}",
+                context()
+            );
+            assert_eq!(service.schemas(), original, "{}", context());
+            assert!(!service.can_undo(), "{}", context());
+        }
+        rename_unrelated_invoices_table(&mut service);
+    }
+
+    /// The `(key length, renamed position)` layouts: sole, first, middle and
+    /// last entry of keys of one to three columns.
+    const PARTITION_KEY_LAYOUTS: [(usize, usize); 6] =
+        [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)];
+
+    fn drive_partition_key_names(names: &[String]) -> usize {
+        let mut cases = 0;
+        for new_name in names {
+            let bare = quote_ident_leaves_bare(new_name);
+            for entry_point in PARTITION_KEY_ENTRY_POINTS {
+                for (key_len, position) in PARTITION_KEY_LAYOUTS {
+                    drive_partition_key_rename(entry_point, key_len, position, new_name, bare);
+                    cases += 1;
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn rename_partition_key_column_refuses_a_new_name_that_would_need_quoting() {
+        let names: Vec<String> = [
+            "CreatedOn",
+            "with space",
+            "select",
+            "between",
+            "a.b",
+            "--dash",
+            "semi;colon",
+            "quo\"te",
+            "abc$def",
+            "ünï",
+            "x), (SELECT 1",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        for name in &names {
+            assert!(!quote_ident_leaves_bare(name), "{name}");
+        }
+        assert_eq!(drive_partition_key_names(&names), names.len() * 18);
+    }
+
+    #[test]
+    fn refused_partition_key_rename_leaves_unrelated_renames_possible() {
+        let original = partition_key_world(2);
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        let (operation, _) =
+            partition_key_rename_operation(PartitionKeyEntryPoint::Column, 2, 1, "quo\"te");
+        assert!(
+            matches!(
+                service.apply(&operation),
+                Err(crate::editing::CommitError::Invalid(_))
+            ),
+            "the quoting rename must be refused"
+        );
+        assert_eq!(service.schemas(), original);
+        service
+            .apply(&column_update(
+                "id",
+                "sales",
+                "orders",
+                simple_column("tbl_orders_col_id", "pk"),
+            ))
+            .expect("an unrelated column rename on the same table must commit");
+        rename_unrelated_invoices_table(&mut service);
+        assert_eq!(
+            partition_key_of(service.schemas(), "orders"),
+            ["region", "created_on"]
+        );
+        write_then_load(service.schemas()).unwrap();
+    }
+
+    #[test]
+    fn rename_partition_key_column_to_a_bare_name_rewrites_the_entry() {
+        for entry_point in PARTITION_KEY_ENTRY_POINTS {
+            drive_partition_key_rename(entry_point, 2, 1, "occurred_on", true);
+        }
+    }
+
+    /// Every keyword PostgreSQL 17 reports, each with a trailing underscore,
+    /// the named quoting examples, and seeded generated names over
+    /// `a-z A-Z 0-9 _ $ space " ' . ; - / * ( )` and ß İ Ω ǅ 漢, one to 63
+    /// bytes, half of them shaped like bare identifiers.
+    fn partition_key_name_corpus() -> Vec<String> {
+        struct SplitMix(u64);
+        impl SplitMix {
+            fn below(&mut self, bound: usize) -> usize {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                usize::try_from(z ^ (z >> 31)).unwrap() % bound
+            }
+        }
+        let full: Vec<char> = ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain("_$ \"'.;-/*()ßİΩǅ漢".chars())
+            .collect();
+        let bare_first: Vec<char> = ('a'..='z').chain(['_']).collect();
+        let bare_rest: Vec<char> = ('a'..='z').chain('0'..='9').chain(['_']).collect();
+        let mut names = std::collections::BTreeSet::new();
+        for entry in PG17_KEYWORDS.split_whitespace() {
+            let word = entry.split_once(':').unwrap().0;
+            names.insert(word.to_owned());
+            names.insert(format!("{word}_"));
+        }
+        let mut random = SplitMix(0x5EED_0010);
+        for index in 0..600 {
+            let target_bytes = 1 + random.below(if index % 5 == 0 { 63 } else { 16 });
+            let mut generated = String::new();
+            while generated.len() < target_bytes {
+                let pool = if index % 2 == 0 {
+                    if generated.is_empty() {
+                        &bare_first
+                    } else {
+                        &bare_rest
+                    }
+                } else {
+                    &full
+                };
+                let next = pool[random.below(pool.len())];
+                if generated.len() + next.len_utf8() > 63 {
+                    break;
+                }
+                generated.push(next);
+            }
+            names.insert(generated);
+        }
+        names
+            .into_iter()
+            .filter(|candidate| {
+                !candidate.trim().is_empty()
+                    && !PARTITION_KEY_COLUMNS.contains(&candidate.as_str())
+                    && candidate != "id"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partition_key_rename_verdict_matches_quote_ident_over_the_driven_range() {
+        let names = partition_key_name_corpus();
+        let accepted = names.iter().filter(|n| quote_ident_leaves_bare(n)).count();
+        assert!(
+            accepted > 1000 && names.len() - accepted > 400,
+            "{accepted} of {}",
+            names.len()
+        );
+        let cases = drive_partition_key_names(&names);
+        assert!(cases >= 12_000, "{cases} cases");
+    }
 }

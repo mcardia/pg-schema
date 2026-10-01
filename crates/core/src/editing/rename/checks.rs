@@ -169,7 +169,20 @@ impl Rename {
                 }
                 if let Some(keys) = table.partition_key() {
                     for (i, key) in keys.iter().enumerate() {
-                        if !names.contains(&key.as_str()) && affected(key) {
+                        // An entry naming a renamed column is rewritten to the
+                        // new name as a bare entry, so it is refused when
+                        // PostgreSQL would print that name quoted. Any other
+                        // entry is refused when its text mentions a renamed
+                        // name.
+                        let refused = match self
+                            .columns
+                            .get(table.id())
+                            .and_then(|renames| renames.get(key))
+                        {
+                            Some(new_name) => !is_bare_identifier(new_name),
+                            None => affected(key),
+                        };
+                        if refused {
                             return Some((
                                 table.id().as_str().into(),
                                 format!("partitionKey[{i}]"),
@@ -464,11 +477,16 @@ pub(super) fn references_sequence_default(
 /// grammar otherwise allows it unquoted after the first character:
 /// confirmed live, `format_type()` quotes a schema named `abc$def`
 /// (`"abc$def".status`) — `quote_identifier()`'s own safety check never
-/// special-cases it. [`Rename::retarget_data_type`] is the only caller:
-/// it grafts a schema name in unquoted, so this is exactly the set of
-/// names that composition can produce correctly — still leaving
-/// unsettled *how* a name outside this set should be quoted, which is
-/// deliberately not this function's job.
+/// special-cases it. It has two callers, and each writes a new name in
+/// unquoted, so this is exactly the set of names those compositions can
+/// produce correctly — still leaving unsettled *how* a name outside this
+/// set should be quoted, which is deliberately not this function's job:
+///
+/// - [`Rename::retarget_data_type`] grafts a renamed schema into a
+///   `dataType`;
+/// - [`Rename::unsupported`]'s partition-key check refuses a column
+///   rename whose new name a `pg_get_partkeydef()` entry would print
+///   quoted, because the entry is rewritten to the bare new name.
 ///
 /// Deliberately not [`crate::editing::validation::validate_identifier`]'s
 /// reserved-word check: that one is scoped, by its own docs, to
