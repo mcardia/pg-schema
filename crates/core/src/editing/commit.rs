@@ -492,14 +492,51 @@ fn apply_delete(
         }
         return Ok(vec![target.clone()]);
     }
-    let changed = cascade(schemas, target);
+    let mut changed = cascade(schemas, target);
     if changed.is_empty() {
         return Err(CommitError::DeleteNoOp {
             kind: target.kind(),
             name: target.name().as_str().to_string(),
         });
     }
+    if target.kind() == EntityKind::Schema {
+        changed.extend(detach_hosted_extensions(extensions, target.name()));
+    }
     Ok(changed)
+}
+
+/// Deleting a schema keeps an extension installed in it, recorded as
+/// installed outside the model (`external`): the state the model had before
+/// the schema existed, which the project reader accepts, and which keeps the
+/// dependency of the surviving objects on the extension represented. The
+/// extension is not a model-internal dependent of the schema, so the impact
+/// analysis neither lists nor cascades it. Returns the detached extensions'
+/// refs, in model order, for the commit's `changed` set.
+fn detach_hosted_extensions(extensions: &mut [Extension], schema: &ObjectName) -> Vec<EntityRef> {
+    let mut detached = Vec::new();
+    for extension in extensions {
+        let install_schema = extension.install_schema();
+        if install_schema.external() || install_schema.qualified_name() != schema.as_str() {
+            continue;
+        }
+        detached.push(
+            EntityRef::new(
+                schema.clone(),
+                extension.name().clone(),
+                EntityKind::Extension,
+            )
+            .expect("an extension ref is schema-scoped"),
+        );
+        *extension = Extension::new(
+            extension.id().clone(),
+            extension.name().clone(),
+            extension.version().clone(),
+            extension.relocatable(),
+            install_schema.with_external(true),
+            extension.comment().map(str::to_owned),
+        );
+    }
+    detached
 }
 
 fn apply_create_or_update(
@@ -1428,5 +1465,344 @@ mod tests {
         );
         assert!(service.undo());
         assert_eq!(service.schemas().len(), 1);
+    }
+
+    fn hosted_extension(
+        extension_id: &str,
+        extension_name: &str,
+        host: &str,
+        external: bool,
+    ) -> Extension {
+        Extension::new(
+            id(extension_id),
+            name(extension_name),
+            ExtensionVersion::new("1.0").unwrap(),
+            true,
+            Reference::new(host, external).unwrap(),
+            None,
+        )
+    }
+
+    fn write_files(
+        schemas: &[SchemaModel],
+        extensions: &[Extension],
+    ) -> crate::project::ProjectFileSet {
+        let layout = crate::layout::LayoutSnapshot::new();
+        crate::project::write_project(&crate::project::ProjectWriteInput::new(
+            schemas, extensions, &layout,
+        ))
+        .expect("write_project accepts the model")
+    }
+
+    /// Read a written file set back through the project reader.
+    fn load_files(file_set: &crate::project::ProjectFileSet) -> Result<(), String> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(file_set.manifest()).map_err(|error| error.to_string())?;
+        let layout: serde_json::Value =
+            serde_json::from_str(file_set.layout()).map_err(|error| error.to_string())?;
+        let mut schema_files = std::collections::HashMap::new();
+        for file in file_set.schemas() {
+            let value: serde_json::Value =
+                serde_json::from_str(file.contents()).map_err(|error| error.to_string())?;
+            schema_files.insert(file.path().to_string(), value);
+        }
+        crate::project::load_project(manifest, &schema_files, layout)
+            .map(|_| ())
+            .map_err(|error| format!("load_project refused the saved model: {error}"))
+    }
+
+    fn manifest_extensions(file_set: &crate::project::ProjectFileSet) -> serde_json::Value {
+        let manifest: serde_json::Value = serde_json::from_str(file_set.manifest()).unwrap();
+        manifest["extensions"].clone()
+    }
+
+    #[test]
+    fn delete_of_a_schema_hosting_an_extension_detaches_it_to_external() {
+        let schemas = vec![
+            schema_with_tables(
+                "sch_public",
+                "public",
+                vec![simple_table(
+                    "tbl_t",
+                    "t",
+                    vec![simple_column("col_id", "id")],
+                )],
+            ),
+            empty_schema("sch_util", "util"),
+        ];
+        let hosted = hosted_extension("ext_citext", "citext", "public", false);
+        let elsewhere = hosted_extension("ext_pgcrypto", "pgcrypto", "util", false);
+        let already_external = hosted_extension("ext_btree_gist", "btree_gist", "public", true);
+        let extensions = vec![hosted.clone(), elsewhere.clone(), already_external.clone()];
+        let mut service = EditOperationService::new(schemas, extensions.clone());
+        let before = write_files(service.schemas(), service.extensions());
+
+        let outcome = service
+            .apply(&EditOperation::Delete(EntityRef::for_schema(name(
+                "public",
+            ))))
+            .unwrap();
+
+        let detached = hosted_extension("ext_citext", "citext", "public", true);
+        assert_eq!(
+            service.extensions(),
+            &[detached.clone(), elsewhere, already_external]
+        );
+        assert!(outcome.changed().contains(
+            &EntityRef::new(name("public"), name("citext"), EntityKind::Extension).unwrap()
+        ));
+        assert_eq!(
+            outcome
+                .changed()
+                .iter()
+                .filter(|entity| entity.kind() == EntityKind::Extension)
+                .count(),
+            1
+        );
+        let after = write_files(service.schemas(), service.extensions());
+        load_files(&after).unwrap();
+
+        assert!(service.undo());
+        assert_eq!(service.extensions(), &extensions[..]);
+        assert_eq!(write_files(service.schemas(), service.extensions()), before);
+        assert!(service.redo());
+        assert_eq!(service.extensions()[0], detached);
+        assert_eq!(write_files(service.schemas(), service.extensions()), after);
+    }
+
+    #[test]
+    fn delete_of_a_schema_without_a_hosted_extension_leaves_extensions_alone() {
+        let extension = hosted_extension("ext_pgcrypto", "pgcrypto", "util", false);
+        let mut service = EditOperationService::new(
+            vec![
+                empty_schema("sch_public", "public"),
+                empty_schema("sch_util", "util"),
+            ],
+            vec![extension.clone()],
+        );
+
+        let outcome = service
+            .apply(&EditOperation::Delete(EntityRef::for_schema(name(
+                "public",
+            ))))
+            .unwrap();
+
+        assert_eq!(service.extensions(), &[extension]);
+        assert!(
+            outcome
+                .changed()
+                .iter()
+                .all(|entity| entity.kind() != EntityKind::Extension)
+        );
+    }
+
+    #[test]
+    fn delete_of_a_table_named_like_a_host_schema_leaves_extensions_alone() {
+        let extension = hosted_extension("ext_citext", "citext", "util", false);
+        let mut service = EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_public",
+                    "public",
+                    vec![simple_table(
+                        "tbl_util",
+                        "util",
+                        vec![simple_column("col_id", "id")],
+                    )],
+                ),
+                empty_schema("sch_util", "util"),
+            ],
+            vec![extension.clone()],
+        );
+        let target = EntityRef::new(name("public"), name("util"), EntityKind::Table).unwrap();
+
+        let outcome = service.apply(&EditOperation::Delete(target)).unwrap();
+
+        assert_eq!(service.extensions(), &[extension]);
+        assert!(
+            outcome
+                .changed()
+                .iter()
+                .all(|entity| entity.kind() != EntityKind::Extension)
+        );
+    }
+
+    #[test]
+    fn delete_of_a_missing_schema_does_not_touch_extensions() {
+        let extension = hosted_extension("ext_citext", "citext", "public", false);
+        let mut service = EditOperationService::new(
+            vec![empty_schema("sch_util", "util")],
+            vec![extension.clone()],
+        );
+
+        let error = expect_delete_noop(service.apply(&EditOperation::Delete(
+            EntityRef::for_schema(name("public")),
+        )));
+
+        assert!(matches!(error, CommitError::DeleteNoOp { .. }));
+        assert_eq!(service.extensions(), &[extension]);
+        assert_eq!(service.history().len(), 1);
+    }
+
+    const HOST_POOL: [&str; 4] = ["public", "util", "a.b", "Mixed"];
+
+    /// Where one generated extension is installed: in a modeled schema
+    /// (internal), under the name of a modeled schema with the external
+    /// flag set, or under a name no modeled schema carries (external).
+    #[derive(Debug, Clone, Copy)]
+    enum Host {
+        Internal(usize),
+        ExternalNamed(usize),
+        ExternalAbsent,
+    }
+
+    fn host_options() -> Vec<Host> {
+        let mut hosts: Vec<Host> = (0..HOST_POOL.len()).map(Host::Internal).collect();
+        hosts.extend((0..HOST_POOL.len()).map(Host::ExternalNamed));
+        hosts.push(Host::ExternalAbsent);
+        hosts
+    }
+
+    fn generated_extension(index: usize, host: Host) -> Extension {
+        const NAMES: [&str; 3] = ["citext", "pgcrypto", "btree_gist"];
+        let (host_name, external) = match host {
+            Host::Internal(pool) => (HOST_POOL[pool], false),
+            Host::ExternalNamed(pool) => (HOST_POOL[pool], true),
+            Host::ExternalAbsent => ("absent", true),
+        };
+        hosted_extension(&format!("ext_{index}"), NAMES[index], host_name, external)
+    }
+
+    fn pool_schemas() -> Vec<SchemaModel> {
+        HOST_POOL
+            .iter()
+            .enumerate()
+            .map(|(index, schema_name)| {
+                schema_with_tables(
+                    &format!("sch_{index}"),
+                    schema_name,
+                    vec![simple_table(
+                        &format!("tbl_{index}"),
+                        "t",
+                        vec![simple_column(&format!("col_{index}"), "id")],
+                    )],
+                )
+            })
+            .collect()
+    }
+
+    /// The independent oracle: the saved manifest's `extensions` array
+    /// before the delete, with each internal extension whose
+    /// `installSchema` names the deleted schema flipped to external.
+    fn expected_extensions(before: &serde_json::Value, deleted: &str) -> serde_json::Value {
+        let mut expected = before.clone();
+        for extension in expected.as_array_mut().unwrap() {
+            let install = &mut extension["installSchema"];
+            if install["external"] == false && install["qualifiedName"] == deleted {
+                install["external"] = serde_json::Value::Bool(true);
+            }
+        }
+        expected
+    }
+
+    /// The reader's rule, restated from the saved manifest alone: an
+    /// internal install schema must be a saved schema, and an external
+    /// one must not be.
+    fn reader_accepts(
+        extensions: &serde_json::Value,
+        schema_names: &std::collections::HashSet<&str>,
+    ) -> bool {
+        extensions.as_array().unwrap().iter().all(|extension| {
+            let install = &extension["installSchema"];
+            let present = schema_names.contains(install["qualifiedName"].as_str().unwrap());
+            present == (install["external"] == false)
+        })
+    }
+
+    #[test]
+    fn deleting_each_schema_detaches_exactly_the_hosted_extensions_over_the_driven_range() {
+        let hosts = host_options();
+        let mut cases = 0usize;
+        let mut loaded = 0usize;
+        let mut detached_cases = 0usize;
+        for first in &hosts {
+            for second in &hosts {
+                for third in &hosts {
+                    let extensions: Vec<Extension> = [first, second, third]
+                        .iter()
+                        .enumerate()
+                        .map(|(index, host)| generated_extension(index, **host))
+                        .collect();
+                    let schemas = pool_schemas();
+                    let before = write_files(&schemas, &extensions);
+                    let before_extensions = manifest_extensions(&before);
+                    for target_name in HOST_POOL.iter().chain(std::iter::once(&"missing")) {
+                        cases += 1;
+                        let mut service =
+                            EditOperationService::new(schemas.clone(), extensions.clone());
+                        let result = service.apply(&EditOperation::Delete(EntityRef::for_schema(
+                            name(target_name),
+                        )));
+                        let context = format!("{extensions:?} delete {target_name}");
+                        if *target_name == "missing" {
+                            assert!(
+                                matches!(result, Err(CommitError::DeleteNoOp { .. })),
+                                "{context}"
+                            );
+                            assert_eq!(service.extensions(), &extensions[..], "{context}");
+                            continue;
+                        }
+                        let outcome = result.unwrap_or_else(|error| panic!("{context}: {error}"));
+                        let after = write_files(service.schemas(), service.extensions());
+                        let expected = expected_extensions(&before_extensions, target_name);
+                        assert_eq!(manifest_extensions(&after), expected, "{context}");
+                        let hosted_count = before_extensions
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|extension| {
+                                extension["installSchema"]["external"] == false
+                                    && extension["installSchema"]["qualifiedName"] == *target_name
+                            })
+                            .count();
+                        let reported = outcome
+                            .changed()
+                            .iter()
+                            .filter(|entity| entity.kind() == EntityKind::Extension)
+                            .count();
+                        assert_eq!(reported, hosted_count, "{context}");
+                        detached_cases += usize::from(hosted_count > 0);
+                        let remaining: std::collections::HashSet<&str> = HOST_POOL
+                            .iter()
+                            .copied()
+                            .filter(|schema_name| schema_name != target_name)
+                            .collect();
+                        let verdict = load_files(&after);
+                        assert_eq!(
+                            verdict.is_ok(),
+                            reader_accepts(&expected, &remaining),
+                            "{context}: {verdict:?}"
+                        );
+                        loaded += usize::from(verdict.is_ok());
+                        assert!(service.undo(), "{context}");
+                        assert_eq!(
+                            write_files(service.schemas(), service.extensions()),
+                            before,
+                            "{context}"
+                        );
+                        assert!(service.redo(), "{context}");
+                        assert_eq!(
+                            write_files(service.schemas(), service.extensions()),
+                            after,
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 9 * 9 * 9 * 5);
+        assert!(cases >= 976, "{cases} cases");
+        assert!(detached_cases >= 800, "{detached_cases} detaching cases");
+        assert!(loaded >= 800, "{loaded} loadable cases");
     }
 }

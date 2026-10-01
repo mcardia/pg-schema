@@ -46,7 +46,7 @@ Schema changes needed, registered against the reference docs (defined there, not
 |---|---|---|
 | `core` edit operations | Unit tests per entity type: create/update/delete apply correctly; edit round-trip parity with the FR-002 coverage list | Criteria 1, 2, 3 |
 | `core` validation engine | Unit tests: duplicate names per namespace, identifier rules + quoting, reserved-word warning, contradictory definitions; field-level diagnostics | Criterion 4 |
-| `core` impact analyzer + cascade | Unit tests: dependents listed completely, cascade leaves no dangling references, external references informational, schema delete = full-content impact | Criterion 5, schema management |
+| `core` impact analyzer + cascade | Unit tests: dependents listed completely, cascade leaves no dangling references, external references informational, schema delete = full-content impact, an extension installed in the deleted schema is detached to an external install schema and reported as changed | Criterion 5, schema management |
 | `core` snapshot integration | Unit tests: one confirmed edit = one snapshot; undo/redo restores exact model + diagram state; cancel is not a history step | Criterion 6 |
 | `core` model validity | Property tests: arbitrary valid edit sequences always yield a valid, saveable ADR-007 model | Criterion 10 |
 | `ui` bridge view-models | Tests: edit-session load/confirm/error surfacing per field, editor closes on entity removal, editing locked during import | Criteria 1, 2, 4 (UX side) |

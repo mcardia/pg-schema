@@ -43,6 +43,12 @@ domain seam types, not the internal fields of each entity type.
   commit outcome whose `snapshot_id` is the single ADR-011 snapshot and whose
   `changed` set feeds the FR-003 incremental placement/routing contract and the
   model-change notification (plan, technical approach; ADR-011; ADR-007).
+  Deleting a schema is a delete operation like any other, plus one step the
+  `ImpactAnalyzer` does not own: an extension installed in the deleted schema is
+  not a model-internal dependent (extensions are database-scoped, not schema
+  content), so the service detaches it to an external install schema in the same
+  snapshot and lists it in `changed`; the saved project then keeps the
+  extension, and the delete leaves no dangling install-schema reference.
 
 ## Deliberately excluded
 
