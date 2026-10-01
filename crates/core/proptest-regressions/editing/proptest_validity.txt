@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4dbeafbcd797672ef0b0f4fdca17042fb88a3d9a81ae2ef9406c7ca4f5a80a5e # shrinks to script = ValidityScript { nested: Column, rename: Schema, delete: Schema, rename_name: "z0", extra_schema: false, leading_reject: false, mid_reject: false, probes: [ExtensionInstall { present: true, external: true }] }
+cc 44ebb157f0577b9f6aed34709393c6dbae86f03c40fe56bbe443fa84d158e2b7 # shrinks to script = ValidityScript { nested: Column, rename: Schema, delete: Schema, rename_name: "z0", extra_schema: false, leading_reject: false, mid_reject: false, probes: [TargetEnters(Schema)] }
+cc 32204b6a383063648f54ad81b69c9d116e3593052573aa6712d00e4d8437b4b6 # shrinks to script = ValidityScript { nested: Column, rename: Schema, delete: Schema, rename_name: "z0", extra_schema: false, leading_reject: false, mid_reject: false, probes: [DeleteHostSchema] }
+cc c65959c873bfdb24b4ae4283c95daff28e5a88efeee7559a59d66c1bd15b6a40 # shrinks to script = ValidityScript { nested: Column, rename: Schema, delete: Schema, rename_name: "z0", extra_schema: false, leading_reject: false, mid_reject: false, probes: [ConstraintTriggerTable { target: Sequence, external: true }] }

@@ -4,11 +4,38 @@
 //! validity"; spec criterion: the edited model remains valid/saveable
 //! at every point).
 //!
-//! Sequences are valid *by construction* for the successful steps:
+//! Sequences are valid *by construction* for the required steps:
 //! catalog names are `[a-z][a-z0-9_]{0,11}` so
 //! [`crate::project::UnsafeSchemaNameError`] cannot fire. Failed apply
-//! is included only as an explicit reject that must leave the previous
+//! is included as an explicit reject that must leave the previous
 //! saveable state untouched.
+//!
+//! ## The probes
+//!
+//! Between the required steps and the final delete a script runs up to
+//! three [`Probe`]s: one reference-carrying create per reference field of
+//! `docs/reference/model-files.md` (an extension's `installSchema`, a
+//! trigger's `function` and `constraintTable`, a sequence's `ownedBy`, a
+//! foreign key's `referencedTable`, a view's and a materialized view's
+//! `dependencies`), each over every combination of the reference being
+//! internal or external and its target being present or absent; the three
+//! routes by which an external reference's target enters the project; a
+//! schema delete that hosts an extension; and a create that reuses an id.
+//! A probe states the verdict the project reader's rules give its
+//! decisive operation, and the property asserts that exact verdict: a
+//! commit the reader would refuse, or a refusal of a state it would
+//! accept, fails the case.
+//!
+//! ## The oracle
+//!
+//! After every apply, committed or refused, the live model is written and
+//! checked three ways: [`walk::walk_file_set`] (an independent reading of
+//! the written JSON: ids unique project-wide, every internal reference
+//! resolved in its field's namespace, every external one accepted by
+//! [`external_reference_accepted`]), [`assert_stored_references_resolve`]
+//! (the same rules over the typed model) and `load_project` itself. The
+//! walk is the independent half; `load_project` pins that the walk and the
+//! reader agree on what they accepted.
 
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
@@ -18,13 +45,37 @@ use super::{
 };
 use crate::layout::LayoutSnapshot;
 use crate::model::{
-    CheckConstraintDetails, Column, ColumnGenerationRule, Constraint, ConstraintKind, DataType,
-    Deferrability, Definition, DeleteAction, EntityId, Function, Language, MatchType, ObjectName,
-    ParallelSafety, Reference, ReferentialAction, RoutineSecurity, RowSecurity, SchemaModel,
-    SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn,
-    Volatility,
+    CheckConstraintDetails, Column, ColumnGenerationRule, Constraint, ConstraintKind,
+    ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction, EntityId,
+    Extension, ExtensionVersion, Function, Language, MatchType, MaterializedView, ObjectName,
+    ParallelSafety, Procedure, Reference, ReferentialAction, RoutineSecurity, RowSecurity,
+    SchemaModel, Sequence, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming,
+    View, ViewColumn, Volatility,
 };
-use crate::project::{FileKind, ProjectWriteInput, validate_project_file, write_project};
+use crate::project::{
+    FileKind, ProjectFileSet, ProjectWriteInput, load_project, validate_project_file, write_project,
+};
+
+mod walk;
+
+/// The standing rule for an `external: true` reference
+/// (`docs/reference/model-files.md`, References between entities): accepted
+/// exactly when its target has no entry anywhere in the project. Every
+/// expectation of this file about an external reference goes through here.
+fn external_reference_accepted(target_present: bool) -> bool {
+    !target_present
+}
+
+/// Whether a reference carried by a draft is one the reader accepts: an
+/// internal one resolves, an external one satisfies
+/// [`external_reference_accepted`].
+fn reference_commits(external: bool, target_present: bool) -> bool {
+    if external {
+        external_reference_accepted(target_present)
+    } else {
+        target_present
+    }
+}
 
 const SCHEMA_ID: &str = "id_s0";
 const TABLE_ID: &str = "id_t0";
@@ -79,6 +130,97 @@ struct ValidityScript {
     extra_schema: bool,
     leading_reject: bool,
     mid_reject: bool,
+    probes: Vec<Probe>,
+}
+
+/// One reference-carrying shape the script commits or is refused. Every
+/// name and id a probe mints carries its position (`n`) in the script, so
+/// probes never collide with each other or with the script's own entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Create an extension whose `installSchema` is the live schema
+    /// (`present`) or a schema nobody models.
+    ExtensionInstall { present: bool, external: bool },
+    /// Create a trigger over the script's table bound to a function.
+    TriggerFunction {
+        target: FunctionTarget,
+        external: bool,
+    },
+    /// Create a constraint trigger whose `constraintTable` is a relation.
+    ConstraintTriggerTable {
+        target: RelationTarget,
+        external: bool,
+    },
+    /// Create a sequence owned by a column of the script's table, or by a
+    /// column nobody models.
+    OwnedBy { present: bool, external: bool },
+    /// Create a table whose foreign key names the script's table, or one
+    /// nobody models.
+    ForeignKeyTarget { present: bool, external: bool },
+    /// Create a view (or a materialized view) over the script's table, or
+    /// over a relation nobody models.
+    Dependency {
+        materialized: bool,
+        present: bool,
+        external: bool,
+    },
+    /// Commit an external reference to an absent target, then create the
+    /// target: the commit must keep the model loadable.
+    TargetEnters(EntersRoute),
+    /// Delete a schema that hosts an internal extension.
+    DeleteHostSchema,
+    /// Create an entity whose id another entity already holds.
+    DuplicateId {
+        family: IdFamily,
+        collides_with: &'static str,
+    },
+}
+
+/// What a trigger's `function` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionTarget {
+    Function,
+    /// A procedure of that name only: a procedure never binds a trigger.
+    ProcedureOnly,
+    Absent,
+}
+
+/// What a constraint trigger's `constraintTable` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationTarget {
+    Table,
+    View,
+    Sequence,
+    Absent,
+}
+
+/// The three ways an external reference's target comes to exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntersRoute {
+    /// A schema is created over an external extension's `installSchema`.
+    Schema,
+    /// A table is created over an external foreign key's target.
+    Table,
+    /// A column is added over an external `ownedBy` target.
+    Column,
+}
+
+/// The kind of the entity a [`Probe::DuplicateId`] creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdFamily {
+    Schema,
+    Table,
+    /// A table whose column reuses the id.
+    TableColumn,
+    Extension,
+    Function,
+}
+
+/// What the decisive operation of a probe did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Committed,
+    Refused,
 }
 
 fn id(value: &str) -> EntityId {
@@ -297,6 +439,14 @@ fn split_column_qualified(qualified_name: &str) -> Option<(&str, &str, &str)> {
     Some((schema, table, column))
 }
 
+fn schema_exists(schemas: &[SchemaModel], schema_name: &str) -> bool {
+    schemas
+        .iter()
+        .any(|schema| schema.name().as_str() == schema_name)
+}
+
+/// Tables, views, materialized views and sequences: the namespace of a
+/// constraint trigger's `constraintTable` and of a view's dependencies.
 fn relation_exists(schemas: &[SchemaModel], qualified_name: &str) -> bool {
     let Some((schema_name, object_name)) = split_qualified(qualified_name) else {
         return false;
@@ -314,24 +464,25 @@ fn relation_exists(schemas: &[SchemaModel], qualified_name: &str) -> bool {
                 || schema
                     .materialized_views()
                     .iter()
-                    .any(|view| view.name().as_str() == object_name))
+                    .any(|view| view.name().as_str() == object_name)
+                || schema
+                    .sequences()
+                    .iter()
+                    .any(|sequence| sequence.name().as_str() == object_name))
     })
 }
 
-fn routine_exists(schemas: &[SchemaModel], qualified_name: &str) -> bool {
+/// Functions only: a procedure never binds a trigger.
+fn function_exists(schemas: &[SchemaModel], qualified_name: &str) -> bool {
     let Some((schema_name, object_name)) = split_qualified(qualified_name) else {
         return false;
     };
     schemas.iter().any(|schema| {
         schema.name().as_str() == schema_name
-            && (schema
+            && schema
                 .functions()
                 .iter()
                 .any(|function| function.name().as_str() == object_name)
-                || schema
-                    .procedures()
-                    .iter()
-                    .any(|procedure| procedure.name().as_str() == object_name))
     })
 }
 
@@ -366,35 +517,48 @@ fn column_exists(schemas: &[SchemaModel], qualified_name: &str) -> bool {
     })
 }
 
-fn assert_in_model_reference(
-    schemas: &[SchemaModel],
+/// A stored reference must be one the reader accepts: resolved when
+/// internal, unresolved when external.
+fn assert_reference_decided(
     reference: &Reference,
     kind: &str,
-    relation: bool,
+    target_present: bool,
 ) -> Result<(), TestCaseError> {
-    if reference.external() {
-        return Ok(());
-    }
-    let target = reference.qualified_name();
-    let found = if relation {
-        relation_exists(schemas, target)
-    } else {
-        routine_exists(schemas, target)
-    };
-    if found {
+    if reference_commits(reference.external(), target_present) {
         Ok(())
     } else {
         Err(TestCaseError::fail(format!(
-            "{kind} points at missing in-model {target}"
+            "{kind} {} reference {} while its target is {}",
+            if reference.external() {
+                "external"
+            } else {
+                "internal"
+            },
+            reference.qualified_name(),
+            if target_present { "present" } else { "absent" },
         )))
     }
 }
 
-/// Walks stored `Reference`s on remaining entities (FK, view deps,
-/// partition parent, trigger function, sequence owned-by). Independent of
+/// Walks stored `Reference`s on remaining entities (an extension's install
+/// schema, FK, view deps, partition parent, trigger function and
+/// `constraintTable`, sequence owned-by) in the namespace the reference
+/// document assigns each field. Independent of
 /// [`crate::model::CrossReferenceGraph::resolve`], which marks a missing
 /// target `external` and would make a graph-knownness check tautological.
-fn assert_stored_references_resolve(schemas: &[SchemaModel]) -> Result<(), TestCaseError> {
+/// Duplicate ids are the JSON walk's ([`walk::walk_file_set`]).
+fn assert_stored_references_resolve(
+    schemas: &[SchemaModel],
+    extensions: &[Extension],
+) -> Result<(), TestCaseError> {
+    for extension in extensions {
+        let install_schema = extension.install_schema();
+        assert_reference_decided(
+            install_schema,
+            "extension install schema",
+            schema_exists(schemas, install_schema.qualified_name()),
+        )?;
+    }
     for schema in schemas {
         for table in schema.tables() {
             for constraint in table.constraints() {
@@ -404,12 +568,9 @@ fn assert_stored_references_resolve(schemas: &[SchemaModel]) -> Result<(), TestC
                     ..
                 } = constraint.kind()
                 {
-                    assert_in_model_reference(schemas, referenced_table, "foreign key", true)?;
-                    if !referenced_table.external() {
-                        let Some(parent) = table_named(schemas, referenced_table.qualified_name())
-                        else {
-                            continue;
-                        };
+                    let parent = table_named(schemas, referenced_table.qualified_name());
+                    assert_reference_decided(referenced_table, "foreign key", parent.is_some())?;
+                    if let (false, Some(parent)) = (referenced_table.external(), parent) {
                         for column in referenced_columns {
                             if !parent
                                 .columns()
@@ -427,40 +588,52 @@ fn assert_stored_references_resolve(schemas: &[SchemaModel]) -> Result<(), TestC
                 }
             }
             if let Some(parent) = table.partition_of() {
-                assert_in_model_reference(schemas, parent, "partition parent", true)?;
+                assert_reference_decided(
+                    parent,
+                    "partition parent",
+                    table_named(schemas, parent.qualified_name()).is_some(),
+                )?;
             }
             for trigger in table.triggers() {
-                assert_in_model_reference(schemas, trigger.function(), "trigger function", false)?;
+                assert_reference_decided(
+                    trigger.function(),
+                    "trigger function",
+                    function_exists(schemas, trigger.function().qualified_name()),
+                )?;
                 if let Some(constraint_table) = trigger.constraint_table() {
-                    assert_in_model_reference(
-                        schemas,
+                    assert_reference_decided(
                         constraint_table,
                         "constraint-trigger table",
-                        true,
+                        relation_exists(schemas, constraint_table.qualified_name()),
                     )?;
                 }
             }
         }
         for view in schema.views() {
             for dependency in view.dependencies() {
-                assert_in_model_reference(schemas, dependency, "view dependency", true)?;
+                assert_reference_decided(
+                    dependency,
+                    "view dependency",
+                    relation_exists(schemas, dependency.qualified_name()),
+                )?;
             }
         }
         for materialized_view in schema.materialized_views() {
             for dependency in materialized_view.dependencies() {
-                assert_in_model_reference(schemas, dependency, "matview dependency", true)?;
+                assert_reference_decided(
+                    dependency,
+                    "matview dependency",
+                    relation_exists(schemas, dependency.qualified_name()),
+                )?;
             }
         }
         for sequence in schema.sequences() {
-            if let Some(owned_by) = sequence.owned_by()
-                && !owned_by.external()
-                && !column_exists(schemas, owned_by.qualified_name())
-            {
-                return Err(TestCaseError::fail(format!(
-                    "sequence {} owned_by missing {}",
-                    sequence.name().as_str(),
-                    owned_by.qualified_name()
-                )));
+            if let Some(owned_by) = sequence.owned_by() {
+                assert_reference_decided(
+                    owned_by,
+                    "sequence owned-by",
+                    column_exists(schemas, owned_by.qualified_name()),
+                )?;
             }
         }
     }
@@ -586,24 +759,33 @@ fn nested_exists(
 
 fn write_model(
     schemas: &[SchemaModel],
-    extensions: &[crate::model::Extension],
-) -> Result<crate::project::ProjectFileSet, TestCaseError> {
+    extensions: &[Extension],
+) -> Result<ProjectFileSet, TestCaseError> {
     let layout = LayoutSnapshot::new();
     write_project(&ProjectWriteInput::new(schemas, extensions, &layout))
         .map_err(|error| TestCaseError::fail(format!("write_project refused the model: {error}")))
 }
 
-fn assert_writable(
-    schemas: &[SchemaModel],
-    extensions: &[crate::model::Extension],
-) -> Result<(), TestCaseError> {
-    write_model(schemas, extensions).map(|_| ())
+/// Reads a written file set back through the project reader.
+fn assert_loads(file_set: &ProjectFileSet) -> Result<(), TestCaseError> {
+    let parse = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|error| TestCaseError::fail(format!("a written file is not JSON: {error}")))
+    };
+    let mut schema_files = std::collections::HashMap::new();
+    for file in file_set.schemas() {
+        schema_files.insert(file.path().to_string(), parse(file.contents())?);
+    }
+    load_project(
+        parse(file_set.manifest())?,
+        &schema_files,
+        parse(file_set.layout())?,
+    )
+    .map(|_| ())
+    .map_err(|error| TestCaseError::fail(format!("load_project refused the saved model: {error}")))
 }
 
-fn assert_saveable(
-    schemas: &[SchemaModel],
-    extensions: &[crate::model::Extension],
-) -> Result<(), TestCaseError> {
+fn assert_saveable(schemas: &[SchemaModel], extensions: &[Extension]) -> Result<(), TestCaseError> {
     let file_set = write_model(schemas, extensions)?;
     validate_project_file("manifest.json", FileKind::Manifest, file_set.manifest()).map_err(
         |error| TestCaseError::fail(format!("manifest failed ADR-007 schema validate: {error}")),
@@ -627,49 +809,112 @@ fn assert_saveable(
     Ok(())
 }
 
-fn assert_live_writable(service: &EditOperationService) -> Result<(), TestCaseError> {
-    assert_writable(service.schemas(), service.extensions())?;
-    assert_stored_references_resolve(service.schemas())
+/// The live model writes, is accepted by the independent walk, resolves its
+/// stored references over the typed model, and reloads through
+/// `load_project`.
+fn assert_live_loadable(service: &EditOperationService) -> Result<(), TestCaseError> {
+    let file_set = write_model(service.schemas(), service.extensions())?;
+    walk::walk_file_set(&file_set)
+        .map_err(|violation| TestCaseError::fail(format!("independent walk: {violation}")))?;
+    assert_stored_references_resolve(service.schemas(), service.extensions())?;
+    assert_loads(&file_set)
 }
 
+/// [`assert_live_loadable`] plus ADR-007 JSON Schema validation of every
+/// written file.
 fn assert_live_saveable(service: &EditOperationService) -> Result<(), TestCaseError> {
     assert_saveable(service.schemas(), service.extensions())?;
-    assert_stored_references_resolve(service.schemas())
+    assert_live_loadable(service)
+}
+
+/// Applies `operation` and asserts the verdict the caller derived from the
+/// reader's rules. A refusal leaves schemas, extensions and history
+/// untouched; either way the live model stays loadable.
+fn apply_expecting(
+    service: &mut EditOperationService,
+    operation: &EditOperation,
+    expect_commit: bool,
+    what: &str,
+) -> Result<Verdict, TestCaseError> {
+    let before_schemas = service.schemas().to_vec();
+    let before_extensions = service.extensions().to_vec();
+    let before_history = service.history().len();
+    match (service.apply(operation), expect_commit) {
+        (Ok(_), true) => {
+            assert_live_loadable(service)?;
+            Ok(Verdict::Committed)
+        }
+        (Err(error), true) => Err(TestCaseError::fail(format!(
+            "{what}: expected a commit, refused: {error:?}"
+        ))),
+        (Ok(outcome), false) => Err(TestCaseError::fail(format!(
+            "{what}: expected a refusal, committed {outcome:?}"
+        ))),
+        (Err(_), false) => {
+            if service.schemas() != before_schemas.as_slice()
+                || service.extensions() != before_extensions.as_slice()
+                || service.history().len() != before_history
+            {
+                return Err(TestCaseError::fail(format!(
+                    "{what}: a refused apply changed the previous saveable state"
+                )));
+            }
+            assert_live_loadable(service)?;
+            Ok(Verdict::Refused)
+        }
+    }
 }
 
 fn apply_ok(
     service: &mut EditOperationService,
     operation: &EditOperation,
 ) -> Result<(), TestCaseError> {
-    match service.apply(operation) {
-        Ok(_) => assert_live_writable(service),
-        Err(error) => Err(TestCaseError::fail(format!(
-            "successful-by-construction op failed: {error:?}"
-        ))),
-    }
+    apply_expecting(service, operation, true, "successful-by-construction op").map(|_| ())
 }
 
 fn apply_reject(
     service: &mut EditOperationService,
     operation: &EditOperation,
 ) -> Result<(), TestCaseError> {
-    let before_schemas = service.schemas().to_vec();
-    let before_extensions = service.extensions().to_vec();
-    match service.apply(operation) {
-        Ok(outcome) => Err(TestCaseError::fail(format!(
-            "expected rejected apply, committed {outcome:?}"
-        ))),
-        Err(_) => {
-            if service.schemas() != before_schemas.as_slice()
-                || service.extensions() != before_extensions.as_slice()
-            {
-                return Err(TestCaseError::fail(
-                    "rejected apply mutated the previous saveable state",
-                ));
-            }
-            assert_live_writable(service)
+    apply_expecting(service, operation, false, "explicit reject").map(|_| ())
+}
+
+/// An extension must follow its install schema out of the model: one
+/// installed in the deleted schema is detached to `external`, every other
+/// extension is untouched.
+fn assert_extensions_after_delete(
+    before: &[Extension],
+    after: &[Extension],
+    deleted_schema: &str,
+) -> Result<(), TestCaseError> {
+    if before.len() != after.len() {
+        return Err(TestCaseError::fail(
+            "a delete changed the number of extensions",
+        ));
+    }
+    for (old, new) in before.iter().zip(after) {
+        let detached = !old.install_schema().external()
+            && old.install_schema().qualified_name() == deleted_schema;
+        let expected = if detached {
+            Extension::new(
+                old.id().clone(),
+                old.name().clone(),
+                old.version().clone(),
+                old.relocatable(),
+                old.install_schema().with_external(true),
+                old.comment().map(str::to_string),
+            )
+        } else {
+            old.clone()
+        };
+        if new != &expected {
+            return Err(TestCaseError::fail(format!(
+                "extension {} after deleting schema {deleted_schema}: expected {expected:?}, found {new:?}",
+                old.name().as_str()
+            )));
         }
     }
+    Ok(())
 }
 
 fn apply_delete(
@@ -682,10 +927,22 @@ fn apply_delete(
         .filter(|dependent| dependent.entity().kind() != EntityKind::Column)
         .map(|dependent| dependent.entity().clone())
         .collect();
+    let extensions_before = service.extensions().to_vec();
     service
         .apply(&EditOperation::Delete(target.clone()))
         .map_err(|error| TestCaseError::fail(format!("delete failed: {error:?}")))?;
-    assert_live_writable(service)?;
+    assert_live_loadable(service)?;
+    if target.kind() == EntityKind::Schema {
+        assert_extensions_after_delete(
+            &extensions_before,
+            service.extensions(),
+            target.name().as_str(),
+        )?;
+    } else if service.extensions() != extensions_before.as_slice() {
+        return Err(TestCaseError::fail(
+            "a delete that is not a schema delete changed an extension",
+        ));
+    }
     for dependent in &dependents {
         if entity_exists(service.schemas(), dependent) {
             return Err(TestCaseError::fail(format!(
@@ -831,7 +1088,428 @@ fn rename_nested(
     Ok(EditOperation::Update { target, draft })
 }
 
-fn run_script(script: ValidityScript) -> Result<(), TestCaseError> {
+fn probe_id(position: usize, stem: &str) -> String {
+    format!("id_q{position}{stem}")
+}
+
+fn probe_name(position: usize, stem: &str) -> String {
+    format!("q{position}{stem}")
+}
+
+fn probe_extension(position: usize, id_stem: &str, host: &str, external: bool) -> Extension {
+    Extension::new(
+        id(&probe_id(position, id_stem)),
+        name(&probe_name(position, "ext")),
+        ExtensionVersion::new("1.0").unwrap(),
+        true,
+        Reference::new(host, external).unwrap(),
+        None,
+    )
+}
+
+fn extension_create(extension: Extension) -> EditOperation {
+    EditOperation::Create(EntityDraft::Extension(extension))
+}
+
+fn probe_procedure(procedure_id: &str, procedure_name: &str) -> Procedure {
+    Procedure::new(
+        id(procedure_id),
+        name(procedure_name),
+        Vec::new(),
+        Language::new("plpgsql").unwrap(),
+        RoutineSecurity::Invoker,
+        Vec::new(),
+        SourceCode::new("BEGIN END").unwrap(),
+        None,
+    )
+}
+
+fn procedure_create(schema: &str, procedure: Procedure) -> EditOperation {
+    EditOperation::Create(EntityDraft::Procedure {
+        schema: name(schema),
+        procedure,
+    })
+}
+
+fn probe_sequence(sequence_id: &str, sequence_name: &str, owned_by: Option<Reference>) -> Sequence {
+    Sequence::new(
+        id(sequence_id),
+        name(sequence_name),
+        DataType::new("bigint").unwrap(),
+        false,
+        1,
+        1,
+        1,
+        i64::MAX,
+        1,
+        false,
+        owned_by,
+        None,
+    )
+}
+
+fn sequence_create(schema: &str, sequence: Sequence) -> EditOperation {
+    EditOperation::Create(EntityDraft::Sequence {
+        schema: name(schema),
+        sequence,
+    })
+}
+
+fn probe_view(view_id: &str, view_name: &str, dependency: Reference) -> (View, MaterializedView) {
+    let columns = vec![ViewColumn::new(name("total"), integer_type(), None)];
+    let definition = Definition::new("SELECT 1").unwrap();
+    (
+        View::new(
+            id(view_id),
+            name(view_name),
+            columns.clone(),
+            definition.clone(),
+            vec![dependency.clone()],
+            None,
+            false,
+            false,
+            None,
+        ),
+        MaterializedView::new(
+            id(view_id),
+            name(view_name),
+            columns,
+            definition,
+            vec![dependency],
+            true,
+            Vec::new(),
+            None,
+        ),
+    )
+}
+
+/// A row trigger over a table bound to `function`, optionally a
+/// constraint trigger over `constraint_table`.
+fn probe_trigger(
+    trigger_id: &str,
+    trigger_name: &str,
+    function: Reference,
+    constraint_table: Option<Reference>,
+) -> Trigger {
+    Trigger::new(
+        id(trigger_id),
+        name(trigger_name),
+        TriggerTiming::After,
+        vec![TriggerEvent::Insert],
+        TriggerLevel::Row,
+        function,
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        constraint_table
+            .map(|table| ConstraintTriggerDetails::new(Deferrability::NotDeferrable, Some(table))),
+        None,
+    )
+}
+
+/// A table with one column `c0` and, when `foreign_key` is set, a foreign
+/// key (id, name, referenced table) onto that table's `c0`.
+fn probe_table(
+    table_id: &str,
+    table_name: &str,
+    column_id: &str,
+    foreign_key: Option<(&str, &str, Reference)>,
+) -> Table {
+    let constraints = foreign_key
+        .map(|(constraint_id, constraint_name, referenced)| {
+            Constraint::new(
+                id(constraint_id),
+                name(constraint_name),
+                ConstraintKind::ForeignKey {
+                    columns: vec!["c0".into()],
+                    referenced_table: referenced,
+                    referenced_columns: vec!["c0".into()],
+                    on_delete: DeleteAction::NoAction,
+                    on_update: ReferentialAction::NoAction,
+                    match_type: MatchType::Simple,
+                    deferrability: Deferrability::NotDeferrable,
+                    not_valid: false,
+                },
+            )
+        })
+        .into_iter()
+        .collect();
+    table_from_parts(
+        table_id,
+        table_name,
+        vec![simple_column(column_id, "c0")],
+        constraints,
+    )
+}
+
+fn reference(qualified_name: &str, external: bool) -> Reference {
+    Reference::new(qualified_name, external).unwrap()
+}
+
+/// The live names of the script's schema and table: renames may have
+/// changed them since the script created them.
+fn live_names(service: &EditOperationService) -> Result<(String, String), TestCaseError> {
+    let (schema, table) = table_by_id(service.schemas(), &id(TABLE_ID))?;
+    Ok((
+        schema.name().as_str().to_string(),
+        table.name().as_str().to_string(),
+    ))
+}
+
+/// Runs one probe over the live model and returns the verdict of its
+/// decisive operation. Every setup operation of a probe commits; the
+/// decisive one is asserted against the reader's rules by
+/// [`apply_expecting`].
+fn run_probe(
+    service: &mut EditOperationService,
+    probe: Probe,
+    position: usize,
+) -> Result<Verdict, TestCaseError> {
+    let (schema, table) = live_names(service)?;
+    let pid = |stem: &str| probe_id(position, stem);
+    let pname = |stem: &str| probe_name(position, stem);
+    match probe {
+        Probe::ExtensionInstall { present, external } => {
+            let host = if present {
+                schema.clone()
+            } else {
+                pname("gone")
+            };
+            apply_expecting(
+                service,
+                &extension_create(probe_extension(position, "e", &host, external)),
+                reference_commits(external, present),
+                "extension install schema",
+            )
+        }
+        Probe::TriggerFunction { target, external } => {
+            let function = qualified(&schema, &pname("fn"));
+            match target {
+                FunctionTarget::Function => apply_ok(
+                    service,
+                    &function_create(&schema, simple_trigger_function(&pid("f"), &pname("fn"))),
+                )?,
+                FunctionTarget::ProcedureOnly => apply_ok(
+                    service,
+                    &procedure_create(&schema, probe_procedure(&pid("f"), &pname("fn"))),
+                )?,
+                FunctionTarget::Absent => {}
+            }
+            let trigger = probe_trigger(
+                &pid("g"),
+                &pname("trg"),
+                reference(&function, external),
+                None,
+            );
+            apply_expecting(
+                service,
+                &trigger_create(&schema, &table, trigger),
+                reference_commits(external, target == FunctionTarget::Function),
+                "trigger function",
+            )
+        }
+        Probe::ConstraintTriggerTable { target, external } => {
+            apply_ok(
+                service,
+                &function_create(&schema, simple_trigger_function(&pid("f"), &pname("fn"))),
+            )?;
+            let relation = match target {
+                RelationTarget::Table => qualified(&schema, &table),
+                RelationTarget::View => {
+                    let (view, _) = probe_view(
+                        &pid("v"),
+                        &pname("rel"),
+                        reference(&qualified(&schema, &table), false),
+                    );
+                    apply_ok(service, &view_create(&schema, view))?;
+                    qualified(&schema, &pname("rel"))
+                }
+                RelationTarget::Sequence => {
+                    apply_ok(
+                        service,
+                        &sequence_create(&schema, probe_sequence(&pid("s"), &pname("rel"), None)),
+                    )?;
+                    qualified(&schema, &pname("rel"))
+                }
+                RelationTarget::Absent => qualified(&schema, &pname("none")),
+            };
+            let trigger = probe_trigger(
+                &pid("g"),
+                &pname("trg"),
+                reference(&qualified(&schema, &pname("fn")), false),
+                Some(reference(&relation, external)),
+            );
+            apply_expecting(
+                service,
+                &trigger_create(&schema, &table, trigger),
+                reference_commits(external, target != RelationTarget::Absent),
+                "constraint trigger table",
+            )
+        }
+        Probe::OwnedBy { present, external } => {
+            let column = if present {
+                "c0".to_string()
+            } else {
+                pname("none")
+            };
+            let owner = format!("{schema}.{table}.{column}");
+            apply_expecting(
+                service,
+                &sequence_create(
+                    &schema,
+                    probe_sequence(&pid("s"), &pname("seq"), Some(reference(&owner, external))),
+                ),
+                reference_commits(external, present),
+                "sequence owned-by",
+            )
+        }
+        Probe::ForeignKeyTarget { present, external } => {
+            let referenced = if present {
+                qualified(&schema, &table)
+            } else {
+                qualified(&schema, &pname("none"))
+            };
+            let created = probe_table(
+                &pid("t"),
+                &pname("t"),
+                &pid("tc"),
+                Some((&pid("k"), &pname("fk"), reference(&referenced, external))),
+            );
+            apply_expecting(
+                service,
+                &table_create(&schema, created),
+                reference_commits(external, present),
+                "foreign key target",
+            )
+        }
+        Probe::Dependency {
+            materialized,
+            present,
+            external,
+        } => {
+            let dependency = if present {
+                qualified(&schema, &table)
+            } else {
+                qualified(&schema, &pname("none"))
+            };
+            let (view, materialized_view) =
+                probe_view(&pid("v"), &pname("dep"), reference(&dependency, external));
+            let operation = if materialized {
+                EditOperation::Create(EntityDraft::MaterializedView {
+                    schema: name(&schema),
+                    materialized_view,
+                })
+            } else {
+                view_create(&schema, view)
+            };
+            apply_expecting(
+                service,
+                &operation,
+                reference_commits(external, present),
+                "view dependency",
+            )
+        }
+        Probe::TargetEnters(route) => {
+            let late = pname("late");
+            match route {
+                EntersRoute::Schema => {
+                    apply_ok(
+                        service,
+                        &extension_create(probe_extension(position, "e", &late, true)),
+                    )?;
+                    apply_expecting(
+                        service,
+                        &schema_create(&pid("s"), &late),
+                        true,
+                        "schema created over an external install schema",
+                    )
+                }
+                EntersRoute::Table => {
+                    let holder = probe_table(
+                        &pid("t"),
+                        &pname("t"),
+                        &pid("tc"),
+                        Some((
+                            &pid("k"),
+                            &pname("fk"),
+                            reference(&qualified(&schema, &late), true),
+                        )),
+                    );
+                    apply_ok(service, &table_create(&schema, holder))?;
+                    apply_expecting(
+                        service,
+                        &table_create(&schema, probe_table(&pid("l"), &late, &pid("lc"), None)),
+                        true,
+                        "table created over an external foreign key target",
+                    )
+                }
+                EntersRoute::Column => {
+                    let owner = format!("{schema}.{table}.{late}");
+                    apply_ok(
+                        service,
+                        &sequence_create(
+                            &schema,
+                            probe_sequence(&pid("s"), &pname("seq"), Some(reference(&owner, true))),
+                        ),
+                    )?;
+                    apply_expecting(
+                        service,
+                        &EditOperation::Create(EntityDraft::Column {
+                            schema: name(&schema),
+                            table: name(&table),
+                            column: simple_column(&pid("c"), &late),
+                        }),
+                        true,
+                        "column added over an external ownedBy target",
+                    )
+                }
+            }
+        }
+        Probe::DeleteHostSchema => {
+            let host = pname("host");
+            apply_ok(service, &schema_create(&pid("s"), &host))?;
+            apply_ok(
+                service,
+                &extension_create(probe_extension(position, "e", &host, false)),
+            )?;
+            apply_delete(service, EntityRef::for_schema(name(&host)))?;
+            Ok(Verdict::Committed)
+        }
+        Probe::DuplicateId {
+            family,
+            collides_with,
+        } => {
+            let operation = match family {
+                IdFamily::Schema => schema_create(collides_with, &pname("d")),
+                IdFamily::Table => table_create(
+                    &schema,
+                    probe_table(collides_with, &pname("d"), &pid("dc"), None),
+                ),
+                IdFamily::TableColumn => table_create(
+                    &schema,
+                    probe_table(&pid("d"), &pname("d"), collides_with, None),
+                ),
+                IdFamily::Extension => extension_create(Extension::new(
+                    id(collides_with),
+                    name(&pname("d")),
+                    ExtensionVersion::new("1.0").unwrap(),
+                    true,
+                    reference(&pname("gone"), true),
+                    None,
+                )),
+                IdFamily::Function => {
+                    function_create(&schema, simple_trigger_function(collides_with, &pname("d")))
+                }
+            };
+            apply_expecting(service, &operation, false, "create reusing an id")
+        }
+    }
+}
+
+fn run_script(script: ValidityScript) -> Result<Vec<Verdict>, TestCaseError> {
     let mut service = EditOperationService::new(Vec::new(), Vec::new());
     assert_live_saveable(&service)?;
 
@@ -959,6 +1637,11 @@ fn run_script(script: ValidityScript) -> Result<(), TestCaseError> {
         apply_reject(&mut service, &schema_create("id_dup", &live_name))?;
     }
 
+    let mut verdicts = Vec::new();
+    for (position, probe) in script.probes.iter().enumerate() {
+        verdicts.push(run_probe(&mut service, *probe, position)?);
+    }
+
     let (schema, table) = table_by_id(service.schemas(), &id(TABLE_ID))?;
     let schema_name = schema.name().as_str().to_string();
     let table_name = table.name().as_str().to_string();
@@ -979,7 +1662,8 @@ fn run_script(script: ValidityScript) -> Result<(), TestCaseError> {
         }
     };
     apply_delete(&mut service, target)?;
-    assert_live_saveable(&service)
+    assert_live_saveable(&service)?;
+    Ok(verdicts)
 }
 
 fn nested_kind_strategy() -> impl Strategy<Value = NestedKind> {
@@ -1014,6 +1698,85 @@ fn rename_name_strategy() -> impl Strategy<Value = String> {
     (0u8..=15).prop_map(|index| format!("z{index}"))
 }
 
+impl Probe {
+    /// Every probe: the whole space, so the generator and the exhaustive
+    /// test draw from one list.
+    fn all() -> Vec<Probe> {
+        const FLAGS: [bool; 2] = [false, true];
+        const DUPLICATED_IDS: [&str; 5] = [SCHEMA_ID, TABLE_ID, COLUMN_ID, FUNCTION_ID, TRIGGER_ID];
+        let mut probes = Vec::new();
+        for present in FLAGS {
+            for external in FLAGS {
+                probes.push(Probe::ExtensionInstall { present, external });
+                probes.push(Probe::OwnedBy { present, external });
+                probes.push(Probe::ForeignKeyTarget { present, external });
+                for materialized in FLAGS {
+                    probes.push(Probe::Dependency {
+                        materialized,
+                        present,
+                        external,
+                    });
+                }
+            }
+        }
+        for external in FLAGS {
+            for target in [
+                FunctionTarget::Function,
+                FunctionTarget::ProcedureOnly,
+                FunctionTarget::Absent,
+            ] {
+                probes.push(Probe::TriggerFunction { target, external });
+            }
+            for target in [
+                RelationTarget::Table,
+                RelationTarget::View,
+                RelationTarget::Sequence,
+                RelationTarget::Absent,
+            ] {
+                probes.push(Probe::ConstraintTriggerTable { target, external });
+            }
+        }
+        for route in [EntersRoute::Schema, EntersRoute::Table, EntersRoute::Column] {
+            probes.push(Probe::TargetEnters(route));
+        }
+        probes.push(Probe::DeleteHostSchema);
+        for family in [
+            IdFamily::Schema,
+            IdFamily::Table,
+            IdFamily::TableColumn,
+            IdFamily::Extension,
+            IdFamily::Function,
+        ] {
+            for collides_with in DUPLICATED_IDS {
+                probes.push(Probe::DuplicateId {
+                    family,
+                    collides_with,
+                });
+            }
+        }
+        probes
+    }
+
+    /// The reference field or route the probe drives.
+    fn family(self) -> &'static str {
+        match self {
+            Probe::ExtensionInstall { .. } => "installSchema",
+            Probe::TriggerFunction { .. } => "function",
+            Probe::ConstraintTriggerTable { .. } => "constraintTable",
+            Probe::OwnedBy { .. } => "ownedBy",
+            Probe::ForeignKeyTarget { .. } => "referencedTable",
+            Probe::Dependency { .. } => "dependencies",
+            Probe::TargetEnters(_) => "target enters",
+            Probe::DeleteHostSchema => "schema delete",
+            Probe::DuplicateId { .. } => "duplicate id",
+        }
+    }
+}
+
+fn probes_strategy() -> impl Strategy<Value = Vec<Probe>> {
+    prop::collection::vec(prop::sample::select(Probe::all()), 0..=3)
+}
+
 fn validity_script() -> impl Strategy<Value = ValidityScript> {
     (
         nested_kind_strategy(),
@@ -1023,9 +1786,19 @@ fn validity_script() -> impl Strategy<Value = ValidityScript> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        probes_strategy(),
     )
         .prop_map(
-            |(nested, rename, delete, rename_name, extra_schema, leading_reject, mid_reject)| {
+            |(
+                nested,
+                rename,
+                delete,
+                rename_name,
+                extra_schema,
+                leading_reject,
+                mid_reject,
+                probes,
+            )| {
                 ValidityScript {
                     nested,
                     rename,
@@ -1034,23 +1807,94 @@ fn validity_script() -> impl Strategy<Value = ValidityScript> {
                     extra_schema,
                     leading_reject,
                     mid_reject,
+                    probes,
                 }
             },
         )
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
-    /// After every successful apply, live `schemas` + `extensions` write
-    /// as an ADR-007 project. JSON Schema validation runs at the empty
+    #![proptest_config(ProptestConfig::with_cases(256))]
+    /// After every apply, live `schemas` + `extensions` write as an
+    /// ADR-007 project that the independent walk accepts and
+    /// `load_project` reads back. JSON Schema validation runs at the empty
     /// start and after the last apply (per-step `validate_project_file`
-    /// would recompile validators on every apply). Remaining stored
-    /// references (FK, view deps, …) must still name in-model objects.
-    /// Rejected ops leave that state untouched.
+    /// would recompile validators on every apply). Each probe's decisive
+    /// operation commits exactly when the reader's rules accept the state
+    /// it would leave; a refused operation leaves the state and the
+    /// history untouched.
     #[test]
     fn arbitrary_valid_edit_sequences_yield_a_saveable_adr007_model(
         script in validity_script(),
     ) {
         run_script(script)?;
     }
+}
+
+/// The probe space driven exhaustively, each probe alone under every
+/// delete target and under the two renames that change the names a probe
+/// resolves (the schema's and the table's; a nested or function rename
+/// leaves them as they are): the generator above reaches every shape, and
+/// every verdict is the reader's.
+#[test]
+fn every_probe_is_driven_under_every_delete_target_and_name_changing_rename() {
+    use std::collections::BTreeMap;
+
+    let probes = Probe::all();
+    let mut tally: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut scripts = 0usize;
+    for probe in &probes {
+        for rename in [RenameTarget::Schema, RenameTarget::Table] {
+            for delete in [
+                DeleteTarget::Schema,
+                DeleteTarget::Table,
+                DeleteTarget::Nested,
+            ] {
+                let verdicts = run_script(ValidityScript {
+                    nested: NestedKind::Column,
+                    rename,
+                    delete,
+                    rename_name: "z0".to_string(),
+                    extra_schema: false,
+                    leading_reject: false,
+                    mid_reject: false,
+                    probes: vec![*probe],
+                })
+                .unwrap_or_else(|error| panic!("{probe:?} {rename:?} {delete:?}: {error}"));
+                scripts += 1;
+                let entry = tally.entry(probe.family()).or_default();
+                match verdicts[0] {
+                    Verdict::Committed => entry.0 += 1,
+                    Verdict::Refused => entry.1 += 1,
+                }
+            }
+        }
+    }
+    assert_eq!(scripts, probes.len() * 6);
+    for family in [
+        "installSchema",
+        "function",
+        "constraintTable",
+        "ownedBy",
+        "referencedTable",
+        "dependencies",
+    ] {
+        let (committed, refused) = tally[family];
+        assert!(
+            committed > 0 && refused > 0,
+            "{family}: {committed} committed, {refused} refused"
+        );
+    }
+    for family in ["target enters", "schema delete"] {
+        let (committed, refused) = tally[family];
+        assert!(
+            committed > 0 && refused == 0,
+            "{family}: {committed} committed, {refused} refused"
+        );
+    }
+    let (committed, refused) = tally["duplicate id"];
+    assert!(
+        committed == 0 && refused > 0,
+        "duplicate id: {committed} committed, {refused} refused"
+    );
 }
