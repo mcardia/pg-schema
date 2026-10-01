@@ -1369,3 +1369,73 @@ them is not a decision yet and does not belong here.
   reviewer's or validator's own (counts, runtimes, mutants and line cites
   above); no item was re-driven for this entry. The deferral has no remedy to
   verify.
+
+## `no-save-time-semantic-gate`
+
+- **Decision** — whether Save runs the project reader's semantic validation
+  and refuses to overwrite the last loadable state on disk with a model the
+  reader would refuse.
+- **How things stand** — `save_blocking`
+  (`crates/app/src/project_service.rs:537-565`) calls `write_project`
+  (`:553`) and then `adapter_fs::save_project` (`:554`), with no semantic
+  pass between them; a model that fails the reader's checks therefore
+  overwrites the last loadable state, and the next load refuses it. The
+  editor does not produce such a model through its operations: the commit
+  gate (`EditOperationService::apply`, `crates/core/src/editing/commit.rs:275`;
+  `refuse_what_the_reader_would_refuse`, `:303-319`) runs every candidate, for
+  every operation kind, through the reader's pass 2 (identities and
+  references: `validate_model`, `crates/core/src/project/semantic.rs:914-919`,
+  over `validate_assembled_project`, `:891-898`, the same function
+  `load_project` calls at `:1027`) and refuses a candidate that pass refuses
+  when the current model passes. The reclassification of the `external` flag
+  closes the routes that make an external reference's target resolve, and the
+  identity, partition-key, rename and removal-guard producers are closed at
+  their source. The reader refuses states outside pass 2 that no gate
+  reuses: a schema name containing a newline saves and fails the manifest
+  path pattern on load (`docs/reference/manifest.schema.json:37`), and a
+  JSON-Schema pass-1 or layout failure that an edit could produce is
+  unmeasured. A schema name containing `/` or `\` is refused at Save by
+  `write_project` (`crates/core/src/project/writer.rs:165`, over
+  `crates/core/src/project/manifest.rs:123-128`), not by any gate.
+- **Why they stand that way** — a save gate would call the same pass 2 the
+  commit gate already enforces on every commit, so on every model the editor
+  produces it adds no refusal. Its only added refusals fall on a model that
+  already fails pass 2. Such a model does not come only from the commit
+  gate's lazy guard being off (the guard commits whatever it is given while
+  the current model is already invalid, so that a model that does not load
+  stays editable); it also enters as an initial, imported model the gate
+  never saw (`EditOperationService::new`, `commit.rs:173`, takes the initial
+  model with no gate), and the lazy guard then keeps it editable. On either
+  route a save gate would make that model unsaveable. States the reader
+  refuses outside pass 2 stay unchecked with or without a save gate, because
+  a save gate reuses pass 2 only. The operator ruled the joint OD-1/OD-7
+  question of what the editor may commit that the reader refuses: half 1
+  option (C), half 2 option (a), a refusal at commit and no other
+  mechanism, on the coordinating session's recommendation
+  (`plans/plan-readiness-fixes-reverification.md`, the joint OD block,
+  "Ruled by the operator"). Option (a) does not name Save; the save-time
+  gate is the separate option (c).
+- **Recommendation** — KEEP. Save runs no semantic gate. The CHANGE design is
+  refused for the reason above: a public `validate_model` re-exported from
+  the `project` module, a `ProjectSaveError::Semantic` variant, an
+  exhaustive arm in `map_save_result` and a key in `PROJECT_ERROR_KEYS`,
+  two catalog keys, and a third exception in the Save exception list of
+  `specs/project-save-load/spec.md` with its plan, diagrams and traceability
+  synced, about 13 files. A full adapter-level load after writing is also
+  refused as a remedy. What KEEP changes: one register entry.
+- **Grade** — low: nothing changes beyond the entry.
+- **Where verified** — the cause was re-read at `project_service.rs:537-565`
+  (the two calls at `:553-554`, nothing between them), `writer.rs:165` and
+  `manifest.rs:123-128` (the `/` and `\` refusal), `manifest.schema.json:37`
+  (the path pattern), `semantic.rs:891-919` and `:1027`, and
+  `commit.rs:275-279` and `:303-319` (the gate and its lazy guard). The
+  remedy's premise, that the commit gate covers every operation kind, is
+  the driven range of commit `a7a15e1` (52,660 inputs per build over 33
+  fixture-derived models, built with the gate on and neutralized against an
+  independent JSON walk: no disagreement, no gate-only refusal, every
+  committed state loads, no delete refused) and the cascade of that step,
+  whose reviewer and validator are independent of the pass that wrote this
+  entry. Not run: a save over a model that already fails pass 2, a save of a
+  schema name containing a newline followed by a load, and any edit that
+  produces a JSON-Schema pass-1 or layout failure. The CHANGE design's file
+  count is the plan's estimate and was not built.
