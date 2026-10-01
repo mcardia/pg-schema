@@ -589,11 +589,12 @@ fn target_is_non_empty(target: &Path) -> Result<bool, ProjectSaveError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use pg_schema_core::layout::{LayoutSnapshot, NodePosition, Position};
+    use pg_schema_core::layout::{LayoutMode, LayoutSnapshot, NodePosition, Position};
     use pg_schema_core::model::{
         Column, ColumnGenerationRule, DataType, EntityId, ObjectName, RowSecurity, SchemaModel,
         Table,
@@ -601,6 +602,7 @@ mod tests {
     use pg_schema_core::project::MANIFEST_FILE_NAME;
     use pg_schema_core::workspace_state::{AggregateId, ModelVersion, Stamp, WorkspaceState};
     use tempfile::tempdir;
+    use ui::confirmed_workspace::ConfirmedWorkspace;
 
     use super::{
         ProjectLoadError, ProjectSaveError, ProjectService, WorkingProject, target_is_non_empty,
@@ -1196,6 +1198,637 @@ mod tests {
         assert!(
             load_elapsed < LOAD_TARGET,
             "load of a 200-table model took {load_elapsed:?}, exceeding the {LOAD_TARGET:?} target"
+        );
+    }
+
+    // --- the confirmed save: layout captured at call time ----------------
+    //
+    // `capture_confirmed` copies the confirmed workspace's schemas,
+    // extensions and layout at the moment `save` / `save_as` is called, and
+    // `save_blocking` marks exactly that captured version saved. The tests
+    // below pin both halves against the real `ConfirmedWorkspace`: what
+    // reaches the disk is the layout the user had when they pressed Save
+    // (positions, ownership flags and mode), and a move or an undo that
+    // lands after the call is neither written nor counted as saved.
+    //
+    // `capture_then_save_after` runs the two halves of `save_as` itself
+    // (`capture_confirmed`, then `save_blocking` with the captured values) with
+    // the later changes between them, because the real job may finish before
+    // or after those changes and a test must not depend on which.
+
+    fn table(table_id: &str, table_name: &str) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            vec![Column::new(
+                id(&format!("{table_id}_c")),
+                name("id"),
+                DataType::new("integer").unwrap(),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            )],
+            vec![],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        )
+    }
+
+    fn schema_with_tables(schema_id: &str, tables: Vec<Table>) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_id),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// Schema `sch_hr` with tables `t_a` and `t_b`, both engine-owned at
+    /// positions that no default placement would produce.
+    fn two_table_project() -> WorkingProject {
+        let mut layout = LayoutSnapshot::new();
+        layout.set_position(NodePosition::new(
+            id("t_a"),
+            Position::new(111.0, 222.0),
+            false,
+        ));
+        layout.set_position(NodePosition::new(
+            id("t_b"),
+            Position::new(333.0, 444.0),
+            false,
+        ));
+        WorkingProject::new(
+            vec![schema_with_tables(
+                "sch_hr",
+                vec![table("t_a", "a"), table("t_b", "b")],
+            )],
+            vec![],
+            layout,
+        )
+    }
+
+    /// A service wired to a real `ConfirmedWorkspace` holding `project`.
+    fn confirmed_service(project: WorkingProject) -> (ProjectService, ConfirmedWorkspace) {
+        let service = ProjectService::new().unwrap();
+        let workspace = ConfirmedWorkspace::default();
+        service.configure_confirmed_workspace(workspace.clone());
+        service.set_working(project);
+        (service, workspace)
+    }
+
+    fn drag_to(table_id: &str, x: f64, y: f64, mode: LayoutMode) -> LayoutSnapshot {
+        let mut layout = LayoutSnapshot::new();
+        layout.set_layout_mode(mode);
+        layout.set_position(NodePosition::new(id(table_id), Position::new(x, y), true));
+        layout
+    }
+
+    /// The call-time half of `save_as`, then `later`, then the completion
+    /// half with the values the first half captured.
+    fn capture_then_save_after(service: &ProjectService, target: &Path, later: impl FnOnce()) {
+        let (working, version, generation, _) = service
+            .capture_confirmed(WorkspaceState::new())
+            .expect("a working project is set");
+        later();
+        super::save_blocking(
+            target,
+            &working,
+            false,
+            &version,
+            &service.inner,
+            generation,
+        )
+        .expect("the save must succeed");
+    }
+
+    fn is_dirty_now(service: &ProjectService, workspace: &ConfirmedWorkspace) -> bool {
+        service.is_dirty(&workspace.current().unwrap().version)
+    }
+
+    #[test]
+    fn save_writes_the_confirmed_layout_and_mode_captured_at_call_time() {
+        let (service, workspace) = confirmed_service(two_table_project());
+        workspace.commit_layout(drag_to("t_a", 321.0, 654.0, LayoutMode::Preserve));
+        workspace.commit_layout_mode(LayoutMode::Automatic);
+        let saved = workspace.current().unwrap();
+        assert_eq!(
+            saved
+                .layout
+                .position_of(&id("t_a"))
+                .map(|position| (position.position(), position.user_owned())),
+            Some((Position::new(321.0, 654.0), true)),
+            "precondition: the confirmed snapshot carries the move and its ownership"
+        );
+        assert_eq!(saved.layout.layout_mode(), LayoutMode::Automatic);
+        let dir = tempdir().unwrap();
+
+        save_as_ok(&service, dir.path(), false, WorkspaceState::new());
+
+        let disk = adapter_fs::load_project(dir.path()).unwrap();
+        assert_eq!(
+            disk.layout(),
+            &saved.layout,
+            "the disk must hold the whole confirmed layout: positions, ownership flags and mode"
+        );
+        assert_eq!(disk.schemas()[0].tables().len(), 2);
+        assert!(!is_dirty_now(&service, &workspace));
+    }
+
+    #[test]
+    fn a_move_or_undo_after_the_save_call_is_not_saved_and_stays_dirty() {
+        // A move committed after the call.
+        let (service, workspace) = confirmed_service(two_table_project());
+        workspace.commit_layout(drag_to("t_a", 321.0, 654.0, LayoutMode::Preserve));
+        let at_call = workspace.current().unwrap();
+        let dir = tempdir().unwrap();
+
+        capture_then_save_after(&service, dir.path(), || {
+            workspace.commit_layout(drag_to("t_b", 777.0, 888.0, LayoutMode::Preserve));
+        });
+
+        let after_call = workspace.current().unwrap();
+        assert_ne!(after_call.layout, at_call.layout, "precondition");
+        let disk = adapter_fs::load_project(dir.path()).unwrap();
+        assert_eq!(
+            disk.layout(),
+            &at_call.layout,
+            "a move committed after the call must not reach the disk"
+        );
+        assert!(
+            is_dirty_now(&service, &workspace),
+            "the later move is unsaved, so the project is dirty"
+        );
+        assert!(workspace.undo());
+        assert_eq!(workspace.current().unwrap().version, at_call.version);
+        assert!(
+            !is_dirty_now(&service, &workspace),
+            "undoing the later move returns to the saved version"
+        );
+
+        // The same through the real `save_as`: the captured layout is what
+        // the disk holds whichever side of the later move the job finishes.
+        let (service, workspace) = confirmed_service(two_table_project());
+        workspace.commit_layout(drag_to("t_a", 321.0, 654.0, LayoutMode::Preserve));
+        let at_call = workspace.current().unwrap();
+        let dir = tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _handle = service.save_as(
+            dir.path().to_path_buf(),
+            false,
+            WorkspaceState::new(),
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        workspace.commit_layout(drag_to("t_b", 777.0, 888.0, LayoutMode::Preserve));
+        recv(rx).expect("save-as must succeed");
+        let disk = adapter_fs::load_project(dir.path()).unwrap();
+        assert_eq!(disk.layout(), &at_call.layout);
+        assert!(is_dirty_now(&service, &workspace));
+
+        // An undo committed after the call.
+        let (service, workspace) = confirmed_service(two_table_project());
+        workspace.commit_layout(drag_to("t_a", 321.0, 654.0, LayoutMode::Preserve));
+        workspace.commit_layout(drag_to("t_b", 777.0, 888.0, LayoutMode::Preserve));
+        let at_call = workspace.current().unwrap();
+        let dir = tempdir().unwrap();
+
+        capture_then_save_after(&service, dir.path(), || {
+            assert!(workspace.undo());
+        });
+
+        let disk = adapter_fs::load_project(dir.path()).unwrap();
+        assert_eq!(
+            disk.layout(),
+            &at_call.layout,
+            "an undo performed after the call must not change what the disk holds"
+        );
+        assert!(
+            is_dirty_now(&service, &workspace),
+            "the undone state differs from the saved one"
+        );
+        assert!(workspace.redo());
+        assert_eq!(workspace.current().unwrap().version, at_call.version);
+        assert!(
+            !is_dirty_now(&service, &workspace),
+            "redoing back onto the saved version clears the dirty state"
+        );
+    }
+
+    // --- seeded save sequences --------------------------------------------
+    //
+    // Sequences of confirmed edits, undo/redo and saves over two schemas of
+    // three tables, checked against a model written for the test: a stack of
+    // whole states with a cursor and a fresh id per entry. The model never
+    // reads the workspace or the service; it states what a user who
+    // pressed Save at some point must find on disk and what the dirty
+    // indicator must say.
+
+    /// The number of seeded sequences; seed `i` is [`seed_for`]`(i)`.
+    const SEQUENCES: u64 = 64;
+    /// Each sequence performs between 1 and this many operations.
+    const MAX_OPERATIONS: u64 = 40;
+    /// The share of operations that are a save (the rest are edits, undo and
+    /// redo), so that a sequence holds several save/load round trips.
+    const SAVE_SHARE_PERCENT: u64 = 40;
+
+    fn seed_for(index: u64) -> u64 {
+        (index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    }
+
+    /// xorshift64*: a local deterministic generator, so the sequences never
+    /// depend on a dependency's stream.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    type TableOwners = BTreeMap<String, BTreeMap<String, String>>;
+
+    /// One entry of the model's history. `positions[t]` is what the user is
+    /// owed for table `t`: `Some((x, y, user_owned))` once the model has
+    /// seen the position the project holds for it, `None` where the layout
+    /// engine chose it (a new table, or any table of a schema re-placed
+    /// in automatic mode).
+    #[derive(Clone, Debug)]
+    struct OracleState {
+        id: u64,
+        /// schema id -> table id -> table name
+        tables: TableOwners,
+        positions: BTreeMap<String, Option<(f64, f64, bool)>>,
+        mode: LayoutMode,
+    }
+
+    struct Oracle {
+        entries: Vec<OracleState>,
+        cursor: usize,
+        next_id: u64,
+        counter: u64,
+    }
+
+    impl Oracle {
+        fn new(initial: OracleState) -> Self {
+            Self {
+                next_id: initial.id + 1,
+                entries: vec![initial],
+                cursor: 0,
+                counter: 0,
+            }
+        }
+
+        fn current(&self) -> &OracleState {
+            &self.entries[self.cursor]
+        }
+
+        fn fresh(&mut self) -> u64 {
+            self.counter += 1;
+            self.counter
+        }
+
+        fn push(&mut self, mut next: OracleState) {
+            next.id = self.next_id;
+            self.next_id += 1;
+            self.entries.truncate(self.cursor + 1);
+            self.entries.push(next);
+            self.cursor += 1;
+        }
+
+        fn undo(&mut self) -> bool {
+            let possible = self.cursor > 0;
+            if possible {
+                self.cursor -= 1;
+            }
+            possible
+        }
+
+        fn redo(&mut self) -> bool {
+            let possible = self.cursor + 1 < self.entries.len();
+            if possible {
+                self.cursor += 1;
+            }
+            possible
+        }
+    }
+
+    const SCHEMAS: [&str; 2] = ["sch_a", "sch_b"];
+
+    fn initial_state() -> OracleState {
+        let mut tables = TableOwners::new();
+        let mut positions = BTreeMap::new();
+        for (schema_index, schema_id) in SCHEMAS.iter().enumerate() {
+            let owned = tables.entry((*schema_id).to_owned()).or_default();
+            for table_index in 0..3 {
+                let table_id = format!("t_{schema_index}_{table_index}");
+                let slot = (schema_index * 3 + table_index) as f64;
+                positions.insert(
+                    table_id.clone(),
+                    Some((101.0 + slot * 53.0, 203.0 + slot * 29.0, false)),
+                );
+                owned.insert(table_id.clone(), format!("name_{table_id}"));
+            }
+        }
+        OracleState {
+            id: 0,
+            tables,
+            positions,
+            mode: LayoutMode::Preserve,
+        }
+    }
+
+    fn schemas_of(state: &OracleState) -> Vec<SchemaModel> {
+        state
+            .tables
+            .iter()
+            .map(|(schema_id, owned)| {
+                schema_with_tables(
+                    schema_id,
+                    owned
+                        .iter()
+                        .map(|(table_id, table_name)| table(table_id, table_name))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn six_table_project() -> WorkingProject {
+        let state = initial_state();
+        let mut layout = LayoutSnapshot::new();
+        for (table_id, position) in &state.positions {
+            let (x, y, owned) = position.expect("every initial position is known");
+            layout.set_position(NodePosition::new(id(table_id), Position::new(x, y), owned));
+        }
+        WorkingProject::new(schemas_of(&state), vec![], layout)
+    }
+
+    #[derive(Default)]
+    struct Totals {
+        sequences: usize,
+        operations: usize,
+        saves: usize,
+        saves_with_later_changes: usize,
+    }
+
+    fn all_tables(state: &OracleState) -> Vec<(String, String)> {
+        state
+            .tables
+            .iter()
+            .flat_map(|(schema_id, owned)| {
+                owned
+                    .keys()
+                    .map(move |table_id| (schema_id.clone(), table_id.clone()))
+            })
+            .collect()
+    }
+
+    /// Performs one edit (never a save) on the workspace and on the model.
+    /// Returns whether an operation was performed (a drag, rename or delete
+    /// with no table left to act on is skipped).
+    fn apply_edit(rng: &mut Xorshift, workspace: &ConfirmedWorkspace, oracle: &mut Oracle) -> bool {
+        let tables = all_tables(oracle.current());
+        let mut next = oracle.current().clone();
+        match rng.below(72) {
+            0..=23 => {
+                // Drag a table to a position no earlier edit used.
+                let Some((_, table_id)) = pick(rng, &tables) else {
+                    return false;
+                };
+                let n = oracle.fresh() as f64;
+                let (x, y) = (1000.0 + n * 7.0, 2000.0 + n * 3.0);
+                workspace.commit_layout(drag_to(&table_id, x, y, next.mode));
+                next.positions.insert(table_id, Some((x, y, true)));
+            }
+            24..=33 => {
+                next.mode = match next.mode {
+                    LayoutMode::Preserve => LayoutMode::Automatic,
+                    LayoutMode::Automatic => LayoutMode::Preserve,
+                };
+                workspace.commit_layout_mode(next.mode);
+            }
+            34..=43 => {
+                let Some((schema_id, table_id)) = pick(rng, &tables) else {
+                    return false;
+                };
+                let renamed = format!("renamed_{}", oracle.fresh());
+                next.tables
+                    .get_mut(&schema_id)
+                    .unwrap()
+                    .insert(table_id, renamed);
+                workspace.commit_model(schemas_of(&next), vec![], &[]);
+            }
+            44..=53 => {
+                let schema_id = SCHEMAS[rng.below(2) as usize].to_owned();
+                let n = oracle.fresh();
+                let table_id = format!("t_new_{n}");
+                next.tables
+                    .get_mut(&schema_id)
+                    .unwrap()
+                    .insert(table_id.clone(), format!("new_{n}"));
+                next.positions.insert(table_id.clone(), None);
+                if next.mode == LayoutMode::Automatic {
+                    // Automatic mode re-places every table of the schema.
+                    for sibling in next.tables[&schema_id].keys() {
+                        next.positions.insert(sibling.clone(), None);
+                    }
+                }
+                workspace.commit_model(schemas_of(&next), vec![], &[id(&table_id)]);
+            }
+            54..=63 => {
+                let Some((schema_id, table_id)) = pick(rng, &tables) else {
+                    return false;
+                };
+                next.tables.get_mut(&schema_id).unwrap().remove(&table_id);
+                next.positions.remove(&table_id);
+                workspace.commit_model(schemas_of(&next), vec![], &[]);
+            }
+            64..=67 => {
+                assert_eq!(workspace.undo(), oracle.undo(), "undo availability");
+                return true;
+            }
+            _ => {
+                assert_eq!(workspace.redo(), oracle.redo(), "redo availability");
+                return true;
+            }
+        }
+        oracle.push(next);
+        true
+    }
+
+    fn pick<T: Clone>(rng: &mut Xorshift, items: &[T]) -> Option<T> {
+        if items.is_empty() {
+            None
+        } else {
+            Some(items[rng.below(items.len() as u64) as usize].clone())
+        }
+    }
+
+    /// The confirmed workspace agrees with the model on everything the
+    /// model states, so a wrong model fails here, before it can excuse a
+    /// wrong save.
+    fn check_workspace_matches_model(workspace: &ConfirmedWorkspace, state: &OracleState) {
+        let current = workspace.current().unwrap();
+        let held: TableOwners = current
+            .schemas
+            .iter()
+            .map(|schema| {
+                (
+                    schema.id().as_str().to_owned(),
+                    schema
+                        .tables()
+                        .iter()
+                        .map(|t| (t.id().as_str().to_owned(), t.name().as_str().to_owned()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(held, state.tables, "confirmed tables vs model");
+        assert_eq!(current.layout.layout_mode(), state.mode, "confirmed mode");
+        check_known_positions(&current.layout, state, "confirmed layout");
+    }
+
+    fn check_known_positions(layout: &LayoutSnapshot, state: &OracleState, what: &str) {
+        for (table_id, expected) in &state.positions {
+            if let Some((x, y, owned)) = expected {
+                assert_eq!(
+                    layout
+                        .position_of(&id(table_id))
+                        .map(|p| (p.position(), p.user_owned())),
+                    Some((Position::new(*x, *y), *owned)),
+                    "{what}: position of {table_id}"
+                );
+            }
+        }
+    }
+
+    fn check_disk_matches_model(target: &Path, state: &OracleState) {
+        let disk = adapter_fs::load_project(target).unwrap();
+        let on_disk: TableOwners = disk
+            .schemas()
+            .iter()
+            .map(|schema| {
+                (
+                    schema.id().as_str().to_owned(),
+                    schema
+                        .tables()
+                        .iter()
+                        .map(|t| (t.id().as_str().to_owned(), t.name().as_str().to_owned()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            on_disk, state.tables,
+            "disk tables vs the state at the call"
+        );
+        assert_eq!(disk.layout().layout_mode(), state.mode, "disk mode");
+        check_known_positions(disk.layout(), state, "disk layout");
+        for position in disk.layout().positions() {
+            assert!(
+                state.positions.contains_key(position.entity_id().as_str()),
+                "disk holds a position for {}, which is not a table of the state at the call",
+                position.entity_id().as_str()
+            );
+        }
+    }
+
+    fn check_dirty(
+        service: &ProjectService,
+        workspace: &ConfirmedWorkspace,
+        oracle: &Oracle,
+        last_saved: Option<u64>,
+    ) {
+        assert_eq!(
+            is_dirty_now(service, workspace),
+            last_saved != Some(oracle.current().id),
+            "dirty iff the cursor is not on the entry of the last completed save call"
+        );
+    }
+
+    fn run_sequence(seed: u64, totals: &mut Totals) {
+        let mut rng = Xorshift(seed);
+        let length = 1 + rng.below(MAX_OPERATIONS);
+        let (service, workspace) = confirmed_service(six_table_project());
+        let mut oracle = Oracle::new(initial_state());
+        let dir = tempdir().unwrap();
+        let mut last_saved: Option<u64> = None;
+        totals.sequences += 1;
+
+        let mut done = 0;
+        while done < length {
+            if rng.below(100) >= SAVE_SHARE_PERCENT {
+                if apply_edit(&mut rng, &workspace, &mut oracle) {
+                    totals.operations += 1;
+                }
+                done += 1;
+                check_workspace_matches_model(&workspace, oracle.current());
+                check_dirty(&service, &workspace, &oracle, last_saved);
+                continue;
+            }
+            // A save, followed by 0-3 operations before it completes.
+            let later = rng.below(4);
+            let at_call = oracle.current().clone();
+            if later == 0 {
+                save_as_ok(&service, dir.path(), true, WorkspaceState::new());
+            } else {
+                capture_then_save_after(&service, dir.path(), || {
+                    for _ in 0..later {
+                        if apply_edit(&mut rng, &workspace, &mut oracle) {
+                            totals.operations += 1;
+                        }
+                        check_workspace_matches_model(&workspace, oracle.current());
+                        check_dirty(&service, &workspace, &oracle, last_saved);
+                    }
+                });
+                totals.saves_with_later_changes += 1;
+            }
+            totals.saves += 1;
+            totals.operations += 1;
+            done += 1 + later;
+            check_disk_matches_model(dir.path(), &at_call);
+            last_saved = Some(at_call.id);
+            check_workspace_matches_model(&workspace, oracle.current());
+            check_dirty(&service, &workspace, &oracle, last_saved);
+        }
+    }
+
+    #[test]
+    fn seeded_save_sequences_write_the_layout_captured_at_each_call() {
+        let mut totals = Totals::default();
+        for index in 0..SEQUENCES {
+            run_sequence(seed_for(index), &mut totals);
+        }
+        eprintln!(
+            "project_service: {} sequences, {} operations, {} saves ({} with later changes)",
+            totals.sequences, totals.operations, totals.saves, totals.saves_with_later_changes
+        );
+        assert!(
+            totals.saves >= 64 && totals.saves_with_later_changes >= 16,
+            "the seeds must exercise saves, and saves with later changes, not only edits"
         );
     }
 }
