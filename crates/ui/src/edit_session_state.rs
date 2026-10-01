@@ -1599,14 +1599,25 @@ impl EditSessionState {
             return false;
         };
         self.draft_seq += 1;
-        let columns = self
-            .table_columns_of(schema, table)
-            .unwrap_or_else(|| default_new_table(self.draft_seq).columns().to_vec());
+        let partition_seq = self.draft_seq;
+        // The partition is a table of its own, so each copied column takes
+        // a freshly minted id: the parent's ids stay the parent's, and the
+        // project reader refuses an id held twice.
+        let columns = match self.table_columns_of(schema, table) {
+            Some(parent_columns) => parent_columns
+                .iter()
+                .map(|column| {
+                    self.draft_seq += 1;
+                    column_copy_with_id(column, draft_column_id(self.draft_seq))
+                })
+                .collect(),
+            None => default_new_table(partition_seq).columns().to_vec(),
+        };
         self.open_partition(
             None,
             schema_name.clone(),
             parent_table,
-            default_new_partition(self.draft_seq, &format!("{schema}.{table}"), columns),
+            default_new_partition(partition_seq, &format!("{schema}.{table}"), columns),
         );
         true
     }
@@ -7057,7 +7068,7 @@ impl ImpactRow {
 impl ColumnDraft {
     fn new_default(seq: u64) -> Self {
         Self {
-            id: EntityId::new(format!("col_draft_{seq}")).expect("draft id is non-blank"),
+            id: draft_column_id(seq),
             name: format!("column_{seq}"),
             data_type: "integer".to_string(),
             collation: String::new(),
@@ -7173,6 +7184,24 @@ impl ColumnDraft {
             self.identity_cycle,
         )
     }
+}
+
+/// The id of the column draft minted as number `seq`.
+fn draft_column_id(seq: u64) -> EntityId {
+    EntityId::new(format!("col_draft_{seq}")).expect("draft id is non-blank")
+}
+
+/// `column` under `id`, every other facet kept.
+fn column_copy_with_id(column: &Column, id: EntityId) -> Column {
+    Column::new(
+        id,
+        column.name().clone(),
+        column.data_type().clone(),
+        column.collation().map(str::to_string),
+        column.not_null(),
+        column.generation_rule().clone(),
+        column.comment().map(str::to_string),
+    )
 }
 
 fn generation_kind_slug(rule: &ColumnGenerationRule) -> &'static str {
@@ -10794,6 +10823,40 @@ mod tests {
         assert_eq!(session.column_count(), 2);
         assert_eq!(session.column_name(0), "id");
         assert_eq!(session.column_name(1), "label");
+
+        // The partition is a table of its own: its columns carry ids the
+        // parent does not hold, and no two of them share one.
+        session.set_name("orders_2024");
+        assert!(session.confirm().is_committed());
+        let tables = session.service().schemas()[0].tables();
+        let parent = tables
+            .iter()
+            .find(|table| table.name().as_str() == "orders")
+            .expect("the parent stays");
+        let partition = tables
+            .iter()
+            .find(|table| table.name().as_str() == "orders_2024")
+            .expect("the partition was created");
+        let parent_ids: Vec<&str> = parent
+            .columns()
+            .iter()
+            .map(|column| column.id().as_str())
+            .collect();
+        let partition_ids: Vec<&str> = partition
+            .columns()
+            .iter()
+            .map(|column| column.id().as_str())
+            .collect();
+        assert_eq!(
+            parent_ids,
+            ["col_id", "col_label"],
+            "the parent keeps its ids"
+        );
+        assert_eq!(partition_ids.len(), 2);
+        assert_ne!(partition_ids[0], partition_ids[1]);
+        for id in &partition_ids {
+            assert!(!parent_ids.contains(id), "{id} is also the parent's");
+        }
     }
 
     #[test]
@@ -10822,10 +10885,8 @@ mod tests {
         };
         use std::collections::HashMap;
 
-        /// Every create kind a generated script draws, less the partition
-        /// (it copies its parent's column ids, which this seeding does not
-        /// own).
-        const CREATE_KINDS: usize = 15;
+        /// Every create kind a generated script draws.
+        const CREATE_KINDS: usize = 16;
         const KIND_LABELS: [&str; CREATE_KINDS] = [
             "schema",
             "table",
@@ -10842,6 +10903,7 @@ mod tests {
             "composite",
             "extension",
             "policy",
+            "partition",
         ];
 
         // ---- an oracle that is not the project reader ------------------
@@ -11043,6 +11105,268 @@ mod tests {
             .expect("session 2's model loads");
         }
 
+        // ---- a partition's copied columns --------------------------------
+
+        #[test]
+        fn a_created_partition_carries_column_ids_distinct_from_its_parent() {
+            let mut session = session_with_orders();
+            assert!(session.load_create_partition("sales", "orders"));
+            session.set_name("orders_2024");
+            assert!(session.confirm().is_committed());
+
+            write_walk_and_load(
+                session.service().schemas(),
+                session.service().extensions(),
+                "a partition over its parent",
+            )
+            .expect("the project holds every id once and loads");
+        }
+
+        /// One column of each default-value rule, with and without a
+        /// collation, a comment and `NOT NULL`.
+        fn rich_column(index: usize, id: String) -> Column {
+            let rule = match index % 4 {
+                0 => ColumnGenerationRule::None,
+                1 => ColumnGenerationRule::DefaultExpression("0".to_string()),
+                2 => ColumnGenerationRule::GeneratedExpression("1 + 1".to_string()),
+                _ => ColumnGenerationRule::Identity(
+                    IdentityGeneration::ByDefault,
+                    IdentitySequence::new(
+                        DataType::new("integer").unwrap(),
+                        index % 8 == 3,
+                        5,
+                        2,
+                        1,
+                        1000,
+                        3,
+                        index % 8 == 7,
+                    ),
+                ),
+            };
+            Column::new(
+                EntityId::new(id).unwrap(),
+                ObjectName::new(format!("c{index}")).unwrap(),
+                DataType::new(if index.is_multiple_of(5) {
+                    "text"
+                } else {
+                    "integer"
+                })
+                .unwrap(),
+                index.is_multiple_of(5).then(|| "C".to_string()),
+                index.is_multiple_of(3),
+                rule,
+                index.is_multiple_of(2).then(|| format!("note {index}")),
+            )
+        }
+
+        fn partition_named<'a>(session: &'a EditSessionState, name: &str) -> &'a Table {
+            session.service().schemas()[0]
+                .tables()
+                .iter()
+                .find(|table| table.name().as_str() == name)
+                .expect("the table is in the model")
+        }
+
+        #[test]
+        fn a_created_partition_keeps_every_other_facet_of_each_copied_column() {
+            let columns: Vec<Column> = (0..8)
+                .map(|index| rich_column(index, format!("col_parent_{index}")))
+                .collect();
+            let mut session = EditSessionState::new(EditOperationService::new(
+                vec![schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![simple_table("tbl_parent", "parent", columns.clone())],
+                )],
+                Vec::new(),
+            ));
+            assert!(session.load_create_partition("sales", "parent"));
+            session.set_name("child");
+            assert!(session.confirm().is_committed());
+
+            let copies = partition_named(&session, "child").columns();
+            assert_eq!(copies.len(), columns.len());
+            for (copy, parent) in copies.iter().zip(&columns) {
+                assert_ne!(copy.id(), parent.id());
+                assert_eq!(copy.name(), parent.name());
+                assert_eq!(copy.data_type(), parent.data_type());
+                assert_eq!(copy.collation(), parent.collation());
+                assert_eq!(copy.not_null(), parent.not_null());
+                assert_eq!(copy.generation_rule(), parent.generation_rule());
+                assert_eq!(copy.comment(), parent.comment());
+            }
+            assert_eq!(
+                partition_named(&session, "parent").columns(),
+                columns.as_slice(),
+                "the parent is untouched"
+            );
+        }
+
+        #[test]
+        fn updating_an_existing_partition_keeps_its_column_ids() {
+            let mut session = session_with_orders();
+            assert!(session.load_create_partition("sales", "orders"));
+            session.set_name("orders_2024");
+            assert!(session.confirm().is_committed());
+            let before: Vec<EntityId> = partition_named(&session, "orders_2024")
+                .columns()
+                .iter()
+                .map(|column| column.id().clone())
+                .collect();
+
+            assert!(session.load_partition("sales", "orders", "orders_2024"));
+            session.set_comment("rewritten");
+            assert!(session.confirm().is_committed());
+
+            let partition = partition_named(&session, "orders_2024");
+            assert_eq!(partition.comment(), Some("rewritten"));
+            let after: Vec<EntityId> = partition
+                .columns()
+                .iter()
+                .map(|column| column.id().clone())
+                .collect();
+            assert_eq!(after, before);
+        }
+
+        #[test]
+        fn a_column_added_after_a_partition_create_does_not_reuse_a_copied_id() {
+            let mut session = session_with_orders();
+            assert!(session.load_create_partition("sales", "orders"));
+            session.set_name("orders_2024");
+            assert!(session.confirm().is_committed());
+            assert!(session.load_table("sales", "orders"));
+            session.add_column();
+            assert!(session.confirm().is_committed());
+
+            write_walk_and_load(
+                session.service().schemas(),
+                session.service().extensions(),
+                "a column minted after a partition create",
+            )
+            .expect("every id is held once");
+        }
+
+        /// A table of `index % 14` columns, in one of four shapes: plain, a
+        /// partitioned parent, a partition of a sibling, or a table whose
+        /// column ids are themselves draft ids.
+        fn generated_table(index: usize) -> Vec<Table> {
+            let width = index % 14;
+            let shape = (index / 14) % 4;
+            let columns: Vec<Column> = (0..width)
+                .map(|column| {
+                    let id = if shape == 3 {
+                        format!("col_draft_{}", 3 * column + 1)
+                    } else {
+                        format!("col_t{index}_{column}")
+                    };
+                    rich_column(index + column, id)
+                })
+                .collect();
+            let table_name = format!("t{index}");
+            let table_id = format!("tbl_t{index}");
+            match shape {
+                1 => {
+                    let key = (width > 0).then(|| "c".to_string() + &index.to_string());
+                    vec![Table::new(
+                        id(&table_id),
+                        name(&table_name),
+                        None,
+                        false,
+                        columns,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        RowSecurity::new(false, false),
+                        Vec::new(),
+                        key.map(|first| {
+                            pg_schema_core::model::Partitioning::new(
+                                pg_schema_core::model::PartitionStrategy::Range,
+                                vec![first],
+                            )
+                        }),
+                        None,
+                    )]
+                }
+                2 => {
+                    let parent = Table::new(
+                        id(&format!("tbl_p{index}")),
+                        name(&format!("p{index}")),
+                        None,
+                        false,
+                        columns.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        RowSecurity::new(false, false),
+                        Vec::new(),
+                        None,
+                        None,
+                    );
+                    let child = Table::new(
+                        id(&table_id),
+                        name(&table_name),
+                        None,
+                        false,
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(position, column)| {
+                                rich_column(
+                                    index + position,
+                                    format!("{}_part", column.id().as_str()),
+                                )
+                            })
+                            .collect(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        RowSecurity::new(false, false),
+                        Vec::new(),
+                        None,
+                        Some(PartitionMembership::new(
+                            Reference::new(format!("sales.p{index}"), false).unwrap(),
+                            "FOR VALUES FROM (0) TO (10)",
+                            false,
+                        )),
+                    );
+                    vec![parent, child]
+                }
+                _ => vec![simple_table(&table_id, &table_name, columns)],
+            }
+        }
+
+        #[test]
+        fn a_partition_of_every_generated_table_loads_with_each_id_held_once() {
+            const TABLES: usize = 14 * 24;
+            let mut partitions = 0;
+            let mut widths = [0usize; 14];
+            for index in 0..TABLES {
+                let tables = generated_table(index);
+                let schemas = vec![schema_with_tables("sch_sales", "sales", tables.clone())];
+                write_walk_and_load(&schemas, &[], &format!("table {index}: the base model"))
+                    .expect("the generated base model loads");
+
+                let subject = tables.last().expect("one table at least").clone();
+                let mut session =
+                    EditSessionState::new(EditOperationService::new(schemas, Vec::new()));
+                let subject_name = subject.name().as_str().to_string();
+                assert!(session.load_create_partition("sales", &subject_name));
+                session.set_name(format!("part_of_{subject_name}"));
+                let context = format!("table {index} ({subject_name})");
+                assert!(session.confirm().is_committed(), "{context}: refused");
+                partitions += 1;
+                widths[subject.columns().len()] += 1;
+                write_walk_and_load(
+                    session.service().schemas(),
+                    session.service().extensions(),
+                    &context,
+                )
+                .unwrap_or_else(|error| panic!("{context}: the project is refused: {error:?}"));
+            }
+            assert_eq!(partitions, TABLES);
+            assert_eq!(widths, [TABLES / 14; 14], "every width from 0 to 13");
+        }
+
         // ---- the seed ---------------------------------------------------
 
         #[test]
@@ -11173,6 +11497,14 @@ mod tests {
                     assert!(s.confirm().is_committed());
                 }),
                 ("partition", |s| {
+                    // A partition takes its own id, then one fresh id per
+                    // copied column, so start low enough that the last
+                    // column's id is number 40.
+                    let copied = s
+                        .table_columns_of("sales", "orders")
+                        .expect("the parent exists")
+                        .len() as u64;
+                    s.draft_seq = 39 - copied;
                     assert!(s.load_create_partition("sales", "orders"));
                     assert!(s.confirm().is_committed());
                 }),
@@ -11347,6 +11679,10 @@ mod tests {
                 14 => {
                     let (s, t) = table?;
                     session.load_create_rls_policy(&s, &t)
+                }
+                15 => {
+                    let (s, t) = table?;
+                    session.load_create_partition(&s, &t)
                 }
                 _ => unreachable!("kind is below CREATE_KINDS"),
             };
