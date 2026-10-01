@@ -1439,3 +1439,151 @@ them is not a decision yet and does not belong here.
   schema name containing a newline followed by a load, and any edit that
   produces a JSON-Schema pass-1 or layout failure. The CHANGE design's file
   count is the plan's estimate and was not built.
+
+## `readonly-recovery-artifact`
+
+- **Decision** — whether `load_project` must open a non-writable project
+  directory whose public file set is complete but which still holds a private
+  recovery artifact that recovery cannot remove: a stale
+  `.pg-schema-save-preparing` directory, or a committed but unretired
+  `.pg-schema-save-pending` journal.
+- **How things stand** — `load_project` locks the directory and runs recovery
+  before its first read, and maps a recovery failure to
+  `LoadProjectError::ReadFile` (`crates/adapter-fs/src/load.rs:107-109`).
+  Recovery discards an unpublished preparing directory
+  (`crates/adapter-fs/src/recovery.rs:104` into `:37-44`, where only
+  `NotFound` is tolerated) and retires a committed journal by rename (`:159`
+  into `:46-51`); both mutate the directory, so on a non-writable directory
+  the permission error propagates and the project does not open. A clean
+  non-writable directory with no artifact still loads. Measured on a
+  directory made non-writable with `chmod 0555` as an unprivileged user:
+  - a stale preparing directory is refused naming that path; copied to a
+    writable location, the copy loads the ORIGINAL set;
+  - a committed unretired journal is refused naming `.pg-schema-save-pending`;
+    copied to a writable location, the copy loads the OLD set, not the new
+    one, because recovery decides commit by comparing the manifest inode with
+    the journal's recorded inode (`recovery.rs:131-132`) and a copied
+    directory has new inodes, so the copy is read as uncommitted and rolled
+    back to the previous save, with no notice.
+
+  The rendered dialog shows the artifact path: `map_read_error`
+  (`crates/app/src/project_wiring.rs:265-277`) builds the detail as
+  `path: source` and `error-project-load-read`
+  (`crates/ui/resources/i18n/en.ftl:49`) interpolates it. Driven through the
+  production composition (a real `ProjectService` behind `ProjectBridge`, the
+  shipped `ProjectController.qml` and `ProjectMessageDialog.qml`, offscreen
+  Qt) on a `0555` directory as an unprivileged user, the dialog's message
+  reads "The project directory could not be read:" followed by the path of
+  the artifact and "Permission denied (os error 13)", for a stale preparing
+  directory (`.pg-schema-save-preparing`) and for a committed unretired
+  journal (`.pg-schema-save-pending`).
+
+  The refusal does not leave the directory untouched. `remove_preparing` may
+  already have deleted staged children of the preparing directory before the
+  final `rmdir` fails, and an uncommitted journal on a partly writable tree
+  may already have restored `schemas/*` before the failure at the root; in
+  that case the refusal names the first destination recovery cannot write (a
+  public file at the project root), not the journal. What
+  holds is that no file of the committed public set is lost and a retry is
+  safe. The heal is to make the directory writable in place (`chmod`, or a
+  read-write remount where the media allows it) and then open it. Copying a
+  directory that holds a pending journal rolls the copy back to the previous
+  save with no notice (for a first save there is no previous save, so the copy
+  recovers to no project and its load fails with `NotFound`), on writable
+  media too (a git checkout, a backup restore, any file-level copy). Deleting `.pg-schema-save-pending` by hand is
+  not an exit: the user cannot tell a committed journal from an uncommitted
+  one, and deleting an uncommitted one leaves a hybrid file set. On media that
+  cannot be made writable (read-only archives, optical or hard read-only
+  devices) the project has no in-app exit: the newest set is stranded, not
+  lost. The loader before commit `5f4532d` (the recovery rewrite) read
+  only the files the manifest names and opened such a directory, so the
+  refusal is a regression for read-only media. Saving onto such a directory is
+  impossible either way.
+- **Why they stand that way** — only recovery-before-read is decided
+  (`specs/project-save-load/plan.md:18`; `docs/reference/model-files.md:7`).
+  The outcome for a complete set on a directory recovery cannot write is not
+  decided anywhere. The refusal is the recovery-failure sentence of
+  `docs/reference/model-files.md:9` (recovery failures retain the journal and
+  refuse to consume the file set, reporting the exact failing path) applied to
+  a directory recovery cannot write, and it stands in tension with
+  `specs/project-save-load/spec.md:43` ("remains fully loadable"): the two
+  approved documents disagree for exactly this case. A load-only tolerance
+  would reopen a recovery path that the recovery campaigns drove over about
+  13,900 fault scenarios and 5,400 real kills (the reviewers' reported
+  figures, not re-driven), and would need the uncommitted-journal and symlink
+  guards re-proved. The trigger is narrow: a crash during a save, followed
+  later by a read-only mount of the same directory. No product requirement
+  or specification sentence requires a read-only project directory to open
+  (`specs/project-save-load/spec.md:61` and `plan.md:58` cover the
+  not-writable case for save only). The KEEP is a tier-1 accept resting on
+  that rarity and on the absence of such a requirement; it is not a claim
+  that read-only media is supported.
+- **Recommendation** — KEEP the refusal, with no production code change,
+  graded minor. The plan's re-derivation clause was triggered by the
+  measurement that the copy of a committed-journal directory rolls back to the
+  old set, and it resolved as KEEP. The CHANGE arm, a load-only tolerance, does
+  not remove that rollback: the inode-based commit proof makes any file-level
+  copy of such a directory roll back under both arms. It costs eight files and
+  the uncommitted F02 campaign harness, and it reopens a verified recovery path
+  for a rare trigger. What KEEP changes, in one stage:
+  - this entry;
+  - `docs/reference/model-files.md:9`: the refusal sentence is narrowed to
+    state that recovery needs write access and that a non-writable directory
+    which still holds an artifact is refused naming it, and it states the
+    inode-based commit proof and the rollback of a file-level copy; `:7` is
+    unchanged;
+  - `specs/project-save-load/spec.md:43`: one qualifying clause, so the
+    criterion holds once the directory is writable and recovery can run;
+  - three tests in the `crates/adapter-fs/src/save.rs` test module: a
+    non-writable directory holding a stale preparing directory is refused with
+    `ReadFile` naming it and loads the original set once writable; a
+    non-writable directory holding a committed unretired journal is refused
+    naming it and loads the new set once writable; a writable directory
+    discards a stale preparing directory and loads. Mutation proofs: deleting
+    `remove_preparing(dir)?` at `recovery.rs:104` fails the first and the
+    third; swallowing `PermissionDenied` in `remove_preparing` fails the
+    first; ignoring the error of the `retire(dir)` call at `recovery.rs:159`
+    fails the second.
+
+  The diagrams (`docs/c4/project-save-load-c3.puml`,
+  `docs/mermaid/project-save-load-diagrams.md`) depict recovery before every
+  read, which stays true for a writable directory, so they are not
+  regenerated; the traceability matrix carries no row for criterion 4 of that
+  specification. Reported, not scheduled, each outside this stage and each
+  the coordinating session's to grade and schedule:
+  - the copy rollback caused by the inode-based commit proof, a defect of its
+    own that affects any file-level copy of a directory holding a committed
+    journal; its remedy is a change to recovery, graded moderate;
+  - the dialog hint: one clause in the generic `error-project-load-read` text
+    (`en.ftl` and `pt-BR.ftl`) saying that a read-only directory must be made
+    writable in place and must not be copied; graded minor (a catalog edit).
+
+  The first two tests pin accidental behavior, not a decision about read-only
+  media, and invert if a load-only tolerance ever lands. Reopening trigger:
+  opening read-only archives becomes a supported product input. The decision
+  is then re-derived toward the load-only tolerance, which needs
+  `specs/project-save-load/spec.md:43` as a further changed file, the third
+  test above kept as it stands, tests that load mode
+  still refuses an uncommitted journal and a symlinked `schemas` directory on
+  a `0555` directory, a mutation proof that the symlink validation is skipped
+  in load mode, and the recovery fault campaigns re-authored.
+- **Grade** — minor: documentation that qualifies one approved acceptance
+  criterion, plus three tests in an existing module, and no production code.
+- **Where verified** — the cause was read at `load.rs:104-111`,
+  `recovery.rs:37-51`, `:100-106`, `:131-136` and `:155-159`, and at
+  `project_wiring.rs:265-277` and `en.ftl:49`. The refusal of each artifact
+  kind on a `0555` directory, the original set loaded by the copy of a stale
+  preparing directory, and the old set loaded by the copy of a committed
+  journal were measured by the stage's executor, and the three mutation
+  proofs above were run against the three tests. The rendered dialog was
+  driven in the heal verification, with the shipped `ProjectController.qml`
+  and `ProjectMessageDialog.qml` over the real `en` catalog, and shows the
+  artifact path for both artifact kinds: "The project directory could not be
+  read: " followed by `.pg-schema-save-preparing` or
+  `.pg-schema-save-pending` and "Permission denied (os error 13)". That
+  measurement is not committed as a test. An independent pass re-derived the
+  decision from the measured heal state: an od-gate panel of three
+  adversarial lenses and a critic verified the cause (`recovery.rs`,
+  `load.rs`, `save.rs`, `project_wiring.rs`) and the remedy (the three tests
+  and their mutation proofs). It read the code, the plan and the recorded
+  measurements and did not run them. Not driven: the reported dialog hint.

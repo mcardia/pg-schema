@@ -858,6 +858,110 @@ mod tests {
         );
     }
 
+    // -- Read-only directory holding a recovery artifact --------------
+    // Recovery runs before the first read and mutates the directory: it
+    // discards an unpublished preparing directory and retires a committed
+    // journal. A non-writable directory that still holds either artifact is
+    // therefore refused with `ReadFile` naming the artifact, and loads once
+    // the directory is writable again
+    // (docs/decisions.md `readonly-recovery-artifact`).
+
+    /// Loads `dir` while it is non-writable and returns the refusal's path.
+    /// Write permission is restored before the caller asserts anything, so
+    /// the tempdir's `Drop` cleanup never fails.
+    fn load_refused_while_read_only(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = crate::load_project(dir);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        match result {
+            Err(crate::LoadProjectError::ReadFile { path, .. }) => path,
+            Err(other) => panic!("expected ReadFile naming the artifact, got {other:?}"),
+            Ok(_) => panic!("a read-only directory holding a recovery artifact must be refused"),
+        }
+    }
+
+    #[test]
+    fn a_read_only_directory_with_a_stale_preparing_dir_is_refused_naming_it_and_loads_once_writable()
+     {
+        if running_as_root() {
+            eprintln!(
+                "skipping a_read_only_directory_with_a_stale_preparing_dir_is_refused_naming_it_and_loads_once_writable: \
+                 running as root bypasses the permission check this test relies on"
+            );
+            return;
+        }
+        let first = replacement_file_set(&[("sch_hr", "hr", Some("original"))], false);
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &first).unwrap();
+        // The `interrupt_after_replacement` checkpoints fire only after the
+        // journal rename and never leave a preparing directory, so the stale
+        // artifact is created by hand.
+        let preparing = dir.path().join(".pg-schema-save-preparing");
+        fs::create_dir(&preparing).unwrap();
+
+        let refused = load_refused_while_read_only(dir.path());
+
+        assert_eq!(refused, preparing, "the refusal must name the artifact");
+        crate::load_project(dir.path()).unwrap();
+        assert_public_files_match(dir.path(), &first);
+    }
+
+    #[test]
+    fn a_read_only_directory_with_a_committed_unretired_journal_is_refused_naming_it_and_loads_once_writable()
+     {
+        if running_as_root() {
+            eprintln!(
+                "skipping a_read_only_directory_with_a_committed_unretired_journal_is_refused_naming_it_and_loads_once_writable: \
+                 running as root bypasses the permission check this test relies on"
+            );
+            return;
+        }
+        let first = replacement_file_set(&[("sch_hr_before", "hr", Some("before"))], false);
+        let second = replacement_file_set(&[("sch_hr_after", "hr", Some("after"))], false);
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &first).unwrap();
+        // Interrupted right after the manifest rename: the new set is
+        // committed and the journal is not yet retired.
+        let interruption = interrupt_after_replacement(MANIFEST_FILE_NAME);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            save_project(dir.path(), &second).unwrap();
+        }));
+        drop(interruption);
+        assert!(
+            interrupted.is_err(),
+            "the test hook must interrupt the save"
+        );
+        let pending = dir.path().join(".pg-schema-save-pending");
+        assert!(pending.is_dir(), "the committed journal must be unretired");
+
+        let refused = load_refused_while_read_only(dir.path());
+
+        assert_eq!(refused, pending, "the refusal must name the artifact");
+        crate::load_project(dir.path()).unwrap();
+        assert_public_files_match(dir.path(), &second);
+    }
+
+    #[test]
+    fn a_writable_directory_discards_a_stale_preparing_dir_and_loads() {
+        let first = replacement_file_set(&[("sch_hr", "hr", Some("original"))], false);
+        let dir = tempdir().unwrap();
+        save_project(dir.path(), &first).unwrap();
+        let preparing = dir.path().join(".pg-schema-save-preparing");
+        fs::create_dir(&preparing).unwrap();
+
+        crate::load_project(dir.path()).unwrap();
+
+        // `load_project` never reads the preparing directory, so a bare
+        // loads-Ok assertion would survive recovery skipping the discard.
+        assert!(
+            !preparing.exists(),
+            "recovery must discard the stale preparing directory"
+        );
+        assert_public_files_match(dir.path(), &first);
+    }
+
     // -- Disk-full ----------------------------------------------------
     // spec.md's Save and save-as exception also names "out of space" --
     // module docs on `SaveProjectError` below explain why this crate's

@@ -40,7 +40,7 @@ Non-goals
 - Given a loaded model with layout, when the user saves, then the project directory contains a manifest, one model file per database schema, and a layout file — all pretty-printed canonical JSON, each carrying a `formatVersion`, using PostgreSQL vocabulary (ADR-007 rules).
 - Given a just-saved project, when the user saves again without changes, then every file is byte-identical (zero git diff).
 - Given an edit to one schema, when the user saves, then only that schema's model file (and the manifest, if applicable) changes; given only table moves, then only the layout file changes.
-- Given a save interrupted at any point (crash, kill), then the previously saved project state remains fully loadable — never a corrupt or half-written project.
+- Given a save interrupted at any point (crash, kill), then the previously saved project state remains fully loadable once the project directory is writable so that recovery can run — never a corrupt or half-written project.
 - Given a saved project, when it is loaded, then the resulting model and layout equal the saved state exactly (save → load round-trip).
 - Given a file that violates the published schema or semantic rules, when the project loads, then loading is refused with an actionable error naming the file and the JSON path to the offending field — never a crash, never a partially loaded project.
 - Given a file containing unknown fields (written by a newer version or external tool), when the project loads, then unknown fields are tolerated per the versioning policy and survive the next save where the policy says so.
