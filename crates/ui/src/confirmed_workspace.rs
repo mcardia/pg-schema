@@ -144,10 +144,15 @@ impl ConfirmedWorkspace {
     /// without becoming a separate, spurious undo-able step: undoing the
     /// earlier commit must land on the state before it, not on this
     /// bookkeeping.
+    ///
+    /// An amendment keeps the entry's version, in the history branch as in
+    /// the baseline branch. Dirty is the comparison of the current version
+    /// with the last-saved version, and undoing back to the exact
+    /// last-saved entry must clear it, whether or not a placement job
+    /// finished in between.
     pub fn initialize_layout(&self, layout: &LayoutSnapshot) {
         let mut state = self.lock();
-        if let Some(current) = state.history.current().cloned() {
-            let mut snapshot = current.clone();
+        if let Some(mut snapshot) = state.history.current().cloned() {
             let mut changed = false;
             for position in layout.positions() {
                 if snapshot.layout.position_of(position.entity_id()).is_none() {
@@ -156,9 +161,6 @@ impl ConfirmedWorkspace {
                 }
             }
             if changed {
-                state.serial += 1;
-                let serial = state.serial;
-                snapshot.version = version(&snapshot, Some(&current), serial);
                 state.history.replace_current(snapshot);
             }
             return;
@@ -741,6 +743,623 @@ mod tests {
             "a late initial placement must amend the current entry in place, not push a new \
              one on top of it -- otherwise undoing the real commit would land on an \
              intermediate state instead of the baseline"
+        );
+    }
+
+    fn sales_layout() -> LayoutSnapshot {
+        let mut layout = LayoutSnapshot::new();
+        layout.set_position(NodePosition::new(
+            EntityId::new("table2").unwrap(),
+            Position::new(30.0, 40.0),
+            false,
+        ));
+        layout
+    }
+
+    /// Undo lands on the entry the project was saved at, then a placement
+    /// job that started before the commit finishes late and amends that
+    /// entry. Dirty is the comparison of the current version with the
+    /// last-saved version (`specs/project-save-load/spec.md`), and "Undo back
+    /// to the exact last-saved version clears the dirty state": a placement
+    /// completes the baseline, so it must not issue a new version.
+    #[test]
+    fn a_late_placement_amending_the_saved_entry_keeps_its_version() {
+        let workspace = baseline_with_two_schemas();
+        workspace.commit_layout_mode(pg_schema_core::layout::LayoutMode::Automatic);
+        assert!(workspace.undo(), "sanity: the commit is undoable");
+        let saved = workspace.current().unwrap().version;
+
+        workspace.initialize_layout(&sales_layout());
+
+        let current = workspace.current().unwrap();
+        assert_eq!(
+            current.version, saved,
+            "the amended entry is still the saved entry"
+        );
+        assert_eq!(
+            current
+                .layout
+                .position_of(&EntityId::new("table2").unwrap()),
+            sales_layout().position_of(&EntityId::new("table2").unwrap()),
+            "the late position is present"
+        );
+        assert!(!workspace.can_undo(), "the amendment pushed no step");
+        assert!(workspace.can_redo(), "the redo entry survives");
+    }
+
+    /// The same contract on the entry a commit just made: the amendment
+    /// keeps the entry's version and its undo and redo availability.
+    #[test]
+    fn a_late_placement_on_the_current_entry_keeps_its_version() {
+        let workspace = baseline_with_two_schemas();
+        workspace.commit_layout_mode(pg_schema_core::layout::LayoutMode::Automatic);
+        let saved = workspace.current().unwrap().version;
+
+        workspace.initialize_layout(&sales_layout());
+
+        let current = workspace.current().unwrap();
+        assert_eq!(
+            current.version, saved,
+            "the amended entry keeps its version"
+        );
+        assert_eq!(
+            current
+                .layout
+                .position_of(&EntityId::new("table2").unwrap()),
+            sales_layout().position_of(&EntityId::new("table2").unwrap()),
+            "the late position is present"
+        );
+        assert!(workspace.can_undo());
+        assert!(!workspace.can_redo());
+    }
+
+    // ---- The driven range ----------------------------------------------
+    //
+    // A seeded walk over the whole operation set. The oracle is a stack of
+    // expected entries with a cursor and a fresh id per entry; it knows
+    // nothing of the workspace's stamps, so a re-stamp the implementation
+    // issues on an amendment cannot hide behind a comparison of the
+    // implementation with itself. The oracle's dirty verdict is "the cursor
+    // entry is not the entry the last save captured".
+
+    use pg_schema_core::layout::LayoutMode;
+    use std::collections::BTreeMap;
+
+    /// The committed seed list: every seed in the range, in order.
+    const SEEDS: std::ops::Range<u64> = 0..256;
+    /// The case count to beat: the seeds the pre-existing check drove,
+    /// against the implementation's own stamps.
+    const BASELINE_SEEDS: u64 = 20;
+    const OPERATIONS_PER_SEED: usize = 60;
+
+    /// Deterministic xorshift64*: the walk needs a seedable source, not
+    /// quality.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % bound
+        }
+    }
+
+    /// One oracle entry: everything an operation changes, with nothing the
+    /// placement engine decides except coordinates it chose itself.
+    #[derive(Clone)]
+    struct Entry {
+        id: usize,
+        names: [String; 2],
+        tables: [Vec<String>; 2],
+        /// Table id to (x, y, user-owned).
+        positions: BTreeMap<String, (f64, f64, bool)>,
+        mode: LayoutMode,
+    }
+
+    fn schema_for(index: usize, entry: &Entry) -> SchemaModel {
+        use pg_schema_core::model::{ObjectName, RowSecurity, Table};
+        let tables = entry.tables[index]
+            .iter()
+            .map(|id| {
+                Table::new(
+                    EntityId::new(id.as_str()).unwrap(),
+                    ObjectName::new(format!("n_{id}")).unwrap(),
+                    None,
+                    false,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    RowSecurity::new(false, false),
+                    vec![],
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        SchemaModel::new(
+            EntityId::new(format!("schema{index}")).unwrap(),
+            ObjectName::new(entry.names[index].as_str()).unwrap(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    fn schemas_of(entry: &Entry) -> Vec<SchemaModel> {
+        (0..2).map(|index| schema_for(index, entry)).collect()
+    }
+
+    fn node(id: &str, x: f64, y: f64, user_owned: bool) -> NodePosition {
+        NodePosition::new(EntityId::new(id).unwrap(), Position::new(x, y), user_owned)
+    }
+
+    /// What a schema's own saved layout holds, as the load rule reads it
+    /// (`DiagramLayoutController::restore_saved_layout`): nothing, some of
+    /// its tables, or all of them.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Saved {
+        Empty,
+        Partial,
+        Full,
+    }
+
+    fn classify(schema: &SchemaModel, layout: &LayoutSnapshot) -> Saved {
+        let placed = schema
+            .tables()
+            .iter()
+            .filter(|table| layout.position_of(table.id()).is_some())
+            .count();
+        if placed == 0 {
+            Saved::Empty
+        } else if placed == schema.tables().len() {
+            Saved::Full
+        } else {
+            Saved::Partial
+        }
+    }
+
+    struct SavedPoint {
+        entry: usize,
+        version: WorkspaceState,
+        layout: LayoutSnapshot,
+    }
+
+    struct PendingJob {
+        guard: WorkspaceGuard,
+        nodes: Vec<String>,
+    }
+
+    /// What one or many walks measured.
+    #[derive(Default)]
+    struct Tally {
+        operations: usize,
+        saves: usize,
+        /// Saves that wrote a partial layout for any schema.
+        partial_saves: usize,
+        amended_in_history: usize,
+        amended_in_baseline: usize,
+        undos: usize,
+        redos: usize,
+        /// States that read clean while the layout captured at the last
+        /// save differs from the current layout, per schema, by the saved
+        /// classification of that schema: empty, partial, full.
+        clean_differing: [usize; 3],
+    }
+
+    impl Tally {
+        fn add(&mut self, other: &Tally) {
+            self.operations += other.operations;
+            self.saves += other.saves;
+            self.partial_saves += other.partial_saves;
+            self.amended_in_history += other.amended_in_history;
+            self.amended_in_baseline += other.amended_in_baseline;
+            self.undos += other.undos;
+            self.redos += other.redos;
+            for (total, one) in self.clean_differing.iter_mut().zip(other.clean_differing) {
+                *total += one;
+            }
+        }
+    }
+
+    struct Walk {
+        seed: u64,
+        workspace: ConfirmedWorkspace,
+        stack: Vec<Entry>,
+        cursor: usize,
+        history_started: bool,
+        saved: Option<SavedPoint>,
+        pending: Vec<PendingJob>,
+        fresh: usize,
+        rng: Rng,
+        tally: Tally,
+    }
+
+    impl Walk {
+        fn new(seed: u64) -> Self {
+            let first = Entry {
+                id: 0,
+                names: ["hr".to_string(), "sales".to_string()],
+                tables: [
+                    vec!["t0_a".to_string(), "t0_b".to_string()],
+                    vec!["t1_a".to_string(), "t1_b".to_string()],
+                ],
+                positions: BTreeMap::new(),
+                mode: LayoutMode::Preserve,
+            };
+            let workspace = ConfirmedWorkspace::default();
+            workspace.install(schemas_of(&first), Vec::new(), LayoutSnapshot::new());
+            let mut walk = Self {
+                seed,
+                workspace,
+                stack: vec![first],
+                cursor: 0,
+                history_started: false,
+                saved: None,
+                pending: Vec::new(),
+                fresh: 0,
+                rng: Rng::new(seed),
+                tally: Tally::default(),
+            };
+            // A fresh import starts one placement job per schema.
+            walk.start_job(0);
+            walk.start_job(1);
+            walk
+        }
+
+        fn fresh(&mut self) -> usize {
+            self.fresh += 1;
+            self.fresh
+        }
+
+        fn coordinates(&mut self) -> (f64, f64) {
+            let n = self.fresh() as f64;
+            (10.0 * n, 20.0 * n + 0.5)
+        }
+
+        fn push_entry(&mut self, mut entry: Entry) {
+            entry.id = self.fresh();
+            self.stack.truncate(self.cursor + 1);
+            self.stack.push(entry);
+            self.cursor = self.stack.len() - 1;
+            self.history_started = true;
+        }
+
+        fn rename(&mut self) {
+            let schema = self.rng.below(2);
+            let mut entry = self.stack[self.cursor].clone();
+            entry.names[schema] = format!("renamed{}", self.fresh());
+            self.workspace
+                .commit_model(schemas_of(&entry), Vec::new(), &[]);
+            self.push_entry(entry);
+        }
+
+        fn add_table(&mut self) {
+            let schema = self.rng.below(2);
+            let id = format!("t{schema}_{}", self.fresh());
+            let mut entry = self.stack[self.cursor].clone();
+            entry.tables[schema].push(id.clone());
+            self.workspace.commit_model(
+                schemas_of(&entry),
+                Vec::new(),
+                &[EntityId::new(id.as_str()).unwrap()],
+            );
+            // The placement engine chooses coordinates the oracle does not
+            // predict: in preserve mode it places the nodes of the schema
+            // that lack a position, in automatic mode every node of the
+            // schema. The oracle checks the ownership flag and adopts the
+            // coordinates; every other position must stay as it was.
+            let actual = self.workspace.current().unwrap().layout;
+            for table in entry.tables[schema].clone() {
+                if entry.mode == LayoutMode::Automatic || !entry.positions.contains_key(&table) {
+                    let placed = actual
+                        .position_of(&EntityId::new(table.as_str()).unwrap())
+                        .unwrap_or_else(|| {
+                            panic!("seed {}: add-table must place {table}", self.seed)
+                        });
+                    assert!(!placed.user_owned(), "seed {}: engine-placed", self.seed);
+                    entry
+                        .positions
+                        .insert(table, (placed.position().x, placed.position().y, false));
+                }
+            }
+            self.push_entry(entry);
+        }
+
+        /// A drag commits its whole schema's layout, never one node alone:
+        /// `DiagramLayoutController::commit_table_drag` commits
+        /// `full_snapshot_for_reset` (total over the arrangement) plus the
+        /// dragged node, restricted to the schema's own graph. Nodes the
+        /// confirmed entry has not recorded yet carry the arrangement's
+        /// engine-owned coordinates.
+        fn move_node(&mut self) {
+            let schema = self.rng.below(2);
+            let mut entry = self.stack[self.cursor].clone();
+            let dragged = entry.tables[schema][self.rng.below(entry.tables[schema].len())].clone();
+            let mut layout = LayoutSnapshot::new();
+            layout.set_layout_mode(entry.mode);
+            for table in entry.tables[schema].clone() {
+                let placed = if table == dragged {
+                    let (x, y) = self.coordinates();
+                    (x, y, true)
+                } else if let Some(&recorded) = entry.positions.get(&table) {
+                    recorded
+                } else {
+                    let (x, y) = self.coordinates();
+                    (x, y, false)
+                };
+                layout.set_position(node(&table, placed.0, placed.1, placed.2));
+                entry.positions.insert(table, placed);
+            }
+            self.workspace.commit_layout(layout);
+            self.push_entry(entry);
+        }
+
+        fn toggle_mode(&mut self) {
+            let mut entry = self.stack[self.cursor].clone();
+            entry.mode = match entry.mode {
+                LayoutMode::Preserve => LayoutMode::Automatic,
+                LayoutMode::Automatic => LayoutMode::Preserve,
+            };
+            self.workspace.commit_layout_mode(entry.mode);
+            self.push_entry(entry);
+        }
+
+        fn undo(&mut self) {
+            let restored = self.workspace.undo();
+            assert_eq!(
+                restored,
+                self.cursor > 0,
+                "seed {}: undo outcome",
+                self.seed
+            );
+            if restored {
+                self.cursor -= 1;
+                self.tally.undos += 1;
+            }
+        }
+
+        fn redo(&mut self) {
+            let restored = self.workspace.redo();
+            assert_eq!(
+                restored,
+                self.cursor + 1 < self.stack.len(),
+                "seed {}: redo outcome",
+                self.seed
+            );
+            if restored {
+                self.cursor += 1;
+                self.tally.redos += 1;
+            }
+        }
+
+        fn start_job(&mut self, schema: usize) {
+            let guard = self
+                .workspace
+                .schema_guard(&EntityId::new(format!("schema{schema}")).unwrap());
+            let nodes = self.stack[self.cursor].tables[schema].clone();
+            self.pending.push(PendingJob { guard, nodes });
+        }
+
+        /// A placement job finishes, as `DiagramLayoutController::load_graph`'s
+        /// completion does: only while its guard is current.
+        fn deliver_job(&mut self) {
+            if self.pending.is_empty() {
+                return;
+            }
+            let index = self.rng.below(self.pending.len());
+            let job = self.pending.swap_remove(index);
+            if job.guard.is_current() {
+                self.initialize(&job.nodes);
+            }
+        }
+
+        /// A placement result for every node a schema holds now.
+        fn direct_init(&mut self) {
+            let schema = self.rng.below(2);
+            let nodes = self.stack[self.cursor].tables[schema].clone();
+            self.initialize(&nodes);
+        }
+
+        fn initialize(&mut self, nodes: &[String]) {
+            let whole = self.workspace.guard();
+            let per_schema: Vec<_> = (0..2)
+                .map(|schema| {
+                    self.workspace
+                        .schema_guard(&EntityId::new(format!("schema{schema}")).unwrap())
+                })
+                .collect();
+            let mut layout = LayoutSnapshot::new();
+            let mut amended = false;
+            for table in nodes {
+                let (x, y) = self.coordinates();
+                layout.set_position(node(table, x, y, false));
+                let entry = &mut self.stack[self.cursor];
+                if !entry.positions.contains_key(table) {
+                    entry.positions.insert(table.clone(), (x, y, false));
+                    amended = true;
+                }
+            }
+            self.workspace.initialize_layout(&layout);
+            if amended {
+                if self.history_started {
+                    self.tally.amended_in_history += 1;
+                } else {
+                    self.tally.amended_in_baseline += 1;
+                }
+            }
+            assert!(
+                whole.is_current() && per_schema.iter().all(WorkspaceGuard::is_current),
+                "seed {}: an amendment issues no revision",
+                self.seed
+            );
+        }
+
+        fn save(&mut self) {
+            let current = self.workspace.current().unwrap();
+            self.tally.saves += 1;
+            if current
+                .schemas
+                .iter()
+                .any(|schema| classify(schema, &current.layout) == Saved::Partial)
+            {
+                self.tally.partial_saves += 1;
+            }
+            self.saved = Some(SavedPoint {
+                entry: self.stack[self.cursor].id,
+                version: current.version,
+                layout: current.layout,
+            });
+        }
+
+        fn step(&mut self) {
+            match self.rng.below(100) {
+                0..=11 => self.rename(),
+                12..=23 => self.add_table(),
+                24..=35 => self.move_node(),
+                36..=43 => self.toggle_mode(),
+                44..=57 => self.undo(),
+                58..=67 => self.redo(),
+                68..=71 => {
+                    let schema = self.rng.below(2);
+                    self.start_job(schema);
+                }
+                72..=83 => self.deliver_job(),
+                84..=87 => self.direct_init(),
+                _ => self.save(),
+            }
+            self.tally.operations += 1;
+            self.check();
+        }
+
+        fn check(&mut self) {
+            let seed = self.seed;
+            let operation = self.tally.operations;
+            let current = self.workspace.current().unwrap();
+            let entry = &self.stack[self.cursor];
+            assert_eq!(
+                current.schemas,
+                schemas_of(entry),
+                "seed {seed} operation {operation}: model"
+            );
+            let positions: BTreeMap<String, (f64, f64, bool)> = current
+                .layout
+                .positions()
+                .map(|placed| {
+                    (
+                        placed.entity_id().as_str().to_string(),
+                        (
+                            placed.position().x,
+                            placed.position().y,
+                            placed.user_owned(),
+                        ),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                positions, entry.positions,
+                "seed {seed} operation {operation}: positions"
+            );
+            assert_eq!(
+                current.layout.layout_mode(),
+                entry.mode,
+                "seed {seed} operation {operation}: mode"
+            );
+            assert_eq!(
+                self.workspace.can_undo(),
+                self.cursor > 0,
+                "seed {seed} operation {operation}: can_undo"
+            );
+            assert_eq!(
+                self.workspace.can_redo(),
+                self.cursor + 1 < self.stack.len(),
+                "seed {seed} operation {operation}: can_redo"
+            );
+            let Some(saved) = &self.saved else {
+                return;
+            };
+            assert_eq!(
+                current.version != saved.version,
+                entry.id != saved.entry,
+                "seed {seed} operation {operation}: dirty is the cursor entry differing \
+                 from the saved entry"
+            );
+            if current.version == saved.version && current.layout != saved.layout {
+                for schema in &current.schemas {
+                    if schema_layout(schema, &saved.layout)
+                        != schema_layout(schema, &current.layout)
+                    {
+                        let class = classify(schema, &saved.layout);
+                        self.tally.clean_differing[class as usize] += 1;
+                    }
+                }
+            }
+        }
+
+        fn run(seed: u64) -> Tally {
+            let mut walk = Self::new(seed);
+            for _ in 0..OPERATIONS_PER_SEED {
+                walk.step();
+            }
+            walk.tally
+        }
+    }
+
+    #[test]
+    fn seeded_sequences_keep_every_entry_version_through_late_placements() {
+        let mut total = Tally::default();
+        let mut seeds = 0;
+        for seed in SEEDS {
+            total.add(&Walk::run(seed));
+            seeds += 1;
+        }
+        eprintln!(
+            "seeds={} operations={} saves={} partial_saves={} amended_in_history={} \
+             amended_in_baseline={} undos={} redos={} clean_differing(empty,partial,full)={:?}",
+            seeds,
+            total.operations,
+            total.saves,
+            total.partial_saves,
+            total.amended_in_history,
+            total.amended_in_baseline,
+            total.undos,
+            total.redos,
+            total.clean_differing
+        );
+        assert!(
+            seeds > BASELINE_SEEDS,
+            "the driven range must beat the {BASELINE_SEEDS}-seed baseline, ran {seeds}"
+        );
+        assert!(
+            total.amended_in_history > 0 && total.amended_in_baseline > 0,
+            "the walk must reach both branches of the amendment"
+        );
+        assert!(
+            total.saves > 0 && total.undos > 0 && total.redos > 0,
+            "the walk must save, undo and redo"
+        );
+        assert_eq!(
+            total.clean_differing[Saved::Partial as usize],
+            0,
+            "no clean state may differ from a partial saved layout: a reopen would leave \
+             tables undrawn"
+        );
+        assert_eq!(
+            total.clean_differing[Saved::Full as usize],
+            0,
+            "no clean state may differ from a full saved layout"
         );
     }
 }
