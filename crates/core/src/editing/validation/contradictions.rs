@@ -195,7 +195,11 @@ fn check_table_like(
 /// `committed_table`'s name rather than the draft's own (stage-2 finding
 /// M1: matching the draft's possibly-just-renamed name let a table
 /// rename plus its sequence-owned column's removal, in the same
-/// `Update`, skip this check entirely) and resolved the same way as (a).
+/// `Update`, skip this check entirely). The owned column is the first
+/// committed column whose joined `schema.table.column` name equals the
+/// whole `ownedBy` string, as the loader resolves it, so a `.` inside a
+/// schema, table or column name moves nothing; it is then resolved the
+/// same way as (a).
 fn check_incoming_references(
     report: &mut ValidationReport,
     schemas: &[SchemaModel],
@@ -249,20 +253,24 @@ fn check_incoming_references(
             if owned_by.external() {
                 continue;
             }
-            let Some((owner_schema, owner_table, column)) =
-                owned_by_parts(owned_by.qualified_name())
-            else {
+            // The loader resolves `ownedBy` by whole-string membership in
+            // the joined `schema.table.column` names, so the guard does
+            // too: the owned column is the committed column whose joined
+            // name equals the whole string, never a split of it. A
+            // string no committed column joins to belongs to some other
+            // table (the M2 principle above).
+            let Some(owned) = committed.columns().iter().find(|column| {
+                owned_by.qualified_name()
+                    == format!("{target_qualified}.{}", column.name().as_str())
+            }) else {
                 continue;
             };
-            if owner_schema != schema.as_str() || owner_table != committed.name().as_str() {
-                continue;
-            }
-            if !column_identity_preserved(committed, table, column) {
+            if !column_identity_preserved(committed, table, owned.name().as_str()) {
                 report.push(Diagnostic::at(
                     &FieldPath::new("ownedBy"),
                     DiagnosticKind::MissingReferencedColumn {
                         qualified_name: target_qualified.clone(),
-                        column: column.to_string(),
+                        column: owned.name().as_str().to_string(),
                     },
                 ));
             }
@@ -330,21 +338,6 @@ fn column_identity_preserved(committed: &Table, draft: &Table, name: &str) -> bo
             .columns()
             .iter()
             .any(|column| column.name().as_str() == name)
-}
-
-/// Splits `OWNED BY schema.table.column`'s three catalog-name segments.
-/// Same simplifying assumption [`lookup_table`] / [`table_matches_qualified`]
-/// already make for the two-segment `schema.table` grammar: a bare
-/// catalog name containing a literal `.` is out of reach (module docs:
-/// no SQL text, and this project's own [`Reference::qualified_name`]
-/// never encodes one for `ownedBy` — model-files.md's canonical
-/// `OWNED BY` form is always exactly three dot-separated segments).
-fn owned_by_parts(qualified: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = qualified.splitn(3, '.');
-    let schema = parts.next()?;
-    let table = parts.next()?;
-    let column = parts.next()?;
-    Some((schema, table, column))
 }
 
 fn check_materialized_view(report: &mut ValidationReport, view: &MaterializedView) {
@@ -1750,8 +1743,8 @@ mod tests {
     }
 
     /// Regression coverage for [`check_incoming_references`]'s scoping
-    /// guard, sequence half (`owner_table != committed.name().as_str()`
-    /// once `owned_by_parts` splits the qualified name): same reasoning
+    /// guard, sequence half (no committed column's joined name equals
+    /// the sequence's `ownedBy` string): same reasoning
     /// as the foreign-key half above — only an `Update` reaches this
     /// guard. `invoices_id_seq` owns `sales.invoices.id`, not a column
     /// of `orders` — the table this `Update` targets — even though it
@@ -1770,6 +1763,116 @@ mod tests {
             draft: EntityDraft::Table {
                 schema: obj(SALES),
                 table: table("orders", vec![]),
+            },
+        };
+        assert_valid(&validate_contradictory_definitions(&schemas, &operation));
+    }
+
+    /// The guard compares the whole `ownedBy` string with each committed
+    /// column's joined name, as the loader does, so a dot inside a schema
+    /// name does not move the owner split: `a.b.orders.id` names column
+    /// `id` of `orders` in schema `a.b`.
+    #[test]
+    fn update_of_a_table_in_a_dotted_schema_that_drops_a_sequence_owned_column_is_rejected() {
+        let orders = table("orders", vec![column("id")]);
+        let seq = sequence_owned_by("orders_id_seq", "a.b.orders.id");
+        let schemas = [schema_with_tables_and_sequences(
+            "a.b",
+            vec![orders],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj("a.b"), obj("orders"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj("a.b"),
+                table: table("orders", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "ownedBy",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "a.b.orders".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// Dotted-table half: `sales.t.x.id` names column `id` of table
+    /// `t.x`.
+    #[test]
+    fn update_of_a_dotted_table_that_drops_a_sequence_owned_column_is_rejected() {
+        let dotted = table("t.x", vec![column("id")]);
+        let seq = sequence_owned_by("t_x_id_seq", "sales.t.x.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![dotted],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("t.x"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("t.x", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "ownedBy",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "sales.t.x".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// The ownership is matched against the committed spelling of a
+    /// dotted table, so renaming it in the same `Update` does not skip
+    /// the check.
+    #[test]
+    fn update_of_a_dotted_table_that_renames_itself_and_drops_the_sequence_owned_column_is_rejected()
+     {
+        let dotted = table("t.x", vec![column("id")]);
+        let seq = sequence_owned_by("t_x_id_seq", "sales.t.x.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![dotted],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("t.x"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: renamed_table("t.x", "t_y", vec![]),
+            },
+        };
+        assert_error_at(
+            &validate_contradictory_definitions(&schemas, &operation),
+            "ownedBy",
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "sales.t.x".into(),
+                column: "id".into(),
+            },
+        );
+    }
+
+    /// Tables `t` and `t.x` coexist and the sequence is owned by a
+    /// column of `t.x`: updating `t` removes nothing the sequence names.
+    #[test]
+    fn update_of_a_table_is_valid_when_a_sequence_is_owned_by_a_column_of_a_dotted_namesake() {
+        let plain = table("t", vec![column("id")]);
+        let dotted = table("t.x", vec![column("id")]);
+        let seq = sequence_owned_by("t_x_id_seq", "sales.t.x.id");
+        let schemas = [schema_with_tables_and_sequences(
+            SALES,
+            vec![plain, dotted],
+            vec![seq],
+        )];
+        let operation = EditOperation::Update {
+            target: EntityRef::new(obj(SALES), obj("t"), EntityKind::Table).unwrap(),
+            draft: EntityDraft::Table {
+                schema: obj(SALES),
+                table: table("t", vec![]),
             },
         };
         assert_valid(&validate_contradictory_definitions(&schemas, &operation));
