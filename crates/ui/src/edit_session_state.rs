@@ -7620,12 +7620,13 @@ mod tests {
 
     #[test]
     fn unsupported_rename_confirm_exposes_localized_diagnostic_and_keeps_input() {
-        // A domain's own `baseType` is not retargeted (`checks.rs`'s
-        // `retarget_data_type` narrows to table-column `dataType` only,
-        // per R2's own reported scope) -- this scenario stays refused,
-        // proving the UI-level diagnostic-exposure/keeps-input surface
-        // this file owns still works once R2's narrower case above
-        // stopped exercising it.
+        // A domain's own `baseType` is never retargeted: `checks.rs`'s
+        // `retarget_data_type` applies to the `dataType` of a table, view
+        // or materialized-view column only, so a schema rename that
+        // qualifies any other `dataType` with the old schema is refused --
+        // this scenario stays refused, proving the UI-level
+        // diagnostic-exposure/keeps-input surface this file owns still
+        // works once the retargeting case above stopped exercising it.
         let schemas = vec![SchemaModel::new(
             id("sales"),
             name("sales"),

@@ -10514,4 +10514,1353 @@ mod tests {
         let cases = drive_partition_key_names(&names);
         assert!(cases >= 12_000, "{cases} cases");
     }
+
+    // ----- A schema rename detects every reference the renamed schema qualifies -----
+
+    /// The 29 new schema names the driven matrices rotate through: bare,
+    /// uppercase, spaced, keyword, quote-bearing and multibyte spellings.
+    fn schema_rename_new_names() -> Vec<String> {
+        let mut names: Vec<String> = [
+            "renamed",
+            "Upper",
+            "with space",
+            "quo\"te",
+            "select",
+            "between",
+            "user",
+            "über",
+            "日本語",
+            "a.b",
+            "1abc",
+            "x$y",
+            "pg_thing",
+            " padded ",
+            "UPPER lower",
+            "_",
+            "tab\tname",
+            "new\nline",
+            "it's",
+            "back\\slash",
+            "semi;colon",
+            "--dash",
+            "/*c*/",
+            "\"",
+            "\"\"",
+            "true",
+            "null",
+            "%",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        names.push("n".repeat(63));
+        names
+    }
+
+    /// Where a SQL text sits in schema `app`: one world per site, with every
+    /// other field benign.
+    #[derive(Clone, Copy, Debug)]
+    enum SqlSite {
+        ViewDefinition,
+        MatviewDefinition,
+        MatviewIndexPredicate,
+        MatviewIndexExpression,
+        ColumnDefault,
+        ColumnGenerated,
+        CheckExpression,
+        ExclusionPredicate,
+        ExclusionElementExpression,
+        IndexPredicate,
+        IndexExpression,
+        TriggerWhen,
+        PolicyUsing,
+        PolicyWithCheck,
+        PartitionKey,
+        DomainDefault,
+        DomainCheck,
+        FunctionArgumentDefault,
+        FunctionBody,
+        ProcedureArgumentDefault,
+        ProcedureBody,
+    }
+
+    const SQL_SITES: [SqlSite; 21] = [
+        SqlSite::ViewDefinition,
+        SqlSite::MatviewDefinition,
+        SqlSite::MatviewIndexPredicate,
+        SqlSite::MatviewIndexExpression,
+        SqlSite::ColumnDefault,
+        SqlSite::ColumnGenerated,
+        SqlSite::CheckExpression,
+        SqlSite::ExclusionPredicate,
+        SqlSite::ExclusionElementExpression,
+        SqlSite::IndexPredicate,
+        SqlSite::IndexExpression,
+        SqlSite::TriggerWhen,
+        SqlSite::PolicyUsing,
+        SqlSite::PolicyWithCheck,
+        SqlSite::PartitionKey,
+        SqlSite::DomainDefault,
+        SqlSite::DomainCheck,
+        SqlSite::FunctionArgumentDefault,
+        SqlSite::FunctionBody,
+        SqlSite::ProcedureArgumentDefault,
+        SqlSite::ProcedureBody,
+    ];
+
+    /// The entity id and field `Rename::unsupported` names for `site`.
+    fn sql_site_field(site: SqlSite) -> (&'static str, &'static str) {
+        match site {
+            SqlSite::ViewDefinition => ("vw", "definition"),
+            SqlSite::MatviewDefinition => ("mv", "definition"),
+            SqlSite::MatviewIndexPredicate => ("mv_idx", "predicate"),
+            SqlSite::MatviewIndexExpression => ("mv_idx", "columns[0].expression"),
+            SqlSite::ColumnDefault => ("col", "defaultExpression"),
+            SqlSite::ColumnGenerated => ("col", "generatedExpression"),
+            SqlSite::CheckExpression => ("con", "expression"),
+            SqlSite::ExclusionPredicate => ("con", "predicate"),
+            SqlSite::ExclusionElementExpression => ("con", "elements[0].expression"),
+            SqlSite::IndexPredicate => ("idx", "predicate"),
+            SqlSite::IndexExpression => ("idx", "columns[0].expression"),
+            SqlSite::TriggerWhen => ("trg", "whenExpression"),
+            SqlSite::PolicyUsing => ("pol", "usingExpression"),
+            SqlSite::PolicyWithCheck => ("pol", "withCheckExpression"),
+            SqlSite::PartitionKey => ("tbl", "partitionKey[0]"),
+            SqlSite::DomainDefault => ("dom", "defaultExpression"),
+            SqlSite::DomainCheck => ("dom", "checkConstraints[0].expression"),
+            SqlSite::FunctionArgumentDefault => ("fn", "arguments[0].defaultExpression"),
+            SqlSite::FunctionBody => ("fn", "sourceCode"),
+            SqlSite::ProcedureArgumentDefault => ("proc", "arguments[0].defaultExpression"),
+            SqlSite::ProcedureBody => ("proc", "sourceCode"),
+        }
+    }
+
+    fn argument_with_default(default: Option<&str>) -> Argument {
+        Argument::new(
+            None,
+            data_type("integer"),
+            ArgumentMode::In,
+            default.map(str::to_owned),
+        )
+    }
+
+    /// Schema `app` with `text` at `site`.
+    fn sql_site_world(site: SqlSite, text: &str) -> SchemaModel {
+        let text = text.to_owned();
+        let mut rule = ColumnGenerationRule::None;
+        let mut constraints = Vec::new();
+        let mut indexes = Vec::new();
+        let mut triggers = Vec::new();
+        let mut policies = Vec::new();
+        let mut partitioning = None;
+        let mut domains = Vec::new();
+        let mut views = Vec::new();
+        let mut matviews = Vec::new();
+        let mut functions = Vec::new();
+        let mut procedures = Vec::new();
+        let matview = |definition: &str, indexes: Vec<Index>| {
+            MaterializedView::new(
+                id("mv"),
+                name("mv"),
+                vec![],
+                Definition::new(definition).unwrap(),
+                vec![],
+                true,
+                indexes,
+                None,
+            )
+        };
+        let index = |index_id: &str, target: ColumnOrExpression, predicate: Option<String>| {
+            Index::new(
+                id(index_id),
+                name(index_id),
+                false,
+                btree(),
+                vec![IndexColumn::new(target, None, None, None, None)],
+                vec![],
+                false,
+                predicate,
+            )
+        };
+        let column_target = || ColumnOrExpression::Column("c".into());
+        let exclusion = |predicate: Option<String>, target: ColumnOrExpression| {
+            Constraint::new(
+                id("con"),
+                name("con"),
+                ConstraintKind::Exclusion {
+                    using: AccessMethod::new("gist").unwrap(),
+                    elements: vec![ExclusionElement::new(target, None, None, None, None, "=")],
+                    predicate,
+                    include: vec![],
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )
+        };
+        let trigger = |when: Option<String>| {
+            Trigger::new(
+                id("trg"),
+                name("trg"),
+                TriggerTiming::After,
+                vec![TriggerEvent::Insert],
+                TriggerLevel::Row,
+                Reference::new("app.audit", false).unwrap(),
+                Vec::new(),
+                None,
+                when,
+                None,
+                None,
+                true,
+                None,
+                None,
+            )
+        };
+        let policy = |using: Option<String>, with_check: Option<String>| {
+            RlsPolicy::new(
+                id("pol"),
+                name("pol"),
+                true,
+                PolicyCommand::Select,
+                Vec::new(),
+                using,
+                with_check,
+                None,
+            )
+        };
+        match site {
+            SqlSite::ViewDefinition => views.push(View::new(
+                id("vw"),
+                name("vw"),
+                vec![],
+                Definition::new(text).unwrap(),
+                vec![],
+                None,
+                false,
+                false,
+                None,
+            )),
+            SqlSite::MatviewDefinition => matviews.push(matview(&text, vec![])),
+            SqlSite::MatviewIndexPredicate => {
+                matviews.push(matview(
+                    "1",
+                    vec![index("mv_idx", column_target(), Some(text))],
+                ));
+            }
+            SqlSite::MatviewIndexExpression => matviews.push(matview(
+                "1",
+                vec![index("mv_idx", ColumnOrExpression::Expression(text), None)],
+            )),
+            SqlSite::ColumnDefault => rule = ColumnGenerationRule::DefaultExpression(text),
+            SqlSite::ColumnGenerated => rule = ColumnGenerationRule::GeneratedExpression(text),
+            SqlSite::CheckExpression => constraints.push(check_constraint("con", "con", &text)),
+            SqlSite::ExclusionPredicate => constraints.push(exclusion(Some(text), column_target())),
+            SqlSite::ExclusionElementExpression => {
+                constraints.push(exclusion(None, ColumnOrExpression::Expression(text)));
+            }
+            SqlSite::IndexPredicate => indexes.push(index("idx", column_target(), Some(text))),
+            SqlSite::IndexExpression => {
+                indexes.push(index("idx", ColumnOrExpression::Expression(text), None));
+            }
+            SqlSite::TriggerWhen => triggers.push(trigger(Some(text))),
+            SqlSite::PolicyUsing => policies.push(policy(Some(text), None)),
+            SqlSite::PolicyWithCheck => policies.push(policy(None, Some(text))),
+            SqlSite::PartitionKey => {
+                partitioning = Some(crate::model::Partitioning::new(
+                    crate::model::PartitionStrategy::Range,
+                    vec![text],
+                ));
+            }
+            SqlSite::DomainDefault => domains.push(DomainType::new(
+                id("dom"),
+                name("dom"),
+                data_type("text"),
+                None,
+                false,
+                Some(text),
+                vec![],
+                None,
+            )),
+            SqlSite::DomainCheck => domains.push(DomainType::new(
+                id("dom"),
+                name("dom"),
+                data_type("text"),
+                None,
+                false,
+                None,
+                vec![DomainCheckConstraint::new(None, text, false)],
+                None,
+            )),
+            SqlSite::FunctionArgumentDefault => functions.push(function_with_arguments(
+                "fn",
+                "fn",
+                vec![argument_with_default(Some(&text))],
+                "SELECT 1",
+            )),
+            SqlSite::FunctionBody => functions.push(simple_function("fn", "fn", &[], &text)),
+            SqlSite::ProcedureArgumentDefault => procedures.push(Procedure::new(
+                id("proc"),
+                name("proc"),
+                vec![argument_with_default(Some(&text))],
+                Language::new("sql").unwrap(),
+                RoutineSecurity::Invoker,
+                Vec::new(),
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )),
+            SqlSite::ProcedureBody => procedures.push(simple_procedure("proc", "proc", &[], &text)),
+        }
+        let table = Table::new(
+            id("tbl"),
+            name("tbl"),
+            None,
+            false,
+            vec![Column::new(
+                id("col"),
+                name("c"),
+                data_type("integer"),
+                None,
+                false,
+                rule,
+                None,
+            )],
+            constraints,
+            indexes,
+            triggers,
+            RowSecurity::new(false, false),
+            policies,
+            partitioning,
+            None,
+        );
+        SchemaModel::new(
+            id("sch_app"),
+            name("app"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            domains,
+            Vec::new(),
+            vec![table],
+            views,
+            matviews,
+            functions,
+            procedures,
+        )
+    }
+
+    /// Where a `dataType` sits in schema `app`.
+    #[derive(Clone, Copy, Debug)]
+    enum TypeSite {
+        TableColumn,
+        ViewColumn,
+        MatviewColumn,
+        DomainBase,
+        CompositeAttribute,
+        FunctionArgument,
+        FunctionReturn,
+        ProcedureArgument,
+    }
+
+    const TYPE_SITES: [TypeSite; 8] = [
+        TypeSite::TableColumn,
+        TypeSite::ViewColumn,
+        TypeSite::MatviewColumn,
+        TypeSite::DomainBase,
+        TypeSite::CompositeAttribute,
+        TypeSite::FunctionArgument,
+        TypeSite::FunctionReturn,
+        TypeSite::ProcedureArgument,
+    ];
+
+    impl TypeSite {
+        /// A table, view or materialized-view output column is retargeted
+        /// when the new name is bare; every other site is refused.
+        fn retargets(self) -> bool {
+            matches!(
+                self,
+                TypeSite::TableColumn | TypeSite::ViewColumn | TypeSite::MatviewColumn
+            )
+        }
+
+        fn field(self) -> (&'static str, &'static str) {
+            match self {
+                TypeSite::TableColumn => ("col", "dataType"),
+                TypeSite::ViewColumn => ("vw", "columns[0].dataType"),
+                TypeSite::MatviewColumn => ("mv", "columns[0].dataType"),
+                TypeSite::DomainBase => ("dom", "baseType"),
+                TypeSite::CompositeAttribute => ("comp", "attributes[0].dataType"),
+                TypeSite::FunctionArgument => ("fn", "arguments[0].dataType"),
+                TypeSite::FunctionReturn => ("fn", "returnType"),
+                TypeSite::ProcedureArgument => ("proc", "arguments[0].dataType"),
+            }
+        }
+    }
+
+    /// Schema `app` with `type_text` as the `dataType` at `site`.
+    fn type_site_world(site: TypeSite, type_text: &str) -> SchemaModel {
+        let ty = data_type(type_text);
+        let mut column_type = data_type("integer");
+        let mut views = Vec::new();
+        let mut matviews = Vec::new();
+        let mut domains = Vec::new();
+        let mut composites = Vec::new();
+        let mut functions = Vec::new();
+        let mut procedures = Vec::new();
+        let view_column = |ty: DataType| vec![ViewColumn::new(name("v"), ty, None)];
+        match site {
+            TypeSite::TableColumn => column_type = ty,
+            TypeSite::ViewColumn => views.push(View::new(
+                id("vw"),
+                name("vw"),
+                view_column(ty),
+                Definition::new("SELECT 1").unwrap(),
+                vec![],
+                None,
+                false,
+                false,
+                None,
+            )),
+            TypeSite::MatviewColumn => matviews.push(MaterializedView::new(
+                id("mv"),
+                name("mv"),
+                view_column(ty),
+                Definition::new("SELECT 1").unwrap(),
+                vec![],
+                true,
+                vec![],
+                None,
+            )),
+            TypeSite::DomainBase => domains.push(DomainType::new(
+                id("dom"),
+                name("dom"),
+                ty,
+                None,
+                false,
+                None,
+                vec![],
+                None,
+            )),
+            TypeSite::CompositeAttribute => composites.push(CompositeType::new(
+                id("comp"),
+                name("comp"),
+                vec![CompositeAttribute::new(name("a"), ty, None, None)],
+                None,
+            )),
+            TypeSite::FunctionArgument => functions.push(Function::new(
+                id("fn"),
+                name("fn"),
+                vec![Argument::new(None, ty, ArgumentMode::In, None)],
+                data_type("integer"),
+                false,
+                Language::new("sql").unwrap(),
+                Volatility::Immutable,
+                RoutineSecurity::Invoker,
+                vec![],
+                true,
+                ParallelSafety::Safe,
+                false,
+                100.0,
+                0.0,
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )),
+            TypeSite::FunctionReturn => functions.push(Function::new(
+                id("fn"),
+                name("fn"),
+                vec![],
+                ty,
+                false,
+                Language::new("sql").unwrap(),
+                Volatility::Immutable,
+                RoutineSecurity::Invoker,
+                vec![],
+                true,
+                ParallelSafety::Safe,
+                false,
+                100.0,
+                0.0,
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )),
+            TypeSite::ProcedureArgument => procedures.push(Procedure::new(
+                id("proc"),
+                name("proc"),
+                vec![Argument::new(None, ty, ArgumentMode::In, None)],
+                Language::new("sql").unwrap(),
+                RoutineSecurity::Invoker,
+                Vec::new(),
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )),
+        }
+        let table = simple_table(
+            "tbl",
+            "tbl",
+            vec![Column::new(
+                id("col"),
+                name("c"),
+                column_type,
+                None,
+                false,
+                ColumnGenerationRule::None,
+                None,
+            )],
+        );
+        SchemaModel::new(
+            id("sch_app"),
+            name("app"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            domains,
+            composites,
+            vec![table],
+            views,
+            matviews,
+            functions,
+            procedures,
+        )
+    }
+
+    /// The schema being renamed (id `sch_old`): empty, or holding a table
+    /// `t`, a function `f`, a sequence `s` and an enum `e`.
+    fn old_schema_world(old: &str, populated: bool) -> SchemaModel {
+        if !populated {
+            return empty_schema_model("sch_old", old, None);
+        }
+        SchemaModel::new(
+            id("sch_old"),
+            name(old),
+            None,
+            vec![simple_sequence("old_seq", "s", None)],
+            vec![simple_enum_type("old_enum", "e", &["a"])],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_table(
+                "old_tbl",
+                "t",
+                vec![simple_column("old_col", "c")],
+            )],
+            Vec::new(),
+            Vec::new(),
+            vec![simple_function("old_fn", "f", &[], "SELECT 1")],
+            Vec::new(),
+        )
+    }
+
+    fn schema_rename_operation(old: &str, new: &str) -> EditOperation {
+        EditOperation::Update {
+            target: EntityRef::for_schema(name(old)),
+            draft: EntityDraft::Schema(SchemaDraft::new(id("sch_old"), name(new), None)),
+        }
+    }
+
+    fn quoted_identifier(raw: &str) -> String {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    }
+
+    /// Every old schema name of the driven range with each way a SQL text
+    /// can spell it, and whether PostgreSQL (or, for the Unicode uppercase
+    /// spellings, the tokenizer's lowercasing) reads that spelling as the
+    /// old name. A spelling written by hand from the identifier rules,
+    /// never derived from the production tokenizer.
+    fn schema_rename_old_names() -> Vec<(String, Vec<(String, bool)>)> {
+        let long = "n".repeat(63);
+        let spelled = |entries: &[(&str, bool)]| -> Vec<(String, bool)> {
+            entries
+                .iter()
+                .map(|(spelling, names_old)| ((*spelling).to_owned(), *names_old))
+                .collect()
+        };
+        vec![
+            (
+                "public".into(),
+                spelled(&[
+                    ("public", true),
+                    ("\"public\"", true),
+                    ("PUBLIC", true),
+                    ("Public", true),
+                    ("\"PUBLIC\"", false),
+                ]),
+            ),
+            (
+                "util".into(),
+                spelled(&[
+                    ("util", true),
+                    ("\"util\"", true),
+                    ("UTIL", true),
+                    ("Util", true),
+                    ("\"Util\"", false),
+                ]),
+            ),
+            (
+                "Util".into(),
+                spelled(&[("\"Util\"", true), ("Util", false), ("UTIL", false)]),
+            ),
+            ("my util".into(), spelled(&[("\"my util\"", true)])),
+            ("select".into(), spelled(&[("\"select\"", true)])),
+            ("a.b".into(), spelled(&[("\"a.b\"", true)])),
+            (
+                "ünï".into(),
+                spelled(&[("ünï", true), ("\"ünï\"", true), ("ÜNÏ", true)]),
+            ),
+            ("a\"b".into(), spelled(&[("\"a\"\"b\"", true)])),
+            ("a'b".into(), spelled(&[("\"a'b\"", true)])),
+            (
+                "σς".into(),
+                spelled(&[("\"σς\"", true), ("σς", true), ("ΣΣ", true), ("σσ", false)]),
+            ),
+            (
+                long.clone(),
+                vec![
+                    (long.clone(), true),
+                    (quoted_identifier(&long), true),
+                    (long.to_uppercase(), true),
+                ],
+            ),
+        ]
+    }
+
+    /// `spelled` with `suffix` added to its name, still one identifier.
+    fn with_name_suffix(spelled: &str, suffix: &str) -> String {
+        match spelled.strip_suffix('"') {
+            Some(inner) => format!("{inner}{suffix}\""),
+            None => format!("{spelled}{suffix}"),
+        }
+    }
+
+    fn with_name_prefix(spelled: &str, prefix: &str) -> String {
+        match spelled.strip_prefix('"') {
+            Some(inner) => format!("\"{prefix}{inner}"),
+            None => format!("{prefix}{spelled}"),
+        }
+    }
+
+    /// SQL texts that qualify an object of the schema `spelled` names, in
+    /// every shape the qualifier can take. Each is a mention by
+    /// construction.
+    fn sql_mention_texts(spelled: &str) -> Vec<String> {
+        let literal = spelled.replace('\'', "''");
+        vec![
+            format!("{spelled}.m(1) > 0"),
+            format!("code OPERATOR({spelled}.~) 'x'::text"),
+            format!("(code)::{spelled}.t IS NOT NULL"),
+            format!("(code)::{spelled}.t[] IS NOT NULL"),
+            format!("code::{spelled}.t"),
+            format!("nextval('{literal}.seq'::regclass)"),
+            format!("nextval('{literal}.seq')"),
+            format!("nextval(CAST('{literal}.seq' AS regclass))"),
+            format!("'{literal}.seq'::pg_catalog.regclass"),
+            format!("to_regclass('{literal}.t')"),
+            format!("(SELECT 1 FROM {spelled}.t)"),
+            format!("1 /* a */ + {spelled} /* b */ . m()"),
+            format!("{spelled}\n.m()"),
+        ]
+    }
+
+    /// SQL texts that contain the spelled schema name without qualifying
+    /// anything of it: a string literal, comments, a dollar quote, a quoted
+    /// dotted identifier, a bare use of the name, an alias qualifier and
+    /// schemas that share its prefix or suffix.
+    fn sql_non_mention_texts(spelled: &str, old: &str) -> Vec<String> {
+        let literal = spelled.replace('\'', "''");
+        vec![
+            format!("code = '{literal}.m()'"),
+            format!("CAST('{literal}.seq' AS text)"),
+            format!("nextval('{literal}')"),
+            format!("'{literal}'::regclass"),
+            format!("1 -- {spelled}.m"),
+            format!("1 /* {spelled}.m() */"),
+            format!("$$ {spelled}.m() $$"),
+            format!("{} + 1", quoted_identifier(&format!("{old}.m"))),
+            format!("{spelled} + 1"),
+            format!("t.{spelled} > 0"),
+            format!("{}.m()", with_name_suffix(spelled, "x")),
+            format!("{}.m()", with_name_prefix(spelled, "x_")),
+        ]
+    }
+
+    /// Malformed texts that contain a mention of the schema.
+    fn sql_malformed_mention_texts(spelled: &str, old: &str) -> Vec<String> {
+        let literal = spelled.replace('\'', "''");
+        vec![
+            format!("/* {spelled}.m()"),
+            format!("'{literal}.m"),
+            format!("$$ {spelled}.m"),
+            format!("\"{}.m", old.replace('"', "\"\"")),
+        ]
+    }
+
+    /// Malformed texts naming nothing of any schema in the driven range.
+    fn sql_malformed_unrelated_texts() -> Vec<String> {
+        vec![
+            "/* zzz".into(),
+            "'zzz".into(),
+            "$$ zzz".into(),
+            "\"zzz".into(),
+            "zzz /* zzz".into(),
+        ]
+    }
+
+    /// `old` written with a backslash before its first letter that PostgreSQL
+    /// reads as itself (not an escape letter), inside an `E''` literal.
+    fn backslash_spelled(old: &str) -> Option<String> {
+        if !old.chars().all(|c| c.is_ascii_lowercase()) {
+            return None;
+        }
+        let position = old
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| !"bfnrtuxv".contains(*c))?
+            .0;
+        Some(format!("{}\\{}", &old[..position], &old[position..]))
+    }
+
+    #[derive(Default)]
+    struct SchemaRenameTally {
+        mention_refused: usize,
+        malformed_mention_refused: usize,
+        malformed_populated_refused: usize,
+        non_mention_committed: usize,
+        malformed_unrelated_committed: usize,
+        type_retargeted: usize,
+        type_refused: usize,
+        type_non_mention_committed: usize,
+    }
+
+    impl SchemaRenameTally {
+        fn sql_cases(&self) -> usize {
+            self.mention_refused
+                + self.malformed_mention_refused
+                + self.malformed_populated_refused
+                + self.non_mention_committed
+                + self.malformed_unrelated_committed
+        }
+
+        fn type_cases(&self) -> usize {
+            self.type_retargeted + self.type_refused + self.type_non_mention_committed
+        }
+    }
+
+    /// `world` renamed through `apply_schema`: a refusal names `(entity,
+    /// field)` and leaves the model identical; a commit changes the old
+    /// schema's name and nothing else.
+    fn drive_schema_rename_sql(
+        old: &str,
+        populated: bool,
+        site: SqlSite,
+        text: &str,
+        refused: bool,
+        new_name: &str,
+    ) {
+        let context =
+            || format!("old={old:?} populated={populated} {site:?} new={new_name:?} text={text:?}");
+        let world = vec![old_schema_world(old, populated), sql_site_world(site, text)];
+        let mut direct = world.clone();
+        let result = apply_schema(&mut direct, &schema_rename_operation(old, new_name));
+        if refused {
+            let (entity, field) = sql_site_field(site);
+            assert_eq!(
+                result,
+                Err(ApplySchemaError::UnsupportedRename {
+                    entity: entity.into(),
+                    field: field.into(),
+                }),
+                "{}",
+                context()
+            );
+            assert_eq!(direct, world, "{}", context());
+        } else {
+            assert_eq!(result, Ok(()), "{}", context());
+            let mut expected = world.clone();
+            expected[0] = with_name_and_comment(&world[0], name(new_name), None);
+            assert_eq!(direct, expected, "{}", context());
+        }
+    }
+
+    /// One `dataType` case. `rest` is what follows the old qualifier when
+    /// the text qualifies the old schema with no space before the rest,
+    /// `Some(None)` when it qualifies it with a space the retarget refuses
+    /// to carry, and `None` when it does not qualify it.
+    fn drive_schema_rename_type(
+        old: &str,
+        populated: bool,
+        site: TypeSite,
+        text: &str,
+        mention: Option<Option<&str>>,
+        new_name: &str,
+    ) -> bool {
+        let context =
+            || format!("old={old:?} populated={populated} {site:?} new={new_name:?} text={text:?}");
+        let world = vec![
+            old_schema_world(old, populated),
+            type_site_world(site, text),
+        ];
+        let mut direct = world.clone();
+        let result = apply_schema(&mut direct, &schema_rename_operation(old, new_name));
+        let retarget_to = match mention {
+            Some(Some(rest)) if site.retargets() && quote_ident_leaves_bare(new_name) => {
+                Some(format!("{new_name}.{rest}"))
+            }
+            _ => None,
+        };
+        let mut expected = world.clone();
+        expected[0] = with_name_and_comment(&world[0], name(new_name), None);
+        match (mention, retarget_to) {
+            (None, _) => {
+                assert_eq!(result, Ok(()), "{}", context());
+                assert_eq!(direct, expected, "{}", context());
+                false
+            }
+            (Some(_), Some(new_text)) => {
+                assert_eq!(result, Ok(()), "{}", context());
+                expected[1] = type_site_world(site, &new_text);
+                assert_eq!(direct, expected, "{}", context());
+                true
+            }
+            (Some(_), None) => {
+                let (entity, field) = site.field();
+                assert_eq!(
+                    result,
+                    Err(ApplySchemaError::UnsupportedRename {
+                        entity: entity.into(),
+                        field: field.into(),
+                    }),
+                    "{}",
+                    context()
+                );
+                assert_eq!(direct, world, "{}", context());
+                false
+            }
+        }
+    }
+
+    fn drive_schema_rename_sql_range() -> SchemaRenameTally {
+        let new_names = schema_rename_new_names();
+        let mut rotation = 0usize;
+        let mut tally = SchemaRenameTally::default();
+        for (old, spellings) in schema_rename_old_names() {
+            let mut next_new_name = || loop {
+                rotation += 1;
+                let candidate = &new_names[rotation % new_names.len()];
+                if *candidate != old {
+                    break candidate.clone();
+                }
+            };
+            for populated in [false, true] {
+                for site in SQL_SITES {
+                    for (spelled, names_old) in &spellings {
+                        let mut mentions = sql_mention_texts(spelled);
+                        if *names_old
+                            && spelled == &old
+                            && let Some(escaped) = backslash_spelled(&old)
+                        {
+                            mentions.push(format!("nextval(E'{escaped}.seq')"));
+                        }
+                        for text in mentions {
+                            let refused = *names_old;
+                            drive_schema_rename_sql(
+                                &old,
+                                populated,
+                                site,
+                                &text,
+                                refused,
+                                &next_new_name(),
+                            );
+                            if refused {
+                                tally.mention_refused += 1;
+                            } else {
+                                tally.non_mention_committed += 1;
+                            }
+                        }
+                        for text in sql_non_mention_texts(spelled, &old) {
+                            drive_schema_rename_sql(
+                                &old,
+                                populated,
+                                site,
+                                &text,
+                                false,
+                                &next_new_name(),
+                            );
+                            tally.non_mention_committed += 1;
+                        }
+                        if *names_old {
+                            for text in sql_malformed_mention_texts(spelled, &old) {
+                                drive_schema_rename_sql(
+                                    &old,
+                                    populated,
+                                    site,
+                                    &text,
+                                    true,
+                                    &next_new_name(),
+                                );
+                                tally.malformed_mention_refused += 1;
+                            }
+                        }
+                    }
+                    for text in sql_malformed_unrelated_texts() {
+                        drive_schema_rename_sql(
+                            &old,
+                            populated,
+                            site,
+                            &text,
+                            populated,
+                            &next_new_name(),
+                        );
+                        if populated {
+                            tally.malformed_populated_refused += 1;
+                        } else {
+                            tally.malformed_unrelated_committed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        tally
+    }
+
+    /// `dataType` texts around the spelled schema: the text, the part after
+    /// the qualifier when the text qualifies the old schema, and whether it
+    /// does (`Some(None)` for a qualifier with whitespace before the rest).
+    fn type_texts(
+        spelled: &str,
+        old: &str,
+        names_old: bool,
+    ) -> Vec<(String, Option<Option<String>>)> {
+        let mention = |rest: &str| -> (String, Option<Option<String>>) {
+            (
+                format!("{spelled}.{rest}"),
+                names_old.then(|| Some(rest.to_owned())),
+            )
+        };
+        let spaced = |text: String| -> (String, Option<Option<String>>) {
+            (text, names_old.then_some(None))
+        };
+        vec![
+            mention("t"),
+            mention("t[]"),
+            mention("t[][]"),
+            mention("t(3)"),
+            mention("\"Mixed Case\""),
+            mention("\"Mixed Case\"[]"),
+            mention("numeric_like(10, 2)"),
+            spaced(format!("{spelled} . t")),
+            spaced(format!("{spelled} .t[]")),
+            mention(" t"),
+            ("integer".into(), None),
+            ("numeric(10, 2)".into(), None),
+            ("character varying(10)[]".into(), None),
+            ("timestamp(3) with time zone".into(), None),
+            (format!("{}.t", with_name_suffix(spelled, "x")), None),
+            (format!("{}.t", with_name_prefix(spelled, "x_")), None),
+            (format!("other.{spelled}"), None),
+            (format!("other.{spelled}[]"), None),
+            (spelled.to_owned(), None),
+            (quoted_identifier(&format!("{old}.t")), None),
+        ]
+    }
+
+    fn drive_schema_rename_type_range() -> SchemaRenameTally {
+        let new_names = schema_rename_new_names();
+        let mut rotation = 0usize;
+        let mut tally = SchemaRenameTally::default();
+        for (old, spellings) in schema_rename_old_names() {
+            let candidates: Vec<&String> = new_names.iter().filter(|name| **name != old).collect();
+            for populated in [false, true] {
+                for site in TYPE_SITES {
+                    for (spelled, names_old) in &spellings {
+                        for (text, mention) in type_texts(spelled, &old, *names_old) {
+                            let mention_view = mention.as_ref().map(|rest| rest.as_deref());
+                            // A mention retargets or is refused depending on
+                            // the new name, so the empty schema's retargeting
+                            // sites cross every new name; every other case
+                            // rotates through them.
+                            let crossed: Vec<&String> =
+                                if mention.is_some() && site.retargets() && !populated {
+                                    candidates.clone()
+                                } else {
+                                    rotation += 1;
+                                    vec![candidates[rotation % candidates.len()]]
+                                };
+                            for new_name in crossed {
+                                let retargeted = drive_schema_rename_type(
+                                    &old,
+                                    populated,
+                                    site,
+                                    &text,
+                                    mention_view,
+                                    new_name,
+                                );
+                                if mention.is_none() {
+                                    tally.type_non_mention_committed += 1;
+                                } else if retargeted {
+                                    tally.type_retargeted += 1;
+                                } else {
+                                    tally.type_refused += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tally
+    }
+
+    /// Write the model as a project and load it back, returning the loaded
+    /// schemas.
+    fn write_and_load(schemas: &[SchemaModel], extensions: &[Extension]) -> Vec<SchemaModel> {
+        let layout = crate::layout::LayoutSnapshot::new();
+        let file_set = crate::project::write_project(&crate::project::ProjectWriteInput::new(
+            schemas, extensions, &layout,
+        ))
+        .expect("write_project must accept the renamed model");
+        let manifest: serde_json::Value = serde_json::from_str(file_set.manifest()).unwrap();
+        let layout_value: serde_json::Value = serde_json::from_str(file_set.layout()).unwrap();
+        let schema_files: std::collections::HashMap<String, serde_json::Value> = file_set
+            .schemas()
+            .iter()
+            .map(|f| {
+                (
+                    f.path().to_string(),
+                    serde_json::from_str(f.contents()).unwrap(),
+                )
+            })
+            .collect();
+        crate::project::load_project(manifest, &schema_files, layout_value)
+            .expect("the renamed model must load")
+            .schemas()
+            .to_vec()
+    }
+
+    fn refused_through_service(
+        world: Vec<SchemaModel>,
+        old: &str,
+        new_name: &str,
+        entity: &str,
+        field: &str,
+    ) {
+        let mut service = crate::editing::EditOperationService::new(world.clone(), vec![]);
+        let error = service
+            .apply(&schema_rename_operation(old, new_name))
+            .unwrap_err();
+        let crate::editing::CommitError::Invalid(report) = error else {
+            panic!("expected a field diagnostic for {old:?} -> {new_name:?}")
+        };
+        assert_eq!(
+            report.diagnostics()[0].kind(),
+            &crate::editing::DiagnosticKind::UnsupportedRename {
+                entity: entity.into(),
+                field: field.into(),
+            },
+            "{old:?} -> {new_name:?}"
+        );
+        assert_eq!(service.schemas(), world, "{old:?} -> {new_name:?}");
+        assert!(!service.can_undo(), "{old:?} -> {new_name:?}");
+    }
+
+    #[test]
+    fn schema_rename_retargets_extension_typed_columns_of_an_otherwise_empty_schema() {
+        let users = simple_table(
+            "tbl_users",
+            "users",
+            vec![
+                Column::new(
+                    id("col_email"),
+                    name("email"),
+                    data_type("public.citext"),
+                    None,
+                    false,
+                    ColumnGenerationRule::None,
+                    None,
+                ),
+                Column::new(
+                    id("col_tags"),
+                    name("tags"),
+                    data_type("public.citext[]"),
+                    None,
+                    false,
+                    ColumnGenerationRule::None,
+                    None,
+                ),
+            ],
+        );
+        let view = View::new(
+            id("vw_emails"),
+            name("emails"),
+            vec![ViewColumn::new(
+                name("email"),
+                data_type("public.citext"),
+                None,
+            )],
+            Definition::new("SELECT email FROM app.users").unwrap(),
+            vec![],
+            None,
+            false,
+            false,
+            None,
+        );
+        let app = with_views(&schema_with_table("sch_app", "app", users), vec![view]);
+        let original = vec![empty_schema_model("sch_old", "public", None), app];
+        let extensions = vec![simple_extension("ext_citext", "citext", "1.6")];
+        let mut service =
+            crate::editing::EditOperationService::new(original.clone(), extensions.clone());
+        service
+            .apply(&schema_rename_operation("public", "extensions"))
+            .expect("extension-typed columns of an empty schema must retarget, not stay stale");
+        let renamed = service.schemas().to_vec();
+        let users = &renamed[1].tables()[0];
+        assert_eq!(users.columns()[0].data_type().as_str(), "extensions.citext");
+        assert_eq!(
+            users.columns()[1].data_type().as_str(),
+            "extensions.citext[]"
+        );
+        assert_eq!(
+            renamed[1].views()[0].columns()[0].data_type().as_str(),
+            "extensions.citext"
+        );
+        assert_eq!(
+            service.extensions()[0].install_schema().qualified_name(),
+            "extensions"
+        );
+        let mut loaded = write_and_load(&renamed, service.extensions());
+        let mut written = renamed.clone();
+        loaded.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        written.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        assert_eq!(loaded, written);
+        let renamed_extensions = service.extensions().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), original);
+        assert_eq!(service.extensions(), extensions);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), renamed);
+        assert_eq!(service.extensions(), renamed_extensions);
+    }
+
+    #[test]
+    fn schema_rename_refuses_unmodeled_types_it_cannot_retarget() {
+        for (site, entity, field) in [
+            (TypeSite::DomainBase, "dom", "baseType"),
+            (
+                TypeSite::CompositeAttribute,
+                "comp",
+                "attributes[0].dataType",
+            ),
+            (TypeSite::FunctionArgument, "fn", "arguments[0].dataType"),
+            (TypeSite::FunctionReturn, "fn", "returnType"),
+            (TypeSite::ProcedureArgument, "proc", "arguments[0].dataType"),
+        ] {
+            refused_through_service(
+                vec![
+                    old_schema_world("public", false),
+                    type_site_world(site, "public.citext"),
+                ],
+                "public",
+                "extensions",
+                entity,
+                field,
+            );
+        }
+        for new_name in ["Extensions", "select", "with space"] {
+            refused_through_service(
+                vec![
+                    old_schema_world("public", false),
+                    type_site_world(TypeSite::TableColumn, "public.citext"),
+                ],
+                "public",
+                new_name,
+                "col",
+                "dataType",
+            );
+        }
+    }
+
+    #[test]
+    fn schema_rename_refuses_sql_qualifying_an_unmodeled_object_of_the_renamed_schema() {
+        use SqlSite::*;
+        let call = "util.f()";
+        let mut rows: Vec<(&str, SqlSite, &str)> = vec![
+            ("util", ColumnDefault, "util.next_code()"),
+            ("util", ColumnGenerated, "util.next_code()"),
+            ("util", CheckExpression, "code OPERATOR(util.~) 'x'::text"),
+            ("util", CheckExpression, "(code)::util.t IS NOT NULL"),
+            ("util", ColumnDefault, "nextval('util.seq'::regclass)"),
+            ("util", ColumnDefault, "\"util\".f()"),
+            ("util", ColumnDefault, "UTIL.f()"),
+            ("My Util", ColumnDefault, "\"My Util\".f()"),
+            ("a\"b", ColumnDefault, "\"a\"\"b\".f()"),
+            ("σς", ColumnDefault, "ΣΣ.f()"),
+        ];
+        for site in [
+            PolicyUsing,
+            PolicyWithCheck,
+            IndexPredicate,
+            IndexExpression,
+            ExclusionPredicate,
+            ExclusionElementExpression,
+            TriggerWhen,
+            PartitionKey,
+            DomainDefault,
+            DomainCheck,
+            FunctionArgumentDefault,
+            FunctionBody,
+            ProcedureArgumentDefault,
+            ProcedureBody,
+            ViewDefinition,
+            MatviewDefinition,
+            MatviewIndexPredicate,
+            MatviewIndexExpression,
+        ] {
+            rows.push(("util", site, call));
+        }
+        for (old, site, text) in rows {
+            let (entity, field) = sql_site_field(site);
+            refused_through_service(
+                vec![old_schema_world(old, false), sql_site_world(site, text)],
+                old,
+                "renamed",
+                entity,
+                field,
+            );
+        }
+    }
+
+    #[test]
+    fn schema_rename_commits_sql_that_does_not_qualify_the_renamed_schema() {
+        for text in [
+            "utilx.f()",
+            "'util.f()'",
+            "-- util.f",
+            "$$util.f$$",
+            "\"util.f\"",
+            "util + 1",
+        ] {
+            let world = vec![
+                old_schema_world("util", false),
+                sql_site_world(SqlSite::ColumnDefault, text),
+            ];
+            let mut service = crate::editing::EditOperationService::new(world.clone(), vec![]);
+            service
+                .apply(&schema_rename_operation("util", "renamed"))
+                .unwrap_or_else(|error| panic!("{text:?}: {error:?}"));
+            let mut expected = world.clone();
+            expected[0] = with_name_and_comment(&world[0], name("renamed"), None);
+            assert_eq!(service.schemas(), expected, "{text:?}");
+        }
+        // Renaming a table of `app` is not a rename of `util`, and not of
+        // `app` either: SQL qualified by either schema, naming nothing the
+        // table owns, commits.
+        for default in ["util.next_code()", "app.next_code()"] {
+            let world = vec![
+                old_schema_world("util", false),
+                sql_site_world(SqlSite::ColumnDefault, default),
+            ];
+            let mut service = crate::editing::EditOperationService::new(world.clone(), vec![]);
+            let default_column = Column::new(
+                id("col"),
+                name("c"),
+                data_type("integer"),
+                None,
+                false,
+                ColumnGenerationRule::DefaultExpression(default.into()),
+                None,
+            );
+            service
+                .apply(&table_update(
+                    "tbl",
+                    "app",
+                    simple_table("tbl", "orders", vec![default_column]),
+                ))
+                .unwrap_or_else(|error| panic!("{default:?}: {error:?}"));
+            assert_eq!(service.schemas()[1].tables()[0].name().as_str(), "orders");
+        }
+    }
+
+    #[test]
+    fn schema_rename_of_an_empty_schema_ignores_malformed_text_that_cannot_name_it() {
+        let world = vec![
+            old_schema_world("util", false),
+            sql_site_world(SqlSite::CheckExpression, "code > 0 /* never closed"),
+        ];
+        let mut service = crate::editing::EditOperationService::new(world.clone(), vec![]);
+        service
+            .apply(&schema_rename_operation("util", "renamed"))
+            .expect("malformed text without a segment of the old name cannot name it");
+        assert_eq!(service.schemas()[0].name().as_str(), "renamed");
+    }
+
+    #[test]
+    fn schema_rename_refuses_malformed_text_that_may_name_the_old_schema() {
+        refused_through_service(
+            vec![
+                old_schema_world("util", false),
+                sql_site_world(SqlSite::CheckExpression, "code > 0 /* UTIL.f("),
+            ],
+            "util",
+            "renamed",
+            "con",
+            "expression",
+        );
+    }
+
+    #[test]
+    fn schema_rename_scans_unqualified_mentions_when_the_schema_has_modeled_objects() {
+        // Schema `util` holds function `f`; its own table's default calls
+        // `f()` unqualified, a call PostgreSQL resolves through the schema
+        // itself. The text names no segment of `util`, so a pre-filter that
+        // ran in this world would let it through.
+        let util = with_tables(
+            &old_schema_world("util", true),
+            vec![simple_table(
+                "old_tbl",
+                "t",
+                vec![Column::new(
+                    id("old_col"),
+                    name("c"),
+                    data_type("integer"),
+                    None,
+                    false,
+                    ColumnGenerationRule::DefaultExpression("f()".into()),
+                    None,
+                )],
+            )],
+        );
+        refused_through_service(
+            vec![util],
+            "util",
+            "renamed",
+            "old_col",
+            "defaultExpression",
+        );
+    }
+
+    #[test]
+    fn schema_rename_verdicts_match_the_lexical_oracle_over_the_driven_sql_range() {
+        let tally = drive_schema_rename_sql_range();
+        assert!(
+            tally.sql_cases() >= 5_000,
+            "{} sql cases",
+            tally.sql_cases()
+        );
+        // Every mention shape, in the empty schema where the pre-filter is
+        // consulted and in the populated one where it is not.
+        assert!(tally.mention_refused >= 3_000, "{}", tally.mention_refused);
+        assert!(tally.non_mention_committed >= 2_000);
+        // The lockout count: refusals caused by malformed text that names
+        // nothing of the old schema, in a schema with no modeled entity.
+        assert!(tally.malformed_unrelated_committed >= 1_000);
+        assert!(tally.malformed_populated_refused >= 1_000);
+        assert!(tally.malformed_mention_refused >= 1_000);
+    }
+
+    #[test]
+    fn schema_rename_retargets_or_refuses_every_data_type_over_the_driven_range() {
+        let tally = drive_schema_rename_type_range();
+        assert!(
+            tally.type_cases() >= 3_000,
+            "{} type cases",
+            tally.type_cases()
+        );
+        assert!(tally.type_retargeted >= 1_000, "{}", tally.type_retargeted);
+        assert!(tally.type_refused >= 1_000, "{}", tally.type_refused);
+        assert!(tally.type_non_mention_committed >= 1_000);
+    }
 }

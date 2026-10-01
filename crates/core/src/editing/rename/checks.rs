@@ -308,6 +308,11 @@ impl Rename {
     }
 
     fn data_type(&self, text: &str) -> bool {
+        if let Some((old, _)) = &self.renamed_schema
+            && opens_with_schema_qualifier(text, old)
+        {
+            return true;
+        }
         if self.type_names.is_empty() {
             return false;
         }
@@ -319,43 +324,46 @@ impl Rename {
             .any(|(schema, name)| qualified(&tokens, schema, name))
     }
 
-    /// A qualified `dataType` naming the schema this rename targets is
+    /// A `dataType` that opens with the schema this rename targets is
     /// structured enough to retarget rather than refuse (unlike a raw SQL
     /// body: `dataType` is `format_type()` output — one type reference,
     /// never decomposed — so the schema segment can be swapped in place,
-    /// per [`crate::model::DataType`]'s own doc). `None` when this is not
-    /// a schema rename (`Rename::table`/relation-rename callers never set
-    /// [`Rename::new_schema_name`], so a table/relation rename keeps
-    /// refusing a matching `dataType` exactly as before — narrowing this
-    /// to schema renames only, matching the reported regression), when
-    /// `text` does not, at its very start, name one of `self.type_names`'
-    /// entries — every one of which shares this same renamed schema,
-    /// since `Rename::schema` is `type_names`' only populator on this
-    /// path — or when `new_schema` is not [`is_bare_identifier`]: this
-    /// composition only ever grafts `new_schema` in unquoted (docs
-    /// there), so a name `format_type()` would itself have to quote
-    /// (an uppercase letter, a space, a reserved word, …) can only be
-    /// composed correctly by quoting it — a decision this function
-    /// deliberately leaves unmade — so retargeting refuses rather than
-    /// writing a `dataType` `format_type()` would never produce
-    /// (`docs/reference/model-files.md`'s `dataType` contract).
+    /// per [`crate::model::DataType`]'s own doc). The leading segment is
+    /// replaced and the rest of the text, the unqualified type name and any
+    /// array or modifier suffix, is carried over verbatim.
+    ///
+    /// `None` when this is not a schema rename (a table, relation or type
+    /// rename never sets [`Rename::renamed_schema`], so it keeps refusing a
+    /// matching `dataType`), when `text` does not open with `old.` written
+    /// with nothing between the segment and the dot, or when the new name is
+    /// not [`is_bare_identifier`]: this composition only ever grafts the new
+    /// name in unquoted (docs there), so a name `format_type()` would itself
+    /// have to quote can only be composed correctly by quoting it — a
+    /// decision this function deliberately leaves unmade — and retargeting
+    /// refuses rather than writing a `dataType` `format_type()` would never
+    /// produce (`docs/reference/model-files.md`'s `dataType` contract).
     pub(super) fn retarget_data_type(&self, text: &DataType) -> Option<DataType> {
-        let new_schema = self.new_schema_name.as_deref()?;
-        if !is_bare_identifier(new_schema) {
+        let (old, new) = self.renamed_schema.as_ref()?;
+        if !is_bare_identifier(new) {
             return None;
         }
         let text = text.as_str();
-        self.type_names.iter().find_map(|(schema, name)| {
-            let name_start = qualified_type_name_start(text, schema, name)?;
-            DataType::new(format!("{new_schema}.{}", &text[name_start..])).ok()
-        })
+        let rest = segment(text, old)?.strip_prefix('.')?;
+        DataType::new(format!("{new}.{rest}")).ok()
     }
 
+    /// Whether `text`, found in schema `scope`, mentions anything the rename
+    /// changes: a renamed column, a modeled relation or routine (qualified,
+    /// or bare inside its own schema), a type this rename retypes, or — in a
+    /// schema rename — any object qualified by the old schema, modeled or
+    /// not. Text the tokenizer cannot read is a possible mention.
     fn sql(&self, text: &str, scope: &str, columns: &[&str]) -> bool {
+        let old_schema = self.renamed_schema.as_ref().map(|(old, _)| old.as_str());
         if self.sql_names.is_empty()
             && self.type_names.is_empty()
             && self.column_sql_names.is_empty()
             && columns.is_empty()
+            && old_schema.is_none_or(|old| !may_name(text, old))
         {
             return false;
         }
@@ -381,10 +389,13 @@ impl Rename {
                 let Some(names) = identifiers(literal) else {
                     return true;
                 };
-                self.sql_names.iter().any(|(schema, name)| {
-                    qualified(&names, schema, name) || (schema == scope && names == [name.clone()])
-                })
+                old_schema.is_some_and(|old| opens_with_schema(&names, old))
+                    || self.sql_names.iter().any(|(schema, name)| {
+                        qualified(&names, schema, name)
+                            || (schema == scope && names == [name.clone()])
+                    })
             })
+            || old_schema.is_some_and(|old| tokens.windows(2).any(|t| t[0] == old && t[1] == "."))
             || self.sql_names.iter().any(|(schema, name)| {
                 qualified(&tokens, schema, name)
                     || (schema == scope && tokens.iter().any(|token| token == name))
@@ -687,42 +698,80 @@ const NEEDS_QUOTING: &[&str] = &[
     "xmltable",
 ];
 
-/// The byte offset in `text` — a `dataType` field — where the unqualified
-/// type name begins, when `text` opens with a qualified reference to
-/// exactly `schema.name` (either segment bare or double-quoted, the same
-/// two identifier forms [`identifiers`]/[`qualified`] recognize). `None`
-/// when `text` does not open with that reference.
+/// The text after the leading identifier of `text` when that identifier
+/// names `expected`, read the way PostgreSQL reads it: a double-quoted
+/// identifier verbatim (`""` is a quote), a bare one case-folded. `None`
+/// when the text opens with anything else.
 ///
-/// A dedicated, narrow parser rather than a reuse of [`identifiers`]:
+/// A dedicated, narrow reader rather than a reuse of [`identifiers`]:
 /// `dataType` never carries leading whitespace, a comment, or a string
-/// literal ([`crate::model::DataType`]'s own doc — `format_type()`
-/// output, never decomposed), so the general SQL scan's machinery (which
-/// exists to skip exactly those) does not apply here, and the qualified
-/// reference — when present — is always at the very start (never a
-/// later, unrelated occurrence the way a token could appear mid-SQL-body).
-/// Returning only the name's start, not a matched span, is deliberate:
-/// [`Rename::retarget_data_type`] grafts the renamed schema onto
-/// `&text[start..]` verbatim, which already carries the unqualified name
-/// exactly as written through to any trailing array-bracket suffix — only
-/// the schema segment is ever renamed.
-fn qualified_type_name_start(text: &str, schema: &str, name: &str) -> Option<usize> {
-    fn segment<'a>(text: &'a str, expected: &str) -> Option<&'a str> {
-        if let Some(rest) = text.strip_prefix('"') {
-            let (quoted, rest) = rest.split_once('"')?;
-            (quoted == expected).then_some(rest)
-        } else {
-            let rest = text.strip_prefix(expected)?;
-            let extends_the_identifier = rest
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
-            (!extends_the_identifier).then_some(rest)
+/// literal ([`crate::model::DataType`]'s own doc — `format_type()` output,
+/// never decomposed), so the general SQL scan's machinery (which exists to
+/// skip exactly those) does not apply here, and a qualifier — when present —
+/// is always at the very start, never a later, unrelated occurrence the way
+/// a token could appear mid-SQL-body. It reads no identifier past the first.
+fn segment<'a>(text: &'a str, expected: &str) -> Option<&'a str> {
+    if let Some(quoted) = text.strip_prefix('"') {
+        let mut name = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((at, c)) = chars.next() {
+            if c != '"' {
+                name.push(c);
+            } else if quoted[at + 1..].starts_with('"') {
+                name.push('"');
+                chars.next();
+            } else {
+                return (name == expected).then(|| &quoted[at + 1..]);
+            }
         }
+        None
+    } else {
+        let end = text
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(text.len());
+        (end > 0 && text[..end].to_lowercase() == expected).then(|| &text[end..])
     }
-    let after_schema = segment(text, schema)?;
-    let after_dot = after_schema.strip_prefix('.')?;
-    segment(after_dot, name)?;
-    Some(text.len() - after_dot.len())
+}
+
+/// Whether `text` — a `dataType` — opens with a reference qualified by
+/// `schema`: the schema's leading identifier, optional whitespace, then `.`.
+/// Whitespace is tolerated here, where [`Rename::retarget_data_type`] does
+/// not carry it, so hand-typed spacing is refused rather than left stale.
+fn opens_with_schema_qualifier(text: &str, schema: &str) -> bool {
+    segment(text, schema).is_some_and(|rest| rest.trim_start().starts_with('.'))
+}
+
+/// Whether the tokens of a regclass literal open with `schema` and a dot.
+fn opens_with_schema(tokens: &[String], schema: &str) -> bool {
+    tokens.len() >= 2 && tokens[0] == schema && tokens[1] == "."
+}
+
+/// Whether `text` can mention a schema named `schema`, decided without
+/// tokenizing it: every maximal run of `schema` between the characters the
+/// tokenizer deletes (`"`, `'`, `\`) occurs in `text`, with a per-character
+/// case fold applied to both. The tokenizer only lowercases characters and
+/// deletes those three, so a text from which it can produce a token, or a
+/// regclass literal's token, equal to `schema` contains every such run; a
+/// `\` is also dropped from `text` itself, because the tokenizer drops the
+/// backslash of an `E'...'` escape (`E'ut\il'` spells `util`). `ς` is folded
+/// to `σ` so the choice `str::to_lowercase` makes for a final sigma never
+/// separates the two sides. A schema with no such run passes every text.
+///
+/// A text for which this is false cannot qualify anything with `schema`, so
+/// malformed text need not be refused on its account.
+fn may_name(text: &str, schema: &str) -> bool {
+    fn fold(text: &str) -> String {
+        text.chars()
+            .filter(|c| *c != '\\')
+            .flat_map(char::to_lowercase)
+            .map(|c| if c == 'ς' { 'σ' } else { c })
+            .collect()
+    }
+    let text = fold(text);
+    schema
+        .split(['"', '\'', '\\'])
+        .filter(|run| !run.is_empty())
+        .all(|run| text.contains(&fold(run)))
 }
 
 fn qualified(tokens: &[String], schema: &str, name: &str) -> bool {
@@ -987,6 +1036,67 @@ mod tests {
         ] {
             assert!(!rename.data_type(ty), "{ty}");
         }
+    }
+
+    #[test]
+    fn may_name_folds_case_splits_at_deleted_characters_and_drops_backslashes() {
+        // Each text can produce a token equal to the schema, so it passes.
+        for (text, schema) in [
+            ("UTIL.f(", "util"),
+            ("\"util\".f()", "util"),
+            ("\"a\"\"b\".f()", "a\"b"),
+            ("'a''b.seq'", "a'b"),
+            ("ΣΣ.f()", "σς"),
+            ("σς.f()", "σς"),
+            ("σσ.f()", "σς"),
+            ("ÜNÏ.f()", "ünï"),
+            ("nextval(E'ut\\il.seq')", "util"),
+            ("\"my util\".f()", "my util"),
+            ("anything", "\""),
+            ("anything", ""),
+        ] {
+            assert!(may_name(text, schema), "{text:?} may name {schema:?}");
+        }
+        // No token of these can equal the schema.
+        for (text, schema) in [
+            ("zzz", "util"),
+            ("ut il", "util"),
+            ("/* zzz", "util"),
+            ("a", "a\"b"),
+            ("b", "a\"b"),
+            ("my  util", "my util"),
+        ] {
+            assert!(!may_name(text, schema), "{text:?} cannot name {schema:?}");
+        }
+    }
+
+    #[test]
+    fn schema_qualifier_is_read_the_way_postgresql_reads_the_leading_identifier() {
+        for (text, schema, rest) in [
+            ("public.citext", "public", Some(".citext")),
+            ("PUBLIC.citext[]", "public", Some(".citext[]")),
+            ("\"public\".citext", "public", Some(".citext")),
+            ("\"a\"\"b\".t", "a\"b", Some(".t")),
+            ("\"my util\".t", "my util", Some(".t")),
+            ("ΣΣ.t", "σς", Some(".t")),
+            ("util . t", "util", Some(" . t")),
+            ("util", "util", Some("")),
+            ("\"Util\".t", "util", None),
+            ("Util.t", "Util", None),
+            ("utilx.t", "util", None),
+            ("xutil.t", "util", None),
+            ("\"util.t\"", "util", None),
+            ("\"util", "util", None),
+            ("", "util", None),
+            ("integer", "util", None),
+        ] {
+            assert_eq!(segment(text, schema), rest, "{text:?} / {schema:?}");
+        }
+        assert!(opens_with_schema_qualifier("util . t", "util"));
+        assert!(opens_with_schema_qualifier("util.t[]", "util"));
+        assert!(!opens_with_schema_qualifier("util", "util"));
+        assert!(!opens_with_schema_qualifier("numeric(10, 2)", "numeric_x"));
+        assert!(!opens_with_schema_qualifier("other.util", "util"));
     }
 
     #[test]

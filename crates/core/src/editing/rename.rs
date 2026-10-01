@@ -47,15 +47,26 @@ pub(super) struct Rename {
     sql_names: Vec<(String, String)>,
     type_names: Vec<(String, String)>,
     original_scopes: BTreeMap<EntityId, String>,
-    /// Set only by [`Rename::schema`], to that call's new schema name —
-    /// the schema-rename-only signal `checks.rs`'s own
-    /// `retarget_data_type` gates on, so a table/relation rename (which
-    /// never sets this) keeps refusing a matching `dataType` exactly as
-    /// before.
-    new_schema_name: Option<String>,
+    /// The renamed schema's old and new names, set only by
+    /// [`Rename::schema`]. Every detection that is "qualified by the old
+    /// schema" — a SQL text's `old.` qualifier, a `dataType`'s leading
+    /// `old.` segment — keys on this pair, so it reaches objects the model
+    /// does not hold (an extension's types and functions, a function of an
+    /// unselected schema) as well as modeled ones. `retarget_data_type`
+    /// also gates on it: a table, relation or type rename never sets it and
+    /// keeps refusing a matching `dataType`.
+    renamed_schema: Option<(String, String)>,
 }
 
 impl Rename {
+    /// A schema renamed on its own. Raw SQL is never rewritten: a text that
+    /// qualifies an object with the old schema name is refused, and a
+    /// `dataType` that opens with it is retargeted when the new name is bare
+    /// and refused otherwise (`checks.rs`). Both detections key on the name
+    /// pair, not on the schema's modeled entities, so an object the model
+    /// does not hold (an extension's type, an unselected function) is found
+    /// like a modeled one. `sql_names` still lists the modeled relations and
+    /// routines, whose unqualified mentions inside the schema also bind to it.
     pub(super) fn schema(old: &SchemaModel, new: &ObjectName) -> Self {
         let mut rename = Self::default();
         let old_name = old.name().as_str();
@@ -63,7 +74,7 @@ impl Rename {
         if old_name == new_name {
             return rename;
         }
-        rename.new_schema_name = Some(new_name.to_owned());
+        rename.renamed_schema = Some((old_name.to_owned(), new_name.to_owned()));
         rename
             .original_scopes
             .insert(old.id().clone(), old_name.to_owned());
@@ -112,18 +123,6 @@ impl Rename {
                 format!("{old_name}.{}", name.as_str()),
                 format!("{new_name}.{}", name.as_str()),
             );
-        }
-        for name in old
-            .enum_types()
-            .iter()
-            .map(|t| t.name())
-            .chain(old.domain_types().iter().map(|t| t.name()))
-            .chain(old.composite_types().iter().map(|t| t.name()))
-            .chain(old.tables().iter().map(|t| t.name()))
-        {
-            rename
-                .type_names
-                .push((old_name.to_owned(), name.as_str().to_owned()));
         }
         rename
     }
