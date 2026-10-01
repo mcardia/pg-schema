@@ -676,10 +676,14 @@ fn reconstruct_table_without(
     )
 }
 
-/// Strips a dropped column's name out of a partitioned parent's own key
+/// Strips a dropped column's entry out of a partitioned parent's own key
 /// (`partitionKey`), leaving the strategy (`partitionStrategy`) and every
 /// other key entry untouched — including when the filtered key is left
-/// empty. This is an explicit operator ruling
+/// empty. The column's entry is either its raw name, which is how the
+/// editor and rename write it, or its quoted SQL spelling, which is how
+/// import stores it (`pg_get_partkeydef` text: the name wrapped in `"`
+/// with each embedded `"` doubled, whenever PostgreSQL would quote it);
+/// see [`names_column`]. This is an explicit operator ruling
 /// (`docs/decisions.md`: `partitionkey-empty-residue`), not an inferred
 /// default: candidates that cleared `partitionStrategy` alongside the
 /// emptied key, or refused the delete outright, were both considered and
@@ -689,7 +693,12 @@ fn reconstruct_table_without(
 /// `partitionKey` shapes (a blank-string entry, a nonexistent-column
 /// entry) that predate this function, so the fix for all three belongs to
 /// the ddl-generation emitter that will need to reject or report them
-/// (`specs/ddl-generation/tasks.md` task 13), not here.
+/// (`specs/ddl-generation/tasks.md` task 13), not here. An expression
+/// entry that names the dropped column, such as
+/// `date_trunc('day'::text, created)`, is a fourth such shape and is kept
+/// the same way: only the column's own entry is stripped, never an
+/// expression over it (`docs/decisions.md`:
+/// `partition-key-expression-entry-on-column-delete`).
 fn reconstruct_partitioning(
     partitioning: Option<&Partitioning>,
     drop: &[EntityRef],
@@ -705,12 +714,20 @@ fn reconstruct_partitioning(
                 dropped.kind() == EntityKind::Column
                     && dropped.schema() == schema
                     && dropped.parent_table() == Some(parent)
-                    && dropped.name().as_str() == entry.as_str()
+                    && names_column(entry, dropped.name().as_str())
             })
         })
         .cloned()
         .collect();
     Some(Partitioning::new(partitioning.strategy(), key))
+}
+
+/// Whether the partition-key `entry` is the entry of the column `name`:
+/// the raw name itself, or that name in its quoted SQL spelling (wrapped in
+/// `"`, each embedded `"` doubled). The comparison is exact: it is
+/// case-sensitive and does not parse the entry.
+fn names_column(entry: &str, name: &str) -> bool {
+    entry == name || entry == format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn reconstruct_matview_without(
@@ -3281,6 +3298,602 @@ mod tests {
             orders_after.partition_key(),
             Some(&["region".to_string()][..])
         );
+    }
+
+    /// Deletes the column through the service and requires exact undo and
+    /// redo. Returns the model after the delete.
+    fn delete_column_through_service(
+        schemas: &[SchemaModel],
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Vec<SchemaModel> {
+        let target = EntityRef::with_parent_table(
+            name(schema),
+            name(table),
+            name(column),
+            EntityKind::Column,
+        )
+        .unwrap();
+        let mut service = crate::editing::EditOperationService::new(schemas.to_vec(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap();
+        let after = service.schemas().to_vec();
+        assert!(service.undo());
+        assert_eq!(service.schemas(), schemas);
+        assert!(service.redo());
+        assert_eq!(service.schemas(), after);
+        after
+    }
+
+    #[test]
+    fn cascade_of_a_column_strips_its_quoted_partition_key_entry_and_undo_restores() {
+        // Import stores `pg_get_partkeydef` text, so a column named
+        // `Order Date` is the entry `"Order Date"`.
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_order_date", "Order Date"),
+                simple_column("col_region", "region"),
+            ],
+            PartitionStrategy::Range,
+            vec!["\"Order Date\"".into(), "region".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+
+        let after = delete_column_through_service(&schemas, "sales", "orders", "Order Date");
+
+        let orders_after = table_in(&after, "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::Range)
+        );
+        assert_eq!(
+            orders_after.partition_key(),
+            Some(&["region".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn cascade_strips_the_doubled_quote_spelling_of_a_name_containing_a_double_quote() {
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_quoted", "a\"b"),
+                simple_column("col_region", "region"),
+            ],
+            PartitionStrategy::List,
+            vec!["region".into(), "\"a\"\"b\"".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+
+        let after = delete_column_through_service(&schemas, "sales", "orders", "a\"b");
+
+        let orders_after = table_in(&after, "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::List)
+        );
+        assert_eq!(
+            orders_after.partition_key(),
+            Some(&["region".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn cascade_of_the_sole_quoted_partition_key_column_leaves_the_strategy_with_an_empty_key() {
+        // The accepted outcome of `docs/decisions.md`:
+        // `partitionkey-empty-residue`, reached through the quoted spelling.
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            vec![
+                simple_column("col_id", "id"),
+                simple_column("col_order_date", "Order Date"),
+            ],
+            PartitionStrategy::Range,
+            vec!["\"Order Date\"".into()],
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+
+        let after = delete_column_through_service(&schemas, "sales", "orders", "Order Date");
+
+        let orders_after = table_in(&after, "sales", "orders").expect("table stays");
+        assert_eq!(
+            orders_after.partition_strategy(),
+            Some(PartitionStrategy::Range)
+        );
+        assert_eq!(orders_after.partition_key(), Some(&[][..]));
+    }
+
+    #[test]
+    fn cascade_keeps_quoted_entries_of_a_different_column_that_differs_only_in_case_or_suffix() {
+        let namesakes = ["order date", "Order Date2", "Order Date_", "ORDER DATE"];
+        let mut columns = vec![simple_column("col_target", "Order Date")];
+        let mut key = Vec::new();
+        for (index, namesake) in namesakes.iter().enumerate() {
+            columns.push(simple_column(&format!("col_namesake{index}"), namesake));
+            key.push(wrapped_in_quotes(namesake));
+        }
+        let orders = partitioned_table(
+            "tbl_orders",
+            "orders",
+            columns,
+            PartitionStrategy::Range,
+            key.clone(),
+        );
+        let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+
+        let after = delete_column_through_service(&schemas, "sales", "orders", "Order Date");
+
+        assert_eq!(
+            table_in(&after, "sales", "orders").unwrap().partition_key(),
+            Some(&key[..])
+        );
+    }
+
+    #[test]
+    fn cascade_keeps_an_expression_entry_naming_the_deleted_column() {
+        // The recorded KEEP (`docs/decisions.md`:
+        // `partition-key-expression-entry-on-column-delete`): only the
+        // column's own entry is stripped, never an expression over it.
+        for (column, canonical) in [("region", "region"), ("Order Date", "\"Order Date\"")] {
+            let expression = format!("date_trunc('day'::text, {canonical})");
+            let orders = partitioned_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_target", column)],
+                PartitionStrategy::Range,
+                vec![expression.clone()],
+            );
+            let schemas = vec![schema_with_tables("sales", "sales", vec![orders])];
+
+            let after = delete_column_through_service(&schemas, "sales", "orders", column);
+
+            assert_eq!(
+                table_in(&after, "sales", "orders").unwrap().partition_key(),
+                Some(&[expression][..])
+            );
+        }
+    }
+
+    /// `(name, PostgreSQL's spelling of it as a partition-key entry)` for 63
+    /// column names, captured once from a disposable `postgres:17`: each name
+    /// became the sole key column of a `PARTITION BY RANGE` table and
+    /// `pg_get_partkeydef` printed it back (equal to `quote_ident` on every
+    /// row). PostgreSQL prints a name it leaves bare as itself and every
+    /// other name wrapped in `"` with each embedded `"` doubled.
+    const PARTITION_KEY_SPELLINGS: [(&str, &str); 63] = [
+        ("region", "region"),
+        ("region2", "region2"),
+        ("created_on", "created_on"),
+        ("order_date", "order_date"),
+        ("tenant_id", "tenant_id"),
+        ("_hidden", "_hidden"),
+        ("a1", "a1"),
+        ("Region", "\"Region\""),
+        ("REGION", "\"REGION\""),
+        ("CreatedOn", "\"CreatedOn\""),
+        ("createdon", "createdon"),
+        ("Created_On", "\"Created_On\""),
+        ("Order_Date", "\"Order_Date\""),
+        ("ID", "\"ID\""),
+        ("Id", "\"Id\""),
+        ("Tenant", "\"Tenant\""),
+        ("Order Date", "\"Order Date\""),
+        ("order date", "\"order date\""),
+        ("ORDER DATE", "\"ORDER DATE\""),
+        ("Order Date2", "\"Order Date2\""),
+        ("Order Date_", "\"Order Date_\""),
+        (" lead", "\" lead\""),
+        ("trail ", "\"trail \""),
+        ("two  spaces", "\"two  spaces\""),
+        ("tab\there", "\"tab\there\""),
+        ("order", "\"order\""),
+        ("user", "\"user\""),
+        ("select", "\"select\""),
+        ("table", "\"table\""),
+        ("group", "\"group\""),
+        ("between", "\"between\""),
+        ("end", "\"end\""),
+        ("all", "\"all\""),
+        ("check", "\"check\""),
+        ("int", "\"int\""),
+        ("1st", "\"1st\""),
+        ("2024_total", "\"2024_total\""),
+        ("3", "\"3\""),
+        ("a\"b", "\"a\"\"b\""),
+        ("\"open", "\"\"\"open\""),
+        ("close\"", "\"close\"\"\""),
+        ("x\"\"y", "\"x\"\"\"\"y\""),
+        ("\"", "\"\"\"\""),
+        ("it's", "\"it's\""),
+        ("don't \"stop\"", "\"don't \"\"stop\"\"\""),
+        ("a.b", "\"a.b\""),
+        ("a-b", "\"a-b\""),
+        ("a;b", "\"a;b\""),
+        ("a(b)", "\"a(b)\""),
+        ("a,b", "\"a,b\""),
+        ("x), (SELECT 1", "\"x), (SELECT 1\""),
+        ("a$b", "\"a$b\""),
+        ("$dollar", "\"$dollar\""),
+        ("a\\b", "\"a\\b\""),
+        ("a/b", "\"a/b\""),
+        ("a--b", "\"a--b\""),
+        ("\u{fc}n\u{ef}", "\"\u{fc}n\u{ef}\""),
+        ("\u{6f22}\u{5b57}", "\"\u{6f22}\u{5b57}\""),
+        ("\u{3a9}mega", "\"\u{3a9}mega\""),
+        ("\u{df}eta", "\"\u{df}eta\""),
+        ("\u{130}stanbul", "\"\u{130}stanbul\""),
+        ("\u{1c5}x", "\"\u{1c5}x\""),
+        (
+            "mixed \u{3a9}\u{e9}\u{6f22} \"q\" long name 0123456789 abcdef",
+            "\"mixed \u{3a9}\u{e9}\u{6f22} \"\"q\"\" long name 0123456789 abcdef\"",
+        ),
+    ];
+
+    /// The name wrapped in `"` with each embedded `"` doubled.
+    fn wrapped_in_quotes(column: &str) -> String {
+        format!("\"{}\"", column.replace('"', "\"\""))
+    }
+
+    #[test]
+    fn partition_key_spellings_match_the_captured_postgres_output_and_never_collide() {
+        let mut owner_of_spelling = std::collections::HashMap::new();
+        for (column, canonical) in PARTITION_KEY_SPELLINGS {
+            assert!(
+                canonical == column || canonical == wrapped_in_quotes(column),
+                "{column:?} printed as {canonical:?}"
+            );
+            for spelling in [
+                column.to_owned(),
+                wrapped_in_quotes(column),
+                canonical.into(),
+            ] {
+                let owner = owner_of_spelling.entry(spelling.clone()).or_insert(column);
+                assert_eq!(*owner, column, "{spelling:?} is a spelling of two names");
+            }
+        }
+        let needing_quotes = PARTITION_KEY_SPELLINGS
+            .iter()
+            .filter(|(column, canonical)| column != canonical)
+            .count();
+        assert_eq!(needing_quotes, 55);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum KeySpelling {
+        /// The name as the editor and rename write it.
+        Raw,
+        /// The name wrapped in `"`, even when PostgreSQL leaves it bare.
+        AlwaysQuoted,
+        /// The `pg_get_partkeydef` text captured from PostgreSQL.
+        Canonical,
+    }
+
+    const KEY_SPELLINGS: [KeySpelling; 3] = [
+        KeySpelling::Raw,
+        KeySpelling::AlwaysQuoted,
+        KeySpelling::Canonical,
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum KeyLayout {
+        Sole,
+        First,
+        Middle,
+        Last,
+    }
+
+    const KEY_LAYOUTS: [KeyLayout; 4] = [
+        KeyLayout::Sole,
+        KeyLayout::First,
+        KeyLayout::Middle,
+        KeyLayout::Last,
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum DeleteSite {
+        /// Delete the column of the partitioned parent `sales.orders`.
+        ParentColumn,
+        /// Delete the column of the sub-partitioned partition
+        /// `sales.orders_p`.
+        PartitionColumn,
+        /// Delete a constraint of `sales.orders` that is named like the
+        /// column, which must leave the key alone.
+        ParentConstraint,
+    }
+
+    const DELETE_SITES: [DeleteSite; 3] = [
+        DeleteSite::ParentColumn,
+        DeleteSite::PartitionColumn,
+        DeleteSite::ParentConstraint,
+    ];
+
+    struct KeyCase {
+        column: &'static str,
+        entry: String,
+        layout: KeyLayout,
+        site: DeleteSite,
+        /// The two other key columns as `(column name, key entry)`.
+        others: [(String, String); 2],
+    }
+
+    impl KeyCase {
+        fn context(&self) -> String {
+            format!(
+                "{:?} entry {:?} {:?} {:?} others {:?}",
+                self.column, self.entry, self.layout, self.site, self.others
+            )
+        }
+
+        fn key(&self) -> Vec<String> {
+            let (entry, x, y) = (
+                self.entry.clone(),
+                self.others[0].1.clone(),
+                self.others[1].1.clone(),
+            );
+            match self.layout {
+                KeyLayout::Sole => vec![entry],
+                KeyLayout::First => vec![entry, x, y],
+                KeyLayout::Middle => vec![x, entry, y],
+                KeyLayout::Last => vec![x, y, entry],
+            }
+        }
+
+        /// The key with exactly the entry built from the deleted column
+        /// removed.
+        fn key_without_entry(&self) -> Vec<String> {
+            let others = [self.others[0].1.clone(), self.others[1].1.clone()];
+            match self.layout {
+                KeyLayout::Sole => Vec::new(),
+                _ => others.to_vec(),
+            }
+        }
+    }
+
+    fn keyed_table(
+        table_id: &str,
+        table_name: &str,
+        membership: Option<PartitionMembership>,
+        case: &KeyCase,
+        key: Vec<String>,
+        with_column: bool,
+        with_constraint: bool,
+    ) -> Table {
+        use crate::model::CheckConstraintDetails;
+        let strategy = if membership.is_some() {
+            PartitionStrategy::List
+        } else {
+            PartitionStrategy::Range
+        };
+        let mut columns = Vec::new();
+        if with_column {
+            columns.push(simple_column(&format!("{table_id}_c_target"), case.column));
+        }
+        for (index, (other, _)) in case.others.iter().enumerate() {
+            columns.push(simple_column(&format!("{table_id}_c_other{index}"), other));
+        }
+        let constraints = if with_constraint {
+            vec![Constraint::new(
+                id(&format!("{table_id}_con_target")),
+                name(case.column),
+                ConstraintKind::Check(CheckConstraintDetails::new("true", false, false).unwrap()),
+            )]
+        } else {
+            Vec::new()
+        };
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            columns,
+            constraints,
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            Some(Partitioning::new(strategy, key)),
+            membership,
+        )
+    }
+
+    /// `archive.orders` and `sales.orders` (a partitioned parent) with the
+    /// sub-partitioned partition `sales.orders_p`, all keyed by the case's
+    /// key. `after` is the model the one delete of the case must produce:
+    /// the targeted table loses the column (or the constraint) and, for a
+    /// column, exactly the entry built from it.
+    fn key_world(case: &KeyCase, after: bool) -> Vec<SchemaModel> {
+        let full = case.key();
+        let cut = case.key_without_entry();
+        let parent_deleted = after && matches!(case.site, DeleteSite::ParentColumn);
+        let partition_deleted = after && matches!(case.site, DeleteSite::PartitionColumn);
+        let membership = Some(PartitionMembership::new(
+            Reference::new("sales.orders", false).unwrap(),
+            "FOR VALUES IN (1)",
+            false,
+        ));
+        let archive = schema_with_tables(
+            "sch_archive",
+            "archive",
+            vec![keyed_table(
+                "tbl_archive_orders",
+                "orders",
+                None,
+                case,
+                full.clone(),
+                true,
+                false,
+            )],
+        );
+        let sales = schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![
+                keyed_table(
+                    "tbl_orders",
+                    "orders",
+                    None,
+                    case,
+                    if parent_deleted {
+                        cut.clone()
+                    } else {
+                        full.clone()
+                    },
+                    !parent_deleted,
+                    matches!(case.site, DeleteSite::ParentConstraint) && !after,
+                ),
+                keyed_table(
+                    "tbl_orders_p",
+                    "orders_p",
+                    membership,
+                    case,
+                    if partition_deleted { cut } else { full },
+                    !partition_deleted,
+                    false,
+                ),
+            ],
+        );
+        vec![archive, sales]
+    }
+
+    /// Delete through `apply` and compare with the independently built
+    /// expected model: only the targeted table changes, the key loses
+    /// exactly the entry built from the deleted column, the strategy and
+    /// every other field are untouched, the result writes and loads, undo
+    /// and redo are exact, and `analyze` discloses what `cascade` removes.
+    fn drive_partition_key_delete(case: &KeyCase) {
+        let context = case.context();
+        let original = key_world(case, false);
+        let expected = key_world(case, true);
+        let (table, kind) = match case.site {
+            DeleteSite::ParentColumn => ("orders", EntityKind::Column),
+            DeleteSite::PartitionColumn => ("orders_p", EntityKind::Column),
+            DeleteSite::ParentConstraint => ("orders", EntityKind::Constraint),
+        };
+        let target =
+            EntityRef::with_parent_table(name("sales"), name(table), name(case.column), kind)
+                .unwrap();
+
+        let report = analyze(&original, &target);
+        assert!(report.dependents().is_empty(), "{context}");
+        let mut cascaded = original.clone();
+        assert_eq!(
+            cascade(&mut cascaded, &target),
+            vec![target.clone()],
+            "{context}"
+        );
+        assert_eq!(cascaded, expected, "{context}");
+
+        let mut service = crate::editing::EditOperationService::new(original.clone(), vec![]);
+        service
+            .apply(&crate::editing::EditOperation::Delete(target))
+            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        assert_eq!(service.schemas(), expected, "{context}");
+        if let Err(error) = write_then_load(service.schemas()) {
+            panic!("{context}: {error}");
+        }
+        assert!(service.undo(), "{context}");
+        assert_eq!(service.schemas(), original, "{context}");
+        assert!(service.redo(), "{context}");
+        assert_eq!(service.schemas(), expected, "{context}");
+    }
+
+    /// Write the model as a project and read it back through the project
+    /// reader, so every cross-reference rule of the loader is exercised.
+    fn write_then_load(schemas: &[SchemaModel]) -> Result<(), String> {
+        let layout = crate::layout::LayoutSnapshot::new();
+        let file_set = crate::project::write_project(&crate::project::ProjectWriteInput::new(
+            schemas,
+            &[],
+            &layout,
+        ))
+        .map_err(|error| format!("write_project refused the model: {error}"))?;
+        let manifest: serde_json::Value =
+            serde_json::from_str(file_set.manifest()).map_err(|error| error.to_string())?;
+        let layout_value: serde_json::Value =
+            serde_json::from_str(file_set.layout()).map_err(|error| error.to_string())?;
+        let mut schema_files = std::collections::HashMap::new();
+        for file in file_set.schemas() {
+            let value: serde_json::Value =
+                serde_json::from_str(file.contents()).map_err(|error| error.to_string())?;
+            schema_files.insert(file.path().to_string(), value);
+        }
+        crate::project::load_project(manifest, &schema_files, layout_value)
+            .map(|_| ())
+            .map_err(|error| format!("load_project refused the saved model: {error}"))
+    }
+
+    /// Every name x spelling of the key entry x layout x (padding or
+    /// decoys) x delete site. The decoys are the two corpus neighbors of the
+    /// name (case variants, suffix namesakes) in their PostgreSQL spelling,
+    /// the second inside an expression entry, so a different column's
+    /// spelling sits beside the entry under test.
+    fn partition_key_cases() -> Vec<KeyCase> {
+        let count = PARTITION_KEY_SPELLINGS.len();
+        let mut cases = Vec::new();
+        for (index, (column, canonical)) in PARTITION_KEY_SPELLINGS.iter().enumerate() {
+            for spelling in KEY_SPELLINGS {
+                let entry = match spelling {
+                    KeySpelling::Raw => (*column).to_owned(),
+                    KeySpelling::AlwaysQuoted => wrapped_in_quotes(column),
+                    KeySpelling::Canonical => (*canonical).to_owned(),
+                };
+                for layout in KEY_LAYOUTS {
+                    for decoys in [false, true] {
+                        for site in DELETE_SITES {
+                            let others = if decoys {
+                                let (next, next_canonical) =
+                                    PARTITION_KEY_SPELLINGS[(index + 1) % count];
+                                let (previous, previous_canonical) =
+                                    PARTITION_KEY_SPELLINGS[(index + count - 1) % count];
+                                [
+                                    (next.to_owned(), next_canonical.to_owned()),
+                                    (
+                                        previous.to_owned(),
+                                        format!("date_trunc('day'::text, {previous_canonical})"),
+                                    ),
+                                ]
+                            } else {
+                                [
+                                    ("pad_a".to_owned(), "pad_a".to_owned()),
+                                    ("pad_b".to_owned(), "pad_b".to_owned()),
+                                ]
+                            };
+                            cases.push(KeyCase {
+                                column,
+                                entry: entry.clone(),
+                                layout,
+                                site,
+                                others,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn partition_key_delete_strips_exactly_the_deleted_columns_entry_over_the_driven_range() {
+        let cases = partition_key_cases();
+        assert_eq!(
+            cases.len(),
+            PARTITION_KEY_SPELLINGS.len()
+                * KEY_SPELLINGS.len()
+                * KEY_LAYOUTS.len()
+                * 2
+                * DELETE_SITES.len()
+        );
+        assert!(cases.len() >= 1_320, "{} cases", cases.len());
+        for case in &cases {
+            drive_partition_key_delete(case);
+        }
     }
 
     #[test]
