@@ -65,25 +65,39 @@ impl ConfirmedWorkspace {
         self.lock().history.can_redo()
     }
 
+    /// Replaces the whole workspace (an import, a project load) with a fresh
+    /// baseline and an empty history, then notifies the observer once with
+    /// `restore = false` -- after releasing the state lock, like every
+    /// other notifying method. Not a restore: `set_model` and the binder
+    /// rebuild the diagram controllers themselves, so `restore = true`
+    /// would re-configure retired controllers into the new generation. The
+    /// notification is what re-derives every observer-driven surface
+    /// (undo availability, dirty state) over the empty history.
     pub fn install(
         &self,
         schemas: Vec<SchemaModel>,
         extensions: Vec<Extension>,
         layout: LayoutSnapshot,
     ) {
-        let mut state = self.lock();
-        state.generation += 1;
-        state.revision += 1;
-        state.history = History::new();
-        state.serial += 1;
-        let mut snapshot = ConfirmedSnapshot {
-            schemas,
-            extensions,
-            layout,
-            version: WorkspaceState::new(),
+        let observer = {
+            let mut state = self.lock();
+            state.generation += 1;
+            state.revision += 1;
+            state.history = History::new();
+            state.serial += 1;
+            let mut snapshot = ConfirmedSnapshot {
+                schemas,
+                extensions,
+                layout,
+                version: WorkspaceState::new(),
+            };
+            snapshot.version = version(&snapshot, None, state.serial);
+            state.baseline = Some(snapshot);
+            state.observer.clone()
         };
-        snapshot.version = version(&snapshot, None, state.serial);
-        state.baseline = Some(snapshot);
+        if let Some(observer) = observer {
+            observer(false);
+        }
     }
 
     /// Close project: releases the baseline and every history entry, so
@@ -94,9 +108,11 @@ impl ConfirmedWorkspace {
     /// project — an in-flight save/load completion, a late initial
     /// placement) reads `is_current() == false` and drops its result
     /// instead of resurrecting a phantom project. Notifies the observer
-    /// with `restore = true` — the same signal `undo`/`redo`/`install`
-    /// already use to mean "this bridge's own retained state must
-    /// re-derive from the shared workspace" — so
+    /// with `restore = true` — the same signal `undo`/`redo` use to mean
+    /// "this bridge's own retained state must re-derive from the shared
+    /// workspace" ([`Self::install`] notifies with `restore = false`
+    /// instead, because `set_model` and the binder rebuild the views
+    /// themselves) — so
     /// [`crate::edit_session_bridge::qobject::EditSessionBridge::
     /// refresh_confirmed_workspace`] re-applies [`Self::current`] (now
     /// `None`, so an empty model) onto its own live service instead of
@@ -566,6 +582,44 @@ mod tests {
         assert!(
             !schema_guard.is_current(),
             "a per-schema background result queued before close must be stale after it too"
+        );
+    }
+
+    /// `install` replaces the whole project, so every observer-driven
+    /// surface (undo availability, dirty state) must re-derive: it notifies
+    /// once with `restore = false` -- the diagram controllers are rebuilt
+    /// by `set_model` and the binder, so a restore would re-configure
+    /// retired controllers into the new generation -- and only after the
+    /// state lock is released. The observer reads `can_undo()` from a
+    /// spawned thread: a read blocked on the lock times out instead of
+    /// hanging the test.
+    #[test]
+    fn install_notifies_the_observer_without_restore_after_releasing_the_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let workspace = baseline();
+        workspace.commit_layout(moved_layout());
+        let (sender, receiver) = mpsc::channel::<(bool, Option<bool>)>();
+        let probe = workspace.clone();
+        workspace.observe(Arc::new(move |restore| {
+            let reader = probe.clone();
+            let (read_sender, read_receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = read_sender.send(reader.can_undo());
+            });
+            let read = read_receiver.recv_timeout(Duration::from_secs(1)).ok();
+            let _ = sender.send((restore, read));
+        }));
+
+        workspace.install(Vec::new(), Vec::new(), LayoutSnapshot::new());
+
+        let records: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(
+            records,
+            vec![(false, Some(false))],
+            "install notifies exactly once, with restore = false, outside the lock, \
+             over an already-empty history"
         );
     }
 

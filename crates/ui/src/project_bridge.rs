@@ -266,7 +266,10 @@ impl qobject::ProjectBridge {
         if mark_saved && let Some(project) = self.project.clone() {
             project.mark_saved(&baseline);
         }
-        // The shared install already established the loaded baseline.
+        // The shared install already established the loaded baseline, and
+        // its observer notification already refreshed every bridge's
+        // availability over the fresh empty history, so no queued commit
+        // or reset follows.
         if self.confirmed_workspace.is_some() {
             return;
         }
