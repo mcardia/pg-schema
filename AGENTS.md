@@ -129,10 +129,10 @@ whole, what it costs to make and how far it reaches. **At `moderate` or below,
 execute the recommendation and report it as done.** Above `moderate`, it is the
 operator's.
 
-**Four things are the operator's at every grade**: a substantive amendment to
-this file, presented as the exact diff, one at a time; money; product behavior he
-has not already decided; and the security surface. A red gate is reported as it
-stands — never forced, and never edited past.
+**Three things are the operator's at every grade**: a substantive amendment to
+this file, presented as the exact diff, one at a time; money; and the security
+surface. A red gate is reported as it stands — never forced, and never edited
+past.
 
 **The record is the same either way.** An operator decision is written as six
 fields, whether it asks or reports: the decision; how things stand; why they
