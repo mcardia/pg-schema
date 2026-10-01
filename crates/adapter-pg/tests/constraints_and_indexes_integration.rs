@@ -36,7 +36,7 @@
 //! last remaining phase's own queries). Unlike that file's four query
 //! modules, `constraints_and_indexes::discover` takes
 //! `tables::discover`'s own output as an input and returns it rebuilt
-//! (module docs on `constraints_and_indexes.rs`: the `corrected_table`
+//! (module docs on `constraints_and_indexes.rs`: the shared whole-`Table`
 //! rebuild pattern) -- every test here therefore runs both calls in
 //! sequence, exactly as a real `extract` implementation eventually will.
 //!

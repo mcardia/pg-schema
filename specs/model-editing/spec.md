@@ -71,6 +71,13 @@ Runs on editor confirm, before the model accepts the change: name uniqueness wit
 **Exceptions**
 - Reserved words used as identifiers are accepted via quoting and flagged as a non-blocking warning.
 
+### External references
+Whether a reference is external follows the model: confirming a create or a rename that makes the target of an external reference resolve (a schema, table, partition, view, materialized view, sequence or function created or renamed onto the referenced name, or a column added or renamed for a sequence's `ownedBy` target) reclassifies that reference as internal in the same commit, so the model never holds an external reference whose target it contains. The reclassification is part of the confirmed edit's one snapshot and is undone with it.
+
+**Exceptions**
+- A reference the confirmed editor itself carries is kept as typed; the reclassification applies to references held by other entities.
+- A foreign key whose referenced columns are not all on the table it would now resolve to is rejected as invalid, with a diagnostic that carries the table and the missing column, and the model is unchanged. The diagnostic names no field of the editor, because the foreign key lies outside the drafted entity.
+
 ### Deletion with impact analysis
 Deleting an entity shows its model-internal dependents (FKs, views, triggers, partitions, defaults using sequences, …); confirming removes the entity and cascades consistently so the model never holds dangling references.
 

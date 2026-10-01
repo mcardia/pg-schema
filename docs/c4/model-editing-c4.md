@@ -50,6 +50,20 @@ domain seam types, not the internal fields of each entity type.
   snapshot and lists it in `changed`; the saved project then keeps the
   extension, and the delete leaves no dangling install-schema reference.
 
+- **`ExternalReferenceReclassifier` / `ReferenceLookup`** — after a create or an
+  update is applied to the candidate, every `external` reference whose target now
+  resolves is rebuilt as internal in the same commit, so the model never holds an
+  external reference to a target it contains (spec, External references). The
+  entity rebuild is the one the import assembly already uses, shared in the
+  domain model rather than duplicated. Whether a target resolves is decided by
+  `ReferenceLookup`, the project reader's own per-site rule (project-save-load's
+  semantic validator), never by a second copy of the namespace rules, so the
+  editor and the loader cannot disagree. The references the operation's own draft
+  carries are kept as typed, and a foreign key that would resolve to a table
+  lacking one of its referenced columns is rejected with a field-less diagnostic.
+  The flipped referrers, and the table that owns each flipped foreign key, are
+  listed in `changed`.
+
 ## Deliberately excluded
 
 - **UI/QML types** — the structured editors, shared field components and the

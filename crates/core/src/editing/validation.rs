@@ -198,6 +198,20 @@ pub fn validate_identifier(field: &str, input: &str) -> ValidationReport {
     ValidationReport::default()
 }
 
+/// A report with one [`Severity::Error`] diagnostic that carries no field,
+/// for a refusal whose cause lies outside the entity the draft carries (a
+/// reference held by some other entity, so no field of the drafted entity
+/// can be named).
+pub(super) fn unanchored(kind: DiagnosticKind) -> ValidationReport {
+    ValidationReport {
+        diagnostics: vec![Diagnostic {
+            field: None,
+            severity: Severity::Error,
+            kind,
+        }],
+    }
+}
+
 pub(super) fn unsupported_rename(entity: String, field: String) -> ValidationReport {
     report(
         "name",

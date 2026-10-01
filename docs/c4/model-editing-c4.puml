@@ -97,8 +97,21 @@ package "crates/core :: editing" {
     + cascade(model : &mut Model, target : &EntityRef)
   }
 
+  class ExternalReferenceReclassifier {
+    ' after apply, for a Create or Update: every external reference whose
+    ' target now resolves becomes internal; the draft's own references are kept
+    + reclassify(model : &mut Model, op : EditOperation) : Result<Vec<EntityRef>, ValidationReport>
+  }
+
   interface EditOperationService {
     + apply(model : &mut Model, op : EditOperation) : Result<CommitOutcome, ValidationReport>
+  }
+}
+
+package "crates/core :: project" {
+  interface ReferenceLookup {
+    ' the project reader's pass-2 rule for each reference site
+    + target_present(site : ReferenceSite, reference : &Reference) : bool
   }
 }
 
@@ -117,6 +130,8 @@ ImpactAnalyzer ..> ImpactReport : produces
 EditOperationService ..> EditOperation : applies
 EditOperationService ..> ValidationEngine : validates via
 EditOperationService ..> ImpactAnalyzer : cascades via
+EditOperationService ..> ExternalReferenceReclassifier : reclassifies external references via
+ExternalReferenceReclassifier ..> ReferenceLookup : resolves targets through
 EditOperationService ..> CommitOutcome : returns
 
 @enduml

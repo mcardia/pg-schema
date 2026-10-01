@@ -10,6 +10,11 @@
 //! existing undo-history UI). [`crate::workspace_state::WorkspaceState`]
 //! is a stamp placeholder and is not this snapshot `T`.
 //!
+//! A Create or Update also keeps the `external` flag of every reference
+//! truthful in the same commit: an `external: true` reference whose target
+//! now resolves in the candidate becomes internal (see
+//! [`reclassify_external_references`]).
+//!
 //! [`crate::history::History`] is reused, not reimplemented. The service
 //! constructs with a baseline snapshot so the first successful apply
 //! pushes exactly once and undo restores the pre-edit state.
@@ -17,7 +22,12 @@
 use thiserror::Error;
 
 use crate::history::History;
-use crate::model::{Extension, ObjectName, SchemaModel, Table};
+use crate::model::{
+    Constraint, ConstraintKind, EntityId, Extension, ObjectName, Reference, ReferenceSite,
+    SchemaModel, Table, rewrite_extension_references, rewrite_materialized_view_references,
+    rewrite_sequence_references, rewrite_table_references, rewrite_view_references,
+};
+use crate::project::{ProjectReferenceIndex, reference_index, reference_target_present};
 
 use super::apply::{
     ApplyCompositeError, ApplyConstraintError, ApplyDomainError, ApplyEnumError,
@@ -31,8 +41,8 @@ use super::apply::{
 use super::catalog::{EditOperation, EntityDraft, EntityKind, EntityRef};
 use super::impact::cascade;
 use super::validation::{
-    FieldPath, ValidationReport, validate_contradictory_definitions, validate_identifier,
-    validate_name_uniqueness,
+    DiagnosticKind, FieldPath, ValidationReport, unanchored, validate_contradictory_definitions,
+    validate_identifier, validate_name_uniqueness,
 };
 
 /// C4 `SnapshotId` — identity of one committed ADR-011 snapshot.
@@ -199,7 +209,7 @@ impl EditOperationService {
 
         let mut candidate_schemas = self.schemas.clone();
         let mut candidate_extensions = self.extensions.clone();
-        let changed =
+        let mut changed =
             apply_to_candidate(&mut candidate_schemas, &mut candidate_extensions, operation)
                 .map_err(|error| match error {
                     CommitError::Schema(ApplySchemaError::UnsupportedRename { entity, field })
@@ -237,6 +247,15 @@ impl EditOperationService {
                     }
                     other => other,
                 })?;
+        for reclassified in reclassify_external_references(
+            &mut candidate_schemas,
+            &mut candidate_extensions,
+            operation,
+        )? {
+            if !changed.contains(&reclassified) {
+                changed.push(reclassified);
+            }
+        }
 
         self.schemas = candidate_schemas;
         self.extensions = candidate_extensions;
@@ -539,6 +558,291 @@ fn detach_hosted_extensions(extensions: &mut [Extension], schema: &ObjectName) -
     detached
 }
 
+/// The external flag follows the model: after a Create or Update, every
+/// `external: true` reference whose target now resolves in the candidate
+/// becomes `external: false` in the same commit (`docs/reference/model-files.md`:
+/// an `external` flag is `false` exactly when the target has its own entry in
+/// the project, and the project reader refuses a reference that says
+/// otherwise). Only these two operations can make a target resolve — a
+/// create, a rename onto the name, a column added or renamed for an `ownedBy`
+/// target — and a Delete only removes names, so Delete is not rewritten.
+///
+/// The flip is one-way: an internal reference is never made external, and a
+/// dangling internal reference is left for the reader's rules. It resolves
+/// through the reader's own lookup ([`reference_target_present`], the
+/// function `load_project` applies at each site), never through the import
+/// graph, whose relation namespace is wider than the reader's. The
+/// references the operation's own draft carries are the user's input and are
+/// left as typed: an explicit `external` tick on a present target is not
+/// silently undone here.
+///
+/// A foreign key that flips must find every one of its referenced columns on
+/// the table it now resolves to; the reader checks columns of an internal
+/// foreign key only, so a flip that skipped the check would commit a state it
+/// refuses. The refusal carries no field: the foreign key lies outside the
+/// drafted entity.
+///
+/// Returns the entities whose references were rebuilt, plus the table that
+/// owns each flipped foreign key (the diagram draws the new edge from it).
+fn reclassify_external_references(
+    schemas: &mut [SchemaModel],
+    extensions: &mut [Extension],
+    operation: &EditOperation,
+) -> Result<Vec<EntityRef>, CommitError> {
+    let drafted = match operation {
+        EditOperation::Create(draft) | EditOperation::Update { draft, .. } => {
+            drafted_entity_id(draft)
+        }
+        EditOperation::Delete(_) => return Ok(Vec::new()),
+    };
+    let index = reference_index(schemas);
+    let mut pass = Reclassification {
+        index: &index,
+        drafted,
+        flips: Vec::new(),
+        changed: Vec::new(),
+    };
+    for extension in extensions.iter_mut() {
+        let rebuilt =
+            rewrite_extension_references(extension, &mut |site, top, owner, reference| {
+                pass.resolve(site, top, owner, reference)
+            });
+        if let Some(rebuilt) = rebuilt {
+            pass.flips.clear();
+            let schema = ObjectName::new(rebuilt.install_schema().qualified_name())
+                .expect("install schema is a non-blank Reference");
+            pass.changed.push(
+                EntityRef::new(schema, rebuilt.name().clone(), EntityKind::Extension)
+                    .expect("extension is not table-scoped"),
+            );
+            *extension = rebuilt;
+        }
+    }
+    for schema in schemas.iter_mut() {
+        if let Some(rebuilt) = pass.rewrite_schema(schema)? {
+            *schema = rebuilt;
+        }
+    }
+    Ok(pass.changed)
+}
+
+/// The state of one [`reclassify_external_references`] pass.
+struct Reclassification<'a> {
+    index: &'a ProjectReferenceIndex,
+    /// The id of the entity the operation's draft carries.
+    drafted: &'a EntityId,
+    /// The references flipped by the rebuild in progress: each flipped
+    /// reference's site and owning entity id, drained once the entity
+    /// rebuilt has been reported.
+    flips: Vec<(ReferenceSite, EntityId)>,
+    changed: Vec<EntityRef>,
+}
+
+impl Reclassification<'_> {
+    /// The resolver of the shared entity rebuild (`crate::model`'s
+    /// `reference_rewrite`): `external` stays as it is unless the reference
+    /// is external, is not the draft's own, and its target is present.
+    fn resolve(
+        &mut self,
+        site: ReferenceSite,
+        top: &EntityId,
+        owner: &EntityId,
+        reference: &Reference,
+    ) -> bool {
+        if !reference.external() {
+            return false;
+        }
+        if top == self.drafted || owner == self.drafted {
+            return true;
+        }
+        if reference_target_present(self.index, site, reference) {
+            self.flips.push((site, owner.clone()));
+            return false;
+        }
+        true
+    }
+
+    /// `schema` with every flipped reference of its sequences, tables, views
+    /// and materialized views rebuilt, or `None` when nothing flipped.
+    fn rewrite_schema(&mut self, schema: &SchemaModel) -> Result<Option<SchemaModel>, CommitError> {
+        let schema_name = schema.name();
+        let mut any = false;
+
+        let mut sequences = Vec::with_capacity(schema.sequences().len());
+        for sequence in schema.sequences() {
+            let rebuilt =
+                rewrite_sequence_references(sequence, &mut |site, top, owner, reference| {
+                    self.resolve(site, top, owner, reference)
+                });
+            if rebuilt.is_some() {
+                self.flips.clear();
+                self.changed.push(
+                    EntityRef::new(
+                        schema_name.clone(),
+                        sequence.name().clone(),
+                        EntityKind::Sequence,
+                    )
+                    .expect("sequence is schema-scoped"),
+                );
+            }
+            any |= rebuilt.is_some();
+            sequences.push(rebuilt.unwrap_or_else(|| sequence.clone()));
+        }
+
+        let mut tables = Vec::with_capacity(schema.tables().len());
+        for table in schema.tables() {
+            let rebuilt = rewrite_table_references(table, &mut |site, top, owner, reference| {
+                self.resolve(site, top, owner, reference)
+            });
+            if let Some(rebuilt) = &rebuilt {
+                self.report_table(schema_name, rebuilt)?;
+            }
+            any |= rebuilt.is_some();
+            tables.push(rebuilt.unwrap_or_else(|| table.clone()));
+        }
+
+        let mut views = Vec::with_capacity(schema.views().len());
+        for view in schema.views() {
+            let rebuilt = rewrite_view_references(view, &mut |site, top, owner, reference| {
+                self.resolve(site, top, owner, reference)
+            });
+            if rebuilt.is_some() {
+                self.flips.clear();
+                self.changed.push(
+                    EntityRef::new(schema_name.clone(), view.name().clone(), EntityKind::View)
+                        .expect("view is schema-scoped"),
+                );
+            }
+            any |= rebuilt.is_some();
+            views.push(rebuilt.unwrap_or_else(|| view.clone()));
+        }
+
+        let mut materialized_views = Vec::with_capacity(schema.materialized_views().len());
+        for materialized_view in schema.materialized_views() {
+            let rebuilt = rewrite_materialized_view_references(
+                materialized_view,
+                &mut |site, top, owner, reference| self.resolve(site, top, owner, reference),
+            );
+            if rebuilt.is_some() {
+                self.flips.clear();
+                self.changed.push(
+                    EntityRef::new(
+                        schema_name.clone(),
+                        materialized_view.name().clone(),
+                        EntityKind::MaterializedView,
+                    )
+                    .expect("materialized view is schema-scoped"),
+                );
+            }
+            any |= rebuilt.is_some();
+            materialized_views.push(rebuilt.unwrap_or_else(|| materialized_view.clone()));
+        }
+
+        if !any {
+            return Ok(None);
+        }
+        Ok(Some(SchemaModel::new(
+            schema.id().clone(),
+            schema_name.clone(),
+            schema.comment().map(str::to_string),
+            sequences,
+            schema.enum_types().to_vec(),
+            schema.domain_types().to_vec(),
+            schema.composite_types().to_vec(),
+            tables,
+            views,
+            materialized_views,
+            schema.functions().to_vec(),
+            schema.procedures().to_vec(),
+        )))
+    }
+
+    /// Reports what flipped inside the rebuilt `table`: each flipped foreign
+    /// key (checked against its target's columns) and the table that owns
+    /// it, each flipped trigger, and a partition whose parent flipped.
+    fn report_table(&mut self, schema: &ObjectName, table: &Table) -> Result<(), CommitError> {
+        let flips = std::mem::take(&mut self.flips);
+        for (site, owner) in flips {
+            match site {
+                ReferenceSite::ForeignKeyTable => {
+                    let constraint = table
+                        .constraints()
+                        .iter()
+                        .find(|constraint| constraint.id() == &owner)
+                        .expect("a flipped foreign key is in the rebuilt table");
+                    self.check_referenced_columns(constraint)?;
+                    self.changed.push(
+                        EntityRef::with_parent_table(
+                            schema.clone(),
+                            table.name().clone(),
+                            constraint.name().clone(),
+                            EntityKind::Constraint,
+                        )
+                        .expect("constraint is table-scoped"),
+                    );
+                    self.changed.push(table_ref(schema, table));
+                }
+                ReferenceSite::TriggerFunction | ReferenceSite::ConstraintTable => {
+                    let trigger = table
+                        .triggers()
+                        .iter()
+                        .find(|trigger| trigger.id() == &owner)
+                        .expect("a flipped trigger is in the rebuilt table");
+                    let reported = EntityRef::with_parent_table(
+                        schema.clone(),
+                        table.name().clone(),
+                        trigger.name().clone(),
+                        EntityKind::Trigger,
+                    )
+                    .expect("trigger is table-scoped");
+                    if !self.changed.contains(&reported) {
+                        self.changed.push(reported);
+                    }
+                }
+                ReferenceSite::PartitionParent => self.changed.push(table_ref(schema, table)),
+                // Sites a table never owns: the rebuild of a table cannot
+                // flip them.
+                ReferenceSite::InstallSchema
+                | ReferenceSite::OwnedBy
+                | ReferenceSite::ViewDependency
+                | ReferenceSite::MaterializedViewDependency => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A foreign key that flips to internal needs each referenced column on
+    /// the table it resolves to (the reader checks them for an internal
+    /// foreign key only).
+    fn check_referenced_columns(&self, constraint: &Constraint) -> Result<(), CommitError> {
+        let ConstraintKind::ForeignKey {
+            referenced_table,
+            referenced_columns,
+            ..
+        } = constraint.kind()
+        else {
+            return Ok(());
+        };
+        let target_columns = self.index.table_columns(referenced_table.qualified_name());
+        for column in referenced_columns {
+            if !target_columns.is_some_and(|columns| columns.contains(column)) {
+                return Err(CommitError::Invalid(unanchored(
+                    DiagnosticKind::MissingReferencedColumn {
+                        qualified_name: referenced_table.qualified_name().to_string(),
+                        column: column.clone(),
+                    },
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn table_ref(schema: &ObjectName, table: &Table) -> EntityRef {
+    EntityRef::new(schema.clone(), table.name().clone(), EntityKind::Table)
+        .expect("table is schema-scoped")
+}
+
 fn apply_create_or_update(
     schemas: &mut Vec<SchemaModel>,
     extensions: &mut Vec<Extension>,
@@ -579,6 +883,36 @@ fn apply_create_or_update(
         EntityKind::RlsPolicy => apply_rls_policy(schemas, operation)?,
     }
     Ok(())
+}
+
+/// The id of the entity a draft carries: the top-level entity the
+/// operation creates or replaces. The references it holds (and, for a table
+/// or partition draft, those of its constraints and triggers, which travel
+/// with it) are the draft's own, exempt from reclassification.
+fn drafted_entity_id(draft: &EntityDraft) -> &EntityId {
+    match draft {
+        EntityDraft::Schema(schema) => schema.id(),
+        EntityDraft::Table { table, .. }
+        | EntityDraft::Partition {
+            partition: table, ..
+        } => table.id(),
+        EntityDraft::Column { column, .. } => column.id(),
+        EntityDraft::Constraint { constraint, .. } => constraint.id(),
+        EntityDraft::Index { index, .. } => index.id(),
+        EntityDraft::View { view, .. } => view.id(),
+        EntityDraft::MaterializedView {
+            materialized_view, ..
+        } => materialized_view.id(),
+        EntityDraft::Function { function, .. } => function.id(),
+        EntityDraft::Procedure { procedure, .. } => procedure.id(),
+        EntityDraft::Trigger { trigger, .. } => trigger.id(),
+        EntityDraft::Sequence { sequence, .. } => sequence.id(),
+        EntityDraft::Enum { enum_type, .. } => enum_type.id(),
+        EntityDraft::Domain { domain_type, .. } => domain_type.id(),
+        EntityDraft::Composite { composite_type, .. } => composite_type.id(),
+        EntityDraft::Extension(extension) => extension.id(),
+        EntityDraft::RlsPolicy { policy, .. } => policy.id(),
+    }
 }
 
 fn entity_ref_for_draft(draft: &EntityDraft) -> EntityRef {
@@ -728,10 +1062,12 @@ mod tests {
         DiagnosticKind, EntityDraft, MAX_IDENTIFIER_BYTES, SchemaDraft, ValidationReport,
     };
     use crate::model::{
-        Argument, ArgumentMode, Column, ColumnGenerationRule, Constraint, ConstraintKind, DataType,
-        Deferrability, Definition, DeleteAction, EntityId, ExtensionVersion, Function, Language,
-        MatchType, ObjectName, ParallelSafety, Reference, ReferentialAction, RoutineSecurity,
-        RowSecurity, SourceCode, Table, View, ViewColumn, Volatility,
+        Argument, ArgumentMode, Column, ColumnGenerationRule, CompositeAttribute, CompositeType,
+        Constraint, ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition,
+        DeleteAction, DomainType, EntityId, EnumType, ExtensionVersion, Function, Language,
+        MatchType, MaterializedView, ObjectName, ParallelSafety, PartitionMembership, Procedure,
+        Reference, ReferentialAction, RoutineSecurity, RowSecurity, Sequence, SourceCode, Table,
+        Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
 
     fn id(value: &str) -> EntityId {
@@ -1804,5 +2140,1011 @@ mod tests {
         assert!(cases >= 976, "{cases} cases");
         assert!(detached_cases >= 800, "{detached_cases} detaching cases");
         assert!(loaded >= 800, "{loaded} loadable cases");
+    }
+
+    // ---- External-flag reclassification (plan step 20, option (C)) ----
+
+    fn schema_with_parts(
+        schema_id: &str,
+        schema_name: &str,
+        sequences: Vec<Sequence>,
+        tables: Vec<Table>,
+        views: Vec<View>,
+        materialized_views: Vec<MaterializedView>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(schema_id),
+            name(schema_name),
+            None,
+            sequences,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tables,
+            views,
+            materialized_views,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn external_fk_table(
+        table_id: &str,
+        table_name: &str,
+        constraint_id: &str,
+        constraint_name: &str,
+        referenced: &str,
+        referenced_columns: &[&str],
+    ) -> Table {
+        let fk = Constraint::new(
+            id(constraint_id),
+            name(constraint_name),
+            ConstraintKind::ForeignKey {
+                columns: vec!["id".into()],
+                referenced_table: Reference::new(referenced, true).unwrap(),
+                referenced_columns: referenced_columns.iter().map(|c| (*c).into()).collect(),
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        );
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            vec![simple_column(&format!("{table_id}_id"), "id")],
+            vec![fk],
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn owned_sequence(sequence_id: &str, sequence_name: &str, owned_by: &str) -> Sequence {
+        Sequence::new(
+            id(sequence_id),
+            name(sequence_name),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            i64::MAX,
+            1,
+            false,
+            Some(Reference::new(owned_by, true).unwrap()),
+            None,
+        )
+    }
+
+    fn external_view(view_id: &str, view_name: &str, dependency: &str) -> View {
+        View::new(
+            id(view_id),
+            name(view_name),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new(dependency, true).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn external_materialized_view(
+        view_id: &str,
+        view_name: &str,
+        dependency: &str,
+    ) -> MaterializedView {
+        MaterializedView::new(
+            id(view_id),
+            name(view_name),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new(dependency, true).unwrap()],
+            true,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn table_with_trigger(
+        table_id: &str,
+        table_name: &str,
+        function: &str,
+        constraint_table: Option<&str>,
+    ) -> Table {
+        let trigger = Trigger::new(
+            id(&format!("{table_id}_trg")),
+            name("audit_trg"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new(function, true).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            constraint_table.map(|target| {
+                ConstraintTriggerDetails::new(
+                    Deferrability::Deferrable {
+                        initially_deferred: true,
+                    },
+                    Some(Reference::new(target, true).unwrap()),
+                )
+            }),
+            None,
+        );
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            vec![simple_column(&format!("{table_id}_id"), "id")],
+            Vec::new(),
+            Vec::new(),
+            vec![trigger],
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn partition_table(table_id: &str, table_name: &str, parent: &str) -> Table {
+        Table::new(
+            id(table_id),
+            name(table_name),
+            None,
+            false,
+            vec![simple_column(&format!("{table_id}_id"), "id")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            Some(PartitionMembership::new(
+                Reference::new(parent, true).unwrap(),
+                "FOR VALUES IN (1)",
+                false,
+            )),
+        )
+    }
+
+    fn schema_named_in<'a>(schemas: &'a [SchemaModel], schema: &str) -> &'a SchemaModel {
+        schemas
+            .iter()
+            .find(|candidate| candidate.name().as_str() == schema)
+            .unwrap()
+    }
+
+    fn function_create(schema: &str, function_id: &str, function_name: &str) -> EditOperation {
+        EditOperation::Create(EntityDraft::Function {
+            schema: name(schema),
+            function: simple_function(function_id, function_name, "integer"),
+        })
+    }
+
+    fn view_create(schema: &str, view: View) -> EditOperation {
+        EditOperation::Create(EntityDraft::View {
+            schema: name(schema),
+            view,
+        })
+    }
+
+    fn table_ref(schema: &str, table: &str) -> EntityRef {
+        EntityRef::new(name(schema), name(table), EntityKind::Table).unwrap()
+    }
+
+    fn scoped_ref(schema: &str, table: &str, entity: &str, kind: EntityKind) -> EntityRef {
+        EntityRef::with_parent_table(name(schema), name(table), name(entity), kind).unwrap()
+    }
+
+    /// Commit `operation` over a model whose reference is external, and
+    /// check the contract every reclassification shares: the flag read by
+    /// `flag` flips to internal in the same commit, the written result loads
+    /// through the project reader, every `expected` referrer is in
+    /// `changed`, and undo restores the written files exactly.
+    fn assert_reclassified(
+        schemas: Vec<SchemaModel>,
+        extensions: Vec<Extension>,
+        operation: EditOperation,
+        flag: impl Fn(&EditOperationService) -> bool,
+        expected: &[EntityRef],
+    ) {
+        let mut service = EditOperationService::new(schemas, extensions);
+        load_files(&write_files(service.schemas(), service.extensions()))
+            .expect("the starting model loads");
+        let before = write_files(service.schemas(), service.extensions());
+        assert!(flag(&service), "the reference starts external");
+
+        let outcome = service
+            .apply(&operation)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        assert!(
+            !flag(&service),
+            "the reference is internal after the commit"
+        );
+        let after = write_files(service.schemas(), service.extensions());
+        load_files(&after).expect("the committed model loads");
+        for referrer in expected {
+            assert!(
+                outcome.changed().contains(referrer),
+                "{referrer:?} missing from {:?}",
+                outcome.changed()
+            );
+        }
+        assert!(service.undo());
+        assert!(flag(&service), "undo restores the external flag");
+        assert_eq!(write_files(service.schemas(), service.extensions()), before);
+        assert!(service.redo());
+        assert_eq!(write_files(service.schemas(), service.extensions()), after);
+    }
+
+    #[test]
+    fn e1_creating_the_install_schema_of_an_external_extension_reclassifies_it() {
+        assert_reclassified(
+            vec![empty_schema("sch_util", "util")],
+            vec![hosted_extension("ext_citext", "citext", "public", true)],
+            schema_create("sch_public", "public"),
+            |service| service.extensions()[0].install_schema().external(),
+            &[EntityRef::new(name("public"), name("citext"), EntityKind::Extension).unwrap()],
+        );
+    }
+
+    #[test]
+    fn e2_creating_the_target_table_of_an_external_foreign_key_reclassifies_it() {
+        let flag = |service: &EditOperationService| {
+            let ConstraintKind::ForeignKey {
+                referenced_table, ..
+            } = table_named(service.schemas(), "sales", "orders")
+                .unwrap()
+                .constraints()[0]
+                .kind()
+            else {
+                unreachable!()
+            };
+            referenced_table.external()
+        };
+        let employees = simple_table(
+            "tbl_employees",
+            "employees",
+            vec![simple_column("col_emp_id", "id")],
+        );
+        assert_reclassified(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![external_fk_table(
+                        "tbl_orders",
+                        "orders",
+                        "con_orders_fk",
+                        "orders_fk",
+                        "hr.employees",
+                        &["id"],
+                    )],
+                ),
+                empty_schema("sch_hr", "hr"),
+            ],
+            Vec::new(),
+            table_create("hr", employees),
+            flag,
+            &[
+                scoped_ref("sales", "orders", "orders_fk", EntityKind::Constraint),
+                table_ref("sales", "orders"),
+            ],
+        );
+    }
+
+    #[test]
+    fn creating_the_schema_of_an_external_foreign_key_target_keeps_it_external() {
+        let mut service = EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![external_fk_table(
+                    "tbl_orders",
+                    "orders",
+                    "con_orders_fk",
+                    "orders_fk",
+                    "hr.employees",
+                    &["id"],
+                )],
+            )],
+            Vec::new(),
+        );
+        let before = service.schemas().to_vec();
+
+        let outcome = service.apply(&schema_create("sch_hr", "hr")).unwrap();
+
+        assert_eq!(&service.schemas()[..1], &before[..]);
+        assert_eq!(outcome.changed().len(), 1, "{:?}", outcome.changed());
+        load_files(&write_files(service.schemas(), service.extensions())).unwrap();
+    }
+
+    #[test]
+    fn creating_the_target_table_without_a_referenced_column_is_refused_and_names_it() {
+        let mut service = EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![external_fk_table(
+                        "tbl_orders",
+                        "orders",
+                        "con_orders_fk",
+                        "orders_fk",
+                        "hr.employees",
+                        &["id", "badge"],
+                    )],
+                ),
+                empty_schema("sch_hr", "hr"),
+            ],
+            Vec::new(),
+        );
+        let schemas_before = service.schemas().to_vec();
+        let history_before = service.history().len();
+
+        let report = expect_invalid(service.apply(&table_create(
+            "hr",
+            simple_table(
+                "tbl_employees",
+                "employees",
+                vec![simple_column("col_emp_id", "id")],
+            ),
+        )));
+
+        assert_eq!(report.diagnostics().len(), 1, "{report:?}");
+        let diagnostic = &report.diagnostics()[0];
+        assert_eq!(diagnostic.field(), None);
+        assert_eq!(
+            diagnostic.kind(),
+            &DiagnosticKind::MissingReferencedColumn {
+                qualified_name: "hr.employees".into(),
+                column: "badge".into(),
+            }
+        );
+        assert_eq!(service.schemas(), &schemas_before[..]);
+        assert_eq!(service.history().len(), history_before);
+    }
+
+    #[test]
+    fn d11_renaming_a_schema_onto_the_target_of_an_external_foreign_key_reclassifies_it() {
+        let flag = |service: &EditOperationService| {
+            let ConstraintKind::ForeignKey {
+                referenced_table, ..
+            } = table_named(service.schemas(), "sales", "orders")
+                .unwrap()
+                .constraints()[0]
+                .kind()
+            else {
+                unreachable!()
+            };
+            referenced_table.external()
+        };
+        assert_reclassified(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![external_fk_table(
+                        "tbl_orders",
+                        "orders",
+                        "con_orders_fk",
+                        "orders_fk",
+                        "legacy.customers",
+                        &["id"],
+                    )],
+                ),
+                schema_with_tables(
+                    "sch_crm",
+                    "crm",
+                    vec![simple_table(
+                        "tbl_customers",
+                        "customers",
+                        vec![simple_column("col_cust_id", "id")],
+                    )],
+                ),
+            ],
+            Vec::new(),
+            EditOperation::Update {
+                target: EntityRef::for_schema(name("crm")),
+                draft: EntityDraft::Schema(SchemaDraft::new(id("sch_crm"), name("legacy"), None)),
+            },
+            flag,
+            &[
+                scoped_ref("sales", "orders", "orders_fk", EntityKind::Constraint),
+                table_ref("sales", "orders"),
+            ],
+        );
+    }
+
+    fn owned_by_flag(service: &EditOperationService) -> bool {
+        schema_named_in(service.schemas(), "sales").sequences()[0]
+            .owned_by()
+            .unwrap()
+            .external()
+    }
+
+    fn sequence_world(table_columns: Vec<Column>) -> Vec<SchemaModel> {
+        vec![schema_with_parts(
+            "sch_sales",
+            "sales",
+            vec![owned_sequence("seq_s", "s", "sales.t.c")],
+            vec![simple_table("tbl_t", "t", table_columns)],
+            Vec::new(),
+            Vec::new(),
+        )]
+    }
+
+    #[test]
+    fn e3_adding_the_owning_column_through_a_column_create_reclassifies_the_sequence() {
+        assert_reclassified(
+            sequence_world(vec![simple_column("col_id", "id")]),
+            Vec::new(),
+            EditOperation::Create(EntityDraft::Column {
+                schema: name("sales"),
+                table: name("t"),
+                column: simple_column("col_c", "c"),
+            }),
+            owned_by_flag,
+            &[EntityRef::new(name("sales"), name("s"), EntityKind::Sequence).unwrap()],
+        );
+    }
+
+    #[test]
+    fn e3_adding_the_owning_column_through_a_table_update_reclassifies_the_sequence() {
+        assert_reclassified(
+            sequence_world(vec![simple_column("col_id", "id")]),
+            Vec::new(),
+            table_update(
+                "sales",
+                "t",
+                simple_table(
+                    "tbl_t",
+                    "t",
+                    vec![simple_column("col_id", "id"), simple_column("col_c", "c")],
+                ),
+            ),
+            owned_by_flag,
+            &[EntityRef::new(name("sales"), name("s"), EntityKind::Sequence).unwrap()],
+        );
+    }
+
+    #[test]
+    fn route_a_an_external_flag_the_draft_itself_carries_is_not_flipped() {
+        let mut service = EditOperationService::new(
+            vec![empty_schema("sch_public", "public")],
+            vec![hosted_extension("ext_citext", "citext", "public", false)],
+        );
+        let ticked = hosted_extension("ext_citext", "citext", "public", true);
+
+        service
+            .apply(&EditOperation::Update {
+                target: EntityRef::new(name("public"), name("citext"), EntityKind::Extension)
+                    .unwrap(),
+                draft: EntityDraft::Extension(ticked.clone()),
+            })
+            .unwrap();
+
+        assert_eq!(service.extensions(), &[ticked]);
+        assert!(
+            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
+            "the reader refuses an external reference whose target is present"
+        );
+    }
+
+    #[test]
+    fn the_flip_is_one_way_and_a_dangling_internal_reference_stays_internal() {
+        let mut service = EditOperationService::new(
+            vec![schema_with_parts(
+                "sch_sales",
+                "sales",
+                Vec::new(),
+                Vec::new(),
+                vec![simple_view("vw_v", "v", "sales.gone")],
+                Vec::new(),
+            )],
+            Vec::new(),
+        );
+
+        service.apply(&schema_create("sch_hr", "hr")).unwrap();
+
+        let dependency = &schema_named_in(service.schemas(), "sales").views()[0].dependencies()[0];
+        assert!(!dependency.external());
+        assert_eq!(dependency.qualified_name(), "sales.gone");
+    }
+
+    #[test]
+    fn a_constraint_the_draft_carries_keeps_its_external_flag_on_an_existing_table() {
+        let mut service = EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_hr",
+                    "hr",
+                    vec![simple_table(
+                        "tbl_employees",
+                        "employees",
+                        vec![simple_column("col_emp_id", "id")],
+                    )],
+                ),
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![simple_table(
+                        "tbl_orders",
+                        "orders",
+                        vec![simple_column("col_ord_id", "id")],
+                    )],
+                ),
+            ],
+            Vec::new(),
+        );
+        let constraint = external_fk_table(
+            "tbl_scratch",
+            "scratch",
+            "con_orders_fk",
+            "orders_fk",
+            "hr.employees",
+            &["id"],
+        )
+        .constraints()[0]
+            .clone();
+
+        service
+            .apply(&EditOperation::Create(EntityDraft::Constraint {
+                schema: name("sales"),
+                table: name("orders"),
+                constraint,
+            }))
+            .unwrap();
+
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = table_named(service.schemas(), "sales", "orders")
+            .unwrap()
+            .constraints()[0]
+            .kind()
+        else {
+            unreachable!()
+        };
+        assert!(referenced_table.external());
+        assert!(
+            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
+            "the reader refuses an external foreign key whose target is present"
+        );
+    }
+
+    #[test]
+    fn a_nested_constraint_the_table_draft_carries_is_not_flipped() {
+        let mut service = EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_hr",
+                    "hr",
+                    vec![simple_table(
+                        "tbl_employees",
+                        "employees",
+                        vec![simple_column("col_emp_id", "id")],
+                    )],
+                ),
+                empty_schema("sch_sales", "sales"),
+            ],
+            Vec::new(),
+        );
+        let orders = external_fk_table(
+            "tbl_orders",
+            "orders",
+            "con_orders_fk",
+            "orders_fk",
+            "hr.employees",
+            &["id"],
+        );
+        assert_ne!(orders.id(), orders.constraints()[0].id());
+
+        service.apply(&table_create("sales", orders)).unwrap();
+
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = table_named(service.schemas(), "sales", "orders")
+            .unwrap()
+            .constraints()[0]
+            .kind()
+        else {
+            unreachable!()
+        };
+        assert!(referenced_table.external());
+        assert!(
+            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
+            "the reader refuses an external foreign key whose target is present"
+        );
+    }
+
+    #[test]
+    fn a_view_named_like_an_external_foreign_key_target_leaves_the_foreign_key_external() {
+        let mut service = EditOperationService::new(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![external_fk_table(
+                    "tbl_orders",
+                    "orders",
+                    "con_orders_fk",
+                    "orders_fk",
+                    "sales.v",
+                    &["id"],
+                )],
+            )],
+            Vec::new(),
+        );
+
+        service
+            .apply(&view_create(
+                "sales",
+                simple_view("vw_v", "v", "sales.orders"),
+            ))
+            .unwrap();
+
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = table_named(service.schemas(), "sales", "orders")
+            .unwrap()
+            .constraints()[0]
+            .kind()
+        else {
+            unreachable!()
+        };
+        assert!(
+            referenced_table.external(),
+            "the reader resolves a foreign key against tables only"
+        );
+        load_files(&write_files(service.schemas(), service.extensions())).unwrap();
+        // The impact graph resolves relations over a wider namespace than
+        // the reader: it lists the foreign key as a dependent of the view.
+        let report = crate::editing::analyze(
+            service.schemas(),
+            &EntityRef::new(name("sales"), name("v"), EntityKind::View).unwrap(),
+        );
+        assert!(
+            report
+                .dependents()
+                .iter()
+                .any(|dependent| dependent.entity().kind() == EntityKind::Constraint),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn creating_a_target_reclassifies_the_reference_at_every_site() {
+        // Partition parent.
+        assert_reclassified(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![partition_table("tbl_p", "p", "sales.parent")],
+            )],
+            Vec::new(),
+            table_create(
+                "sales",
+                simple_table(
+                    "tbl_parent",
+                    "parent",
+                    vec![simple_column("col_parent_id", "id")],
+                ),
+            ),
+            |service| {
+                table_named(service.schemas(), "sales", "p")
+                    .unwrap()
+                    .partition_of()
+                    .unwrap()
+                    .external()
+            },
+            &[table_ref("sales", "p")],
+        );
+        // Trigger function.
+        assert_reclassified(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![table_with_trigger(
+                        "tbl_orders",
+                        "orders",
+                        "util.audit",
+                        None,
+                    )],
+                ),
+                empty_schema("sch_util", "util"),
+            ],
+            Vec::new(),
+            function_create("util", "fn_audit", "audit"),
+            |service| {
+                table_named(service.schemas(), "sales", "orders")
+                    .unwrap()
+                    .triggers()[0]
+                    .function()
+                    .external()
+            },
+            &[scoped_ref(
+                "sales",
+                "orders",
+                "audit_trg",
+                EntityKind::Trigger,
+            )],
+        );
+        // Constraint trigger table: a view is a relation.
+        assert_reclassified(
+            vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![table_with_trigger(
+                    "tbl_orders",
+                    "orders",
+                    "sales.audit",
+                    Some("sales.watched"),
+                )],
+            )],
+            Vec::new(),
+            view_create(
+                "sales",
+                simple_view("vw_watched", "watched", "sales.orders"),
+            ),
+            |service| {
+                table_named(service.schemas(), "sales", "orders")
+                    .unwrap()
+                    .triggers()[0]
+                    .constraint_table()
+                    .unwrap()
+                    .external()
+            },
+            &[scoped_ref(
+                "sales",
+                "orders",
+                "audit_trg",
+                EntityKind::Trigger,
+            )],
+        );
+        // View dependency.
+        assert_reclassified(
+            vec![schema_with_parts(
+                "sch_sales",
+                "sales",
+                Vec::new(),
+                Vec::new(),
+                vec![external_view("vw_v", "v", "sales.base")],
+                Vec::new(),
+            )],
+            Vec::new(),
+            table_create(
+                "sales",
+                simple_table("tbl_base", "base", vec![simple_column("col_base_id", "id")]),
+            ),
+            |service| {
+                schema_named_in(service.schemas(), "sales").views()[0].dependencies()[0].external()
+            },
+            &[EntityRef::new(name("sales"), name("v"), EntityKind::View).unwrap()],
+        );
+        // Materialized-view dependency.
+        assert_reclassified(
+            vec![schema_with_parts(
+                "sch_sales",
+                "sales",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![external_materialized_view("mv_m", "m", "sales.base")],
+            )],
+            Vec::new(),
+            table_create(
+                "sales",
+                simple_table("tbl_base", "base", vec![simple_column("col_base_id", "id")]),
+            ),
+            |service| {
+                schema_named_in(service.schemas(), "sales").materialized_views()[0].dependencies()
+                    [0]
+                .external()
+            },
+            &[EntityRef::new(name("sales"), name("m"), EntityKind::MaterializedView).unwrap()],
+        );
+    }
+
+    #[test]
+    fn re_creating_a_schema_after_a_detach_reclassifies_the_extension_and_reloads() {
+        // OD-2 option (ii): deleting `public` detaches citext to external;
+        // re-creating `public` reclassifies it, and the result loads.
+        let mut service = EditOperationService::new(
+            vec![empty_schema("sch_public", "public")],
+            vec![hosted_extension("ext_citext", "citext", "public", false)],
+        );
+        service
+            .apply(&EditOperation::Delete(EntityRef::for_schema(name(
+                "public",
+            ))))
+            .unwrap();
+        assert!(service.extensions()[0].install_schema().external());
+
+        service
+            .apply(&schema_create("sch_public_again", "public"))
+            .unwrap();
+
+        assert!(!service.extensions()[0].install_schema().external());
+        load_files(&write_files(service.schemas(), service.extensions())).unwrap();
+    }
+
+    /// A model that carries a schema comment and every entity kind, with
+    /// one external reference whose target is absent (it must stay
+    /// external through any commit that does not create that target).
+    fn every_kind_model() -> (Vec<SchemaModel>, Vec<Extension>) {
+        let enum_type = EnumType::new(
+            id("enum_status"),
+            name("status"),
+            vec!["open".into(), "closed".into()],
+            Some("order state".into()),
+        );
+        let domain = DomainType::new(
+            id("dom_positive"),
+            name("positive_int"),
+            data_type("integer"),
+            None,
+            true,
+            None,
+            Vec::new(),
+            Some("a positive integer".into()),
+        );
+        let composite = CompositeType::new(
+            id("comp_address"),
+            name("address"),
+            vec![CompositeAttribute::new(
+                name("city"),
+                data_type("text"),
+                None,
+                None,
+            )],
+            Some("a postal address".into()),
+        );
+        let procedure = Procedure::new(
+            id("proc_run"),
+            name("run_job"),
+            Vec::new(),
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            SourceCode::new("SELECT 1").unwrap(),
+            Some("runs the job".into()),
+        );
+        let sales = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            Some("the sales schema".into()),
+            vec![owned_sequence("seq_s", "s", "sales.nothing.id")],
+            vec![enum_type],
+            vec![domain],
+            vec![composite],
+            vec![
+                simple_table("tbl_orders", "orders", vec![simple_column("col_o", "id")]),
+                external_fk_table(
+                    "tbl_payments",
+                    "payments",
+                    "con_pay_fk",
+                    "pay_fk",
+                    "hr.gone",
+                    &["id"],
+                ),
+            ],
+            vec![simple_view("vw_v", "v", "sales.orders")],
+            vec![external_materialized_view("mv_m", "m", "other.gone")],
+            vec![simple_function("fn_one", "one", "integer")],
+            vec![procedure],
+        );
+        let hr = SchemaModel::new(
+            id("sch_hr"),
+            name("hr"),
+            Some("the hr schema".into()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        (
+            vec![sales, hr],
+            vec![hosted_extension("ext_citext", "citext", "sales", false)],
+        )
+    }
+
+    fn schema_file_bytes(file_set: &crate::project::ProjectFileSet) -> Vec<(String, String)> {
+        file_set
+            .schemas()
+            .iter()
+            .map(|file| (file.path().to_string(), file.contents().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_commit_that_flips_nothing_leaves_every_schema_and_its_written_bytes_untouched() {
+        let (schemas, extensions) = every_kind_model();
+        let before = write_files(&schemas, &extensions);
+        load_files(&before).expect("the starting model loads");
+
+        // The pass itself rebuilds nothing: a Create that resolves no
+        // reference leaves the model equal to its input.
+        let operation = schema_create("sch_audit", "audit");
+        let mut passed_schemas = schemas.clone();
+        let mut passed_extensions = extensions.clone();
+        let changed =
+            reclassify_external_references(&mut passed_schemas, &mut passed_extensions, &operation)
+                .unwrap();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(passed_schemas, schemas);
+        assert_eq!(passed_extensions, extensions);
+
+        // Through the service: the created schema is the only difference.
+        let mut service = EditOperationService::new(schemas.clone(), extensions.clone());
+        service.apply(&operation).unwrap();
+        assert_eq!(&service.schemas()[..schemas.len()], schemas.as_slice());
+        assert_eq!(service.schemas().len(), schemas.len() + 1);
+        assert_eq!(service.extensions(), extensions.as_slice());
+        let after = write_files(service.schemas(), service.extensions());
+        let untouched = schema_file_bytes(&before);
+        let written = schema_file_bytes(&after);
+        for file in &untouched {
+            assert!(written.contains(file), "{} was rewritten", file.0);
+        }
+        load_files(&after).expect("the committed model loads");
+    }
+
+    #[test]
+    fn a_flip_in_one_schema_changes_that_reference_and_nothing_else_of_the_model() {
+        let (schemas, extensions) = every_kind_model();
+        let mut service = EditOperationService::new(schemas.clone(), extensions.clone());
+        // Creating `hr.gone` resolves the payments foreign key.
+        service
+            .apply(&table_create(
+                "hr",
+                simple_table("tbl_gone", "gone", vec![simple_column("col_g", "id")]),
+            ))
+            .unwrap();
+
+        let before = schema_named_in(&schemas, "sales");
+        let after = schema_named_in(service.schemas(), "sales");
+        assert_eq!(after.id(), before.id());
+        assert_eq!(after.name(), before.name());
+        assert_eq!(after.comment(), before.comment());
+        assert_eq!(after.sequences(), before.sequences());
+        assert_eq!(after.enum_types(), before.enum_types());
+        assert_eq!(after.domain_types(), before.domain_types());
+        assert_eq!(after.composite_types(), before.composite_types());
+        assert_eq!(after.views(), before.views());
+        assert_eq!(after.materialized_views(), before.materialized_views());
+        assert_eq!(after.functions(), before.functions());
+        assert_eq!(after.procedures(), before.procedures());
+        assert_eq!(after.tables()[0], before.tables()[0]);
+        let ConstraintKind::ForeignKey {
+            referenced_table, ..
+        } = after.tables()[1].constraints()[0].kind()
+        else {
+            unreachable!()
+        };
+        assert!(!referenced_table.external(), "the foreign key flipped");
+        assert_eq!(service.extensions(), extensions.as_slice());
+        assert_eq!(
+            schema_named_in(service.schemas(), "hr").comment(),
+            Some("the hr schema")
+        );
     }
 }

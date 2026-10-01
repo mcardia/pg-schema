@@ -24,9 +24,10 @@
 //! documented seam for task 8," that function's own doc) -- there is no
 //! setter to "add to" an already-built immutable `Table` later, matching
 //! this codebase's established immutable-value-type style
-//! (`orchestrator.rs`'s own `corrected_table` rebuilds a whole `Table`
-//! from scratch via its public accessors whenever any one field needs to
-//! change, rather than mutating in place). Task 12/14's own introspection
+//! (`model::reference_rewrite`'s `rewrite_table_references`, which the
+//! import orchestrator drives, rebuilds a whole `Table` from scratch via
+//! its public accessors whenever any one field needs to change, rather
+//! than mutating in place). Task 12/14's own introspection
 //! is expected to rebuild each `Table` the same way, once it has
 //! constraint/index/trigger/policy rows of its own to fold in --
 //! `Table::row_security` is *not* one of the four deferred fields: both

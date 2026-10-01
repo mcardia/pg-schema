@@ -55,9 +55,12 @@
 //! Neither [`crate::model::Reference`] nor any entity type this module
 //! touches exposes a setter for that bool — this codebase's established
 //! immutable-value-type style. [`crate::model::Reference::with_external`]
-//! and this module's own narrow, purpose-built `corrected_*` transforms
-//! (below), built from each type's public constructor and accessors, are
-//! how a corrected copy is produced without adding one.
+//! and the shared entity rebuild in `crate::model::reference_rewrite`
+//! (`rewrite_table_references` and its siblings, built from each type's
+//! public constructor and accessors), driven by the graph resolution in
+//! [`graph_resolver`], are how a corrected copy is produced without
+//! adding one. The editor's commit uses the same rebuild with its own
+//! resolver, so the entity rebuild exists once.
 //!
 //! ## Extension resolution: schema membership, not [`CrossReferenceGraph`]
 //!
@@ -178,9 +181,10 @@
 //! later feature's workspace/project store) may already hold.
 
 use crate::model::{
-    Constraint, ConstraintKind, ConstraintTriggerDetails, CrossReferenceGraph, CrossReferenceKind,
-    Deferrability, EntityId, EntityNamespace, Extension, ExternalReferenceNotice, MaterializedView,
-    ObjectName, PartitionMembership, Reference, SchemaModel, Sequence, Table, Trigger, View,
+    ConstraintKind, CrossReferenceGraph, CrossReferenceKind, EntityId, EntityNamespace, Extension,
+    ExternalReferenceNotice, ObjectName, Reference, ReferenceSite, SchemaModel, Table,
+    rewrite_extension_references, rewrite_materialized_view_references,
+    rewrite_sequence_references, rewrite_table_references, rewrite_view_references,
 };
 use crate::ports::{CancellationHandle, DbSession};
 use std::collections::HashSet;
@@ -369,26 +373,20 @@ fn resolve_extensions(schemas: &[ExtractedSchema], extensions: &[Extension]) -> 
         .iter()
         .map(|schema| schema.name().as_str())
         .collect();
+    // `install_schema` is `external: false` when its qualified name (a bare
+    // schema name, model-files.md's Manifest section) names one of
+    // `selected_schema_names`, `true` otherwise.
+    let mut resolver =
+        |_site: ReferenceSite, _top: &EntityId, _owner: &EntityId, reference: &Reference| {
+            !selected_schema_names.contains(reference.qualified_name())
+        };
     extensions
         .iter()
-        .map(|extension| corrected_extension(&selected_schema_names, extension))
+        .map(|extension| {
+            rewrite_extension_references(extension, &mut resolver)
+                .unwrap_or_else(|| extension.clone())
+        })
         .collect()
-}
-
-/// A corrected copy of `extension`: `install_schema` set `external: false`
-/// when its qualified name (a bare schema name, model-files.md's Manifest
-/// section) names one of `selected_schema_names`, `true` otherwise; every
-/// other field cloned as-is.
-fn corrected_extension(selected_schema_names: &HashSet<&str>, extension: &Extension) -> Extension {
-    let external = !selected_schema_names.contains(extension.install_schema().qualified_name());
-    Extension::new(
-        extension.id().clone(),
-        extension.name().clone(),
-        extension.version().clone(),
-        extension.relocatable(),
-        extension.install_schema().with_external(external),
-        extension.comment().map(str::to_string),
-    )
 }
 
 /// Registers every relation/routine the whole selection extracted, then
@@ -607,6 +605,7 @@ fn qualified_name(schema: &ObjectName, object: &ObjectName) -> String {
 /// `procedures`) are still plain-cloned — there is nothing in them for
 /// `graph` to correct.
 fn build_schema_model(graph: &CrossReferenceGraph, schema: &ExtractedSchema) -> SchemaModel {
+    let mut resolver = graph_resolver(graph);
     SchemaModel::new(
         fresh_schema_id(schema.name()),
         schema.name().clone(),
@@ -614,7 +613,10 @@ fn build_schema_model(graph: &CrossReferenceGraph, schema: &ExtractedSchema) -> 
         schema
             .sequences()
             .iter()
-            .map(|sequence| corrected_sequence(graph, sequence))
+            .map(|sequence| {
+                rewrite_sequence_references(sequence, &mut resolver)
+                    .unwrap_or_else(|| sequence.clone())
+            })
             .collect(),
         schema.enum_types().to_vec(),
         schema.domain_types().to_vec(),
@@ -622,219 +624,56 @@ fn build_schema_model(graph: &CrossReferenceGraph, schema: &ExtractedSchema) -> 
         schema
             .tables()
             .iter()
-            .map(|table| corrected_table(graph, table))
+            .map(|table| {
+                rewrite_table_references(table, &mut resolver).unwrap_or_else(|| table.clone())
+            })
             .collect(),
         schema
             .views()
             .iter()
-            .map(|view| corrected_view(graph, view))
+            .map(|view| {
+                rewrite_view_references(view, &mut resolver).unwrap_or_else(|| view.clone())
+            })
             .collect(),
         schema
             .materialized_views()
             .iter()
-            .map(|materialized_view| corrected_materialized_view(graph, materialized_view))
+            .map(|materialized_view| {
+                rewrite_materialized_view_references(materialized_view, &mut resolver)
+                    .unwrap_or_else(|| materialized_view.clone())
+            })
             .collect(),
         schema.functions().to_vec(),
         schema.procedures().to_vec(),
     )
 }
 
-/// Returns a copy of `reference` with `external` corrected against
-/// `graph`'s `namespace` registrations — the identical resolution
-/// [`CrossReferenceGraph`]'s own query methods compute internally
-/// (`crate::model::cross_reference`'s own docs: qualified-name membership,
-/// not schema-name membership), applied directly to one already-built
-/// `Reference` rather than through a recorded edge lookup.
-fn resolved(
+/// The importer's resolver for the shared entity rebuild
+/// (`crate::model`'s `reference_rewrite` docs): the `external` value of a
+/// reference is whatever `graph` resolves its qualified name to in the
+/// namespace its site belongs to — qualified-name membership, not
+/// schema-name membership (`crate::model::cross_reference`'s own docs),
+/// derived in both directions. A trigger's `function` resolves in the
+/// [`EntityNamespace::Routine`] namespace, every other site in
+/// [`EntityNamespace::Relation`]. An extension's `installSchema` names a
+/// schema, which the graph never registers, so it is left as it is (the
+/// extensions are resolved by [`resolve_extensions`], over schema names).
+fn graph_resolver(
     graph: &CrossReferenceGraph,
-    namespace: EntityNamespace,
-    reference: &Reference,
-) -> Reference {
-    let external = !graph.is_known(namespace, reference.qualified_name());
-    reference.with_external(external)
-}
-
-/// A corrected copy of `table`: its foreign-key constraints, triggers,
-/// and partition membership get their `Reference` fields corrected
-/// against `graph`; every other field (columns, non-foreign-key
-/// constraints, indexes, row security, RLS policies, partitioning) is
-/// unaffected and cloned as-is.
-fn corrected_table(graph: &CrossReferenceGraph, table: &Table) -> Table {
-    Table::new(
-        table.id().clone(),
-        table.name().clone(),
-        table.comment().map(str::to_string),
-        table.unlogged(),
-        table.columns().to_vec(),
-        table
-            .constraints()
-            .iter()
-            .map(|constraint| corrected_constraint(graph, constraint))
-            .collect(),
-        table.indexes().to_vec(),
-        table
-            .triggers()
-            .iter()
-            .map(|trigger| corrected_trigger(graph, trigger))
-            .collect(),
-        table.row_security(),
-        table.rls_policies().to_vec(),
-        table.partitioning().cloned(),
-        table
-            .partition_membership()
-            .map(|membership| corrected_partition_membership(graph, membership)),
-    )
-}
-
-/// A corrected copy of `constraint`: only [`ConstraintKind::ForeignKey`]'s
-/// `referenced_table` carries a `Reference` (module docs above: "index →
-/// columns carries no edge here", `crate::model::cross_reference`'s own
-/// docs) — every other [`ConstraintKind`] variant is cloned unchanged.
-fn corrected_constraint(graph: &CrossReferenceGraph, constraint: &Constraint) -> Constraint {
-    let kind = match constraint.kind() {
-        ConstraintKind::ForeignKey {
-            columns,
-            referenced_table,
-            referenced_columns,
-            on_delete,
-            on_update,
-            match_type,
-            deferrability,
-            not_valid,
-        } => ConstraintKind::ForeignKey {
-            columns: columns.clone(),
-            referenced_table: resolved(graph, EntityNamespace::Relation, referenced_table),
-            referenced_columns: referenced_columns.clone(),
-            on_delete: on_delete.clone(),
-            on_update: *on_update,
-            match_type: *match_type,
-            deferrability: *deferrability,
-            not_valid: *not_valid,
-        },
-        other => other.clone(),
-    };
-    Constraint::new(constraint.id().clone(), constraint.name().clone(), kind)
-}
-
-/// A corrected copy of `trigger`: `function` always carries a
-/// [`EntityNamespace::Routine`] `Reference`; `constraint_table` — present
-/// only for a `CREATE CONSTRAINT TRIGGER` naming a second legacy table —
-/// carries a [`EntityNamespace::Relation`] one. `Trigger` exposes its
-/// constraint-trigger facet only through
-/// [`Trigger::is_constraint_trigger`]/[`Trigger::deferrable`]/
-/// [`Trigger::initially_deferred`]/[`Trigger::constraint_table`] (module
-/// docs on [`crate::model::Trigger`]: no raw accessor beyond those
-/// projections), which is enough to rebuild it exactly:
-/// `is_constraint_trigger() == false` means `None`; otherwise
-/// `deferrable()`/`initially_deferred()` round-trip losslessly back to
-/// [`Deferrability`], since that type has no state the pair cannot
-/// represent.
-fn corrected_trigger(graph: &CrossReferenceGraph, trigger: &Trigger) -> Trigger {
-    let constraint_trigger = trigger.is_constraint_trigger().then(|| {
-        let deferrability = if trigger.deferrable() {
-            Deferrability::Deferrable {
-                initially_deferred: trigger.initially_deferred(),
-            }
-        } else {
-            Deferrability::NotDeferrable
+) -> impl FnMut(ReferenceSite, &EntityId, &EntityId, &Reference) -> bool + '_ {
+    move |site, _top, _owner, reference| {
+        let namespace = match site {
+            ReferenceSite::TriggerFunction => EntityNamespace::Routine,
+            ReferenceSite::OwnedBy
+            | ReferenceSite::PartitionParent
+            | ReferenceSite::ForeignKeyTable
+            | ReferenceSite::ConstraintTable
+            | ReferenceSite::ViewDependency
+            | ReferenceSite::MaterializedViewDependency => EntityNamespace::Relation,
+            ReferenceSite::InstallSchema => return reference.external(),
         };
-        let constraint_table = trigger
-            .constraint_table()
-            .map(|reference| resolved(graph, EntityNamespace::Relation, reference));
-        ConstraintTriggerDetails::new(deferrability, constraint_table)
-    });
-
-    Trigger::new(
-        trigger.id().clone(),
-        trigger.name().clone(),
-        trigger.timing(),
-        trigger.events().to_vec(),
-        trigger.level(),
-        resolved(graph, EntityNamespace::Routine, trigger.function()),
-        trigger.arguments().to_vec(),
-        trigger.columns().map(<[String]>::to_vec),
-        trigger.when_expression().map(str::to_string),
-        trigger.old_transition_table_name().cloned(),
-        trigger.new_transition_table_name().cloned(),
-        trigger.enabled(),
-        constraint_trigger,
-        trigger.comment().map(str::to_string),
-    )
-}
-
-/// A corrected copy of `membership`: `parent` (`partitionOf`) corrected
-/// against `graph`; `bound`/`is_default` unaffected.
-fn corrected_partition_membership(
-    graph: &CrossReferenceGraph,
-    membership: &PartitionMembership,
-) -> PartitionMembership {
-    PartitionMembership::new(
-        resolved(graph, EntityNamespace::Relation, membership.parent()),
-        membership.bound().to_string(),
-        membership.is_default(),
-    )
-}
-
-/// A corrected copy of `view`: every entry of `dependencies` corrected
-/// against `graph`; every other field unaffected.
-fn corrected_view(graph: &CrossReferenceGraph, view: &View) -> View {
-    View::new(
-        view.id().clone(),
-        view.name().clone(),
-        view.columns().to_vec(),
-        view.definition().clone(),
-        view.dependencies()
-            .iter()
-            .map(|dependency| resolved(graph, EntityNamespace::Relation, dependency))
-            .collect(),
-        view.check_option(),
-        view.security_barrier(),
-        view.security_invoker(),
-        view.comment().map(str::to_string),
-    )
-}
-
-/// A corrected copy of `materialized_view`: same rationale as
-/// [`corrected_view`].
-fn corrected_materialized_view(
-    graph: &CrossReferenceGraph,
-    materialized_view: &MaterializedView,
-) -> MaterializedView {
-    MaterializedView::new(
-        materialized_view.id().clone(),
-        materialized_view.name().clone(),
-        materialized_view.columns().to_vec(),
-        materialized_view.definition().clone(),
-        materialized_view
-            .dependencies()
-            .iter()
-            .map(|dependency| resolved(graph, EntityNamespace::Relation, dependency))
-            .collect(),
-        materialized_view.populated(),
-        materialized_view.indexes().to_vec(),
-        materialized_view.comment().map(str::to_string),
-    )
-}
-
-/// A corrected copy of `sequence`: `owned_by`, when present, corrected
-/// against `graph`; every other field unaffected.
-fn corrected_sequence(graph: &CrossReferenceGraph, sequence: &Sequence) -> Sequence {
-    Sequence::new(
-        sequence.id().clone(),
-        sequence.name().clone(),
-        sequence.data_type().clone(),
-        sequence.unlogged(),
-        sequence.start_value(),
-        sequence.increment_by(),
-        sequence.min_value(),
-        sequence.max_value(),
-        sequence.cache_size(),
-        sequence.cycle(),
-        sequence
-            .owned_by()
-            .map(|owned_by| resolved(graph, EntityNamespace::Relation, owned_by)),
-        sequence.comment().map(str::to_string),
-    )
+        !graph.is_known(namespace, reference.qualified_name())
+    }
 }
 
 /// Mints a fresh, name-derived schema id — this task's own documented
@@ -1210,7 +1049,7 @@ mod tests {
     /// build it: `install_schema` always `external: false`, the
     /// established placeholder every adapter-pg query module uses
     /// (`schemas.rs`'s own `Reference::new(..., false)` precedent) — this
-    /// module's own [`corrected_extension`] is what corrects it.
+    /// module's own [`resolve_extensions`] is what corrects it.
     fn extension(extension_name: &str, install_schema_name: &str) -> Extension {
         Extension::new(
             id(&format!("ext_{extension_name}")),

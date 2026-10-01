@@ -14,8 +14,9 @@
 //! this task (and task 14) as the ones expected to "rebuild each `Table`
 //! the same way, once it has constraint/index/trigger/policy rows of its
 //! own to fold in" -- citing
-//! `crate::reverse_engineering::orchestrator::corrected_table`/
-//! `corrected_constraint` (task 7, `pg_schema_core`) as the established
+//! `pg_schema_core`'s shared entity rebuild (`model::reference_rewrite`'s
+//! `rewrite_table_references`, which the import orchestrator of task 7
+//! drives) as the established
 //! precedent for rebuilding a whole immutable `Table` from its own public
 //! constructor and accessors rather than mutating in place, since
 //! neither `Table` nor `Constraint` exposes a setter. [`discover`] does
@@ -1384,7 +1385,7 @@ fn assemble(
 /// (keyed by `(schema name, table name)`, module docs above) -- every
 /// other field, including `triggers`/`rls_policies` (still empty `Vec`s,
 /// task 14's own scope), is cloned unchanged. Mirrors
-/// `crate::reverse_engineering::orchestrator::corrected_table`'s own
+/// `model::reference_rewrite`'s `rewrite_table_references`, the shared
 /// whole-value rebuild via `Table`'s public constructor and accessors
 /// (module docs above): `Table` exposes no setter, so this is the only
 /// way to change two of its twelve fields.

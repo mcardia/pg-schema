@@ -24,6 +24,7 @@ Container_Boundary(core, "Domain Core") {
   Component(operationCatalog, "Edit-Operation Catalog", "Pure Rust — editing/ (crates/core)", "Typed create/update/delete payload per entity type, including schema lifecycle; applies each as validate then apply then commit")
   Component(validationEngine, "Validation Engine", "Pure Rust — editing/ (crates/core)", "Namespace-aware name uniqueness, PostgreSQL identifier rules with quoting and reserved-word warning, contradictory-definition checks; returns field-level diagnostics")
   Component(impactAnalyzer, "Impact Analyzer + Cascade", "Pure Rust — editing/ (crates/core)", "Walks the model cross-reference graph to list dependents and drive a consistent delete cascade with no dangling references")
+  Component(semanticValidator, "Semantic Validator", "Pure Rust — project/ (crates/core)", "Pass 2 of the project reader: its per-site reference lookup is the one rule for whether an external reference's target resolves in the assembled model")
   Component(snapshotCommit, "Snapshot Commit", "Pure Rust — editing/ (crates/core)", "Commits a validated operation as exactly one snapshot and drives undo/redo history")
   Component(schemaModel, "Schema Model", "Pure Rust — existing (crates/core)", "In-memory model the operations validate against and mutate; stays a valid, saveable model after every commit")
   Component(snapshotHistory, "Snapshot Undo/Redo", "Pure Rust — existing (crates/core)", "Snapshot history restoring full model and diagram state; resets on live sync")
@@ -44,6 +45,7 @@ Rel(operationCatalog, validationEngine, "Validates the candidate model via", "in
 Rel(operationCatalog, impactAnalyzer, "Delegates the delete cascade to", "in-process")
 Rel(operationCatalog, snapshotCommit, "Commits the applied operation via", "in-process")
 Rel(operationCatalog, schemaModel, "Applies the committed change to", "in-process")
+Rel(operationCatalog, semanticValidator, "Reclassifies external references whose target now resolves, through the lookup of", "in-process")
 Rel(validationEngine, schemaModel, "Reads namespaces and identities from", "in-process")
 Rel(impactAnalyzer, schemaModel, "Walks the cross-reference graph of", "in-process")
 Rel(snapshotCommit, snapshotHistory, "Records and restores through", "in-process")
@@ -58,6 +60,7 @@ note right of core
   • An operation that fails validation never touches the model
   • Every committed edit is exactly one snapshot
   • Cascade leaves no dangling references; external refs are informational
+  • A create or update reclassifies the external references whose target it makes resolve, in the same snapshot
 end note
 
 note right of editSessionBridge

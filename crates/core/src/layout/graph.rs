@@ -292,7 +292,9 @@ impl LayoutGraph {
     /// every FK constraint's own `referenced_table` field already carries a
     /// fully resolved [`super::super::model::Reference`] (`external`
     /// computed, `qualifiedName` corrected) by that same assembly step
-    /// (`reverse_engineering::orchestrator::corrected_constraint`) — an
+    /// (`model::reference_rewrite`'s shared rebuild, which the importer
+    /// drives, and which the editor's commit re-applies when an edit makes
+    /// an external target resolve) — an
     /// external FK (`reference.external()`) is skipped exactly like
     /// [`LayoutGraph::from_cross_references`]'s own "target does not
     /// resolve to a node in `nodes`" case, and so is one whose (internal)

@@ -24,6 +24,7 @@ This document visualizes the behavior and relationships of the **Model editing**
 ### Behavior variations
 - Reserved words used as identifiers are accepted via quoting and flagged as a non-blocking warning.
 - References from objects outside the model are listed as informational only; deletion proceeds.
+- A create or rename that makes the target of an external reference resolve reclassifies that reference as internal in the same commit.
 - If an entity disappears from the model while its editor is open, the editor closes with a notice and discards unconfirmed input.
 - While an import/merge job is running, edit commands are disabled with a visible reason.
 
@@ -39,7 +40,7 @@ This document visualizes the behavior and relationships of the **Model editing**
 
 ### 1. Edit commit flow
 
-End-to-end path of a create or edit action. The user opens a structured editor, which loads entity defaults or current properties from the `Domain Core`. On confirm, the core validates the definition and, only if it passes, commits a snapshot and emits a model-change notification. The `UI` then refreshes tree and tabs and requests placement of changed nodes before closing the editor. A failed validation returns field diagnostics and leaves the editor open with input preserved.
+End-to-end path of a create or edit action. The user opens a structured editor, which loads entity defaults or current properties from the `Domain Core`. On confirm, the core validates the definition and, only if it passes, applies it to a candidate, reclassifies every external reference whose target the edit made resolve, commits a snapshot and emits a model-change notification. The `UI` then refreshes tree and tabs and requests placement of changed nodes before closing the editor. A failed validation returns field diagnostics and leaves the editor open with input preserved.
 
 ```mermaid
 sequenceDiagram
@@ -53,6 +54,7 @@ sequenceDiagram
     UI->>Core: Apply edit operation
     Core->>Core: Validate definition
     alt Validation passes
+        Core->>Core: Reclassify resolved external references
         Core->>Core: Commit snapshot
         Core-->>UI: Model changed
         UI->>UI: Refresh tree tabs
@@ -65,7 +67,7 @@ sequenceDiagram
     end
 ```
 
-Notes: Validation and apply are fast synchronous pure calls on the Qt thread — no background jobs for editing itself. Placement of changed nodes honors the active layout mode via the FR-003 contract; the *preserve* mode does not move user-owned positions.
+Notes: The reclassification resolves each external reference through the project reader's own per-site lookup and keeps the references the confirmed draft itself carries as typed. Validation and apply are fast synchronous pure calls on the Qt thread — no background jobs for editing itself. Placement of changed nodes honors the active layout mode via the FR-003 contract; the *preserve* mode does not move user-owned positions.
 
 ### 2. Confirm validation and apply pipeline
 
@@ -82,13 +84,16 @@ flowchart TD
     W --> D
     D -- No --> R
     D -- Yes --> E[Apply to candidate]
-    E --> F[Commit snapshot]
+    E --> X[Reclassify external references that now resolve]
+    X --> Y{Flipped foreign key columns present?}
+    Y -- No --> R
+    Y -- Yes --> F[Commit snapshot]
     F --> G[Propagate changes]
     R --> H[Editor stays open]
     H --> I[Model unchanged]
 ```
 
-Notes: Contradictory definitions include a column both serial and generated, or a foreign key to a missing column. Validation runs entirely in the `Domain Core`; QML never validates. A committed operation becomes exactly one ADR-011 snapshot.
+Notes: Contradictory definitions include a column both serial and generated, or a foreign key to a missing column. After the candidate is built, an external reference whose target the edit made resolve is rebuilt as internal in the same commit; a foreign key that would then resolve to a table lacking one of its referenced columns is rejected with a message that names no field of the editor, because the foreign key lies outside the drafted entity. Validation runs entirely in the `Domain Core`; QML never validates. A committed operation becomes exactly one ADR-011 snapshot.
 
 ### 3. Deletion with impact analysis
 

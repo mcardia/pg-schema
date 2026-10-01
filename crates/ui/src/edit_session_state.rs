@@ -7285,11 +7285,23 @@ fn parse_i64(value: &str, default: i64) -> i64 {
 /// blocking `Error` sits under a root the editor does render
 /// (`columns`/`name`), pointing the user at "something outside this
 /// editor" when the real, on-screen cause was already there.
+///
+/// A [`Severity::Error`] diagnostic with no field at all is unrendered by
+/// every editor, whatever the operation: the commit raises one only for a
+/// cause outside the drafted entity (a foreign key elsewhere that the
+/// operation made resolve to a table lacking a referenced column, plan step
+/// 20), so any operation, not only a table-like `Update`, raises the key.
 fn unrendered_invalid_key(
     operation: &EditOperation,
     diagnostics: &[Diagnostic],
 ) -> Option<&'static str> {
     const TABLE_KNOWN_FIELD_ROOTS: &[&str] = &["name", "columns"];
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity() == Severity::Error && diagnostic.field().is_none())
+    {
+        return Some("error-edit-invalid-elsewhere");
+    }
     let is_table_like_update = matches!(operation, EditOperation::Update { .. })
         && matches!(operation.kind(), EntityKind::Table | EntityKind::Partition);
     if !is_table_like_update {
@@ -8335,6 +8347,89 @@ mod tests {
             ids[0],
             session.service().schemas()[0].tables()[0].id().clone()
         );
+    }
+
+    /// Plan step 20, option (C): creating the table an external foreign key
+    /// points at reclassifies the key in the same commit, and the table that
+    /// owns the key is reported, so the diagram handoff reaches it and draws
+    /// the new edge (`layout/graph.rs` stops skipping the key).
+    #[test]
+    fn confirming_the_target_of_an_external_foreign_key_exposes_the_owning_table_for_placement() {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![table_with_fk(
+                        "tbl_orders",
+                        "orders",
+                        "con_orders_fk",
+                        "orders_fk",
+                        "hr.employees",
+                        true,
+                    )],
+                ),
+                empty_schema("sch_hr", "hr"),
+            ],
+            Vec::new(),
+        ));
+        session.load_create_table(
+            name("hr"),
+            simple_table(
+                "tbl_employees",
+                "employees",
+                vec![simple_column("col_emp_id", "id", "integer")],
+            ),
+        );
+
+        assert!(session.confirm().is_committed());
+
+        let ids = session.changed_diagram_node_ids();
+        assert!(ids.contains(&id("tbl_orders")), "{ids:?}");
+        assert!(ids.contains(&id("tbl_employees")), "{ids:?}");
+    }
+
+    /// Plan step 20: the foreign key lacks a referenced column on the table
+    /// the create would make it resolve to. The refusal has no field (the key
+    /// lies outside the drafted table), so the generic banner key renders it.
+    #[test]
+    fn table_create_over_an_external_foreign_key_lacking_a_referenced_column_sets_the_generic_key()
+    {
+        let mut session = EditSessionState::new(EditOperationService::new(
+            vec![
+                schema_with_tables(
+                    "sch_sales",
+                    "sales",
+                    vec![table_with_fk(
+                        "tbl_orders",
+                        "orders",
+                        "con_orders_fk",
+                        "orders_fk",
+                        "hr.employees",
+                        true,
+                    )],
+                ),
+                empty_schema("sch_hr", "hr"),
+            ],
+            Vec::new(),
+        ));
+        session.load_create_table(
+            name("hr"),
+            simple_table(
+                "tbl_employees",
+                "employees",
+                vec![simple_column("col_badge", "badge", "integer")],
+            ),
+        );
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+
+        assert_eq!(
+            session.apply_error_key(),
+            Some("error-edit-invalid-elsewhere")
+        );
+        assert!(session.service().schemas()[1].tables().is_empty());
+        assert!(!session.service().can_undo());
     }
 
     #[test]

@@ -37,6 +37,12 @@
 //! (`cross_reference`'s own module docs explain why, against
 //! model-files.md's Coverage checklist section).
 //!
+//! `reference_rewrite` holds the one rebuild of an entity with a different
+//! `external` flag on its [`Reference`]-typed fields, over a resolver
+//! closure: the import assembly drives it with the cross-reference graph,
+//! and the editor's commit drives it with the project reader's lookup, so
+//! the rebuild exists once.
+//!
 //! Task 7 (`reverse_engineering::orchestrator`) adds
 //! [`schema_model::SchemaModel`] — the per-schema model file's own
 //! top-level aggregate (`formatVersion`, `id`, `name`, `comment`, plus
@@ -184,6 +190,7 @@ mod name;
 mod operator_class;
 mod procedure;
 mod reference;
+mod reference_rewrite;
 mod rls_policy;
 mod routine;
 mod schema_model;
@@ -216,6 +223,10 @@ pub use name::{ObjectName, ObjectNameError};
 pub use operator_class::OperatorClass;
 pub use procedure::Procedure;
 pub use reference::{Reference, ReferenceError};
+pub(crate) use reference_rewrite::{
+    ReferenceSite, rewrite_extension_references, rewrite_materialized_view_references,
+    rewrite_sequence_references, rewrite_table_references, rewrite_view_references,
+};
 pub use rls_policy::{PolicyCommand, RlsPolicy};
 pub use routine::{
     Argument, ArgumentMode, Language, LanguageError, RoutineSecurity, SourceCode, SourceCodeError,

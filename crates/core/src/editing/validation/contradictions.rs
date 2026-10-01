@@ -15,7 +15,14 @@
 //!
 //! External [`crate::model::Reference`]s (`external: true`) are
 //! informational for deletion (spec Deletion exception) — this slice
-//! does not fail solely because an external FK target is absent.
+//! does not fail solely because an external FK target is absent, and it
+//! never reads an external flag as a claim to verify. The flag is not
+//! user input that outlives its target: `EditOperationService::apply`
+//! reclassifies an external reference as internal in the same commit as
+//! the create, rename or column edit that makes its target resolve
+//! (`crate::editing::commit`, through the project reader's own lookup),
+//! so a stored `external: true` names a target the model does not hold,
+//! except where the operation's own draft carries the flag.
 //! Delete is a no-op (dangling-after-delete is the impact/cascade
 //! task). View / function / trigger source is not parsed.
 //!

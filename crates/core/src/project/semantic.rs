@@ -31,8 +31,14 @@
 //! - Every modeled entity's identity is unique across the assembled
 //!   project, including nested columns, constraints, indexes, triggers,
 //!   and policies; every `external: false` structured reference resolves
-//!   against that same assembled project. Foreign keys additionally
-//!   resolve their target table and every referenced column.
+//!   against that same assembled project, and no `external: true`
+//!   reference does. Foreign keys additionally resolve their target table
+//!   and every referenced column. The one lookup that decides whether a
+//!   reference's target is present, per reference site, is
+//!   [`reference_target_present`]; the editor's commit applies the same
+//!   function when it reclassifies an `external: true` reference whose
+//!   target an edit made resolve, so the editor and this reader cannot
+//!   disagree about what resolves.
 //! - Assembling the fully loaded, in-memory project ([`LoadedProject`]).
 //!
 //! ## Tolerant vs. fatal, per Layout file: Invariants' own words
@@ -81,7 +87,7 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::layout::LayoutSnapshot;
-use crate::model::{ConstraintKind, EntityId, Extension, Reference, SchemaModel};
+use crate::model::{ConstraintKind, EntityId, Extension, Reference, ReferenceSite, SchemaModel};
 
 use super::migration::{self, MigrationReport};
 use super::reader::FileKind;
@@ -294,8 +300,13 @@ struct EntityLocation {
     json_path: String,
 }
 
+/// The name sets the reader resolves a [`Reference`] against, built once
+/// over the assembled project. Private fields: a lookup goes through
+/// [`reference_target_present`] (keyed by the site of the reference), and
+/// [`ProjectReferenceIndex::table_columns`] for the one caller that also
+/// needs a table's column names.
 #[derive(Default)]
-struct ProjectReferenceIndex {
+pub(crate) struct ProjectReferenceIndex {
     schema_names: HashSet<String>,
     relation_names: HashSet<String>,
     function_names: HashSet<String>,
@@ -341,7 +352,15 @@ fn qualified_name(schema_name: &str, object_name: &str) -> String {
     format!("{schema_name}.{object_name}")
 }
 
-fn reference_index(schemas: &[SchemaModel]) -> ProjectReferenceIndex {
+impl ProjectReferenceIndex {
+    /// The column names of the table `qualified_name` (`schema.table`), or
+    /// `None` when the project has no such table.
+    pub(crate) fn table_columns(&self, qualified_name: &str) -> Option<&HashSet<String>> {
+        self.table_columns.get(qualified_name)
+    }
+}
+
+pub(crate) fn reference_index(schemas: &[SchemaModel]) -> ProjectReferenceIndex {
     let mut index = ProjectReferenceIndex::default();
 
     for schema in schemas {
@@ -391,13 +410,60 @@ fn reference_index(schemas: &[SchemaModel]) -> ProjectReferenceIndex {
     index
 }
 
+/// The one per-site lookup of the reader's pass 2: whether `reference`'s
+/// target is present in the assembled project, resolved in the namespace the
+/// field at `site` fixes. [`validate_references`] applies it at every site;
+/// the editor's commit applies the same function when it decides whether an
+/// `external: true` reference has become internal, so the two cannot
+/// disagree about what resolves.
+///
+/// An install schema resolves against schema names; an `ownedBy` against
+/// `schema.table.column` names; a partition parent and a foreign key's
+/// table against tables; a trigger's function against functions (a
+/// procedure never binds a trigger); a constraint trigger's table and every
+/// view or materialized-view dependency against relations (tables, views,
+/// materialized views and sequences).
+pub(crate) fn reference_target_present(
+    index: &ProjectReferenceIndex,
+    site: ReferenceSite,
+    reference: &Reference,
+) -> bool {
+    let name = reference.qualified_name();
+    match site {
+        ReferenceSite::InstallSchema => index.schema_names.contains(name),
+        ReferenceSite::OwnedBy => index.column_names.contains(name),
+        ReferenceSite::PartitionParent | ReferenceSite::ForeignKeyTable => {
+            index.table_columns.contains_key(name)
+        }
+        ReferenceSite::TriggerFunction => index.function_names.contains(name),
+        ReferenceSite::ConstraintTable
+        | ReferenceSite::ViewDependency
+        | ReferenceSite::MaterializedViewDependency => index.relation_names.contains(name),
+    }
+}
+
+/// The `targetKind` a refusal at `site` names.
+fn site_target_kind(site: ReferenceSite) -> &'static str {
+    match site {
+        ReferenceSite::InstallSchema => "schema",
+        ReferenceSite::OwnedBy => "column",
+        ReferenceSite::PartitionParent | ReferenceSite::ForeignKeyTable => "table",
+        ReferenceSite::TriggerFunction => "function",
+        ReferenceSite::ConstraintTable
+        | ReferenceSite::ViewDependency
+        | ReferenceSite::MaterializedViewDependency => "relation",
+    }
+}
+
 fn validate_reference(
     reference: &Reference,
-    target_exists: bool,
+    site: ReferenceSite,
+    index: &ProjectReferenceIndex,
     file_path: &str,
     json_path: &str,
-    target_kind: &'static str,
 ) -> Result<(), ProjectSemanticError> {
+    let target_exists = reference_target_present(index, site, reference);
+    let target_kind = site_target_kind(site);
     if reference.external() {
         if target_exists {
             return Err(ProjectSemanticError::ExternalReferenceTargetsProject {
@@ -429,17 +495,17 @@ fn validate_foreign_key_reference(
     file_path: &str,
     constraint_path: &str,
 ) -> Result<(), ProjectSemanticError> {
-    let table = index.table_columns.get(reference.qualified_name());
-
     if reference.external() {
         return validate_reference(
             reference,
-            table.is_some(),
+            ReferenceSite::ForeignKeyTable,
+            index,
             file_path,
             &format!("{constraint_path}/referencedTable"),
-            "table",
         );
     }
+
+    let table = index.table_columns.get(reference.qualified_name());
 
     let Some(target_columns) = table else {
         return Err(ProjectSemanticError::MissingForeignKeyTargetTable {
@@ -618,12 +684,10 @@ fn validate_references(
     for (extension_index, extension) in extensions.iter().enumerate() {
         validate_reference(
             extension.install_schema(),
-            index
-                .schema_names
-                .contains(extension.install_schema().qualified_name()),
+            ReferenceSite::InstallSchema,
+            &index,
             "manifest.json",
             &format!("/extensions/{extension_index}/installSchema"),
-            "schema",
         )?;
     }
 
@@ -632,10 +696,10 @@ fn validate_references(
             if let Some(owned_by) = sequence.owned_by() {
                 validate_reference(
                     owned_by,
-                    index.column_names.contains(owned_by.qualified_name()),
+                    ReferenceSite::OwnedBy,
+                    &index,
                     file_path,
                     &format!("/sequences/{sequence_index}/ownedBy"),
-                    "column",
                 )?;
             }
         }
@@ -645,10 +709,10 @@ fn validate_references(
             if let Some(parent) = table.partition_of() {
                 validate_reference(
                     parent,
-                    index.table_columns.contains_key(parent.qualified_name()),
+                    ReferenceSite::PartitionParent,
+                    &index,
                     file_path,
                     &format!("{table_path}/partitionOf"),
-                    "table",
                 )?;
             }
             for (constraint_index, constraint) in table.constraints().iter().enumerate() {
@@ -671,22 +735,18 @@ fn validate_references(
                 let trigger_path = format!("{table_path}/triggers/{trigger_index}");
                 validate_reference(
                     trigger.function(),
-                    index
-                        .function_names
-                        .contains(trigger.function().qualified_name()),
+                    ReferenceSite::TriggerFunction,
+                    &index,
                     file_path,
                     &format!("{trigger_path}/function"),
-                    "function",
                 )?;
                 if let Some(constraint_table) = trigger.constraint_table() {
                     validate_reference(
                         constraint_table,
-                        index
-                            .relation_names
-                            .contains(constraint_table.qualified_name()),
+                        ReferenceSite::ConstraintTable,
+                        &index,
                         file_path,
                         &format!("{trigger_path}/constraintTable"),
-                        "relation",
                     )?;
                 }
             }
@@ -696,10 +756,10 @@ fn validate_references(
             for (dependency_index, dependency) in view.dependencies().iter().enumerate() {
                 validate_reference(
                     dependency,
-                    index.relation_names.contains(dependency.qualified_name()),
+                    ReferenceSite::ViewDependency,
+                    &index,
                     file_path,
                     &format!("/views/{view_index}/dependencies/{dependency_index}"),
-                    "relation",
                 )?;
             }
         }
@@ -709,10 +769,10 @@ fn validate_references(
             {
                 validate_reference(
                     dependency,
-                    index.relation_names.contains(dependency.qualified_name()),
+                    ReferenceSite::MaterializedViewDependency,
+                    &index,
                     file_path,
                     &format!("/materializedViews/{view_index}/dependencies/{dependency_index}"),
-                    "relation",
                 )?;
             }
         }

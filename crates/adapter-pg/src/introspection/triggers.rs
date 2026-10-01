@@ -8,8 +8,9 @@
 //! `Table` via its public constructor" pattern
 //! [`super::constraints_and_indexes`]'s own module doc names as this
 //! crate's established precedent
-//! (`crate::reverse_engineering::orchestrator::corrected_table`), applied
-//! here to a single field instead of two.
+//! (`pg_schema_core`'s shared entity rebuild, `model::reference_rewrite`'s
+//! `rewrite_table_references`, which the import orchestrator drives),
+//! applied here to a single field instead of two.
 //!
 //! ## `tgisinternal`, not `tgconstraint <> 0`, excludes PostgreSQL's own
 //! FK-enforcement machinery

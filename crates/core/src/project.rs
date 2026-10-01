@@ -181,6 +181,7 @@ pub use manifest::{LAYOUT_FILE_PATH, UnsafeSchemaNameError};
 pub use migration::{MigratedFile, MigrationReport};
 pub use reader::{FileKind, ProjectFileReadError, validate_project_file};
 pub use semantic::{LoadedProject, ProjectSemanticError, load_project, visit_entity_ids};
+pub(crate) use semantic::{ProjectReferenceIndex, reference_index, reference_target_present};
 pub use unknown_fields::UnknownFields;
 pub use writer::{ProjectFileSet, ProjectWriteInput, SchemaFile, write_project};
 

@@ -160,8 +160,9 @@
 //! problem (producing a corrected copy of an already-built, immutable
 //! value): build the copy from the type's own public constructor and
 //! accessors, never a bespoke setter. Every `merge_*` function below
-//! follows the same recipe `orchestrator`'s own `corrected_*` functions
-//! do — swap one field (here, always `id`), clone every other field
+//! follows the same recipe the shared entity rebuild
+//! (`model::reference_rewrite`'s `rewrite_*` functions, which
+//! `orchestrator` drives) does — swap one field (here, always `id`), clone every other field
 //! straight off the caller-supplied, freshly assembled value.
 //!
 //! ## First import: `previous` is empty, nothing to reconcile
@@ -800,8 +801,8 @@ fn merge_index(
 
 /// Rebuilds `new_trigger`'s [`ConstraintTriggerDetails`] verbatim (no
 /// raw accessor exists beyond its own projections — mirrors
-/// `reverse_engineering::orchestrator::corrected_trigger`'s identical
-/// reconstruction, minus the `Reference` correction that function also
+/// `model::reference_rewrite`'s trigger rebuild's identical
+/// reconstruction, minus the `Reference` correction that rebuild also
 /// performs, which this module has no need for).
 fn merge_trigger(
     new_trigger: Trigger,

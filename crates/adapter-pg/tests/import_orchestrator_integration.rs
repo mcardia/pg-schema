@@ -416,7 +416,7 @@ fn acme_s_three_real_extensions_are_all_reported_external_since_public_was_never
     // selected -- is covered by `orchestrator.rs`'s own
     // `import_marks_an_extension_internal_when_its_install_schema_was_selected`
     // unit test, exercising the identical resolution function
-    // (`resolve_extensions`/`corrected_extension`) this end-to-end test
+    // (`resolve_extensions`, over the shared extension rebuild) this end-to-end test
     // also runs through; a second live Docker round trip for that half
     // would test no code path this one does not already reach.
     let (host, port, _container) = start_acme_container();
