@@ -1562,10 +1562,20 @@ impl EditSessionState {
         true
     }
 
-    /// Opens an extension create draft (database-scoped).
+    /// Opens an extension create draft (database-scoped). Its default
+    /// install schema is `public`, an external reference exactly when the
+    /// model holds no `public` schema.
     pub fn load_create_extension(&mut self) {
         self.draft_seq += 1;
-        self.open_extension(None, default_new_extension(self.draft_seq));
+        let public_is_modeled = self
+            .service
+            .schemas()
+            .iter()
+            .any(|schema| schema.name().as_str() == "public");
+        self.open_extension(
+            None,
+            default_new_extension(self.draft_seq, public_is_modeled),
+        );
     }
 
     /// Loads an existing extension by catalog name.
@@ -6529,13 +6539,13 @@ fn default_new_composite(seq: u64) -> CompositeType {
     )
 }
 
-fn default_new_extension(seq: u64) -> Extension {
+fn default_new_extension(seq: u64, public_is_modeled: bool) -> Extension {
     Extension::new(
         EntityId::new(format!("ext_draft_{seq}")).expect("draft id is non-blank"),
         ObjectName::new("extension").expect("default extension name is non-blank"),
         ExtensionVersion::new("1.0").expect("default extension version is non-blank"),
         true,
-        Reference::new("public", false).expect("default install schema is non-blank"),
+        Reference::new("public", !public_is_modeled).expect("default install schema is non-blank"),
         None,
     )
 }
@@ -11021,7 +11031,7 @@ mod tests {
         /// Writes the model, walks the written manifest's extension ids and
         /// every written schema file's ids with the lexer above, asserts no
         /// id repeats, then runs the project reader over the same files.
-        fn write_walk_and_load(
+        pub(super) fn write_walk_and_load(
             schemas: &[SchemaModel],
             extensions: &[Extension],
             context: &str,
@@ -11424,6 +11434,7 @@ mod tests {
                 ("extension", |s| {
                     s.load_create_extension();
                     s.set_install_schema("sales");
+                    s.set_install_schema_external(false);
                     assert!(s.confirm().is_committed());
                 }),
                 ("schema", |s| {
@@ -11674,6 +11685,8 @@ mod tests {
                     let install_schema = schema?;
                     session.load_create_extension();
                     session.set_install_schema(install_schema);
+                    // A schema the model holds is an internal reference.
+                    session.set_install_schema_external(false);
                     true
                 }
                 14 => {
@@ -11815,6 +11828,158 @@ mod tests {
                 outcome.is_err(),
                 "a model holding tbl_draft_1 twice must fail the walk"
             );
+        }
+    }
+
+    /// The default extension draft's `installSchema` flag follows the model:
+    /// `docs/reference/model-files.md` makes it `false` exactly when the
+    /// schema has its own entry in `schemas`, and the project reader refuses
+    /// a project whose flag says otherwise.
+    mod default_extension_install_schema {
+        use super::draft_id_seeding::write_walk_and_load;
+        use super::*;
+        use pg_schema_core::layout::LayoutSnapshot;
+        use pg_schema_core::project::{ProjectWriteInput, write_project};
+
+        fn session_over(schema_names: &[&str]) -> EditSessionState {
+            let schemas = schema_names
+                .iter()
+                .enumerate()
+                .map(|(index, schema)| empty_schema(&format!("sch_{index}"), schema))
+                .collect();
+            EditSessionState::new(EditOperationService::new(schemas, Vec::new()))
+        }
+
+        /// Opens the default extension draft, names it and confirms it,
+        /// touching no other field.
+        fn confirm_the_default_extension(session: &mut EditSessionState) {
+            session.load_create_extension();
+            session.set_name("pgcrypto");
+            assert!(session.confirm().is_committed());
+        }
+
+        /// Every `external` flag the written manifest states under an
+        /// `installSchema` key, read from the text itself and not from the
+        /// editor's accessors.
+        fn written_install_schema_flags(session: &EditSessionState) -> Vec<bool> {
+            let layout = LayoutSnapshot::new();
+            let files = write_project(&ProjectWriteInput::new(
+                session.service().schemas(),
+                session.service().extensions(),
+                &layout,
+            ))
+            .expect("generated names are path-safe");
+            let manifest = files.manifest();
+            let mut flags = Vec::new();
+            let mut rest = manifest;
+            while let Some(at) = rest.find("\"installSchema\"") {
+                rest = &rest[at + "\"installSchema\"".len()..];
+                let external = rest
+                    .find("\"external\"")
+                    .expect("a reference carries its flag");
+                let value = rest[external + "\"external\"".len()..]
+                    .trim_start_matches([':', ' ', '\n', '\t']);
+                flags.push(if value.starts_with("true") {
+                    true
+                } else {
+                    assert!(value.starts_with("false"), "unreadable flag: {value}");
+                    false
+                });
+            }
+            flags
+        }
+
+        #[test]
+        fn the_default_extension_draft_marks_public_external_when_public_is_not_modeled() {
+            let mut session = session_over(&["hr"]);
+
+            confirm_the_default_extension(&mut session);
+
+            write_walk_and_load(
+                session.service().schemas(),
+                session.service().extensions(),
+                "pgcrypto over [hr]",
+            )
+            .expect("the project holds a reference the model supports and loads");
+            assert!(session.install_schema_external());
+        }
+
+        #[test]
+        fn the_default_extension_draft_is_internal_when_public_is_modeled() {
+            let mut session = session_over(&["public"]);
+
+            session.load_create_extension();
+            assert!(!session.install_schema_external());
+            session.set_name("pgcrypto");
+            assert!(session.confirm().is_committed());
+
+            write_walk_and_load(
+                session.service().schemas(),
+                session.service().extensions(),
+                "pgcrypto over [public]",
+            )
+            .expect("the project loads");
+        }
+
+        /// Every subset of `public`, a schema spelled `Public` (a distinct
+        /// name), and four others: 64 models, each through the default
+        /// create, confirm, write and load.
+        #[test]
+        fn the_default_extension_flag_follows_every_subset_of_the_model_through_write_and_load() {
+            const UNIVERSE: [&str; 6] = ["public", "Public", "sales", "inventory", "hr", "audit"];
+            let mut driven = 0;
+            for mask in 0..(1u32 << UNIVERSE.len()) {
+                let modeled: Vec<&str> = UNIVERSE
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1 << bit) != 0)
+                    .map(|(_, schema)| *schema)
+                    .collect();
+                let context = format!("pgcrypto over {modeled:?}");
+                let mut session = session_over(&modeled);
+
+                confirm_the_default_extension(&mut session);
+
+                let public_is_modeled = modeled.contains(&"public");
+                assert_eq!(
+                    session.install_schema_external(),
+                    !public_is_modeled,
+                    "{context}: the draft's flag"
+                );
+                assert_eq!(
+                    written_install_schema_flags(&session),
+                    [!public_is_modeled],
+                    "{context}: the written manifest"
+                );
+                write_walk_and_load(
+                    session.service().schemas(),
+                    session.service().extensions(),
+                    &context,
+                )
+                .unwrap_or_else(|error| panic!("{context}: the project is refused: {error:?}"));
+                driven += 1;
+            }
+            assert_eq!(driven, 64);
+        }
+
+        #[test]
+        fn an_existing_extension_opens_with_the_flag_it_holds_not_one_derived_from_the_model() {
+            let held = Extension::new(
+                id("ext_held"),
+                name("pgcrypto"),
+                ExtensionVersion::new("1.3").expect("version is non-blank"),
+                true,
+                Reference::new("public", false).expect("reference is non-blank"),
+                None,
+            );
+            let mut session = EditSessionState::new(EditOperationService::new(
+                vec![empty_schema("sch_hr", "hr")],
+                vec![held],
+            ));
+
+            assert!(session.load_extension("pgcrypto"));
+
+            assert!(!session.install_schema_external());
         }
     }
 }
