@@ -64,6 +64,18 @@ domain seam types, not the internal fields of each entity type.
   The flipped referrers, and the table that owns each flipped foreign key, are
   listed in `changed`.
 
+- **`ModelValidator`** — the project reader's pass 2 (identity uniqueness and
+  reference resolution) applied to the in-memory candidate: the commit rejects a
+  create, update or delete whose candidate the reader would refuse when the
+  current model passes, so every committed state is one a saved project reloads
+  from (spec, Validation; plan, technical approach). It is the loader's own
+  function, not a second copy of its rules, so the editor and the loader cannot
+  disagree. A refusal carries the reader's failure as a diagnostic kind and is
+  anchored at the field of the drafted entity the failure lies in; a failure
+  anywhere else, a duplicate id and every refusal of a delete carry no field. The
+  gate is off while the current model already fails the pass, so an edit of such a
+  model is never locked out.
+
 ## Deliberately excluded
 
 - **UI/QML types** — the structured editors, shared field components and the

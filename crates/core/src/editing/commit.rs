@@ -15,6 +15,14 @@
 //! now resolves in the candidate becomes internal (see
 //! [`reclassify_external_references`]).
 //!
+//! Every Create, Update and Delete then runs its candidate through the
+//! project reader's pass 2 (identity uniqueness and reference resolution,
+//! [`validate_model`], the function `load_project` applies) and is refused
+//! when the reader would refuse it, so a committed state is one a saved
+//! project reloads from. The gate is off while the current model already
+//! fails that pass, so an edit of such a model is never locked out (see
+//! [`EditOperationService::apply`]).
+//!
 //! [`crate::history::History`] is reused, not reimplemented. The service
 //! constructs with a baseline snapshot so the first successful apply
 //! pushes exactly once and undo restores the pre-edit state.
@@ -27,7 +35,10 @@ use crate::model::{
     SchemaModel, Table, rewrite_extension_references, rewrite_materialized_view_references,
     rewrite_sequence_references, rewrite_table_references, rewrite_view_references,
 };
-use crate::project::{ProjectReferenceIndex, reference_index, reference_target_present};
+use crate::project::{
+    AssembledProjectError, ProjectReferenceIndex, model_file_labels, reference_index,
+    reference_target_present, validate_model, visit_entity_ids,
+};
 
 use super::apply::{
     ApplyCompositeError, ApplyConstraintError, ApplyDomainError, ApplyEnumError,
@@ -41,8 +52,8 @@ use super::apply::{
 use super::catalog::{EditOperation, EntityDraft, EntityKind, EntityRef};
 use super::impact::cascade;
 use super::validation::{
-    DiagnosticKind, FieldPath, ValidationReport, unanchored, validate_contradictory_definitions,
-    validate_identifier, validate_name_uniqueness,
+    DiagnosticKind, FieldPath, ValidationReport, anchored, unanchored,
+    validate_contradictory_definitions, validate_identifier, validate_name_uniqueness,
 };
 
 /// C4 `SnapshotId` — identity of one committed ADR-011 snapshot.
@@ -196,7 +207,12 @@ impl EditOperationService {
     }
 
     /// C4 `EditOperationService.apply`: validate → apply to a candidate
-    /// → commit exactly one ADR-011 snapshot.
+    /// → reclassify external references → check the candidate against the
+    /// project reader's pass 2 → commit exactly one ADR-011 snapshot.
+    ///
+    /// A candidate the reader would refuse is returned as
+    /// [`CommitError::Invalid`] with the schemas, extensions and history
+    /// untouched, unless the current model already fails the same checks.
     pub fn apply(&mut self, operation: &EditOperation) -> Result<CommitOutcome, CommitError> {
         let report = ValidationReport::compose([
             identifier_report(operation),
@@ -256,6 +272,11 @@ impl EditOperationService {
                 changed.push(reclassified);
             }
         }
+        self.refuse_what_the_reader_would_refuse(
+            &candidate_schemas,
+            &candidate_extensions,
+            operation,
+        )?;
 
         self.schemas = candidate_schemas;
         self.extensions = candidate_extensions;
@@ -270,6 +291,33 @@ impl EditOperationService {
             snapshot_id,
             changed,
         })
+    }
+
+    /// The commit-time reader gate: a candidate that the project reader's
+    /// pass 2 (identities and references, [`validate_model`]) refuses is not
+    /// committed, so a committed state is one the saved project reloads from.
+    /// The gate is off while the current model already fails that pass: it
+    /// exists to keep a loadable model loadable, and refusing every edit of a
+    /// model that is not would lock it. The current model is checked only
+    /// when the candidate fails.
+    fn refuse_what_the_reader_would_refuse(
+        &self,
+        candidate_schemas: &[SchemaModel],
+        candidate_extensions: &[Extension],
+        operation: &EditOperation,
+    ) -> Result<(), CommitError> {
+        let Err(violation) = validate_model(candidate_schemas, candidate_extensions) else {
+            return Ok(());
+        };
+        if validate_model(&self.schemas, &self.extensions).is_err() {
+            return Ok(());
+        }
+        Err(CommitError::Invalid(reader_refusal(
+            &violation,
+            operation,
+            candidate_schemas,
+            candidate_extensions,
+        )))
     }
 
     /// Restore the previous snapshot into live schemas + extensions.
@@ -291,6 +339,143 @@ impl EditOperationService {
         self.extensions = snapshot.extensions.clone();
         true
     }
+}
+
+/// The refusal report for a candidate the reader's pass 2 refuses: the
+/// failure's [`DiagnosticKind`], anchored at the field of the drafted entity
+/// the failure's JSON pointer lies in, or carrying no field when it lies
+/// anywhere else (another entity, an id, or a Delete).
+fn reader_refusal(
+    violation: &AssembledProjectError,
+    operation: &EditOperation,
+    schemas: &[SchemaModel],
+    extensions: &[Extension],
+) -> ValidationReport {
+    let (kind, location) = match violation {
+        AssembledProjectError::DuplicateEntityId { id, .. } => {
+            (DiagnosticKind::DuplicateEntityId { id: id.clone() }, None)
+        }
+        AssembledProjectError::MissingForeignKeyTargetTable {
+            file_path,
+            json_path,
+            qualified_name,
+        } => (
+            DiagnosticKind::MissingReferencedTable {
+                qualified_name: qualified_name.clone(),
+            },
+            Some((file_path, json_path)),
+        ),
+        AssembledProjectError::MissingForeignKeyTargetColumn {
+            file_path,
+            json_path,
+            qualified_name,
+            column,
+        } => (
+            DiagnosticKind::MissingReferencedColumn {
+                qualified_name: qualified_name.clone(),
+                column: column.clone(),
+            },
+            Some((file_path, json_path)),
+        ),
+        AssembledProjectError::MissingInternalReference {
+            file_path,
+            json_path,
+            qualified_name,
+            target_kind,
+        } => (
+            DiagnosticKind::MissingReference {
+                qualified_name: qualified_name.clone(),
+                target_kind: (*target_kind).to_string(),
+            },
+            Some((file_path, json_path)),
+        ),
+        AssembledProjectError::ExternalReferenceTargetsProject {
+            file_path,
+            json_path,
+            qualified_name,
+            target_kind,
+        } => (
+            DiagnosticKind::ExternalReferenceResolves {
+                qualified_name: qualified_name.clone(),
+                target_kind: (*target_kind).to_string(),
+            },
+            Some((file_path, json_path)),
+        ),
+    };
+    let field = location.and_then(|(file_path, json_path)| {
+        field_inside_drafted_entity(operation, schemas, extensions, file_path, json_path)
+    });
+    match field {
+        Some(field) => anchored(field, kind),
+        None => unanchored(kind),
+    }
+}
+
+/// The field path, relative to the entity the operation's draft carries, of
+/// the JSON pointer `json_path` in `file_path`, when the pointer lies inside
+/// that entity; otherwise `None`.
+///
+/// The entity is located in the candidate by its id ([`visit_entity_ids`]
+/// reports the pointer of each id field, whose parent object is the entity).
+/// A schema draft carries only the schema's own fields, never the entities
+/// its file holds, and a Delete carries no draft, so neither anchors. (A
+/// duplicate id never reaches here: its pointer is an `id` field, which no
+/// editor renders, and [`reader_refusal`] gives it no location.) A pointer
+/// suffix `/a/0/b` becomes the field path `a[0].b`.
+fn field_inside_drafted_entity(
+    operation: &EditOperation,
+    schemas: &[SchemaModel],
+    extensions: &[Extension],
+    file_path: &str,
+    json_path: &str,
+) -> Option<String> {
+    let draft = match operation {
+        EditOperation::Create(draft) | EditOperation::Update { draft, .. } => draft,
+        EditOperation::Delete(_) => return None,
+    };
+    if matches!(draft, EntityDraft::Schema(_)) {
+        return None;
+    }
+    let drafted = drafted_entity_id(draft);
+    let mut root = None;
+    let _ = visit_entity_ids(
+        schemas,
+        &model_file_labels(schemas),
+        extensions,
+        |id, file, id_pointer| {
+            if id == drafted {
+                root = Some((file.to_string(), id_pointer));
+                return Err(());
+            }
+            Ok(())
+        },
+    );
+    let (root_file, id_pointer) = root?;
+    let root_pointer = id_pointer.strip_suffix("/id")?;
+    if root_file != file_path {
+        return None;
+    }
+    let suffix = json_path.strip_prefix(root_pointer)?.strip_prefix('/')?;
+    Some(pointer_to_field_path(suffix))
+}
+
+/// `a/0/b` as the field path `a[0].b`: a numeric segment indexes the field
+/// before it.
+fn pointer_to_field_path(pointer: &str) -> String {
+    let mut path = String::new();
+    for segment in pointer.split('/') {
+        if segment.bytes().all(|byte| byte.is_ascii_digit()) && !segment.is_empty() {
+            path.push('[');
+            path.push_str(segment);
+            path.push(']');
+        } else {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(segment);
+        }
+    }
+    path
 }
 
 fn identifier_report(operation: &EditOperation) -> ValidationReport {
@@ -2623,25 +2808,34 @@ mod tests {
     }
 
     #[test]
-    fn route_a_an_external_flag_the_draft_itself_carries_is_not_flipped() {
+    fn route_a_an_external_flag_the_draft_itself_carries_is_not_flipped_and_the_gate_refuses_it() {
         let mut service = EditOperationService::new(
             vec![empty_schema("sch_public", "public")],
             vec![hosted_extension("ext_citext", "citext", "public", false)],
         );
         let ticked = hosted_extension("ext_citext", "citext", "public", true);
 
-        service
-            .apply(&EditOperation::Update {
+        // Flipped, the ticked flag would commit; it is refused because the
+        // reclassification leaves the draft's own reference as typed and the
+        // reader's pass 2 then refuses the candidate.
+        let report = refused_and_untouched(
+            &mut service,
+            &EditOperation::Update {
                 target: EntityRef::new(name("public"), name("citext"), EntityKind::Extension)
                     .unwrap(),
-                draft: EntityDraft::Extension(ticked.clone()),
-            })
-            .unwrap();
+                draft: EntityDraft::Extension(ticked),
+            },
+        );
 
-        assert_eq!(service.extensions(), &[ticked]);
-        assert!(
-            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
-            "the reader refuses an external reference whose target is present"
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("installSchema"),
+                &DiagnosticKind::ExternalReferenceResolves {
+                    qualified_name: "public".into(),
+                    target_kind: "schema".into(),
+                }
+            )]
         );
     }
 
@@ -2667,7 +2861,7 @@ mod tests {
     }
 
     #[test]
-    fn a_constraint_the_draft_carries_keeps_its_external_flag_on_an_existing_table() {
+    fn a_constraint_the_draft_carries_is_not_flipped_and_the_gate_refuses_it_at_the_field() {
         let mut service = EditOperationService::new(
             vec![
                 schema_with_tables(
@@ -2702,32 +2896,30 @@ mod tests {
         .constraints()[0]
             .clone();
 
-        service
-            .apply(&EditOperation::Create(EntityDraft::Constraint {
+        let report = refused_and_untouched(
+            &mut service,
+            &EditOperation::Create(EntityDraft::Constraint {
                 schema: name("sales"),
                 table: name("orders"),
                 constraint,
-            }))
-            .unwrap();
+            }),
+        );
 
-        let ConstraintKind::ForeignKey {
-            referenced_table, ..
-        } = table_named(service.schemas(), "sales", "orders")
-            .unwrap()
-            .constraints()[0]
-            .kind()
-        else {
-            unreachable!()
-        };
-        assert!(referenced_table.external());
-        assert!(
-            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
-            "the reader refuses an external foreign key whose target is present"
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("referencedTable"),
+                &DiagnosticKind::ExternalReferenceResolves {
+                    qualified_name: "hr.employees".into(),
+                    target_kind: "table".into(),
+                }
+            )]
         );
     }
 
     #[test]
-    fn a_nested_constraint_the_table_draft_carries_is_not_flipped() {
+    fn a_nested_constraint_the_table_draft_carries_is_not_flipped_and_the_gate_refuses_it_at_the_field()
+     {
         let mut service = EditOperationService::new(
             vec![
                 schema_with_tables(
@@ -2753,21 +2945,17 @@ mod tests {
         );
         assert_ne!(orders.id(), orders.constraints()[0].id());
 
-        service.apply(&table_create("sales", orders)).unwrap();
+        let report = refused_and_untouched(&mut service, &table_create("sales", orders));
 
-        let ConstraintKind::ForeignKey {
-            referenced_table, ..
-        } = table_named(service.schemas(), "sales", "orders")
-            .unwrap()
-            .constraints()[0]
-            .kind()
-        else {
-            unreachable!()
-        };
-        assert!(referenced_table.external());
-        assert!(
-            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
-            "the reader refuses an external foreign key whose target is present"
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("constraints[0].referencedTable"),
+                &DiagnosticKind::ExternalReferenceResolves {
+                    qualified_name: "hr.employees".into(),
+                    target_kind: "table".into(),
+                }
+            )]
         );
     }
 
@@ -3145,6 +3333,680 @@ mod tests {
         assert_eq!(
             schema_named_in(service.schemas(), "hr").comment(),
             Some("the hr schema")
+        );
+    }
+
+    // ---- Commit-time reader gate (plan step 21) ----
+
+    fn internal_trigger(trigger_id: &str, function: &str) -> Trigger {
+        Trigger::new(
+            id(trigger_id),
+            name("audit_trg"),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new(function, false).unwrap(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+    }
+
+    fn sales_orders_world() -> Vec<SchemaModel> {
+        vec![schema_with_tables(
+            "sch_sales",
+            "sales",
+            vec![simple_table(
+                "tbl_orders",
+                "orders",
+                vec![simple_column("col_id", "id")],
+            )],
+        )]
+    }
+
+    /// The Error diagnostics of `report` as `(field, kind)` pairs.
+    fn errors_of(report: &ValidationReport) -> Vec<(Option<&str>, &DiagnosticKind)> {
+        report
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity() == crate::editing::Severity::Error)
+            .map(|diagnostic| (diagnostic.field(), diagnostic.kind()))
+            .collect()
+    }
+
+    /// Applies `operation`, expects the commit to be refused as invalid, and
+    /// checks that the schemas, the extensions and the history are untouched.
+    fn refused_and_untouched(
+        service: &mut EditOperationService,
+        operation: &EditOperation,
+    ) -> ValidationReport {
+        let schemas = service.schemas().to_vec();
+        let extensions = service.extensions().to_vec();
+        let history_len = service.history().len();
+        let report = expect_invalid(service.apply(operation));
+        assert_eq!(service.schemas(), schemas.as_slice());
+        assert_eq!(service.extensions(), extensions.as_slice());
+        assert_eq!(service.history().len(), history_len);
+        report
+    }
+
+    #[test]
+    fn a_trigger_whose_internal_function_is_absent_is_refused_at_the_function_field() {
+        let mut service = EditOperationService::new(sales_orders_world(), Vec::new());
+
+        let report = refused_and_untouched(
+            &mut service,
+            &EditOperation::Create(EntityDraft::Trigger {
+                schema: name("sales"),
+                table: name("orders"),
+                trigger: internal_trigger("trg_audit", "sales.fn"),
+            }),
+        );
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("function"),
+                &DiagnosticKind::MissingReference {
+                    qualified_name: "sales.fn".into(),
+                    target_kind: "function".into(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_extension_whose_internal_install_schema_is_absent_is_refused_at_the_install_schema_field()
+    {
+        let mut service = EditOperationService::new(sales_orders_world(), Vec::new());
+
+        let report = refused_and_untouched(
+            &mut service,
+            &EditOperation::Create(EntityDraft::Extension(hosted_extension(
+                "ext_citext",
+                "citext",
+                "public",
+                false,
+            ))),
+        );
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("installSchema"),
+                &DiagnosticKind::MissingReference {
+                    qualified_name: "public".into(),
+                    target_kind: "schema".into(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_create_that_reuses_an_id_is_refused_without_a_field() {
+        let mut service = EditOperationService::new(sales_orders_world(), Vec::new());
+
+        let report = refused_and_untouched(
+            &mut service,
+            &table_create(
+                "sales",
+                simple_table("tbl_orders", "payments", vec![simple_column("col_p", "id")]),
+            ),
+        );
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                None,
+                &DiagnosticKind::DuplicateEntityId {
+                    id: "tbl_orders".into(),
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unrelated_rename_commits_when_the_current_model_is_already_invalid() {
+        let mut schemas = sales_orders_world();
+        schemas[0] = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            vec![Sequence::new(
+                id("seq_s"),
+                name("s"),
+                data_type("bigint"),
+                false,
+                1,
+                1,
+                1,
+                i64::MAX,
+                1,
+                false,
+                Some(Reference::new("sales.t.c", false).unwrap()),
+                None,
+            )],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            schemas[0].tables().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut service = EditOperationService::new(schemas, Vec::new());
+        assert!(
+            load_files(&write_files(service.schemas(), service.extensions())).is_err(),
+            "the starting model is already refused by the reader"
+        );
+
+        service
+            .apply(&table_update(
+                "sales",
+                "orders",
+                simple_table(
+                    "tbl_orders",
+                    "orders_renamed",
+                    vec![simple_column("col_id", "id")],
+                ),
+            ))
+            .expect("the gate is off while the current model fails the reader");
+
+        assert_eq!(
+            service.schemas()[0].tables()[0].name().as_str(),
+            "orders_renamed"
+        );
+        assert_eq!(service.history().len(), 2);
+    }
+
+    fn missing_reference(qualified_name: &str, target_kind: &str) -> DiagnosticKind {
+        DiagnosticKind::MissingReference {
+            qualified_name: qualified_name.into(),
+            target_kind: target_kind.into(),
+        }
+    }
+
+    fn internal_owned_sequence(sequence_id: &str, owned_by: &str) -> Sequence {
+        Sequence::new(
+            id(sequence_id),
+            name("s"),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            i64::MAX,
+            1,
+            false,
+            Some(Reference::new(owned_by, false).unwrap()),
+            None,
+        )
+    }
+
+    fn internal_view(view_id: &str, dependency: &str) -> View {
+        View::new(
+            id(view_id),
+            name("v"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new(dependency, false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn internal_materialized_view(view_id: &str, dependency: &str) -> MaterializedView {
+        MaterializedView::new(
+            id(view_id),
+            name("mv"),
+            vec![ViewColumn::new(name("total"), data_type("bigint"), None)],
+            Definition::new("SELECT 1").unwrap(),
+            vec![Reference::new(dependency, false).unwrap()],
+            true,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn internal_partition(table_id: &str, parent: &str) -> Table {
+        Table::new(
+            id(table_id),
+            name("orders_p1"),
+            None,
+            false,
+            vec![simple_column("col_p1", "id")],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            Some(PartitionMembership::new(
+                Reference::new(parent, false).unwrap(),
+                "FOR VALUES IN (1)",
+                false,
+            )),
+        )
+    }
+
+    /// Each free-text or structured reference field of a draft is refused at
+    /// the field the entity's editor renders, in the namespace the field
+    /// fixes, whichever draft kind carries it.
+    #[test]
+    fn every_reference_field_of_a_draft_is_refused_at_its_own_field_and_namespace() {
+        let constraint_trigger = |constraint_table: &str| {
+            let trigger = Trigger::new(
+                id("trg_c"),
+                name("audit_trg"),
+                TriggerTiming::After,
+                vec![TriggerEvent::Insert],
+                TriggerLevel::Row,
+                Reference::new("sales.fn", false).unwrap(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                true,
+                Some(ConstraintTriggerDetails::new(
+                    Deferrability::NotDeferrable,
+                    Some(Reference::new(constraint_table, false).unwrap()),
+                )),
+                None,
+            );
+            EntityDraft::Trigger {
+                schema: name("sales"),
+                table: name("orders"),
+                trigger,
+            }
+        };
+        let mut schemas = sales_orders_world();
+        schemas[0] = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            schemas[0].tables().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_function("fn_f", "fn", "integer")],
+            Vec::new(),
+        );
+        let cases: Vec<(&str, EntityDraft, &str, DiagnosticKind)> = vec![
+            (
+                "sequence ownedBy",
+                EntityDraft::Sequence {
+                    schema: name("sales"),
+                    sequence: internal_owned_sequence("seq_s", "sales.orders.gone"),
+                },
+                "ownedBy",
+                missing_reference("sales.orders.gone", "column"),
+            ),
+            (
+                "view dependency",
+                EntityDraft::View {
+                    schema: name("sales"),
+                    view: internal_view("vw_v", "sales.gone"),
+                },
+                "dependencies[0]",
+                missing_reference("sales.gone", "relation"),
+            ),
+            (
+                "materialized view dependency",
+                EntityDraft::MaterializedView {
+                    schema: name("sales"),
+                    materialized_view: internal_materialized_view("mv_mv", "sales.gone"),
+                },
+                "dependencies[0]",
+                missing_reference("sales.gone", "relation"),
+            ),
+            (
+                "partition parent",
+                EntityDraft::Partition {
+                    schema: name("sales"),
+                    parent_table: name("orders"),
+                    partition: internal_partition("tbl_p1", "sales.gone"),
+                },
+                "partitionOf",
+                missing_reference("sales.gone", "table"),
+            ),
+            (
+                "constraint trigger table",
+                constraint_trigger("sales.gone"),
+                "constraintTable",
+                missing_reference("sales.gone", "relation"),
+            ),
+            (
+                "trigger nested in a table draft",
+                EntityDraft::Table {
+                    schema: name("sales"),
+                    table: {
+                        let trigger = internal_trigger("trg_nested", "sales.gone");
+                        Table::new(
+                            id("tbl_new"),
+                            name("fresh"),
+                            None,
+                            false,
+                            vec![simple_column("col_new", "id")],
+                            Vec::new(),
+                            Vec::new(),
+                            vec![trigger],
+                            RowSecurity::new(false, false),
+                            Vec::new(),
+                            None,
+                            None,
+                        )
+                    },
+                },
+                "triggers[0].function",
+                missing_reference("sales.gone", "function"),
+            ),
+        ];
+        for (label, draft, field, kind) in cases {
+            let mut service = EditOperationService::new(schemas.clone(), Vec::new());
+            let report = refused_and_untouched(&mut service, &EditOperation::Create(draft));
+            assert_eq!(errors_of(&report), vec![(Some(field), &kind)], "{label}");
+        }
+    }
+
+    #[test]
+    fn a_trigger_bound_to_a_procedure_name_is_refused_because_only_functions_bind_a_trigger() {
+        let mut schemas = sales_orders_world();
+        schemas[0] = SchemaModel::new(
+            id("sch_sales"),
+            name("sales"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            schemas[0].tables().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![simple_procedure("proc_p", "audit")],
+        );
+        let mut service = EditOperationService::new(schemas, Vec::new());
+
+        let report = refused_and_untouched(
+            &mut service,
+            &EditOperation::Create(EntityDraft::Trigger {
+                schema: name("sales"),
+                table: name("orders"),
+                trigger: internal_trigger("trg_audit", "sales.audit"),
+            }),
+        );
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("function"),
+                &missing_reference("sales.audit", "function")
+            )]
+        );
+    }
+
+    fn simple_procedure(procedure_id: &str, procedure_name: &str) -> Procedure {
+        Procedure::new(
+            id(procedure_id),
+            name(procedure_name),
+            Vec::new(),
+            Language::new("plpgsql").unwrap(),
+            RoutineSecurity::Invoker,
+            Vec::new(),
+            SourceCode::new("BEGIN END").unwrap(),
+            None,
+        )
+    }
+
+    /// A model whose `sales.orders` holds a trigger bound to the absent
+    /// function `sales.gone`, and the reader's failure for it.
+    fn candidate_with_a_dangling_trigger() -> (Vec<SchemaModel>, AssembledProjectError) {
+        let mut schemas = sales_orders_world();
+        let table = Table::new(
+            id("tbl_orders"),
+            name("orders"),
+            None,
+            false,
+            vec![simple_column("col_id", "id")],
+            Vec::new(),
+            Vec::new(),
+            vec![internal_trigger("trg_audit", "sales.gone")],
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        schemas[0] = schema_with_tables("sch_sales", "sales", vec![table]);
+        let violation = validate_model(&schemas, &[]).unwrap_err();
+        (schemas, violation)
+    }
+
+    #[test]
+    fn a_failure_outside_the_drafted_entity_carries_no_field() {
+        let (schemas, violation) = candidate_with_a_dangling_trigger();
+        let other = EditOperation::Create(EntityDraft::View {
+            schema: name("sales"),
+            view: internal_view("vw_v", "sales.orders"),
+        });
+
+        let report = reader_refusal(&violation, &other, &schemas, &[]);
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(None, &missing_reference("sales.gone", "function"))]
+        );
+    }
+
+    #[test]
+    fn a_failure_inside_the_drafted_table_is_anchored_at_the_nested_field() {
+        let (schemas, violation) = candidate_with_a_dangling_trigger();
+        let update = table_update("sales", "orders", schemas[0].tables()[0].clone());
+
+        let report = reader_refusal(&violation, &update, &schemas, &[]);
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(
+                Some("triggers[0].function"),
+                &missing_reference("sales.gone", "function")
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failure_in_another_file_at_the_same_pointer_is_not_anchored() {
+        let (broken, _) = candidate_with_a_dangling_trigger();
+        // `hr.accounts` holds the failing trigger at `/tables/0/triggers/0`;
+        // the drafted table is `sales.orders`, also at `/tables/0`, in
+        // another file.
+        let mut hr_table = broken[0].tables()[0].clone();
+        hr_table = Table::new(
+            id("tbl_accounts"),
+            name("accounts"),
+            None,
+            false,
+            hr_table.columns().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![internal_trigger("trg_hr", "hr.gone")],
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let schemas = vec![
+            schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![simple_table(
+                    "tbl_orders",
+                    "orders",
+                    vec![simple_column("col_o", "id")],
+                )],
+            ),
+            schema_with_tables("sch_hr", "hr", vec![hr_table]),
+        ];
+        let violation = validate_model(&schemas, &[]).unwrap_err();
+        let update = table_update("sales", "orders", schemas[0].tables()[0].clone());
+
+        let report = reader_refusal(&violation, &update, &schemas, &[]);
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(None, &missing_reference("hr.gone", "function"))]
+        );
+    }
+
+    #[test]
+    fn a_failure_in_a_sibling_whose_index_extends_the_drafted_one_is_not_anchored() {
+        // Twelve tables: the drafted `tables[1]` is a textual prefix of the
+        // failing `tables[10]`'s pointer.
+        let mut tables: Vec<Table> = (0..12)
+            .map(|index| {
+                simple_table(
+                    &format!("tbl_{index}"),
+                    &format!("t{index}"),
+                    vec![simple_column(&format!("col_{index}"), "id")],
+                )
+            })
+            .collect();
+        tables[10] = Table::new(
+            id("tbl_10"),
+            name("t10"),
+            None,
+            false,
+            tables[10].columns().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![internal_trigger("trg_10", "sales.gone")],
+            RowSecurity::new(false, false),
+            Vec::new(),
+            None,
+            None,
+        );
+        let schemas = vec![schema_with_tables("sch_sales", "sales", tables)];
+        let violation = validate_model(&schemas, &[]).unwrap_err();
+        let update = table_update("sales", "t1", schemas[0].tables()[1].clone());
+
+        let report = reader_refusal(&violation, &update, &schemas, &[]);
+
+        assert_eq!(
+            errors_of(&report),
+            vec![(None, &missing_reference("sales.gone", "function"))]
+        );
+    }
+
+    #[test]
+    fn a_delete_and_a_schema_draft_never_anchor() {
+        let (schemas, violation) = candidate_with_a_dangling_trigger();
+        let delete = EditOperation::Delete(
+            EntityRef::new(name("sales"), name("orders"), EntityKind::Table).unwrap(),
+        );
+        let schema_update = EditOperation::Update {
+            target: EntityRef::for_schema(name("sales")),
+            draft: EntityDraft::Schema(SchemaDraft::new(id("sch_sales"), name("sales"), None)),
+        };
+
+        for operation in [delete, schema_update] {
+            let report = reader_refusal(&violation, &operation, &schemas, &[]);
+            assert_eq!(
+                errors_of(&report),
+                vec![(None, &missing_reference("sales.gone", "function"))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreign_key_failure_maps_to_the_referenced_table_and_column_kinds() {
+        let fk_table = |referenced: &str, columns: &[&str]| {
+            Table::new(
+                id("tbl_child"),
+                name("child"),
+                None,
+                false,
+                vec![simple_column("col_child_id", "id")],
+                vec![Constraint::new(
+                    id("con_fk"),
+                    name("child_fk"),
+                    ConstraintKind::ForeignKey {
+                        columns: vec!["id".into()],
+                        referenced_table: Reference::new(referenced, false).unwrap(),
+                        referenced_columns: columns.iter().map(|c| (*c).into()).collect(),
+                        on_delete: DeleteAction::NoAction,
+                        on_update: ReferentialAction::NoAction,
+                        match_type: MatchType::Simple,
+                        deferrability: Deferrability::NotDeferrable,
+                        not_valid: false,
+                    },
+                )],
+                Vec::new(),
+                Vec::new(),
+                RowSecurity::new(false, false),
+                Vec::new(),
+                None,
+                None,
+            )
+        };
+        let parent = simple_table("tbl_orders", "orders", vec![simple_column("col_id", "id")]);
+        let cases = [
+            (
+                fk_table("sales.gone", &["id"]),
+                DiagnosticKind::MissingReferencedTable {
+                    qualified_name: "sales.gone".into(),
+                },
+                "constraints[0].referencedTable",
+            ),
+            (
+                fk_table("sales.orders", &["nope"]),
+                DiagnosticKind::MissingReferencedColumn {
+                    qualified_name: "sales.orders".into(),
+                    column: "nope".into(),
+                },
+                "constraints[0].referencedColumns[0]",
+            ),
+        ];
+        for (child, kind, field) in cases {
+            let schemas = vec![schema_with_tables(
+                "sch_sales",
+                "sales",
+                vec![parent.clone(), child.clone()],
+            )];
+            let violation = validate_model(&schemas, &[]).unwrap_err();
+
+            let report = reader_refusal(
+                &violation,
+                &table_update("sales", "child", child),
+                &schemas,
+                &[],
+            );
+
+            assert_eq!(errors_of(&report), vec![(Some(field), &kind)]);
+        }
+    }
+
+    #[test]
+    fn a_json_pointer_suffix_becomes_the_field_path_grammar() {
+        assert_eq!(pointer_to_field_path("function"), "function");
+        assert_eq!(pointer_to_field_path("dependencies/2"), "dependencies[2]");
+        assert_eq!(
+            pointer_to_field_path("constraints/1/referencedColumns/0"),
+            "constraints[1].referencedColumns[0]"
+        );
+        assert_eq!(
+            pointer_to_field_path("triggers/0/constraintTable"),
+            "triggers[0].constraintTable"
         );
     }
 }

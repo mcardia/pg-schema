@@ -4756,6 +4756,7 @@ mod tests {
         bridge
             .pin_mut()
             .set_trigger_function(QString::from("sales.fn"));
+        bridge.pin_mut().set_trigger_function_external(true);
 
         assert!(bridge.pin_mut().confirm());
         assert!(bridge.confirm_succeeded());

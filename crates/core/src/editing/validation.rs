@@ -94,6 +94,28 @@ pub enum DiagnosticKind {
     /// parent table.
     #[error("column {column} is not on the parent table")]
     MissingParentColumn { column: String },
+    /// An internal reference names a target the project does not hold, in
+    /// the namespace its field fixes (`target_kind`: `schema`, `column`,
+    /// `table`, `function` or `relation`). Raised by the commit-time reader
+    /// gate for a reference other than a foreign key.
+    #[error("internal {target_kind} reference {qualified_name} is not in the project")]
+    MissingReference {
+        qualified_name: String,
+        target_kind: String,
+    },
+    /// The id is already held by another entity of the project; every entity
+    /// has one project-wide identity.
+    #[error("entity id {id} is already used by another entity")]
+    DuplicateEntityId { id: String },
+    /// A reference marked external names a target the project holds, and the
+    /// project reader refuses that.
+    #[error(
+        "{target_kind} reference {qualified_name} is marked external but resolves in the project"
+    )]
+    ExternalReferenceResolves {
+        qualified_name: String,
+        target_kind: String,
+    },
 }
 
 /// Field-level diagnostic (C4 `Diagnostic`).
@@ -206,6 +228,19 @@ pub(super) fn unanchored(kind: DiagnosticKind) -> ValidationReport {
     ValidationReport {
         diagnostics: vec![Diagnostic {
             field: None,
+            severity: Severity::Error,
+            kind,
+        }],
+    }
+}
+
+/// A report with one [`Severity::Error`] diagnostic anchored at `field`, a
+/// field path the editor of the drafted entity already renders, built from a
+/// location the commit computed (so a runtime string, not a [`FieldPath`]).
+pub(super) fn anchored(field: String, kind: DiagnosticKind) -> ValidationReport {
+    ValidationReport {
+        diagnostics: vec![Diagnostic {
+            field: Some(field),
             severity: Severity::Error,
             kind,
         }],

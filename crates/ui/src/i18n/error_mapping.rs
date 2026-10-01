@@ -215,6 +215,11 @@ pub fn diagnostic_kind_message_key(kind: &DiagnosticKind) -> &'static str {
         DiagnosticKind::MissingReferencedTable { .. } => "error-edit-missing-referenced-table",
         DiagnosticKind::MissingReferencedColumn { .. } => "error-edit-missing-referenced-column",
         DiagnosticKind::MissingParentColumn { .. } => "error-edit-missing-parent-column",
+        DiagnosticKind::MissingReference { .. } => "error-edit-missing-reference",
+        DiagnosticKind::DuplicateEntityId { .. } => "error-edit-duplicate-entity-id",
+        DiagnosticKind::ExternalReferenceResolves { .. } => {
+            "error-edit-external-reference-resolves"
+        }
     }
 }
 
@@ -304,7 +309,7 @@ fn introspection_failure_samples() -> [IntrospectionFailure; 1] {
     [IntrospectionFailure::ConnectionLost]
 }
 
-fn diagnostic_kind_samples() -> [DiagnosticKind; 10] {
+fn diagnostic_kind_samples() -> [DiagnosticKind; 13] {
     [
         DiagnosticKind::UnsupportedRename {
             entity: "view_orders".into(),
@@ -329,6 +334,15 @@ fn diagnostic_kind_samples() -> [DiagnosticKind; 10] {
         },
         DiagnosticKind::MissingParentColumn {
             column: String::new(),
+        },
+        DiagnosticKind::MissingReference {
+            qualified_name: String::new(),
+            target_kind: String::new(),
+        },
+        DiagnosticKind::DuplicateEntityId { id: String::new() },
+        DiagnosticKind::ExternalReferenceResolves {
+            qualified_name: String::new(),
+            target_kind: String::new(),
         },
     ]
 }
@@ -551,6 +565,24 @@ mod tests {
             }),
             "error-edit-missing-parent-column"
         );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::MissingReference {
+                qualified_name: String::new(),
+                target_kind: String::new(),
+            }),
+            "error-edit-missing-reference"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::DuplicateEntityId { id: String::new() }),
+            "error-edit-duplicate-entity-id"
+        );
+        assert_eq!(
+            diagnostic_kind_message_key(&DiagnosticKind::ExternalReferenceResolves {
+                qualified_name: String::new(),
+                target_kind: String::new(),
+            }),
+            "error-edit-external-reference-resolves"
+        );
     }
 
     #[test]
@@ -616,6 +648,9 @@ mod tests {
             "error-edit-missing-referenced-table",
             "error-edit-missing-referenced-column",
             "error-edit-missing-parent-column",
+            "error-edit-missing-reference",
+            "error-edit-duplicate-entity-id",
+            "error-edit-external-reference-resolves",
             "error-edit-apply-failed",
             "error-edit-unsupported-rename",
         ]);
@@ -623,8 +658,8 @@ mod tests {
         assert_eq!(keys, expected);
         assert_eq!(
             keys.len(),
-            43,
-            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys plus 10 editing DiagnosticKind keys plus apply-failed"
+            46,
+            "19 mapped core-error keys plus the generic fallback plus 12 project-save-load keys plus 13 editing DiagnosticKind keys plus apply-failed"
         );
     }
 }

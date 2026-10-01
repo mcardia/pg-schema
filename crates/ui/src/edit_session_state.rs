@@ -7527,6 +7527,20 @@ fn args_for_kind(kind: &DiagnosticKind) -> BTreeMap<String, String> {
         DiagnosticKind::MissingParentColumn { column } => {
             args.insert("column".to_string(), column.clone());
         }
+        DiagnosticKind::MissingReference {
+            qualified_name,
+            target_kind,
+        }
+        | DiagnosticKind::ExternalReferenceResolves {
+            qualified_name,
+            target_kind,
+        } => {
+            args.insert("qualifiedName".to_string(), qualified_name.clone());
+            args.insert("targetKind".to_string(), target_kind.clone());
+        }
+        DiagnosticKind::DuplicateEntityId { id } => {
+            args.insert("id".to_string(), id.clone());
+        }
         DiagnosticKind::IdentifierBlank
         | DiagnosticKind::IdentifierContainsNul
         | DiagnosticKind::ReservedWord => {}
@@ -9911,6 +9925,7 @@ mod tests {
         assert!(session.load_create_trigger("sales", "orders"));
         session.set_name("orders_touch");
         session.set_trigger_function("sales.fn");
+        session.set_trigger_function_external(true);
 
         assert!(session.confirm().is_committed());
         assert_eq!(session.service().history().len(), 2);
@@ -9920,6 +9935,30 @@ mod tests {
             .map(|trigger| trigger.name().as_str().to_string())
             .collect();
         assert!(names.contains(&"orders_touch".to_string()));
+    }
+
+    #[test]
+    fn the_default_trigger_draft_is_refused_at_the_function_field() {
+        let mut session = session_with_orders();
+        let triggers_before = session.service().schemas()[0].tables()[0].triggers().len();
+        assert!(session.load_create_trigger("sales", "orders"));
+        session.set_name("orders_touch");
+
+        assert_eq!(session.confirm(), ConfirmResult::Rejected);
+        let diagnostic = session
+            .diagnostic_for("function")
+            .expect("the commit gate anchors the missing function at the field");
+        assert_eq!(
+            diagnostic.kind(),
+            &DiagnosticKind::MissingReference {
+                qualified_name: "sales.fn".into(),
+                target_kind: "function".into(),
+            }
+        );
+        assert_eq!(
+            session.service().schemas()[0].tables()[0].triggers().len(),
+            triggers_before
+        );
     }
 
     #[test]
@@ -9968,6 +10007,7 @@ mod tests {
         assert!(session.load_create_trigger("sales", "orders"));
         session.set_name("select");
         session.set_trigger_function("sales.fn");
+        session.set_trigger_function_external(true);
 
         assert!(session.confirm().is_committed());
         let diagnostic = session
@@ -11897,7 +11937,7 @@ mod tests {
         }
 
         #[test]
-        fn the_walk_reports_a_duplicate_id_the_oracle_is_built_to_see() {
+        fn the_commit_gate_refuses_the_collision_seeding_prevents_and_the_walk_still_sees_it() {
             let mut first = EditSessionState::default();
             first.apply_live_model(vec![empty_schema("sch_sales", "sales")], Vec::new());
             committed_table_then_column(&mut first);
@@ -11906,19 +11946,34 @@ mod tests {
                 first.service().schemas().to_vec(),
                 first.service().extensions().to_vec(),
             );
-            // Force the collision the seeding prevents.
+            // Force the collision the seeding prevents: the commit-time gate
+            // refuses the table whose id the model already holds.
             second.draft_seq = 0;
             assert!(second.load_create_table_in("sales"));
             second.set_name("customers");
-            assert!(second.confirm().is_committed());
+            assert_eq!(second.confirm(), ConfirmResult::Rejected);
+            assert_eq!(second.service().schemas(), first.service().schemas());
 
+            // The oracle is not the gate: a model that holds `tbl_draft_1`
+            // twice, put together without a commit, must still fail the walk.
+            let mut schemas = first.service().schemas().to_vec();
+            let table = schemas[0].tables()[0].clone();
+            schemas.push(SchemaModel::new(
+                id("sch_hr"),
+                name("hr"),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![table],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_walk_and_load(
-                    second.service().schemas(),
-                    second.service().extensions(),
-                    "forced",
-                )
-                .map(|_| ())
+                write_walk_and_load(&schemas, first.service().extensions(), "forced").map(|_| ())
             }));
             assert!(
                 outcome.is_err(),

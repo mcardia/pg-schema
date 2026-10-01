@@ -113,6 +113,11 @@ package "crates/core :: project" {
     ' the project reader's pass-2 rule for each reference site
     + target_present(site : ReferenceSite, reference : &Reference) : bool
   }
+
+  interface ModelValidator {
+    ' the project reader's pass 2 (identities, references) over an in-memory model
+    + validate_model(model : &Model) : Result<(), AssembledProjectError>
+  }
 }
 
 EntityRef --> EntityKind
@@ -132,6 +137,7 @@ EditOperationService ..> ValidationEngine : validates via
 EditOperationService ..> ImpactAnalyzer : cascades via
 EditOperationService ..> ExternalReferenceReclassifier : reclassifies external references via
 ExternalReferenceReclassifier ..> ReferenceLookup : resolves targets through
+EditOperationService ..> ModelValidator : refuses a candidate the reader would refuse via
 EditOperationService ..> CommitOutcome : returns
 
 @enduml

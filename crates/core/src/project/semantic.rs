@@ -294,6 +294,113 @@ pub enum ProjectSemanticError {
     },
 }
 
+/// The failures reader pass 2 (identities and references) can return: the
+/// variants of [`ProjectSemanticError`] that [`validate_assembled_project`]
+/// produces, and no others. The editor's commit applies the same pass to its
+/// candidate model ([`validate_model`]); a type that holds only these five
+/// lets that caller match every failure exhaustively, with no wildcard arm
+/// to hide a variant the pass cannot return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AssembledProjectError {
+    /// See [`ProjectSemanticError::DuplicateEntityId`].
+    DuplicateEntityId {
+        file_path: String,
+        json_path: String,
+        id: String,
+        first_file_path: String,
+        first_json_path: String,
+    },
+    /// See [`ProjectSemanticError::MissingForeignKeyTargetTable`].
+    MissingForeignKeyTargetTable {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+    },
+    /// See [`ProjectSemanticError::MissingForeignKeyTargetColumn`].
+    MissingForeignKeyTargetColumn {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        column: String,
+    },
+    /// See [`ProjectSemanticError::MissingInternalReference`].
+    MissingInternalReference {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        target_kind: &'static str,
+    },
+    /// See [`ProjectSemanticError::ExternalReferenceTargetsProject`].
+    ExternalReferenceTargetsProject {
+        file_path: String,
+        json_path: String,
+        qualified_name: String,
+        target_kind: &'static str,
+    },
+}
+
+impl From<AssembledProjectError> for ProjectSemanticError {
+    fn from(error: AssembledProjectError) -> Self {
+        match error {
+            AssembledProjectError::DuplicateEntityId {
+                file_path,
+                json_path,
+                id,
+                first_file_path,
+                first_json_path,
+            } => Self::DuplicateEntityId {
+                file_path,
+                json_path,
+                id,
+                first_file_path,
+                first_json_path,
+            },
+            AssembledProjectError::MissingForeignKeyTargetTable {
+                file_path,
+                json_path,
+                qualified_name,
+            } => Self::MissingForeignKeyTargetTable {
+                file_path,
+                json_path,
+                qualified_name,
+            },
+            AssembledProjectError::MissingForeignKeyTargetColumn {
+                file_path,
+                json_path,
+                qualified_name,
+                column,
+            } => Self::MissingForeignKeyTargetColumn {
+                file_path,
+                json_path,
+                qualified_name,
+                column,
+            },
+            AssembledProjectError::MissingInternalReference {
+                file_path,
+                json_path,
+                qualified_name,
+                target_kind,
+            } => Self::MissingInternalReference {
+                file_path,
+                json_path,
+                qualified_name,
+                target_kind,
+            },
+            AssembledProjectError::ExternalReferenceTargetsProject {
+                file_path,
+                json_path,
+                qualified_name,
+                target_kind,
+            } => Self::ExternalReferenceTargetsProject {
+                file_path,
+                json_path,
+                qualified_name,
+                target_kind,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct EntityLocation {
     file_path: String,
@@ -327,9 +434,9 @@ fn record_entity_id(
     id: &EntityId,
     file_path: &str,
     json_path: String,
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     if let Some(first) = locations.get(id.as_str()) {
-        return Err(ProjectSemanticError::DuplicateEntityId {
+        return Err(AssembledProjectError::DuplicateEntityId {
             file_path: file_path.to_string(),
             json_path,
             id: id.as_str().to_string(),
@@ -461,12 +568,12 @@ fn validate_reference(
     index: &ProjectReferenceIndex,
     file_path: &str,
     json_path: &str,
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     let target_exists = reference_target_present(index, site, reference);
     let target_kind = site_target_kind(site);
     if reference.external() {
         if target_exists {
-            return Err(ProjectSemanticError::ExternalReferenceTargetsProject {
+            return Err(AssembledProjectError::ExternalReferenceTargetsProject {
                 file_path: file_path.to_string(),
                 json_path: json_path.to_string(),
                 qualified_name: reference.qualified_name().to_string(),
@@ -480,7 +587,7 @@ fn validate_reference(
         return Ok(());
     }
 
-    Err(ProjectSemanticError::MissingInternalReference {
+    Err(AssembledProjectError::MissingInternalReference {
         file_path: file_path.to_string(),
         json_path: json_path.to_string(),
         qualified_name: reference.qualified_name().to_string(),
@@ -494,7 +601,7 @@ fn validate_foreign_key_reference(
     index: &ProjectReferenceIndex,
     file_path: &str,
     constraint_path: &str,
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     if reference.external() {
         return validate_reference(
             reference,
@@ -508,7 +615,7 @@ fn validate_foreign_key_reference(
     let table = index.table_columns.get(reference.qualified_name());
 
     let Some(target_columns) = table else {
-        return Err(ProjectSemanticError::MissingForeignKeyTargetTable {
+        return Err(AssembledProjectError::MissingForeignKeyTargetTable {
             file_path: file_path.to_string(),
             json_path: format!("{constraint_path}/referencedTable"),
             qualified_name: reference.qualified_name().to_string(),
@@ -517,7 +624,7 @@ fn validate_foreign_key_reference(
 
     for (column_index, column) in referenced_columns.iter().enumerate() {
         if !target_columns.contains(column) {
-            return Err(ProjectSemanticError::MissingForeignKeyTargetColumn {
+            return Err(AssembledProjectError::MissingForeignKeyTargetColumn {
                 file_path: file_path.to_string(),
                 json_path: format!("{constraint_path}/referencedColumns/{column_index}"),
                 qualified_name: reference.qualified_name().to_string(),
@@ -664,7 +771,7 @@ fn validate_entity_ids(
     schemas: &[SchemaModel],
     schema_file_paths: &[String],
     extensions: &[Extension],
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     let mut locations = HashMap::new();
     visit_entity_ids(
         schemas,
@@ -678,7 +785,7 @@ fn validate_references(
     schemas: &[SchemaModel],
     schema_file_paths: &[String],
     extensions: &[Extension],
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     let index = reference_index(schemas);
 
     for (extension_index, extension) in extensions.iter().enumerate() {
@@ -785,9 +892,30 @@ fn validate_assembled_project(
     schemas: &[SchemaModel],
     schema_file_paths: &[String],
     extensions: &[Extension],
-) -> Result<(), ProjectSemanticError> {
+) -> Result<(), AssembledProjectError> {
     validate_entity_ids(schemas, schema_file_paths, extensions)?;
     validate_references(schemas, schema_file_paths, extensions)
+}
+
+/// The file label the reader gives a schema's model file in its failures,
+/// for a model that has no manifest at hand: `schemas/{name}.json`.
+pub(crate) fn model_file_labels(schemas: &[SchemaModel]) -> Vec<String> {
+    schemas
+        .iter()
+        .map(|schema| format!("schemas/{}.json", schema.name().as_str()))
+        .collect()
+}
+
+/// The reader's pass 2 (identities and references) over an in-memory model,
+/// the one rule source the editor's commit shares with [`load_project`]: a
+/// model this function refuses is a model `load_project` refuses once it is
+/// written, for these families. Failures name their file by
+/// [`model_file_labels`].
+pub(crate) fn validate_model(
+    schemas: &[SchemaModel],
+    extensions: &[Extension],
+) -> Result<(), AssembledProjectError> {
+    validate_assembled_project(schemas, &model_file_labels(schemas), extensions)
 }
 
 /// Reader pass 2 (module docs above): assembles a [`LoadedProject`] from

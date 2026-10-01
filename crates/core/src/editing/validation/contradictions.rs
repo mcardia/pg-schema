@@ -22,9 +22,12 @@
 //! the create, rename or column edit that makes its target resolve
 //! (`crate::editing::commit`, through the project reader's own lookup),
 //! so a stored `external: true` names a target the model does not hold,
-//! except where the operation's own draft carries the flag.
-//! Delete is a no-op (dangling-after-delete is the impact/cascade
-//! task). View / function / trigger source is not parsed.
+//! except where the operation's own draft carries the flag, which the
+//! commit-time reader gate then refuses.
+//! Delete is a no-op in this module: the impact/cascade task keeps dangling
+//! references out, and the commit-time gate in
+//! `EditOperationService::apply` (the project reader's pass 2 over the
+//! candidate) covers Delete. View / function / trigger source is not parsed.
 //!
 //! ## Operator ruling D1: an `Update` also checks incoming references
 //!
