@@ -349,7 +349,8 @@ them is not a decision yet and does not belong here.
   it would add can only be worded together with the surface that opens them.
   Refused remedies: refusing a parent delete while partitions exist; refusing
   the partition-direct delete; adding an `attislocal` field to the model-file
-  shape, which is an operator-owned reference doc. The CHANGE design, for
+  shape, a published file-format change that this entry does not size and that
+  is outside its scope. The CHANGE design, for
   whoever lands the control, is one branch in `columns::collect` outside the
   `if local` block: a table whose non-external `partitionOf` equals the
   target's parent and which has a same-named column contributes that column
@@ -358,8 +359,8 @@ them is not a decision yet and does not belong here.
   Reaching a partition's column is an `EntityKind::Column` row, so
   `DependencyKind::Partition` is not byte-identical to a partition removal
   here, and is not a trap in this design. Choosing CHANGE, when the control
-  exists, is the operator's: it adds dialog rows and wording, which is
-  product behavior he has not decided.
+  exists, is the operator's by weight: it adds dialog rows and wording, and
+  the Grade below places it at major, above `moderate`.
 - **Grade** — minor, weighing what KEEP changes: one register entry and no
   code. The CHANGE alternative would be major.
 - **Where verified** — `od-gate` panel, three lenses and a critic. Cause read
@@ -401,8 +402,14 @@ them is not a decision yet and does not belong here.
   expression text or defer to the server's error. Revisit in the stage that
   lands a column-delete control, per `partition-key-delete-disclosure`. The
   preserved CHANGE design is a fail-closed sibling of `references_column` in
-  `rename/checks.rs` used by the strip; choosing it is the operator's, as a new
-  strip inside an undisclosed mutation. PostgreSQL's refusal to drop any
+  `rename/checks.rs` used by the strip. Graded by what it changes, that CHANGE
+  is moderate: one new fail-closed function and one strip branch in two
+  production files, with tests, and no dialog row, no format change and no
+  spec exception. Choosing it alone is therefore the session's. Choosing it
+  together with the dialog disclosure that `partition-key-delete-disclosure`
+  carries, which that entry grades major, is the operator's by weight, and
+  the strip is a new strip inside a mutation the dialog does not disclose
+  until that disclosure lands. PostgreSQL's refusal to drop any
   partition-key column is recalled from its source, not driven.
 - **Grade** — minor. No reserved category is engaged: the recommendation
   changes no shipped behavior, and the sibling KEEP

@@ -24,24 +24,24 @@ This plan repairs the defects that keep F03, F04, F05, F06, F08 and F12 of `plan
 
 **Refused remedies.** A refused remedy is not implemented. If the executor believes a refused remedy is right, it stops, reports the evidence to the coordinating session, and does not apply it. The same holds for any change outside the step's listed files.
 
-**Grades.** Every change is graded per `AGENTS.md` "Operator decisions". At `moderate` or below the coordinating session executes the step and records the six-field decision in the commit body. Above `moderate`, or where the change touches one of the four categories the operator owns at every grade, the step is blocked until the operator rules. Steps 1–18 execute autonomously once the plan is authorized. Steps 19–26 are blocked by the operator rulings named on each, and each blocked step quotes its ruling in its commit body. A step that reaches a stated stop condition stops without committing and returns its measured state to the coordinating session.
+**Grades.** Every change is graded per `AGENTS.md` "Operator decisions". At `moderate` or below the coordinating session executes the step and records the six-field decision in the commit body. Above `moderate`, or where the change is one of the three things the operator owns at every grade (a substantive amendment to `AGENTS.md`, money, the security surface), the step is the operator's until the operator rules. Steps 1–19 and 25 execute autonomously once the plan is authorized: step 19 executes OD-2 option (ii) and step 25 executes the OD-6 KEEP, each as the session's decision under the threshold sentence, and each records its six-field decision in its commit body. Step 26 (the OD-6 CHANGE) is graded moderate and is also the session's, and it runs only if the OD-6 decision is re-derived to CHANGE. Steps 20–24 execute the operator's ruling of the joint OD-1/OD-7 question, which each quotes in its commit body. A step that reaches a stated stop condition stops without committing and returns its measured state to the coordinating session; where the stop condition is a measured reach above `moderate`, the decision returns to the operator.
 
 **Style.** Rust follows `docs/standards/RUST.md`; bridge code follows `docs/standards/CXX-QT.md`; QML follows `docs/standards/QT-QML.md`; tracing and error types follow `docs/standards/logging-errors.md`; tests follow `docs/standards/TESTING.md`. Property tests commit their persisted failure seeds. No step adds a dev-dependency: `proptest` is a dev-dependency of `crates/core` only (`crates/core/Cargo.toml:36`), and outside `crates/core` a driven generator is a seeded in-test enumeration over a local deterministic generator with committed seeds.
 
 ### Ordering and shared contracts
 
-The coordinating session applies these integration rules. Independent steps may be prepared concurrently in disjoint files, but each commits separately and in the numbered order. The one exception is the OD-6 step (25 or 26), which lands as soon as OD-6 is ruled and step 18 has landed.
+The coordinating session applies these integration rules. Independent steps may be prepared concurrently in disjoint files, but each commits separately and in the numbered order. The one exception is the OD-6 step (25 or 26), which lands as soon as step 18 has landed.
 
 - **Order.**
   - Step 1 (lexer) comes first, so that step 5's fixture round trip imports through the lexer as step 1 leaves it.
   - Steps 2–5 settle the importer/loader contract before steps 6–8 change what the editor produces.
   - The rename steps (9–11) and the deletion steps (12–13) land before the commit-time reader gate (step 21). Step 21's equivalence run measures false refusals, and over-refusals still left in those paths would pollute it. Steps 9–11 also edit the same `EditOperationService::apply` flow that step 21 extends.
   - Steps 14–17 touch no core file.
-  - Step 18 appends to `docs/decisions.md` after every autonomous code step has landed.
-  - The OD-2 ruling (step 19) and the external-flag half of the joint OD-1/OD-7 ruling (step 20) are applied before the gate (steps 21–23). The gate is therefore built once, against ruled rules, and carries no interim refusal that a later ruling would remove.
+  - Step 18 appends to `docs/decisions.md` after steps 1–17 have landed.
+  - The OD-2 decision (step 19) and the external-flag half of the joint OD-1/OD-7 ruling (step 20) are applied before the gate (steps 21–23). The gate is therefore built once, against decided rules, and carries no interim refusal that a later decision would remove.
   - Step 24 runs after steps 21–23 when they run, and after step 18 in every case.
-  - Steps 25 and 26 (OD-6) depend on step 18 and on no other ruling, so the OD-6 step does not wait for the joint question. Every `docs/decisions.md` append is added at the end of the file in the order the appending steps land, so the register stays newest last whatever the order of the rulings.
-- **Rule order for the operator.** OD-6 is ruled alone and first. Half 1 of the joint OD-1/OD-7 question is ruled next, because it fixes what re-creating `public` does after an OD-2 option (ii) detach: under (A) without the atomic edit the re-create is refused at commit (the (A) deadlock, exited in three edits); under (A) with the atomic edit or under (C) it reclassifies the detached extension; under (B) the reader tolerates it. OD-2's recommendation is (ii) under every half-1 outcome, and the operator rules it knowing which of those consequences applies. OD-2 follows, and half 2 last, because the per-route gate option (d) and the Delete gating derive from OD-2's answer; OD-2 option (iii) is one branch in `apply_delete` and does not wait for the gate.
+  - Steps 25 and 26 (OD-6) depend on step 18 and on no other decision, so the OD-6 step does not wait for the joint question. Every `docs/decisions.md` append is added at the end of the file in the order the appending steps land, so the register stays newest last.
+- **Who decides what.** The joint OD-1/OD-7 question is ruled by the operator, by weight (graded Major): half 1 option (C), half 2 option (a). OD-6 (graded Minor, KEEP) and OD-2 (graded Moderate, option (ii)) are the session's decisions under the threshold sentence of `AGENTS.md` "Operator decisions": the session executes the recommendation and reports it as done. Half 1 fixes what re-creating `public` does after an OD-2 option (ii) detach: under (C), the ruled outcome, the editor reclassifies the detached extension in the same commit, so the re-create commits and loads (under (A) without the atomic edit the re-create would be refused at commit, the (A) deadlock exited in three edits; under (A) with the atomic edit it would reclassify the extension; under (B) the reader would tolerate it). OD-2's recommendation is (ii) under every half-1 outcome, and its re-create behavior follows the ruled half 1 (C). Step 19 (OD-2) lands before step 20 (half 1), in numbered order. The per-route gate option (d) and the Delete gating derive from OD-2's answer; with (ii) the Delete gate is inert on the driven range; OD-2 option (iii) is one branch in `apply_delete` and does not wait for the gate.
 - **One rule source.** After step 21, `crates/core/src/project/semantic.rs` is the single rule source for both the project reader's pass-2 families (identities and references) and the editor's commit refusals. A later step that changes a function body in that file re-runs step 21's equivalence check and step 4's mutation table in the same step. A visibility-only change (a `pub` widening and a re-export, with no body change) does not trigger the re-run; the review confirms that the diff is visibility and re-export only.
 - **Serialized files.** Steps that share a file run in the order listed, and each re-runs the named check.
   - `crates/core/src/editing/impact.rs`: steps 13, 19. Each re-runs the analyze-equals-cascade invariant. Step 20 does not edit this file under any option, because its reads of the `external` flag go through impact's own recomputed graph.
@@ -63,7 +63,7 @@ The coordinating session applies these integration rules. Independent steps may 
 
 Integration rulings, with reasons:
 
-- **Step 12 stays although step 21 would also refuse the unloadable commit.** Three reasons. First, the over-refusal step 12 removes (a sequence owned by a dotted namesake refuses every update of table `t`) happens inside the ruling-D1 guard, before step 21 runs, so only step 12 can remove it. Second, deleting the guard's sequence family in favor of step 21 would change operator ruling D1 (commit 909e373), and that is the operator's call. Third, step 21 is blocked by the joint OD-1/OD-7 ruling.
+- **Step 12 stays although step 21 would also refuse the unloadable commit.** Three reasons. First, the over-refusal step 12 removes (a sequence owned by a dotted namesake refuses every update of table `t`) happens inside the ruling-D1 guard, before step 21 runs, so only step 12 can remove it. Second, deleting the guard's sequence family in favor of step 21 would change operator ruling D1 (commit 909e373), and that is the operator's call. Third, step 21 depends on step 12 and lands after it, so step 12's driven matrix is measured before the gate exists.
 - **Step 21's field anchoring is kept.** The generic banner key `error-edit-invalid-elsewhere` states that the cause lies outside the editor. For a reference on the drafted entity itself that statement is false, so those refusals are anchored at the field the editor already renders. The anchoring converts a JSON pointer suffix, and it adds no rule. For the same reason a field-less refusal whose cause the generic text misstates (a duplicate id, or an external reference that now resolves) renders its own static banner key (step 22), not the generic one.
 - **The loader-side namespace fixes (steps 2 and 3) go in opposite directions.** The loader widens `constraintTable`, and the importer narrows the trigger function. In each half, the side that disagrees with PostgreSQL is the side that changes.
 - **`validate_model` must be public if step 24 runs its CHANGE arm.** Step 21 makes it `pub(crate)`. Step 24 calls it from `crates/app`, so it widens it to `pub` and re-exports it from the `project` module. If step 21 has not run (half 2 ruled (c)), step 24 adds `validate_model` directly as `pub`.
@@ -80,36 +80,35 @@ Integration rulings, with reasons:
 | F08-D2 | F08 | Major | Draft ids restart at `*_draft_0` in every app session (`crates/ui/src/edit_session_state.rs:647`, `:671`, `:689-692`). Session 2 over a saved model re-mints `tbl_draft_1`, and the load is refused with `DuplicateEntityId` at `/tables/1/id` | Minted ids never collide with loaded ids | 6; 21 (residual guard) |
 | F08-P | F08 (D2 class) | Major | `load_create_partition` copies the parent's columns with their ids (`edit_session_state.rs:1591-1594`, `:4492-4496`, `:7088-7090`, `:7126-7128`; `crates/core/src/editing/apply.rs:1271-1280`). Established by reading; step 7's red run is its first reproduction | A created partition carries fresh column ids | 7 |
 | UI-D8 | F08 | Major (regression) | The default extension draft sets `installSchema` to `public` with `external:false` (`edit_session_state.rs:6513-6521`, `:304-305`). Over a project without `public`, the save succeeds and the load is refused at `manifest.json /extensions/0/installSchema` | The default draft is a loadable state | 8 |
-| F08-D3 | F08 | Major | The default trigger draft names the function `{schema}.fn`, which is absent (`edit_session_state.rs:6445`); a typed `installSchema`, `function` or `constraintTable` can name any absent target. Deleting a schema that hosts an extension leaves `installSchema` dangling: 6 of 976 deletes (`crates/core/src/editing/impact.rs:187-225`, `crates/core/src/editing/commit.rs:479-502`). The commit is accepted, and the saved project is refused on reopen | No commit produces a state the reader refuses | 19 (OD-2); 21, 22 (joint OD-1/OD-7, gate) |
+| F08-D3 | F08 | Major | The default trigger draft names the function `{schema}.fn`, which is absent (`edit_session_state.rs:6455`); a typed `installSchema`, `function` or `constraintTable` can name any absent target. Deleting a schema that hosts an extension leaves `installSchema` dangling: 6 of 976 deletes (`crates/core/src/editing/impact.rs:187-225`, `crates/core/src/editing/commit.rs:479-502`). The commit is accepted, and the saved project is refused on reopen | No commit produces a state the reader refuses | 19 (OD-2); 21, 22 (joint OD-1/OD-7, gate) |
 | F08-D1 | F08 | Major | An editor commit leaves an `external:true` reference whose target resolves in the project: create schema `public` over citext `external:public`, or create `hr.employees` over an external FK. The reader refuses it (`semantic.rs:401-411`) | Editor and reader agree on the `external` flag | 20 (joint OD-1/OD-7); 21 for the tick-external route under options (A) and (C) |
 | F05-D2 | F05 | Major | `crates/core/src/editing/rename.rs:242-256` maps `schema.old` to `schema.new` unconditionally. Renaming overload `notify(text)` repoints every trigger bound to the zero-argument `notify()` | Triggers stay bound to the overload PostgreSQL binds | 9 |
 | F05-D3 | F05 | Major | `rename.rs:398-400` and `:590-595` write a new partition-key column name unquoted, and `rename/checks.rs:170-179` exempts it from every gate. A rename to `CreatedOn` stores a bare entry that reads back as `createdon`. A name with an unbalanced quote then blocks every unrelated rename | Refuse a new name PostgreSQL would quote | 10 |
 | F05-D1/D4 | F05 | Major | `rename.rs:57-127` and `rename/checks.rs:297-383` detect only modeled names. Renaming `public` (which holds only extension objects) leaves `public.citext` column types and `util.next_code()` defaults unchanged | A schema rename retargets or precisely refuses every reference qualified by the old schema | 11 |
 | F06-D2 | F06 | Major | `crates/core/src/editing/validation/contradictions.rs:342-348` splits `ownedBy` on the first two dots, so the ruling-D1 guard (`:252-259`) fails open for schema `a.b` or table `t.x`. It also over-refuses when `t` and `t.x` coexist | The guard compares the whole joined string, as the loader does | 12 |
 | F06-D4 | F06 | Major | `impact.rs:708` strips a partition-key entry only when it equals the raw name. Import stores `"Order Date"`, so deleting the column leaves the entry | The ruled strip also matches PostgreSQL's quoted spelling | 13 (quoted half). The expression half is recorded in `docs/decisions.md` as `partition-key-expression-entry-on-column-delete` (commit d96eb71) |
-| F06-M1 | F06 | Major | `crates/core/src/editing/impact/columns.rs:26-123` never reads `partitionOf`. Deleting a partitioned parent's column leaves the same-named column, and its partition-local CHECKs, on every partition (`tmp/reverification/editing-column.json` MISSED-1) | KEEP recorded in `docs/decisions.md` as `partition-column-delete-cascade` (commit 4672753), with its constraint on ddl-generation tasks 5 and 13 and live-sync. F06's MISSED-1 closes on that recorded KEEP. The entry preserves the CHANGE design for the stage that lands a column-delete control, where choosing it is the operator's | None |
+| F06-M1 | F06 | Major | `crates/core/src/editing/impact/columns.rs:26-123` never reads `partitionOf`. Deleting a partitioned parent's column leaves the same-named column, and its partition-local CHECKs, on every partition (`tmp/reverification/editing-column.json` MISSED-1) | KEEP recorded in `docs/decisions.md` as `partition-column-delete-cascade` (commit 4672753), with its constraint on ddl-generation tasks 5 and 13 and live-sync. F06's MISSED-1 closes on that recorded KEEP. The entry preserves the CHANGE design for the stage that lands a column-delete control, where choosing it is the operator's by weight (the entry grades the CHANGE major) | None |
 | F01-D3 | F01 | Major (regression gap) | Mutant M7 at `crates/app/src/project_service.rs:241` (layout capture made a no-op) leaves all 597 ui+app tests green | The layout half of the confirmed save is regression-guarded | 14 |
 | F03-D4 | F03 | Minor (ground for PARTIAL) | `crates/ui/src/confirmed_workspace.rs:143-145` re-stamps the history entry that `initialize_layout` amends. Undo back to the saved entry after a late placement reads dirty. The ui-state validator names a second, narrower dirty defect, the load-window race (missed item 2), and its recommendation allows that race to be reported or recorded as a deferral; step 18 records it as an explicit F03 deferral (entry E11). F03 closes on step 17 plus that recorded deferral | Undo to the exact saved version clears dirty (`specs/project-save-load/spec.md:93`) | 17; 18 (E11) |
 | REG-1 | F03/F09 | Minor (regression) | `ConfirmedWorkspace::install` (`confirmed_workspace.rs:68-87`) notifies no observer, and `crates/ui/src/project_bridge.rs:269-272` returns early. After a load or import, Edit-menu Undo/Redo stays enabled over an empty history. In scope through the ui-lifecycle must-fix list | Availability follows the history (`specs/undo-history/spec.md:43`) | 15 |
 | F04-c | F04 | Minor (ground for PARTIAL) | Every `crates/ui/tests/project_save_load_qml.rs` test reaches dirty through `notify_imported`. The plan-named "loaded edits" regression is missing | A real load plus a confirmed edit drives the replacement prompt | 16 |
-| F02-RO | F02 | Minor (regression) | `crates/adapter-fs/src/recovery.rs:37-51`, `:102-104`, `:159`; `crates/adapter-fs/src/load.rs:106-109`. A non-writable directory holding a complete set plus a stale `.pg-schema-save-preparing` or a committed `.pg-schema-save-pending` is refused | Operator decision | 25 or 26 (OD-6) |
+| F02-RO | F02 | Minor (regression) | `crates/adapter-fs/src/recovery.rs:37-51`, `:102-104`, `:159`; `crates/adapter-fs/src/load.rs:106-109`. A non-writable directory holding a complete set plus a stale `.pg-schema-save-preparing` or a committed `.pg-schema-save-pending` is refused | Session decision (OD-6, graded Minor) | 25 or 26 (OD-6) |
 
 The `RUST_LOG` sensitivity of the default-logging test is unchanged: every verification run clears inherited `RUST_LOG`.
 
-## Operator decisions required before execution
+## Decisions before execution
 
-Each block below is a draft for the operator, in the six fields `AGENTS.md` "Operator decisions" fixes, with the cost of each way forward inside it. No blocked step runs until its decision is ruled and the ruling is quoted in that step's commit body.
+Each block below is a record in the six fields `AGENTS.md` "Operator decisions" fixes, with the cost of each way forward inside it. The gate routes each by its grade: at `moderate` or below the session executes the recommendation and reports it as done; above `moderate` the decision is the operator's. The three things the operator owns at every grade (a substantive `AGENTS.md` amendment, money, the security surface) are engaged by none of the three blocks.
 
-The operator round puts exactly three blocks, in four rulings and in this order, together with the live execution authorization that names this plan:
+| Block | Grade | Whose | Status |
+|---|---|---|---|
+| OD-2, deleting a schema that hosts an extension | Moderate | The session's | Recommendation (ii); step 19 executes it, and its commit body carries the six-field record |
+| Joint OD-1/OD-7, external references whose target enters the project, and what the editor may commit that the reader refuses | Major | The operator's, by weight | Ruled: half 1 option (C), half 2 option (a); steps 20–24 are unblocked and execute that ruling |
+| OD-6, a read-only project directory holding a recovery artifact | Minor | The session's | Recommendation KEEP; step 25 executes it, and its commit body carries the six-field record |
 
-1. OD-6, a read-only project directory holding a recovery artifact, alone: it is independent, and step 25 or 26 lands as soon as it is ruled;
-2. half 1 of the joint OD-1/OD-7 question, on external references whose target enters the project;
-3. OD-2, deleting a schema that hosts an extension, presented conditionally on half 1's ruling;
-4. half 2 of the joint OD-1/OD-7 question, on what the editor may commit that the reader refuses, whose Delete gating depends on OD-2.
+No block is an open question to the operator. A session decision returns to the operator only if its measured reach exceeds `moderate`, as each block states. The execution order is the numbered order: steps 19, 20 and 21 edit the same `commit.rs` and land in it.
 
-The ruling order is not the execution order: steps 19, 20 and 21 edit the same `commit.rs` and land in the numbered order.
-
-Steps 1–18 execute without operator input once the plan is authorized.
+Steps 1–19 and 25 execute without operator input once the plan is authorized; steps 20–24 execute the ruled joint question.
 
 ### OD-2 — Deleting a schema that hosts an extension (`F08-OD2-schema-delete-hosted-extension`)
 
@@ -128,7 +127,7 @@ Steps 1–18 execute without operator input once the plan is authorized.
   - Operator ruling D2 (commit 909e373, `impact.rs:135-138`) already chose PostgreSQL `DROP COLUMN ... CASCADE` mirroring, unconditionally, for a sibling column expression. It covers column expressions only, so it favors (i) without deciding it.
   - No ADR and no `docs/decisions.md` entry decides it.
   - PostgreSQL refuses `DROP SCHEMA` while an extension depends on the schema, and with CASCADE drops the extension. This is stated from PostgreSQL semantics and has not been driven.
-- **Recommendation.** CHANGE: option (ii) under every half-1 outcome. The operator rules OD-2 after half 1, because half 1 fixes what re-creating the deleted schema does once (ii) has detached its extension. Step 19 executes the ruled option.
+- **Recommendation.** CHANGE: option (ii) under every half-1 outcome. Half 1 fixes what re-creating the deleted schema does once (ii) has detached its extension, and half 1 is ruled (C), so the re-create reclassifies the detached extension in the same commit. The session executes the recommendation (see the Grade), and step 19 carries it out.
   - What a re-create of `public` does after (ii) (citext `{public, external:true}`, the state the model had before `public` existed), per half-1 outcome:
     - (A) without the atomic edit: the re-create is refused at commit, because the reader rule stands (`semantic.rs:401-409`, `ExternalReferenceTargetsProject`) and (A) requires a commit gate. No unloadable project results. This is the deadlock that (A) already accepts for every external reference, exited in three edits (delete the extension, create `public`, recreate the extension as internal, which gives it a fresh id; or retarget `installSchema` to a present schema, create `public`, retarget back).
     - (A) with the atomic edit: the re-create reclassifies the detached extension in the same commit.
@@ -136,9 +135,9 @@ Steps 1–18 execute without operator input once the plan is authorized.
     - (C): the editor reclassifies citext to internal in the same commit.
   - Why (ii) under (A) without the atomic edit, weighed against (i):
     - (i) removes the extension row, so the domain `sales.email_address AS citext` and the columns typed with it keep depending on citext with no extension row anywhere in the project. That is the unrepresented-dependency case `model-files.md:466-480` names. The removal is also not recoverable once the session ends, because undo history is session-local (`specs/undo-history/spec.md:30`). Its one advantage is that re-creating `public` commits without a refusal.
-    - (ii) keeps the dependency recorded, as `external:true` exactly as before `public` existed (the state an import with `public` deselected writes), and accepts the (A) deadlock on a re-create. That deadlock is the price the operator takes by ruling (A) without the atomic edit, and it applies identically to every other external reference; it is not a new harm introduced by (ii). While the session lasts, undo restores the model.
-    - The recommendation is (ii). (i) is the alternative if the operator weighs an editor-made deadlock on re-create above a dropped dependency record, and (iii) is the alternative if the operator prefers a refusal.
-  - Under (A) with the atomic edit, (B) and (C), which includes the recommended (C): (ii) is contract-literal (`model-files.md:1339` defines `external` by state), round-trip-exact (citext returns to `{public, external:true}`, which the reader accepts, `semantic.rs:410`) and the cheaper arm, 1 production file (`commit.rs`; see the alternatives). (i) remains available, with the counter-consideration below.
+    - (ii) keeps the dependency recorded, as `external:true` exactly as before `public` existed (the state an import with `public` deselected writes), and accepts the (A) deadlock on a re-create. That deadlock is the price of ruling (A) without the atomic edit, and it applies identically to every other external reference; it is not a new harm introduced by (ii). While the session lasts, undo restores the model.
+    - The recommendation is (ii). (i) is the alternative if an editor-made deadlock on re-create is weighed above a dropped dependency record, and (iii) is the alternative if a refusal is preferred; either alternative is a change of the decision and is graded again before it runs.
+  - Under (A) with the atomic edit, (B) and (C), which includes the ruled (C): (ii) is contract-literal (`model-files.md:1339` defines `external` by state), round-trip-exact (citext returns to `{public, external:true}`, which the reader accepts, `semantic.rs:410`) and the cheaper arm, 1 production file (`commit.rs`; see the alternatives). (i) remains available, with the counter-consideration below.
   - (i), the option with the most files, is specified in full because it is the PostgreSQL `DROP SCHEMA ... CASCADE` mirror; (i) and (iii) are both uncoupled from half 1:
     - `crates/core/src/editing/impact.rs`: Rust has no overloading, so the extension-aware pair takes new names, for example `analyze_with_extensions(schemas, extensions, target)` and `cascade_with_extensions(schemas, extensions, target)` (`&[Extension]` for analyze, `&mut Vec<Extension>` for cascade). The existing two-argument `analyze` (`:183`) and `cascade` (`:212`) stay as thin wrappers with unchanged call shape, so the existing impact tests keep it. A helper `hosted_extensions(extensions, schema_name)` matches `!install_schema().external() && install_schema().qualified_name() == target.name()`. The extensions are threaded through `Walk` (`:233`) and `transitive_impact` (`:262`), so analyze and cascade remain one computation, the module invariant. `apply_removals` (`:496`) filters schemas only, so the extension retain lives in `cascade_with_extensions`. The hook is for schema targets only: the extension ref does not go through `target_exists` (`:373`, false for `Extension`) or `one_hop`.
     - The row kind: `DependencyKind` has nine variants (`impact.rs:124-138`: `ForeignKey`, `Constraint`, `Index`, `View`, `Trigger`, `Partition`, `SequenceDefault`, `RlsPolicy`, `ColumnExpression`) and none describes an extension. Step 19 adds a tenth, for example `HostedExtension`, with the one-line enum edit in `docs/c4/model-editing-c4.puml` (the `DependencyKind` enum, `:64-74`). No `match` over `DependencyKind` exists at HEAD (`via()` is compared by equality in `impact.rs` only, and `impact/columns.rs` and `impact/sequence_defaults.rs` only construct variants), so a tenth variant breaks no arm. The row label and locale strings already exist (`DeleteImpactDialog.qml:59`, `en.ftl:311`, `pt-BR.ftl:273`), and the row label comes from the entity-kind slug (`edit_session_state.rs:7036-7043`).
@@ -151,17 +150,19 @@ Steps 1–18 execute without operator input once the plan is authorized.
   - Alternatives:
     - (ii) detach to `external:true` in `apply_delete`, reported in `changed` (tier 3, one branch: each hosted extension's `installSchema` is rebuilt with `external:true`). 1 production file: `commit.rs`, where `apply_delete` holds the branch and rebuilds each hosted `Extension` with `Extension::new` over its public accessors and `Reference::with_external(true)`, the pattern `rename::schema_extensions` already uses (`rename.rs:565-577`, unchanged). No other production file is identified at source: `impact.rs` is not touched because `cascade` never visits extensions, and the two UI consumers of `changed` (`retain_committed`, `edit_session_state.rs:4081-4092`; `diagram_node_ids_for`, `:6689`) are kind-generic, and a direct extension delete already reports an extension ref there. The documents are the same as (i) except the C4 enum edit, which (ii) does not need. The delete dialog has no row kind for a detached entity, the gap `docs/decisions.md` records as `partition-key-delete-disclosure`. What a re-create of the schema does afterwards depends on half 1: see the Recommendation.
     - (iii) refuse the delete. It contradicts `specs/model-editing/spec.md:43` and `:75`, whose only exception (`:78`) covers external references, so it needs a new exception in the list under `:77` ("a schema delete that would leave an extension installed in the deleted schema is refused"), with its C4, Mermaid and traceability sync. It does not depend on the commit-time gate: `apply_delete` already returns `Result<_, CommitError>` with a `DeleteNoOp` precedent (`commit.rs:479-503`), and `confirm_delete` renders any non-`Invalid` error through `error-edit-apply-failed` (`edit_session_state.rs:4018-4031`, `error_mapping.rs:226-227`). A standalone (iii) is one branch in `apply_delete` and one new `CommitError` variant (about 10–20 production lines in `commit.rs`), a test, and the spec exception with its C4, Mermaid and traceability sync; it needs neither step 21 nor step 22. The cost is UX: the dialog invites a confirm that ends in the generic apply-failed banner, unless a specific message key is added.
-- **Grade.** Moderate, on the weight of (i) (about 8–9 files, 60–130 production lines, against the 10 files and 1,126 insertions of D2, graded major); (ii) weighs less (1 production file). The route is the operator's by category, as product behavior he has not already decided (what the delete dialog lists and what survives a schema delete), and not by the grade word.
+- **Grade.** Moderate, on the weight of (i) (about 8–9 files, 60–130 production lines, against the 10 files and 1,126 insertions of D2, graded major); (ii), the recommendation, weighs less: 1 production file (`commit.rs`), tests, and the same documents as (i) minus the C4 enum edit, with no new mechanism, no format change and no spec exception. The change whole, (ii), sits at or below `moderate`, so the route is the session's: it executes (ii) and reports it as done, and step 19 carries it out. What the delete dialog lists and what survives a schema delete are user-visible, and that is weighed in the grade, not a separate route. If step 19's measured reach exceeds `moderate` (a production file beyond `commit.rs`, a spec exception, or a model-file change), the step stops and the decision returns to the operator. The alternatives (i) and (iii) are changes of the decision and are graded again before either runs; (iii) needs a spec exception, and (i) is graded on its own weight above.
 - **Where verified.**
+  - Cause and remedy verified by an independent `od-gate` panel, a pass other than the one that produced them.
   - Cause read at HEAD: `impact.rs:124-138`, `:183`, `:187-225`, `:233`, `:262`, `:373`, `:496`; `commit.rs:479-503`, `:517-525`, `:682-685`; `semantic.rs:401-410`, `:619-629`; `edit_session_state.rs:3958`, `:4018-4031`, `:7036-7043`; `error_mapping.rs:224-228`; `proptest_validity.rs:470`, `:566`, `:835`; `editing.rs:53`.
   - Contract read: `specs/model-editing/spec.md:42`, `:43`, `:48`, `:75`, `:77-78`, `:97`; `specs/model-editing/tasks.md:23` (task 14); `docs/reference/model-files.md:466-480`, `:1339`; `fixtures/acme.sql:60`.
   - Reproduced in `project.json` D3 E4.
   - The remedies' touch points and counts were read at HEAD; none was compiled or run.
-- **Blocks.** Step 19. Under (iii) the Delete leg of steps 21 and 22 is not needed; under (i) and (ii) the Delete gate is inert on the driven range. Independent of OD-6.
+- **Blocks.** Step 19 carries out the decision. Under (iii) the Delete leg of steps 21 and 22 is not needed; under (i) and (ii) the Delete gate is inert on the driven range. Independent of OD-6.
 
 ### OD-1 and OD-7 (joint) — External references whose target enters the project, and what the editor may commit that the reader refuses (`F08-OD1-external-flag-authority`, `F08-OD7-commit-time-reader-gate`)
 
-- **Decision.** One question with two halves: what happens when an edit creates the target of an external reference (half 1, ruled before OD-2, because it fixes what re-creating a deleted schema does under OD-2 option (ii)), and what may the editor commit that the reader would refuse (half 2, ruled after OD-2, because the Delete gating depends on OD-2)?
+- **Decision.** One question with two halves: what happens when an edit creates the target of an external reference (half 1, which fixes what re-creating a deleted schema does under OD-2 option (ii)), and what may the editor commit that the reader would refuse (half 2, whose Delete gating depends on OD-2's answer)?
+  - **Ruled by the operator:** half 1 option (C), half 2 option (a). This block is a record, not an open question. Steps 20–24 are unblocked and execute that ruling: step 20 applies (C), steps 21–23 build the gate of (a), and step 24 takes its KEEP arm. The alternatives below record what was weighed and are not executed.
   - Half 1, the `external` flag, when an edit makes the target of an `external:true` reference resolve (a create, a rename onto the target, or a column add or rename for a column target):
     - (A) the reader rule stands and the commit is refused; the deadlock below is closed only by an atomic create-and-reclassify edit;
     - (B) the reader tolerates an `external:true` reference whose target is present, and the downstream consumers that trust the flag are changed;
@@ -180,7 +181,7 @@ Steps 1–18 execute without operator input once the plan is authorized.
   - `EditOperationService::apply` composes identifier, uniqueness and contradiction reports only (`crates/core/src/editing/commit.rs:190-197`). The contradiction checks resolve FK targets (`contradictions.rs:385-443`, `:533-555`), skip external references, and return an empty report for Delete (`:74`).
   - Routes that commit a state the reader refuses, driven at HEAD (`tmp/reverification/project.json` D1–D4, `ui-state.json` D8, `editing-rename.json` D11):
     - external-present routes: creating schema `public` over citext `external:public`; creating `hr.employees` over an external FK; renaming a schema onto an externally referenced name; ticking `external` on a present target; and adding a column that an external `ownedBy` names (established by reading `semantic.rs:631-641`, not driven);
-    - free-text references naming an absent target: the default trigger function `{schema}.fn` (`crates/ui/src/edit_session_state.rs:6445`), and a typed `installSchema`, `function` or `constraintTable`;
+    - free-text references naming an absent target: the default trigger function `{schema}.fn` (`crates/ui/src/edit_session_state.rs:6455`), and a typed `installSchema`, `function` or `constraintTable`;
     - a schema delete hosting an extension (OD-2);
     - duplicate ids, closed at the producer by steps 6 and 7.
   - Save writes whatever is committed (`crates/app/src/project_service.rs:551-554`). The reader's semantic pass is private (`validate_assembled_project`, `semantic.rs:725-732`) and is called only from `load_project` (`:840`); no `validate_model` exists.
@@ -198,7 +199,7 @@ Steps 1–18 execute without operator input once the plan is authorized.
   - Sizing, in cost order, for the pairing:
     1. Accept — refused: no decision prices the harm, and `specs/model-editing/spec.md:48` and `plan.md:10` require the opposite.
     2. Product or UX — refused as a whole remedy: disabling the external checkbox closes only the ticking route, and replacing the free-text reference fields with pickers touches seven editors and leaves the create, rename, column and schema-delete routes open.
-    3. One line in something that exists — refused for (C), priced for (B). Option (B)'s bare early return is one line, but alone it leaves a stale flag that the seven stored-flag consumers trust, turning a loud load refusal into silent diagram, rename and delete defects: an accept with a number on it, priced at tier 1 with new harm. (B) with the consumer guards removed is about 10 production lines in existing functions plus two contract-document edits, a genuine tier-3 candidate that removes the disagreement by amending a published file-format invariant; that amendment is the operator's. The save gate protects only the disk. Per-field validators in `contradictions.rs` would duplicate the reader's rules in a second place.
+    3. One line in something that exists — refused for (C), priced for (B). Option (B)'s bare early return is one line, but alone it leaves a stale flag that the seven stored-flag consumers trust, turning a loud load refusal into silent diagram, rename and delete defects: an accept with a number on it, priced at tier 1 with new harm. (B) with the consumer guards removed is about 10 production lines in existing functions plus two contract-document edits, a genuine tier-3 candidate that removes the disagreement by amending a published file-format invariant, which carries (B) above `moderate`. The save gate protects only the disk. Per-field validators in `contradictions.rs` would duplicate the reader's rules in a second place.
     4. New mechanisms — required for (C) and (a): the reclassification pass of (C) and the commit gate of (a), each at its smallest form. A cheaper form of (C) (a local flip rebuild inside `editing/`, about 160 duplicated lines, no importer change) duplicates the importer's rebuild and is refused for that reason.
   - Half 1 (C), step 20, as read at source:
     - Trigger: every Create and Update. Those are the only operations that can make a target resolve: a create; a rename of a schema, table, partition, view, materialized view, sequence or function; and a column add or rename, which can make a sequence's `ownedBy` target resolve. A Delete only removes names. Limiting the pass to creates and renames would leave the column route deadlocked.
@@ -228,16 +229,16 @@ Steps 1–18 execute without operator input once the plan is authorized.
     - (c) Save gate only, step 24's CHANGE arm. About 13 files: a new public `validate_model` when step 21 has not run; a `ProjectSaveError` variant; a new arm in the exhaustive `map_save_result` (`crates/app/src/project_wiring.rs:204`); `PROJECT_ERROR_KEYS` and its count assertion (`crates/ui/src/project_ops.rs:131`, `:526`); two locale keys; a new exception in the Save exception list (`specs/project-save-load/spec.md:60-62`) with plan, C4, Mermaid and traceability sync. It protects the disk only: invalid states stay in memory against `specs/model-editing/spec.md:48`, the message arrives at Save and names no edit against `:42`, and on an already-invalid model the project cannot be saved at all.
     - (d) Per-route. It is derived from OD-2. Under OD-2 (i) or (ii) no Delete candidate is refused in the driven range, so a uniform gate is inert on Delete and (d) is offered. Under OD-2 (iii) taken standalone, the Delete refusal is one branch in `apply_delete` (`commit.rs:479-503`, with a new `CommitError` variant; OD-2), so (iii) does not depend on the gate, and (d) applies as a Create/Update gate plus that branch. A Create/Update-only gate is about 3 lines narrower than (a), at the same file count, and drops the backstop for unknown cascade defects.
   - If half 2 is ruled (a), step 24 records a KEEP of no Save gate in `docs/decisions.md`.
-- **Grade.** Major, on reach and cost: the gate spans Create, Update and Delete, about 16–18 files, a new dependency on the commit path, an unmeasured 200-table p95 and unmeasured test fallout; (C) adds about 20–21 files (7 of them comment-only) and touches the importer's assembly, about 27–30 files for the pairing. The block is the operator's by weight (above `moderate`). Half 1 is also the operator's at every grade, as product behavior he has not already decided: the user observes a refusal, a silent flag flip or a changed file-format invariant. Half 2 falls under no reserved category, because `spec.md:42`, `:48` and `plan.md:10` decide its outcome for Create and Update.
+- **Grade.** Major, on reach and cost: the gate spans Create, Update and Delete, about 16–18 files, a new dependency on the commit path, an unmeasured 200-table p95 and unmeasured test fallout; (C) adds about 20–21 files (7 of them comment-only) and touches the importer's assembly, about 27–30 files for the pairing. The block is the operator's by weight (above `moderate`), and on that basis only. It is ruled: half 1 option (C), half 2 option (a). For half 2, `spec.md:42`, `:48` and `plan.md:10` decide its outcome for Create and Update; the choice that was the operator's is the mechanism and scope of the refusal.
 - **Where verified.**
-  - Cause read at HEAD: `semantic.rs:278-288`, `:394-423`, `:434-442`, `:725-732`, `:748`, `:840`; the seven stored-flag consumers `graph.rs:350`, `impact/columns.rs:49`, `rename.rs:467`, `:580`, `rename/checks.rs:138`, `:267`, `:289`; the flag-independent reads `impact.rs:886`, `:1497` and `cross_reference.rs:384-386`; the reader-mirroring stored-flag reads `contradictions.rs:227`, `:249`; the namespace copies `semantic.rs:344-392`, `orchestrator.rs:412`, `impact.rs:916-1080`, `contradictions.rs:557`; `validation.rs:88-91`, `:107-119`; `ExtensionEditor.qml:110-116`, `ConstraintEditor.qml:273-278`, `SequenceEditor.qml:188-192`; `edit_session_state.rs:951`, `:6689-6742`, `:7239-7258`; `catalog.rs:248-317` and `commit.rs:547-679` (17 draft variants and arms); `cross_reference.rs:45-52`; `contradictions.rs:15-20`, `:74`; `commit.rs:190-197`; `edit_session_state.rs:4018-4022`, `:6445`; `project_service.rs:551-554`; `project_wiring.rs:204`; `project_ops.rs:131`, `:526`; the QML checkbox lines.
+  - Cause read at HEAD: `semantic.rs:278-288`, `:394-423`, `:434-442`, `:725-732`, `:748`, `:840`; the seven stored-flag consumers `graph.rs:350`, `impact/columns.rs:49`, `rename.rs:467`, `:580`, `rename/checks.rs:138`, `:267`, `:289`; the flag-independent reads `impact.rs:886`, `:1497` and `cross_reference.rs:384-386`; the reader-mirroring stored-flag reads `contradictions.rs:227`, `:249`; the namespace copies `semantic.rs:344-392`, `orchestrator.rs:412`, `impact.rs:916-1080`, `contradictions.rs:557`; `validation.rs:88-91`, `:107-119`; `ExtensionEditor.qml:110-116`, `ConstraintEditor.qml:273-278`, `SequenceEditor.qml:188-192`; `edit_session_state.rs:951`, `:6689-6742`, `:7239-7258`; `catalog.rs:248-317` and `commit.rs:547-679` (17 draft variants and arms); `cross_reference.rs:45-52`; `contradictions.rs:15-20`, `:74`; `commit.rs:190-197`; `edit_session_state.rs:4018-4022`, `:6455`; `project_service.rs:551-554`; `project_wiring.rs:204`; `project_ops.rs:131`, `:526`; the QML checkbox lines.
   - Contract read: `model-files.md:201`, `:1339`; `specs/model-editing/spec.md:42`, `:48`, `:78`; `specs/model-editing/plan.md:10`; `specs/project-save-load/spec.md:60-62`, `:77`; `plans/plan-readiness-fixes-code-quality.md:79`; the 909e373 commit body (`git show 909e373 -s`).
   - Reproduced in `project.json` D1–D4, `ui-state.json` D8 and `editing-rename.json` D11.
   - (C) touch points read at HEAD: `semantic.rs:298-303`, `:344-392` (the index holds name sets only), `:612-723` (`validate_references`, first failure, no walk), `:631-641` (`ownedBy` against column names), `:434-442` (the external FK arm checks the table only); `crates/core/src/model/reference.rs:63` (`with_external`); `orchestrator.rs:346-376` (assembly), `:381-839` (the `corrected_*` rebuild functions), `:649-656` (`resolved`, two-way); `crates/core/src/editing/catalog.rs:371-378` (`EditOperation::{Create, Update, Delete}`), with column, constraint and index operations routed by `apply_create_or_update` (`commit.rs:505-530`); `commit.rs:53-66` (`CommitOutcome.changed`), `:190-240` (the `apply` flow).
   - Banner surface read at HEAD: every editor's `applyErrorLabel` and `DeleteImpactDialog.qml:143-156` render `tr(session.applyErrorKey)` with no arguments (`DeleteImpactDialog.qml:24`), and `apply_error_key` holds a static key, so a static per-kind key needs no QML or bridge change.
   - Counts: `grep -rn 'EditOperationService::new' crates | wc -l` gives 171 and `grep -rn '\.confirm()' crates | wc -l` gives 116.
   - The remedies were read, not compiled. The 200-table p95, whether any editor output fails JSON-Schema pass 1, fresh-import reloadability on PG 14–17 (step 5), and the production-line estimates for (B) and (C) are unmeasured.
-- **Blocks.** Step 20 (half 1); steps 21, 22 and 23 (half 2 (a), or (d) with a gate); step 24 (its CHANGE arm under (c), or (d) naming Save; its KEEP arm otherwise). Steps 19, 20 and 21 all edit `commit.rs` and land in that order whatever the order of the rulings.
+- **Unblocks.** Step 20 (half 1, ruled (C)); steps 21, 22 and 23 (half 2, ruled (a)); step 24 (its KEEP arm under (a); its CHANGE arm would run under (c), or (d) naming Save, and does not run). Steps 19, 20 and 21 all edit `commit.rs` and land in that order.
 
 ### OD-6 — Read-only project directory holding a recovery artifact (`readonly-recovery-artifact`)
 
@@ -252,26 +253,27 @@ Steps 1–18 execute without operator input once the plan is authorized.
 - **Why they stand that way.**
   - Only recovery-before-read is decided: `specs/project-save-load/plan.md:18` ("Save and load hold an advisory lock on the project directory and recover pending work first") and `docs/reference/model-files.md:7` ("On load or save, pending recovery compares..."). The outcome for a complete set on a non-writable directory is not decided.
   - `docs/reference/model-files.md:9` already states the refusal: "Recovery failures retain the journal and refuse to consume a partial file set, reporting the exact failing path through the adapter's existing I/O errors." The observed behavior is that sentence applied to a directory recovery cannot write, and it is the existing basis for KEEP. The sentence says "partial file set" where these cases are complete sets, and `:7` says a preparing directory "can always be discarded", silently assuming write access.
-  - `specs/project-save-load/spec.md:43` promises that after an interrupted save "the previously saved project state remains fully loadable". The real tension is between two approved documents: `model-files.md:9` (recovery failures refuse, naming the path) and `spec.md:43` (the previous state remains loadable). The coordinating session cannot settle a conflict between two approved documents, so the ruling is the operator's.
+  - `specs/project-save-load/spec.md:43` promises that after an interrupted save "the previously saved project state remains fully loadable". The real tension is between two approved documents: `model-files.md:9` (recovery failures refuse, naming the path) and `spec.md:43` (the previous state remains loadable). The tension between two approved documents is what makes this an operator decision under the definition in `AGENTS.md` (a question the session cannot settle from the corpus alone); the gate then routes it by its grade, which is Minor.
   - `specs/project-save-load/spec.md:61` and `plan.md:57` cover the not-writable case for save only. No `docs/decisions.md` entry and no note in commit 5f4532d decides it. The refusal is an emergent side effect of F02, not a ruled consequence.
 - **Recommendation.** KEEP the refusal, with no production code change; step 25 executes it as one documentation-and-test stage (4 files: `docs/decisions.md`, `docs/reference/model-files.md`, `specs/project-save-load/spec.md`, the `crates/adapter-fs/src/save.rs` test module):
   1. a `docs/decisions.md` entry `readonly-recovery-artifact`, appended last, with the six fields, stating the tension between `model-files.md:9` and `specs/project-save-load/spec.md:43` and the heal as verified by step 25;
   2. `docs/reference/model-files.md:9`: narrow "refuse to consume a partial file set", so that the kept case is stated rather than contradicted: recovery, including discarding an unpublished preparing directory and retiring a committed journal, needs write access, and a non-writable directory that still holds a private artifact is refused with the artifact's path until it is writable again. The wording is conditional on an artifact remaining, because a clean read-only directory still loads; `:7` is unchanged;
-  3. `specs/project-save-load/spec.md:43`: one qualifying clause so the acceptance criterion holds for a directory recovery can write. The operator is ruling on that qualification of an approved acceptance criterion, not only on the dialog;
+  3. `specs/project-save-load/spec.md:43`: one qualifying clause so the acceptance criterion holds for a directory recovery can write. The qualification of an approved acceptance criterion is part of the decision, not only the dialog, and it runs the amendment protocol (`scripts/check-docs.sh --full`);
   4. three pinning tests, with mutation proofs.
   - Diagrams. `docs/c4/project-save-load-c3.puml:61`, `:69` and `docs/mermaid/project-save-load-diagrams.md:69` (Save sequence), `:115` (the notes sentence "Load and save recover under the directory lock before consuming files") and `:140` (Load sequence) depict recovery before every read. They stay true under KEEP, because recover-before-read is unchanged for writable directories, so they are not regenerated. This is a decision, stated in the step and in its commit body.
-  - Dialog copy. The one line of dialog copy (`en.ftl:49`, `error-project-load-read`) at the point of failure is the only place the heal is reachable to the user. It is out of scope of KEEP and is recorded as a reported-not-scheduled item inside the `readonly-recovery-artifact` entry, unless the operator rules it in.
-  - The heal. Read-only media and read-only btrfs snapshots cannot be chmod'ed. Commit detection for a committed journal compares the manifest inode with the journal's recorded inode (`recovery.rs:131-132`), and a copied directory has new inodes, so recovery on a copy rolls back to the previous save. Step 25 therefore verifies the heal per artifact kind before any text is written (see the step). If the committed-journal copy rolls back to the old set, the heal is written as "make the directory writable (chmod or a read-write remount)", the entry states that copying a directory that holds a committed journal rolls the copy back to the previous save, and the decision returns to the operator: read-only media then has no lossless exit, which is the CHANGE arm's case.
+  - Dialog copy. The one line of dialog copy (`en.ftl:49`, `error-project-load-read`) at the point of failure is the only place the heal is reachable to the user. It is out of scope of KEEP and is recorded as a reported-not-scheduled item inside the `readonly-recovery-artifact` entry, unless a later decision brings it in.
+  - The heal. Read-only media and read-only btrfs snapshots cannot be chmod'ed. Commit detection for a committed journal compares the manifest inode with the journal's recorded inode (`recovery.rs:131-132`), and a copied directory has new inodes, so recovery on a copy rolls back to the previous save. Step 25 therefore verifies the heal per artifact kind before any text is written (see the step). If the committed-journal copy rolls back to the old set, the heal is written as "make the directory writable (chmod or a read-write remount)", the entry states that copying a directory that holds a committed journal rolls the copy back to the previous save, and the decision is re-derived from that measured state and graded again: read-only media then has no lossless exit, which is the CHANGE arm's case. The CHANGE arm (step 26) is graded moderate, so the session may execute it once an independent pass has verified it and its reach is confirmed at or below `moderate`; above `moderate` the decision returns to the operator.
   - Reasons: no public file is lost and the retry is safe, the error names the path, the trigger is narrow, and a tolerance branch reopens a recovery path the F02 re-verification drove over about 13,900 fault scenarios and 5,400 real SIGKILLs (reviewers' reported figures, not re-driven). The refused load does not leave the directory untouched: `remove_preparing` (`recovery.rs:37-44`) may already have deleted staged children of the preparing directory before the rmdir fails, and an uncommitted journal may already have restored `schemas/*` before the failure at the root. "No data is lost" holds for the original directory's public files only.
   - CHANGE alternative: a load-only tolerance (step 26, moderate). A `RecoveryMode::{Save, Load}` parameter threaded through `recover`, WARN events naming the path, an uncommitted-journal guard, and a rerun of the F02 recovery campaigns, whose harness is not committed in the repository and is re-authored as a scratch harness inside that step. Cost: about 7 files (`crates/adapter-fs/src/recovery.rs` with its tests, `load.rs:109`, `save.rs:54` and the rollback call at `recovery.rs:248`; `docs/reference/model-files.md`; `specs/project-save-load/plan.md`; `docs/c4/project-save-load-c3.puml`; `docs/mermaid/project-save-load-diagrams.md`), about 40–100 production lines, and the re-authored campaigns, which are not committed. Under CHANGE the C3 edge and the Mermaid recovery statements at `:115` and `:140` become false and are regenerated. `validate_storage_paths` (`recovery.rs:66-77`, called first in `recover`) stays unconditional in Load mode: symlink containment is not relaxed.
-- **Grade.** Minor, for what KEEP changes (4 files, no production code); CHANGE is moderate. It is the operator's as product behavior he has not already decided, and because the KEEP qualifies an approved acceptance criterion (`spec.md:43`). The reachable harm, an unopenable project on HEAD, is what distinguishes it from the session-owned KEEPs in `docs/decisions.md` (`partition-column-delete-cascade`, `partition-key-expression-entry-on-column-delete`), whose harm was unreachable.
+- **Grade.** Minor, for what KEEP changes: 4 files (`docs/decisions.md`, `docs/reference/model-files.md`, `specs/project-save-load/spec.md`, a test module) and no production code. The change whole, documentation that qualifies one approved acceptance criterion (`spec.md:43`) plus three pinning tests, sits at or below `moderate`, so the route is the session's: it executes the KEEP and reports it as done, and step 25 carries it out. CHANGE is moderate, also the session's by the threshold; the recommendation is KEEP. The reachable harm, an unopenable project on HEAD, is named in the entry. If step 25's measured reach exceeds `moderate` (any production code under `crates/adapter-fs`, or a change beyond the four files), the step stops and the decision returns to the operator.
 - **Where verified.**
   - Cause read at HEAD: `load.rs:104-111`; `recovery.rs:37-51`, `:100-106`, `:131-132`, `:155-159`; `project_wiring.rs:265-277`; `en.ftl:49`. The other `recover` callers, for the CHANGE estimate: `save.rs:54` and the rollback at `recovery.rs:248`. The copy-heal inode rollback is established by reading `recovery.rs:131-136`, not driven.
   - Contract read: `docs/reference/model-files.md:5-11`; `specs/project-save-load/plan.md:18`, `:57`; `specs/project-save-load/spec.md:43`, `:61`; `docs/c4/project-save-load-c3.puml:61`, `:69`; `docs/mermaid/project-save-load-diagrams.md:69`, `:115`, `:140`; `docs/traceability.md`, which carries no row citing that spec's criterion 4 (`:43`).
   - Reproduced in `tmp/reverification/fs.json` (missed item 1, chmod 0555 as uid 1000).
   - Test helpers read at `crates/adapter-fs/src/save.rs:457-458` (`interrupt_after_replacement` inside `catch_unwind`), `:760` (`running_as_root`), `:794`, `:802`, `:839`, `:843` (the 0555-then-0755 pattern), and `recovery.rs:301` (`interrupt_after_replacement`, `pub(super)`; its checkpoints fire only after the journal rename). `crates/adapter-fs` has no `tests/` directory; the F02 crash harness lives only in the re-verification run.
   - The dialog text, the copy-heal and the remedy were read, not driven or compiled.
-- **Blocks.** Steps 25 and 26. Exactly one of them runs.
+  - Cause and remedy verified by an independent `od-gate` panel, a pass other than the one that produced them.
+- **Blocks.** Steps 25 and 26 carry out the decision. Exactly one of them runs; step 25 (KEEP) is the recommendation.
 
 ## Ordered repair steps
 
@@ -320,7 +322,7 @@ No change to callers, `gateway/config.rs`, `docs/reference/model-files.md`, ADRs
 **Refused remedies.**
 
 - (a) The one-line resolver preference. It keeps a reading that is never needed, keeps the `Some`/`Some` disagreement path, and keeps trigger arguments inside WHEN extraction.
-- (b) Pinning `-c standard_conforming_strings=on` in `gateway/config.rs:53`. Correctness does not need it, and it changes recorded model text and the setting for every session on the shared client. That is product behavior, carried as an operator item below.
+- (b) Pinning `-c standard_conforming_strings=on` in `gateway/config.rs:53`. Correctness does not need it, and it changes recorded model text and the setting for every session on the shared client. It is graded major under "Unplanned items" (the string-literal convention), so it is the operator's by weight.
 - (c) Querying `SHOW standard_conforming_strings` and threading a mode through five modules. That is tier-4 plumbing.
 - (d) Reverting to a3b9e75~1. It reintroduces the F12 baseline defect.
 - (e) A warning at `triggers.rs:374`. After this step that path is reachable only by the adjacent F12-A2 case.
@@ -472,7 +474,7 @@ The loader is the side that disagrees with PostgreSQL.
 
 **Review must confirm:**
 
-- The loader namespace equals the importer's `Relation` set minus column keys: tables, partitioned tables, views, matviews and sequences. The column-key overlap of the importer's `Relation` namespace belongs to the dotted-identifier class carried to the operator.
+- The loader namespace equals the importer's `Relation` set minus column keys: tables, partitioned tables, views, matviews and sequences. The column-key overlap of the importer's `Relation` namespace belongs to the dotted-identifier class, which no step schedules (see "Unplanned items").
 - No other reference field was widened.
 - Every test or message pinning `"table"` for this field is updated.
 - The live repro s1/s2 reloads.
@@ -500,7 +502,7 @@ Here the importer is the side that is wrong.
 3. One line — sufficient: delete the procedure loop. Nothing else targets `Routine`.
 4. Not reached.
 
-**Remedy.** Remove the procedure loop from `register_relations_and_routines`, and update its doc comment and the module docs (`:82-83`). Leave `EntityNamespace`, `cross_reference.rs` and `crates/core/src/editing/impact.rs:903-957` unchanged. The last is part of the namespace-blind impact graph, an operator item.
+**Remedy.** Remove the procedure loop from `register_relations_and_routines`, and update its doc comment and the module docs (`:82-83`). Leave `EntityNamespace`, `cross_reference.rs` and `crates/core/src/editing/impact.rs:903-957` unchanged. The last is part of the namespace-blind impact graph, which no step schedules (see "Unplanned items").
 
 **Refused remedies.**
 
@@ -680,7 +682,7 @@ The fixture cases themselves must be green.
 - Random or UUID ids: a new dependency and nondeterministic tests.
 - A duplicate-id validator without the minting change: every second-session create would be refused.
 - Re-minting ids on load: breaks id stability.
-- Persisting the counter: a model-file format change, which is the operator's.
+- Persisting the counter: a model-file format change, outside this step. This plan does not grade it; a proposal to schedule it gets its own graded decision.
 
 **Regression test first.** `a_second_session_over_a_saved_model_mints_ids_the_model_does_not_hold`:
 
@@ -767,7 +769,7 @@ Established by reading.
 
 **Remedy.** Pass the derived flag into `default_new_extension(seq, public_is_modeled)`. The checkbox then opens checked when `public` is not modeled. No QML change.
 
-**Refused remedies.** Defaulting to the first project schema: an undecided UX choice that differs from PostgreSQL's default.
+**Refused remedies.** Defaulting to the first project schema: it picks a schema that differs from PostgreSQL's default.
 
 **Regression test first.**
 
@@ -816,7 +818,7 @@ Keep the `sql_names` push, so SQL mentions stay fail-closed. Widen `uniqueness.r
 **Refused remedies.**
 
 - (1) Refuse every rename of an overloaded, trigger-referenced function: it over-refuses a determinable case.
-- (2) Signature-carrying trigger references: a model-file shape change, which is the operator's.
+- (2) Signature-carrying trigger references: a model-file shape change, outside this step. This plan does not grade it; a proposal to schedule it gets its own graded decision.
 - (3) A signature-aware loader: a name-only reference cannot express it.
 
 **Regression test first.** In the `apply.rs` tests, through `EditOperationService::apply`, with the round-trip pattern at `apply.rs:2632-2650` and exact undo/redo:
@@ -941,7 +943,7 @@ Keep the `sql_names` push, so SQL mentions stay fail-closed. Widen `uniqueness.r
   - Otherwise match the adjacent tokens (`old`, `.`) anywhere. Inside the regclass-literal branch (`:361-374`), also match when `identifiers(literal)` starts with [`old`, `.`]. Only schema renames do this.
   - Why the pre-filter misses nothing the tokenizer sees: each tokenizer transformation listed under the cause only lowercases characters or deletes `"`, `'` or `\` characters, so a text in which `identifiers()` can produce a token or literal-derived identifier equal to `old` contains every segment of `old` under the fold. The `ς`→`σ` mapping absorbs `str::to_lowercase`'s final-sigma choice. `U&` identifiers and numeric escapes are not decoded by the tokenizer itself (entry E1), so the pre-filter adds no miss the tokenizer lacks.
 - (5) Delete `rename.rs:114-125`. Keep `sql_names`, `relations` and `routines`.
-- (6) Refactor: rustdoc of `retarget_data_type` (`checks.rs:309-328`) and `Rename::schema`, and the comment at `crates/ui/src/edit_session_state.rs:7542-7548`. Its assertion is unchanged.
+- (6) Refactor: rustdoc of `retarget_data_type` (`checks.rs:309-328`) and `Rename::schema`, and the comment at `crates/ui/src/edit_session_state.rs:7584-7589`. Its assertion is unchanged.
 
 **Refused remedies.**
 
@@ -1050,11 +1052,11 @@ Keep the `sql_names` push, so SQL mentions stay fail-closed. Widen `uniqueness.r
 **Sizing tiers.**
 
 1. Accept — refused: ruling D1 exists to stop this commit.
-2. Product or UX — refused: forbidding `.` is undecided product behavior, part of the dotted-identifier operator item.
+2. Product or UX — refused: forbidding `.` changes which names a user may enter and is part of the dotted-identifier item, which no step schedules (see "Unplanned items").
 3. One line — sufficient: compare `format!("{target_qualified}.{name}")` with `owned_by.qualified_name()` over the committed columns (`target_qualified` exists at `:211`), and delete `owned_by_parts`.
 4. Not reached.
 
-The commit-time gate (step 21) would also refuse the under-refusal, but not the over-refusal; removing the guard changes ruling D1; and step 21 is blocked by the joint OD-1/OD-7 ruling.
+The commit-time gate (step 21) would also refuse the under-refusal, but not the over-refusal; removing the guard changes ruling D1; and step 21 lands after step 12 and executes the ruled joint OD-1/OD-7 question.
 
 **Remedy.** In `check_incoming_references` (`:245-269`), after the `external()` skip:
 
@@ -1068,7 +1070,7 @@ Delete `owned_by_parts` and its comment (`:335-348`). Rewrite part (b) of the fu
 
 - (a) Prefix-strip: keeps the over-refusal.
 - (b) Escaping segments: a model-file shape change.
-- (c) Rejecting `.`: product behavior.
+- (c) Rejecting `.`: it changes which names a user may enter, outside this step (the dotted-identifier item of "Unplanned items").
 - (d) Routing through the delete cascade: refused in 909e373.
 - (e) A collision-world clause: refusal there is the safe direction.
 - (f) SQL-text families: excluded by ruling D1.
@@ -1367,7 +1369,7 @@ Baseline: about 10 scenarios.
 **Sizing tiers.**
 
 1. Accept — refused: no decision prices it, and accepting would knowingly leave `spec.md:93` violated and need its own `docs/decisions.md` entry.
-2. Product or UX (gate edits or saves on placement completion) — refused: undecided product behavior, and it does not cover the undo-triggered re-placement.
+2. Product or UX (gate edits or saves on placement completion) — refused: it would change when a user may edit or save, and it does not cover the undo-triggered re-placement.
 3. Delete three lines — sufficient. No consumer needs the version to change on an amendment: `restore_confirmed_workspace` compares values (`workspace_model.rs:575-607`); version consumers are dirty (`project_bridge.rs:220`, `:260`; `project_service.rs:244`, `:443`) and the undo bridge log (`undo_bridge.rs:263-311`); `initialize_layout` bumps no revision. It leaves ADJ-2 standing; as a remedy for undrawn tables it would be priced at tier 1, so ADJ-2 stays out of this step.
 4. Not needed.
 
@@ -1379,7 +1381,7 @@ Baseline: about 10 scenarios.
 - (2) Backfilling entries or tracking lineage.
 - (3) Teaching the `DirtyState` in `crates/core` to ignore automatic stamps: it would hide user resets.
 - (4) A `proptest` dev-dependency for `crates/ui`: it changes `Cargo.lock` and the dependency-currency gate, and a seeded enumeration drives the same space.
-- (5) Repairing ADJ-2 in this step: it is a separate item against `specs/diagram-layout/spec.md:47`, `:82`, returned to the operator only through the stop condition below and never folded in.
+- (5) Repairing ADJ-2 in this step: it is a separate item against `specs/diagram-layout/spec.md:47`, `:82`, reached only through the stop condition below, graded there by the coordinating session, and never folded in.
 
 **Before the red run.** Establish by a unit probe whether `commit_model` with an added table places only the new node when its schema's layout is empty (`confirmed_workspace.rs:159-196` calls `snapshot_after_model_edit`, `crates/ui/src/diagram_canvas_state.rs:957-964`, whose preserve mode places nodes absent from the snapshot). The answer decides whether a partial saved layout is reachable through add-table; record it in the commit body.
 
@@ -1394,7 +1396,7 @@ Baseline: about 10 scenarios.
   - partial-layout reopen leg: save a partial saved layout, undo to the saved entry, then reopen and settle; assert that every table appears in its tab's rows. The leg uses the add-table shape (save after an add-table commit and before that schema's late placement), or, when the probe shows add-table cannot produce a partial layout, the shortest sequence the driven enumeration below found that saves one. The leg is omitted only when the probe shows add-table cannot produce a partial saved layout and the driven enumeration saved none;
   - control leg t04 (`:286-306`).
 
-  Record each reopen leg's measured outcome in the commit body. A table missing from the rows in any reopen leg is a stop condition: stop without committing, report the measured state to the coordinating session, and return it to the operator together with ADJ-2.
+  Record each reopen leg's measured outcome in the commit body. A table missing from the rows in any reopen leg is a stop condition: stop without committing and report the measured state, together with ADJ-2, to the coordinating session, which grades the repair by what it changes. The repair is the session's at `moderate` or below; above `moderate`, it is the operator's.
 
 **Driven-range check.**
 
@@ -1430,7 +1432,7 @@ Baseline: about 10 scenarios.
 
 ### 18. Record every unscheduled finding in `docs/decisions.md`
 
-**Findings:** every entry E1–E19 of "Reported, not scheduled". **Authority:** `AGENTS.md` "Operator decisions", paragraph "Every decision is written down": a decision that changes nothing — a KEEP, a deferral, a finding left unscheduled — is recorded as an entry in `docs/decisions.md` carrying the six fields. That rule, which binds this repository, is why the appendix items receive this recording step although they receive no repair step. Documentation-only. **Depends on:** 17; it is the first `docs/decisions.md` append of this plan.
+**Findings:** every entry E1–E20 of "Reported, not scheduled". **Authority:** `AGENTS.md` "Operator decisions", paragraph "Every decision is written down": a decision that changes nothing — a KEEP, a deferral, a finding left unscheduled — is recorded as an entry in `docs/decisions.md` carrying the six fields. That rule, which binds this repository, is why the appendix items receive this recording step although they receive no repair step. Documentation-only. **Depends on:** 17; it is the first `docs/decisions.md` append of this plan.
 
 **Sizing tiers.**
 
@@ -1439,24 +1441,24 @@ Baseline: about 10 scenarios.
 3. Entries in the existing file — sufficient.
 4. Not applicable.
 
-**Remedy.** Append one six-field entry to `docs/decisions.md` per appendix entry E1–E19, in that order, after the existing entries, using the heading given in the appendix. Two kinds of entry:
+**Remedy.** Append one six-field entry to `docs/decisions.md` per appendix entry E1–E20, in that order, after the existing entries, using the heading given in the appendix. Every entry is a session deferral: a finding left unscheduled is a decision that changes nothing, and the gate routes it by the grade of what the recommendation changes.
 
-- **Session deferral.** The session decides it at the grade stated. The recommendation field is KEEP or deferral, with its reason.
-- **Carried to the operator.** The item is product behavior, UX, a model-file contract or a lockout in the 909e373 class. The entry records the finding and the recommendation as a draft, states that the ruling is the operator's, and decides nothing. It is never written as a session KEEP.
+- **Session deferral.** The session decides it. The recommendation field is KEEP or deferral, with its reason. The grade is that of what the recommendation changes, which for a deferral is nothing: Low, or the grade the appendix entry states.
+- **Scheduling is a separate decision.** The entry decides only the deferral and schedules nothing. Where the appendix entry states a grade above `moderate` for scheduling the repair (E4 and E9), the entry records that grade and its basis beside the recommendation, and that scheduling is the operator's by weight. Where the appendix entry states that its repair is not graded here (E2, E7, E8 and E20), the entry records that a proposal to schedule it gets its own graded decision.
 
 The mapping is one-to-one and is complete:
 
 | Entry | Kind | Appendix items |
 |---|---|---|
 | E1 | Session deferral | F05-D6, F06 D-5, F06 D-6, F06 D-7; editing-sequence D2, D3 and missed items |
-| E2 | Carried to the operator | Malformed-SQL rename lockout |
+| E2 | Session deferral; repair not graded here | Malformed-SQL rename lockout |
 | E3 | Session deferral | F05-D7, F05-D9 |
-| E4 | Carried to the operator | F06 D-8, F06 MISSED-3, F06 MISSED-2 |
+| E4 | Session deferral; scheduling graded major, the operator's by weight | F06 D-8, F06 MISSED-3, F06 MISSED-2 |
 | E5 | Session deferral | F06 D-10; editing-sequence D6(b) |
 | E6 | Session deferral | Partition-key residue of step 13 |
-| E7 | Carried to the operator | Default trigger draft function |
-| E8 | Carried to the operator | Raw entity id in the rename message; English detail in load-time semantic errors |
-| E9 | Carried to the operator | project D5 |
+| E7 | Session deferral; repair not graded here | Default trigger draft function |
+| E8 | Session deferral; repair not graded here | Raw entity id in the rename message; English detail in load-time semantic errors |
+| E9 | Session deferral; scheduling graded above `moderate`, the operator's by weight | project D5 |
 | E10 | Session deferral | Projects saved with a procedure-shadowed trigger function; projects saved after deleting a schema that hosts an extension or after creating a schema over an external reference; `merge_schemas` |
 | E11 | Session deferral (F03) | Load-window race |
 | E12 | Session deferral | ui-state D7 |
@@ -1467,19 +1469,20 @@ The mapping is one-to-one and is complete:
 | E17 | Session deferral | editing-sequence D4, D8 |
 | E18 | Session deferral | Documentation drift (b), (c), (d) |
 | E19 | Session deferral | audit defect 7 |
+| E20 | Session deferral; repair not graded here | The items of "Unplanned items" that the section leaves to the session's deferral |
 
 Items that receive no entry, with the reason:
 
 - project D6, ui-state D6, ui-state D9, ui-lifecycle F04-a: the validators ruled them over-flagged, so there is no finding to decide.
 - F05-D15: step 11 corrects the comment.
 - F06 MISSED-1 and the F06-D4 expression half: already recorded as `partition-column-delete-cascade` and `partition-key-expression-entry-on-column-delete`.
-- Everything under "Operator decisions not planned": the plan carries those items to the operator, and they are recorded when ruled.
+- The items of "Unplanned items" that the section keeps with the operator (security surface, or graded above `moderate`), and the items it points to an existing entry: they are recorded when the operator rules them, or already.
 
 E11 is the explicit F03 deferral: it cites the ui-state validator's recommendation that the load-window race may be reported without scheduling or recorded as a deferral, and it names F03 in its decision field, so that F03's closure does not rest on an unstated assumption.
 
-**Refused remedies.** Folding any repair into this commit; recording an operator-owned item as a session KEEP.
+**Refused remedies.** Folding any repair into this commit; scheduling the repair of any appendix entry, which is a separate decision graded when it is proposed (E4 and E9 state a grade above `moderate`, hence the operator's by weight).
 
-**Regression test first.** Not applicable. The check is the mapping table above, reproduced in the commit body. The commit body also carries the six-field record of each entry E1–E19 (`AGENTS.md` "Operator decisions": the documentation commit that lands an entry carries the record too), not only its heading.
+**Regression test first.** Not applicable. The check is the mapping table above, reproduced in the commit body. The commit body also carries the six-field record of each entry E1–E20 (`AGENTS.md` "Operator decisions": the documentation commit that lands an entry carries the record too), not only its heading.
 
 **Driven-range check.** `scripts/check-docs.sh --full` is clean.
 
@@ -1493,12 +1496,12 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
 
 - Every appendix item maps to exactly one entry, and every unmapped item is one of those named above with its reason.
 - Every entry has the six fields.
-- No entry decides something reserved to the operator: E2, E4, E7, E8 and E9 are written as carried, not as KEEP.
+- Every entry decides only its deferral, at the grade of what the recommendation changes, and schedules no repair: E4 and E9 each state their grade above `moderate` for scheduling and that it is the operator's by weight; E2, E7, E8 and E20 each state that their repair is not graded here.
 - The entries were appended after the existing ones, and nothing else in the file changed.
 
-### 19. Apply the OD-2 ruling on deleting a schema that hosts an extension
+### 19. Apply the OD-2 decision on deleting a schema that hosts an extension
 
-**Blocked by:** OD-2. **Findings:** F08-D3 (schema-delete route). **Depends on:** 13 (same `impact.rs`), 18.
+**Decision:** OD-2, the session's (graded Moderate), executing the recommendation: option (ii). **Findings:** F08-D3 (schema-delete route). **Depends on:** 13 (same `impact.rs`), 18. Step 20 follows it in numbered order, and the re-create behavior of (ii) follows the ruled half 1 (C). **Stop condition:** if the measured reach exceeds `moderate` (a production file beyond `commit.rs`, a spec exception, or a model-file change), stop without committing and return the decision to the operator.
 
 **Cause at source.** `impact.rs:187-225` (the cascade walks `&mut Vec<SchemaModel>` only; the doc at `:199-203`); `commit.rs:479-502`.
 
@@ -1506,10 +1509,10 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
 
 1. Accept — refused: the saved project is unloadable (6 of 976 deletes), and `specs/model-editing/spec.md:48` requires a valid, saveable model at every point.
 2. Product or UX: refusing the delete (option iii) needs a spec exception under `:77` with its diagram and traceability sync, one branch and one `CommitError` variant in `apply_delete` (about 10–20 production lines), and a message; it needs no commit-time gate. It is a genuine tier-2 option, priced in OD-2.
-3. Detach (option ii): one branch in `apply_delete` (1 production file, `commit.rs`), but the model keeps an extension installed in a schema it drops. What re-creating the schema does afterwards depends on half 1: under (A) without the atomic edit the re-create is refused at commit (the (A) deadlock, three-edit exits), under (A) with the atomic edit or (C) it reclassifies the extension, and under (B) the reader tolerates it.
+3. Detach (option ii): one branch in `apply_delete` (1 production file, `commit.rs`), but the model keeps an extension installed in a schema it drops. What re-creating the schema does afterwards depends on half 1, which is ruled (C): the re-create reclassifies the extension. (Under (A) without the atomic edit it would be refused at commit, the (A) deadlock with three-edit exits; under (A) with the atomic edit it would reclassify the extension; under (B) the reader would tolerate it.)
 4. Cascade (option i): an extension of the existing walk, cascade and delete commit, reusing the snapshot, the dialog and the row label; 4 production files.
 
-**Remedy.** Execute exactly the ruling.
+**Remedy.** Execute exactly the decided option, (ii). Options (i) and (iii) stay specified below for the case the decision is changed, and each is graded again before it runs.
 
 - **CHANGE (i):** as the OD-2 block specifies it:
   - `crates/core/src/editing/impact.rs`: new `analyze_with_extensions` and `cascade_with_extensions`; the existing two-argument `analyze` and `cascade` become thin wrappers with unchanged signatures (they pass an empty extension slice); a `hosted_extensions` helper; the extensions threaded through `Walk` and `transitive_impact`; the retain in `cascade_with_extensions`, because `apply_removals` filters schemas only; a tenth `DependencyKind` variant, for example `HostedExtension`. Schema targets only: not `target_exists`, not `one_hop`.
@@ -1519,9 +1522,9 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
   - `crates/core/src/editing/proptest_validity.rs`: an extension-create step hosted in a generated schema, and the extensions threaded through `entity_exists` (`:470`), so the oracle's `EntityKind::Extension => false` (`:566`) is replaced by a real lookup.
   - `docs/c4/model-editing-c4.puml`: the tenth variant in the `DependencyKind` enum (`:64-74`).
 - **CHANGE (ii):** in `apply_delete` (`commit.rs`, the only production file), rebuild each hosted extension with its `installSchema` flipped to `external:true` and report it in `changed`. Step 20 carries the re-create regression whose expected outcome depends on half 1 (commit and reload under (B) and (C), reclassification under (A) with the atomic edit, a refusal under (A) without it).
-- **(iii), refusal, standalone:** in `apply_delete`, before the cascade, for a schema target that hosts an extension (`!install_schema().external()` and the install schema's qualified name equal to the target's name), return a new `CommitError` variant, for example `SchemaHostsExtension { schema, extension }`, with model and history untouched. The existing generic mapping renders it (`confirm_delete` sets `commit_error_message_key` for any non-`Invalid` error, `edit_session_state.rs:4018-4031`; `error_mapping.rs:226-227` maps it to `error-edit-apply-failed`), so the variant needs no catalog key unless the ruling asks for a specific message. About 10–20 production lines in `commit.rs` and a test. This step amends `specs/model-editing/spec.md` with the new exception in the list under `:77`, quoted from the ruling, regenerates the model-editing C4 and Mermaid, and checks `docs/traceability.md`. It needs neither step 21 nor step 22.
+- **(iii), refusal, standalone:** in `apply_delete`, before the cascade, for a schema target that hosts an extension (`!install_schema().external()` and the install schema's qualified name equal to the target's name), return a new `CommitError` variant, for example `SchemaHostsExtension { schema, extension }`, with model and history untouched. The existing generic mapping renders it (`confirm_delete` sets `commit_error_message_key` for any non-`Invalid` error, `edit_session_state.rs:4018-4031`; `error_mapping.rs:226-227` maps it to `error-edit-apply-failed`), so the variant needs no catalog key unless the decision asks for a specific message. About 10–20 production lines in `commit.rs` and a test. This step amends `specs/model-editing/spec.md` with the new exception in the list under `:77`, worded as the changed OD-2 decision records it, regenerates the model-editing C4 and Mermaid, and checks `docs/traceability.md`. It needs neither step 21 nor step 22.
 
-**Refused remedies.** Any option other than the ruled one; under (i), routing the extension through `target_exists` or `one_hop`, and adding a variant other than the tenth `DependencyKind`.
+**Refused remedies.** Any option other than the decided one; under (i), routing the extension through `target_exists` or `one_hop`, and adding a variant other than the tenth `DependencyKind`.
 
 **Regression test first.**
 
@@ -1539,11 +1542,11 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
 
 **Documentation.** CHANGE (i): `specs/model-editing/plan.md:49` test-strategy row "impact analyzer + cascade"; `docs/c4/model-editing-c4.md` prose; `docs/c4/model-editing-c4.puml` (the tenth variant); `docs/mermaid/model-editing-diagrams.md` (the dependents note at `:120`); `scripts/check-docs.sh --full`. No traceability move. CHANGE (ii): the same, without the C4 enum edit. (iii): the spec exception, C4, Mermaid, traceability, and `scripts/check-docs.sh --full`.
 
-**Grade:** moderate (the operator's, by category; see OD-2).
+**Grade:** moderate (the session's, executed at the threshold; see OD-2). The commit body carries the six-field record.
 
 **Review must confirm:**
 
-- Only the ruled option was implemented, and the ruling is quoted.
+- Only the decided option was implemented, and the OD-2 record is quoted.
 - Externally flagged extensions are untouched.
 - The dialog discloses every removed extension (i).
 - Undo is exact.
@@ -1552,7 +1555,7 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
 
 ### 20. Apply the joint ruling's external-flag half
 
-**Blocked by:** the joint OD-1/OD-7 ruling, half 1. **Findings:** F08-D1; editing-rename D11. **Depends on:** 3 (same `orchestrator.rs`, under (C) and (A) with the atomic edit), 4, 5, 8, 19 (same `commit.rs`). Step 21 depends on this step and step 22 depends on step 21, so this step lands the generic field-less clause of the banner itself, under (C) and (A) with the atomic edit (the UI remedy below), and step 22 extends it with kind-specific keys.
+**Ruling:** the joint OD-1/OD-7 ruling, half 1, ruled (C); the step is unblocked. **Findings:** F08-D1; editing-rename D11. **Depends on:** 3 (same `orchestrator.rs`, under (C) and (A) with the atomic edit), 4, 5, 8, 19 (same `commit.rs`). Step 21 depends on this step and step 22 depends on step 21, so this step lands the generic field-less clause of the banner itself, under (C) and (A) with the atomic edit (the UI remedy below), and step 22 extends it with kind-specific keys.
 
 **Cause at source.** `semantic.rs:401-411` (variant at `:278-288`); the editor treats the flag as user input (`contradictions.rs:15-20`, `:538-540`) and no create, rename or column edit reclassifies it; seven sites in four files read the stored flag and trust it (`layout/graph.rs:350`; `impact/columns.rs:49`; `rename.rs:467`, `:580`; `rename/checks.rs:138`, `:267`, `:289`). `impact.rs:886` and `:1497` do not: they read impact's own recomputed graph.
 
@@ -1592,7 +1595,7 @@ E11 is the explicit F03 deferral: it cites the ui-state validator's recommendati
 - E3 (column route): a sequence whose `ownedBy` is `sales.t.c` with `external:true` while table `sales.t` lacks `c`; add column `c` through a Column Create, and in a second world through a Table Update;
 - route (a): tick `external` on a present target.
 
-Under (C) and (B), E1, E2, D11 and E3 commit and reload, and are red on the parent. Route (a) reloads under (B); under (C) the flag the draft itself carries is not flipped, so it stays refused by the reader and is closed by step 21. Under (C), a control: a Create of a view whose name equals an FK's `external:true` target leaves the FK external, and the result reloads. The same test records the disagreement with `impact.rs`: the reader resolves the FK as external, and impact's graph, on the importer-wide namespace, resolves it as internal. Further (C) tests: the identity-resolver equality test (an identity resolver rebuilds every entity of a fixture model equal to its input, and only entities with a flipped reference are rebuilt); a flipped FK's owning table is in `changed` and its id is in `changed_diagram_node_ids`; a table Create over an external FK lacking a referenced column returns Rejected with `apply_error_key == Some("error-edit-invalid-elsewhere")`; and, for the draft exception, a table Create whose own constraint ticks `external` on a present target is refused by the reader, not flipped, with a nested constraint id that differs from the top-level drafted table id. If OD-2 was ruled (ii), one further test: deleting `public` over a hosted citext (detached to `external:true`) and then re-creating `public` commits and reloads under (C) and (B) (under (C), citext is internal again after the re-create). Under (A) without the atomic edit, step 21's gate refuses that re-create and step 22's test covers the refusal, so this step carries no re-create test there; under (A) with the atomic edit, the ruling's remedy text names it. Under (B), add one test per consumer site: the diagram draws the edge, a delete of the target lists the FK, a column delete lists the incoming FK, a rename follows the reference, and a rename refusal check (`rename/checks.rs:138`, `:267`, `:289`) sees the present target.
+Under (C) and (B), E1, E2, D11 and E3 commit and reload, and are red on the parent. Route (a) reloads under (B); under (C) the flag the draft itself carries is not flipped, so it stays refused by the reader and is closed by step 21. Under (C), a control: a Create of a view whose name equals an FK's `external:true` target leaves the FK external, and the result reloads. The same test records the disagreement with `impact.rs`: the reader resolves the FK as external, and impact's graph, on the importer-wide namespace, resolves it as internal. Further (C) tests: the identity-resolver equality test (an identity resolver rebuilds every entity of a fixture model equal to its input, and only entities with a flipped reference are rebuilt); a flipped FK's owning table is in `changed` and its id is in `changed_diagram_node_ids`; a table Create over an external FK lacking a referenced column returns Rejected with `apply_error_key == Some("error-edit-invalid-elsewhere")`; and, for the draft exception, a table Create whose own constraint ticks `external` on a present target is refused by the reader, not flipped, with a nested constraint id that differs from the top-level drafted table id. If OD-2 is decided (ii), one further test: deleting `public` over a hosted citext (detached to `external:true`) and then re-creating `public` commits and reloads under (C) and (B) (under (C), citext is internal again after the re-create). Under (A) without the atomic edit, step 21's gate refuses that re-create and step 22's test covers the refusal, so this step carries no re-create test there; under (A) with the atomic edit, the ruling's remedy text names it. Under (B), add one test per consumer site: the diagram draws the edge, a delete of the target lists the FK, a column delete lists the incoming FK, a rename follows the reference, and a rename refusal check (`rename/checks.rs:138`, `:267`, `:289`) sees the present target.
 
 **Driven-range check.**
 
@@ -1614,7 +1617,7 @@ Under (C) and (B), E1, E2, D11 and E3 commit and reload, and are red on the pare
 - (A) without the atomic edit: the `docs/decisions.md` entry and check-docs.
 - No traceability change.
 
-**Grade:** major (the operator's; see OD-1 and OD-7).
+**Grade:** major (the operator's by weight, ruled; see OD-1 and OD-7).
 
 **Review must confirm:**
 
@@ -1626,13 +1629,13 @@ Under (C) and (B), E1, E2, D11 and E3 commit and reload, and are red on the pare
 
 ### 21. Commit-time reader gate, core: refuse a commit the project reader would refuse
 
-**Blocked by:** the joint OD-1/OD-7 ruling (runs on half 2 (a), or on (d) for the routes it names). **Findings:** F08-D3 (free-text references; the schema-delete route is closed by step 19 under every OD-2 option); F08-D1 (the ticking route under (A) or (C)); F08-D2 (residual guard). **Owning contracts:** `specs/model-editing/spec.md:42`, `:48`, `:69`; `specs/model-editing/plan.md:10`, `:12`; `docs/c4/model-editing-c3.puml:43`; ADR-003; ADR-011; ADR-012. **Depends on:** 2, 3, 6 (`visit_entity_ids`), 7, 8, 9, 10, 11, 12, 13, 19, 20.
+**Ruling:** the joint OD-1/OD-7 ruling, half 2, ruled (a); the step is unblocked and runs on (a). **Findings:** F08-D3 (free-text references; the schema-delete route is closed by step 19 under every OD-2 option); F08-D1 (the ticking route under (A) or (C)); F08-D2 (residual guard). **Owning contracts:** `specs/model-editing/spec.md:42`, `:48`, `:69`; `specs/model-editing/plan.md:10`, `:12`; `docs/c4/model-editing-c3.puml:43`; ADR-003; ADR-011; ADR-012. **Depends on:** 2, 3, 6 (`visit_entity_ids`), 7, 8, 9, 10, 11, 12, 13, 19, 20.
 
 **Cause at source.**
 
 - `EditOperationService::apply` composes identifier, uniqueness and contradiction reports (`crates/core/src/editing/commit.rs:190-197`).
 - The contradiction checks resolve FK targets only (`contradictions.rs:385-443`, `:533-555`), treat `external:true` as unchecked (`:15-20`, `:538-540`), and return an empty report for Delete (`:74`).
-- Free-text reference fields accept any text (the default trigger function `{schema}.fn`, `edit_session_state.rs:6445`).
+- Free-text reference fields accept any text (the default trigger function `{schema}.fn`, `edit_session_state.rs:6455`).
 - The reader's pass-2 rules live in `validate_assembled_project` (`semantic.rs:725-732`), which returns the first failure; `ProjectSemanticError` has 14 variants, of which pass 2 returns 5.
 
 **Sizing tiers.**
@@ -1711,7 +1714,7 @@ Required:
 - `scripts/check-docs.sh --full`.
 - No traceability move; no `AGENTS.md` or README change.
 
-**Grade:** major (the operator's; see OD-1 and OD-7). The commit body quotes the ruling and states the residual risk: the gate turns itself off on an already-invalid model, all-or-nothing, and its refusal set equals the reader's for the pass-2 families only.
+**Grade:** major (the operator's by weight, ruled; see OD-1 and OD-7). The commit body quotes the ruling and states the residual risk: the gate turns itself off on an already-invalid model, all-or-nothing, and its refusal set equals the reader's for the pass-2 families only.
 
 **Review must confirm:**
 
@@ -1724,7 +1727,7 @@ Required:
 
 ### 22. Commit-time reader gate, UI: a message for every refusal the editor cannot render
 
-**Blocked by:** the joint OD-1/OD-7 ruling (runs whenever step 21 runs). **Findings:** F08-D3 (rendering); `specs/model-editing/spec.md:42` ("a specific message"). **Depends on:** 21; and 20 when it landed the generic clause (under (C) or (A) with the atomic edit).
+**Ruling:** the joint OD-1/OD-7 ruling, half 2, ruled (a); the step is unblocked and runs because step 21 runs. **Findings:** F08-D3 (rendering); `specs/model-editing/spec.md:42` ("a specific message"). **Depends on:** 21; and 20 when it landed the generic clause (under (C) or (A) with the atomic edit).
 
 **Cause at source.**
 
@@ -1766,7 +1769,7 @@ Required:
 
 **Documentation.** The two catalog keys (one under (B)), with the i18n completeness gate; `docs/reference/translations.md` does not enumerate `error-edit-*` keys at HEAD, so it is verified and not edited.
 
-**Grade:** moderate; executed only as part of the joint ruling.
+**Grade:** moderate; executed as part of the ruled joint question.
 
 **Review must confirm:**
 
@@ -1777,7 +1780,7 @@ Required:
 
 ### 23. Property test: validity oracle through the real reader, over a wider generator
 
-**Blocked by:** the joint OD-1/OD-7 ruling (runs as written on half 2 (a); on any other ruling the coordinating session rewrites the step against the ruling before execution, and the executor does not improvise). **Findings:** F08-D4 (editing-side oracle). **Owning contracts:** `docs/standards/TESTING.md`; `specs/model-editing/spec.md:48`. **Depends on:** 19, 20, 21.
+**Ruling:** the joint OD-1/OD-7 ruling, half 2, ruled (a); the step is unblocked and runs as written. (On any other ruling the coordinating session would rewrite the step against that ruling before execution, and the executor does not improvise.) **Findings:** F08-D4 (editing-side oracle). **Owning contracts:** `docs/standards/TESTING.md`; `specs/model-editing/spec.md:48`. **Depends on:** 19, 20, 21.
 
 **Cause at source.** `crates/core/src/editing/proptest_validity.rs:603-639` `assert_saveable` checks JSON Schema validity plus its own walk (`:369-430`). The walk skips external flags, `installSchema`, `constraintTable` and ids, never calls `load_project`, and runs 32 cases (`:1043`) whose generator never reaches the F08 shapes.
 
@@ -1797,7 +1800,7 @@ Required:
   - a trigger create with the function present, absent, or named only by a procedure;
   - a constraint trigger FROM a view;
   - a schema create named like an external reference, a table create onto an external FK's target, and a column add onto an external `ownedBy` target;
-  - a schema delete hosting an extension, with the oracle expecting the outcome OD-2 ruled (removal, detach or refusal); under (i), step 19 already added the extension-create step and threaded the extensions through `entity_exists`, and this step widens the arms, and under (ii) or (iii) this step adds them;
+  - a schema delete hosting an extension, with the oracle expecting the outcome OD-2 decided (removal, detach or refusal); under (i), step 19 already added the extension-create step and threaded the extensions through `entity_exists`, and this step widens the arms, and under (ii) or (iii) this step adds them;
   - a duplicate-id create.
 - Rejected operations must leave state untouched.
 - Raise the case count to at least 256 and commit the persisted seeds.
@@ -1823,7 +1826,7 @@ Required:
 
 ### 24. Apply the joint ruling's Save disposition
 
-**Blocked by:** the joint OD-1/OD-7 ruling. The CHANGE arm runs on half 2 (c), or (d) naming Save; the KEEP arm runs otherwise. **Findings:** F08-D3 (the last loadable state on disk). **Depends on:** 14 (same file); 18; 21 when it has run.
+**Ruling:** the joint OD-1/OD-7 ruling, half 2, ruled (a); the step is unblocked and its KEEP arm runs. (The CHANGE arm would run on half 2 (c), or (d) naming Save, and does not run.) **Findings:** F08-D3 (the last loadable state on disk). **Depends on:** 14 (same file); 18; 21 when it has run.
 
 **Cause at source.** `crates/app/src/project_service.rs:551-554`: `save_blocking` calls `write_project` and then `adapter_fs::save_project`, with no semantic pass, so an unloadable edit overwrites the last loadable state (`project.json` D2 drove `write_project` then `load_project`; the overwrite through `save_project` is established by reading).
 
@@ -1868,13 +1871,13 @@ Required:
 
 ### 25. Record the OD-6 KEEP for read-only directories with a recovery artifact, and pin the kept behavior
 
-**Blocked by:** OD-6 (runs only on KEEP). **Findings:** F02-RO; the surviving `recovery.rs:104` mutant; fs D1. **Depends on:** 18. It lands as soon as OD-6 is ruled and step 18 has landed, without waiting for the joint question; if another `docs/decisions.md` append is in flight, the two land one after the other, each at the end of the file.
+**Decision:** OD-6, the session's (graded Minor), executing the recommendation: KEEP. **Findings:** F02-RO; the surviving `recovery.rs:104` mutant; fs D1. **Depends on:** 18. It lands as soon as step 18 has landed, without waiting for the joint question. **Stop condition:** if the measured reach exceeds `moderate` (any production code, or a change beyond the four files), stop without committing and return the decision to the operator; if another `docs/decisions.md` append is in flight, the two land one after the other, each at the end of the file.
 
-**Cause at source.** `crates/adapter-fs/src/load.rs:107-109`; `crates/adapter-fs/src/recovery.rs:37-51`, `:102-104`, `:131-132`, `:159`. The kept behavior is `docs/reference/model-files.md:9` ("Recovery failures retain the journal and refuse to consume a partial file set, reporting the exact failing path through the adapter's existing I/O errors") applied to a directory recovery cannot write; `specs/project-save-load/spec.md:43` ("remains fully loadable") is in tension with it. The ruling is on that qualification of an approved acceptance criterion, not only on the dialog.
+**Cause at source.** `crates/adapter-fs/src/load.rs:107-109`; `crates/adapter-fs/src/recovery.rs:37-51`, `:102-104`, `:131-132`, `:159`. The kept behavior is `docs/reference/model-files.md:9` ("Recovery failures retain the journal and refuse to consume a partial file set, reporting the exact failing path through the adapter's existing I/O errors") applied to a directory recovery cannot write; `specs/project-save-load/spec.md:43` ("remains fully loadable") is in tension with it. The decision covers that qualification of an approved acceptance criterion, not only the dialog.
 
 **Sizing tiers.**
 
-1. Accept — the ruling; but with no record, `model-files.md:9` and `spec.md:43` keep contradicting the code and `recovery.rs:104` stays unpinned.
+1. Accept — the decision; but with no record, `model-files.md:9` and `spec.md:43` keep contradicting the code and `recovery.rs:104` stays unpinned.
 2. Product or UX — not applicable: the error already names the path, and a code change reopens the recovery path.
 3. A register entry, one reference sentence, one spec clause and tests in an existing module — sufficient.
 4. Step 26.
@@ -1883,14 +1886,14 @@ Required:
 
 - the heal, per artifact kind, on media that cannot be chmod'ed: copy a non-writable directory to a writable location and load the copy.
   - A stale preparing directory: the copy loads with the original content.
-  - A committed unretired journal: assert that the loaded content equals the NEW file set. Commit detection compares the manifest inode with the journal's recorded inode (`recovery.rs:131-132`), and a copy has new inodes, so recovery is predicted to treat the journal as uncommitted and roll the copy back to the OLD set. If the copy rolls back to OLD, the copy heal is not valid for this kind: write the heal as "make the directory writable (chmod or a read-write remount)", state in the entry and in `model-files.md` that copying a directory that holds a committed journal rolls the copy back to the previous save, and return the decision to the operator, because read-only media then has no lossless exit, which is the CHANGE arm's case (step 26);
+  - A committed unretired journal: assert that the loaded content equals the NEW file set. Commit detection compares the manifest inode with the journal's recorded inode (`recovery.rs:131-132`), and a copy has new inodes, so recovery is predicted to treat the journal as uncommitted and roll the copy back to the OLD set. If the copy rolls back to OLD, the copy heal is not valid for this kind: write the heal as "make the directory writable (chmod or a read-write remount)", state in the entry and in `model-files.md` that copying a directory that holds a committed journal rolls the copy back to the previous save, and re-derive the decision from that measured state and grade it again: read-only media then has no lossless exit, which is the CHANGE arm's case (step 26), graded moderate and the session's once an independent pass has verified it; the decision returns to the operator only if its measured reach exceeds `moderate`;
 - the rendered message: drive a load of such a directory through the application and confirm that the dialog shows the artifact path (`project_wiring.rs:265-277` builds the detail; `en.ftl:49` interpolates it).
 
-If the rendered message does not show the path, stop and report: the KEEP's justification changes, and the decision returns to the operator.
+If the rendered message does not show the path, stop and report: the KEEP's justification changes, and the decision is re-derived from the measured state and graded again (above `moderate` it returns to the operator).
 
 **Remedy.**
 
-- (1) The `docs/decisions.md` entry `readonly-recovery-artifact`, appended alone, exactly as ruled, with the six fields, the tension between `model-files.md:9` and `specs/project-save-load/spec.md:43`, and the heal as verified. It does not claim the directory is untouched on refusal: `remove_preparing` may already have deleted staged children of the preparing directory, and an uncommitted journal may already have restored `schemas/*` before failing at the root. It states that no public file is lost and that the retry is safe. It records the dialog copy (`en.ftl:49`) as a reported-not-scheduled item, out of scope of KEEP, unless the ruling brings it in.
+- (1) The `docs/decisions.md` entry `readonly-recovery-artifact`, appended alone, exactly as the OD-6 record states it, with the six fields, the tension between `model-files.md:9` and `specs/project-save-load/spec.md:43`, and the heal as verified. It does not claim the directory is untouched on refusal: `remove_preparing` may already have deleted staged children of the preparing directory, and an uncommitted journal may already have restored `schemas/*` before failing at the root. It states that no public file is lost and that the retry is safe. It records the dialog copy (`en.ftl:49`) as a reported-not-scheduled item, out of scope of KEEP, unless a later decision brings it in.
 - (2) `docs/reference/model-files.md:9`: narrow the phrase "refuse to consume a partial file set", and state that recovery, including discarding an unpublished preparing directory and retiring a committed journal, needs write access; a non-writable directory that still holds a private artifact is refused, naming the artifact, until it is writable again (or, for each artifact kind where the verification above held, until it is copied to a writable location: the verified wording). The sentence is conditional on an artifact remaining, because a clean read-only directory still loads. `:7` is unchanged.
 - (3) `specs/project-save-load/spec.md:43`: one qualifying clause, so that the criterion reads as holding for a directory recovery can write.
 - (4) Three tests in the `crates/adapter-fs/src/save.rs` test module, which drives `load_project` and holds `running_as_root` (`:760`) and the 0555-then-0755 pattern (`:794`, `:802`, `:839`, `:843`); `interrupt_after_replacement` (`recovery.rs:301`, `pub(super)`) is reachable there. Each restores 0755 before asserting, so the temporary directory drops cleanly, and each skips when running as root. For (a) and (b), assertions check the `LoadProjectError::ReadFile` variant and the artifact path, never OS message text.
@@ -1916,7 +1919,7 @@ If the rendered message does not show the path, stop and report: the KEEP's just
 
 **Review must confirm:**
 
-- The six fields match the ruling, and the heal and message wording are the verified ones.
+- The six fields match the OD-6 record, and the heal and message wording are the verified ones.
 - The entry and the reference text do not claim the directory is untouched on refusal.
 - The reference text and the spec clause agree with the code.
 - The tests restore permissions and skip as root, and (c) asserts the preparing directory is gone.
@@ -1925,15 +1928,15 @@ If the rendered message does not show the path, stop and report: the KEEP's just
 
 ### 26. Apply the OD-6 CHANGE: load a complete set in a non-writable directory with a discardable or committed artifact
 
-**Blocked by:** OD-6 (runs only on CHANGE). **Findings:** F02-RO. **Depends on:** 18; like step 25, it lands as soon as OD-6 is ruled and step 18 has landed.
+**Decision:** OD-6 re-derived to CHANGE (runs only on CHANGE); graded moderate, hence the session's once an independent pass has verified it and its reach is confirmed at or below `moderate`, and the operator's above it. **Findings:** F02-RO. **Depends on:** 18; like step 25, it lands as soon as step 18 has landed.
 
 **Cause at source.** As in step 25.
 
 **Sizing tiers.**
 
-1. KEEP — rejected by the ruling.
-2. Product or UX — rejected by the ruling: the error text already tells the user what to do.
-3. The KEEP path — rejected by the ruling.
+1. KEEP — rejected by the re-derived decision.
+2. Product or UX — rejected by the re-derived decision: the error text already tells the user what to do.
+3. The KEEP path — rejected by the re-derived decision.
 4. A `RecoveryMode::{Save, Load}` parameter — required. In Load mode:
    - a `PermissionDenied` or `ReadOnlyFilesystem` failure of `remove_preparing` is skipped with a WARN naming the path;
    - for a committed journal (manifest inode match, `recovery.rs:131-135`), the same failures of `retire` are skipped with a WARN;
@@ -1968,7 +1971,7 @@ Also re-run the chained-SIGKILL campaign (reviewers' reported figure: 4,800 kill
 
 **Documentation.** `docs/reference/model-files.md`; `specs/project-save-load/plan.md:18`; `docs/c4/project-save-load-c3.puml`; `docs/mermaid/project-save-load-diagrams.md`; `scripts/check-docs.sh --full`. No traceability change.
 
-**Grade:** moderate (the operator's ruling; executed as ruled).
+**Grade:** moderate (the session's, executed at the threshold as re-derived; the commit body carries the six-field record).
 
 **Review must confirm:**
 
@@ -1980,28 +1983,28 @@ Also re-run the chained-SIGKILL campaign (reviewers' reported figure: 4,800 kill
 
 ## Reported, not scheduled
 
-Minor findings outside must-fix. No repair step. Step 18 records one `docs/decisions.md` entry per heading, of the kind stated.
+Minor findings outside must-fix. No repair step. Step 18 records one `docs/decisions.md` entry per heading. Each is a finding left unscheduled: a session deferral, graded by what its recommendation changes, which is nothing (Low, unless the entry states another grade). Where an entry states a grade above `moderate` for scheduling its repair (E4, E9), that scheduling is the operator's by weight. Where an entry states that its repair is not graded here (E2, E7, E8, E20), a proposal to schedule it gets its own graded decision.
 
 - **E1 — Rename and delete tokenizer class (session deferral).**
   - F05-D6 and F06 D-7: Unicode case folding where PostgreSQL folds ASCII only (`rename/checks.rs:827`).
   - F06 D-5 and D-6: type and function-name tokens, and punctuation tokens, match the deleted column (`rename/checks.rs:414-416`, `:828-831`).
   - editing-sequence D2, D3 and missed items: the `to_regclass` false positive; missed hand-typed regclass spellings; the late-binding `::text` false positive; the Unicode fold (`rename/checks.rs:386-410`); `U&` identifiers and numeric escapes are not decoded.
-- **E2 — Malformed-SQL rename lockout (carried to the operator).** Malformed SQL anywhere in the model refuses every table, column and schema rename whose detection lists are non-empty (`rename/checks.rs:349-351`, `:412-413`). It is a lockout in the class the 909e373 ruling kept out of the column-removal walk. Step 11 does not widen it.
+- **E2 — Malformed-SQL rename lockout (session deferral).** Malformed SQL anywhere in the model refuses every table, column and schema rename whose detection lists are non-empty (`rename/checks.rs:349-351`, `:412-413`). It is a lockout in the class the 909e373 ruling kept out of the column-removal walk. Step 11 does not widen it. Grade of the deferral: Low, because nothing changes. Scheduling the repair would change the refusal set of every rename. This plan does not grade it; a proposal to schedule it gets its own graded decision (step 11, which changes the refusal set of every schema rename, is graded moderate).
 - **E3 — Rename rewrite coverage (session deferral).**
   - F05-D7: untested rewrite branches (`rename.rs:474-482`, `:633`, `:457`), and a dead dependencies rewrite (`rename.rs:311-314`, `:334-337`).
   - F05-D9: a quoted partition-key column cannot be renamed; the refusal is precise.
-- **E4 — Column-delete dependents not reported (carried to the operator).** What a column delete removes is product behavior.
+- **E4 — Column-delete dependents not reported (session deferral).** What a column delete removes, and what its dialog lists, is user-visible. Grade of the deferral: Low, because nothing changes. Scheduling the repair is the operator's by weight, graded major on the register's own grade for the sibling CHANGE (`partition-column-delete-cascade`, which adds dialog rows to a column delete): a repair of that reach is above `moderate`.
   - F06 D-8 and MISSED-3: views, matviews and cross-table RLS reading the deleted column are neither reported nor removed (`columns.rs:28`, `:84`).
   - F06 MISSED-2: deleting an INCLUDE-only column removes the constraint but keeps dependent incoming FKs (`impact.rs:1325-1332`).
 - **E5 — Delete coverage gaps (session deferral).**
   - F06 D-10: the removed-sibling chain; the service-level compound incoming FK with undo.
   - editing-sequence D6(b): passing the sequence's schema instead of the column's schema as the unqualified-name scope in `sequence_defaults::collect` survives every core test; no committed table, column or schema delete test carries a cross-schema `nextval` default.
 - **E6 — Partition-key residue of step 13 (session deferral).** Decorated elements (`COLLATE`, opclass; unverified), hand-typed mixed-case bare entries, and the raw-versus-SQL spelling ambiguity.
-- **E7 — Default trigger draft function (carried to the operator).** The default names `{schema}.fn` (`edit_session_state.rs:6445`). Under a joint ruling that adopts the commit gate, an untouched confirm is refused at `function`. A better default is a UX choice.
-- **E8 — Message quality (carried to the operator).**
-  - The UnsupportedRename message shows the raw entity id (`crates/ui/resources/i18n/en.ftl:326`; `edit_session_state.rs:7442-7445`), with a false positive on an output alias.
+- **E7 — Default trigger draft function (session deferral).** The default names `{schema}.fn` (`edit_session_state.rs:6455`). Under the ruled commit gate, an untouched confirm is refused at `function`. A different default changes what the editor offers. Grade of the deferral: Low, because nothing changes. This plan does not grade a different default; a proposal to schedule it gets its own graded decision.
+- **E8 — Message quality (session deferral).** Grade of the deferral: Low, because nothing changes. This plan does not grade the repairs; a proposal to schedule one gets its own graded decision.
+  - The UnsupportedRename message shows the raw entity id (`crates/ui/resources/i18n/en.ftl:326`; `edit_session_state.rs:7452-7455`), with a false positive on an output alias.
   - Load-time semantic errors render one generic key with English detail (`crates/app/src/project_wiring.rs:265-277`), so pt-BR users see English.
-- **E9 — Reader invariants the reference does not define (carried to the operator).** project D5: the reader checks neither name-level uniqueness nor a table's own column lists (`semantic.rs:297-304`, `:344-392`). Adding either is a model-file contract decision.
+- **E9 — Reader invariants the reference does not define (session deferral).** project D5: the reader checks neither name-level uniqueness nor a table's own column lists (`semantic.rs:297-304`, `:344-392`). Adding either is a model-file contract change. Grade of the deferral: Low, because nothing changes. Scheduling either is the operator's by weight: it changes a published file-format contract, the kind of change the plan prices above `moderate` where it arises (option (B) of the joint OD-1/OD-7 block).
 - **E10 — Migration and uncalled code (session deferral).**
   - Projects saved with a procedure-shadowed trigger function written as `external:false` stay refused until re-imported or hand-edited; no migration.
   - Two further families of saved project stay refused and no step repairs them: a project saved after deleting a schema that hosts an extension while the extension's `installSchema` stayed internal (the reader returns `MissingInternalReference` naming `manifest.json /extensions/0/installSchema`), and a project saved after creating a schema, or a table, over an `external:true` reference (the reader returns `ExternalReferenceTargetsProject` naming the reference's pointer, for example `manifest.json /extensions/0/installSchema`). The refusal names the path; the exit is hand-editing that file (point the reference at a present target, or set its `external` flag to match the project). Nothing is lost: the files are intact. Accepted with this recorded line.
@@ -2028,37 +2031,42 @@ Minor findings outside must-fix. No repair step. Step 18 records one `docs/decis
   - (c) `docs/decisions.md` is absent from `AGENTS.md`'s repository table (a keep-current edit).
   - (d) The `en.ftl:244-245` and `pt-BR.ftl:207` comments name a removed undo control.
 - **E19 — Production `lock().unwrap()` (session deferral).** audit defect 7: `crates/adapter-pg/src/gateway/session.rs:139`, `:149`.
+- **E20 — Unplanned items left unscheduled (session deferral).** Every item of "Unplanned items" that the section does not keep with the operator and does not point to an existing entry. Grade of the deferral: Low, because nothing changes. This plan does not grade their repairs; a proposal to schedule any of them gets its own graded decision.
 
-No entry: project D6 (imprecise `semantic.rs` ranges in `docs/decisions.md:114`, `:197`), ui-state D6 (a whole-tree reset on every edit, pre-existing), ui-state D9 (a no-op confirm pushes an undo step, spec-sanctioned) and ui-lifecycle F04-a (an edit made during the prompt's in-flight save is lost on replacement, pre-existing) were ruled over-flagged. F05-D15 (a stale test comment at `edit_session_state.rs:7542-7548`) is corrected by step 11.
+No entry: project D6 (imprecise `semantic.rs` ranges in `docs/decisions.md:114`, `:197`), ui-state D6 (a whole-tree reset on every edit, pre-existing), ui-state D9 (a no-op confirm pushes an undo step, spec-sanctioned) and ui-lifecycle F04-a (an edit made during the prompt's in-flight save is lost on replacement, pre-existing) were ruled over-flagged. F05-D15 (a stale test comment at `edit_session_state.rs:7584-7589`) is corrected by step 11.
 
-## Operator decisions not planned
+## Unplanned items
 
-Adjacent or pre-existing items that belong to the operator. This plan carries them; no step touches them.
+Adjacent or pre-existing items. No step touches them. Three kinds, by who decides:
+
+- **The operator's, and recorded when ruled.** Items that are the security surface or graded above `moderate`: the symlink item (fs D4), the free-text `partitionKey` authoring item, the string-literal convention item (graded major), and the red dependency-currency gate, which is reported as it stands and never forced.
+- **Already recorded.** Items that point to an existing `docs/decisions.md` entry, and the last item, which lists the entries the register already holds. Scheduling a repair follows that entry's own grade of its CHANGE (for `partition-column-delete-cascade`, major, the operator's by weight).
+- **The session's deferral, recorded in E20.** Every other item is left unscheduled by the session, which is a decision that changes nothing (Low), and step 18 records it in entry E20. This plan does not grade their repairs. A proposal to schedule one gets its own graded decision: the session's at `moderate` or below, the operator's above it or where the repair touches the security surface, money or `AGENTS.md`. The routine-comment drift states its own size, comment-only.
 
 - **Canvas never mounting after a live import** (ui-state D1 = ui-lifecycle ADJ-1). `schemaNames` publishes before `rebuild_diagram_tabs` (`workspace_model.rs:648`, `:653`; `SchemaWorkspace.qml:319`). Also, after a replacement the tab-0 canvas binds to a retired controller (`SchemaWorkspace.qml:357`, `:359`; `diagram_layout_controller.rs:852-853`).
 - **Import over an open saved project** keeps the old directory, so a plain Save overwrites it, and there is no prompt (ui-state D2 = ui-lifecycle F04-b; `project_service.rs:274-285`; `main.qml:281`). This interacts with the Save disposition of the joint OD-1/OD-7 ruling.
 - **Re-import never merges and discards every saved position** (`crates/core/src/reverse_engineering.rs:61`; `bootstrap.rs:425-431`; reverse-engineering spec `:47`).
-- **A layout missing a table's position** loads with that table undrawn (ui-lifecycle ADJ-2; `diagram_layout_controller.rs:1263-1269`; `diagram_canvas_state.rs:971-981`), against `specs/diagram-layout/spec.md:47`, `:82`. No step repairs it; step 17's stop condition returns it to the operator if the driven range reaches it.
+- **A layout missing a table's position** loads with that table undrawn (ui-lifecycle ADJ-2; `diagram_layout_controller.rs:1263-1269`; `diagram_canvas_state.rs:971-981`), against `specs/diagram-layout/spec.md:47`, `:82`. No step repairs it; step 17's stop condition returns it to the coordinating session for grading if the driven range reaches it, and the repair is the operator's only if that grade is above `moderate`.
 - **The namespace-blind impact graph** (F06 D-9 = editing-sequence D1). `impact.rs:903-957`, `:1289-1314`, `:1401-1411`: deleting a function removes a same-named relation's FKs and views, and deleting a sequence or table removes the triggers of a same-named trigger function. There is no decisions entry for it.
 - **The renaming-refusal class** on a column named by its own table's PK, unique constraint, index or self-FK (909e373; editing-rename D14).
 - **The dotted-identifier class** (`docs/reference/model-files.md:200`, an unescaped dot join). F06 D-1, D-3 and MISSED-4 (`impact.rs:1097-1110`, `:1259-1270`); `contradictions.rs:557-572`; `edit_session_state.rs:4995-4999`; F05-D5 (a dotted-identifier FK rewrite onto a table literally named `t.c`, `rename.rs:139-157`, `:579-588`); F05-D12; editing-sequence D7 (deleting a sequence literally named `t.c` detaches an unrelated owned sequence); the column-key overlap of the importer's `Relation` namespace; the collision-world residue of step 12. The choice is to escape the format (a shape change), forbid `.`, or accept.
 - **Schema rename or create accepting `/` or `\`**, which `write_project` refuses (F05-D10; `crates/core/src/editing/validation.rs:173-183` against `crates/core/src/project/manifest.rs:123-129`).
 - **A schema name containing a newline** saves but fails the manifest path pattern on load (fs D6; `docs/reference/manifest.schema.json:37`).
 - **The Partition entry point** requires the parent in the partition's own schema (F05-D13; `apply.rs:1475-1494`).
-- **Renaming an inherited column directly on a partition** is accepted where PostgreSQL refuses (`apply.rs:609-630`, `:1347`). It belongs with the partition column coupling recorded in `docs/decisions.md` as `partition-column-delete-cascade`, whose CHANGE is the operator's in the stage that lands a column-delete control.
+- **Renaming an inherited column directly on a partition** is accepted where PostgreSQL refuses (`apply.rs:609-630`, `:1347`). It belongs with the partition column coupling recorded in `docs/decisions.md` as `partition-column-delete-cascade`, whose CHANGE is the operator's by weight (the entry grades it major) in the stage that lands a column-delete control.
 - **A parent column rename does not rename partition columns** (F05-D8; `rename.rs:141-165`). The same coupling, recorded as `partition-column-delete-cascade`.
-- **Free-text `partitionKey` authoring** accepts unbalanced quotes (`edit_session_state.rs:1967-1974`). It is deferred to ddl-generation task 13 by partitionkey-empty-residue, and it is security surface when the DDL emitter lands.
+- **Free-text `partitionKey` authoring** accepts unbalanced quotes (`edit_session_state.rs:1977-1984`). It is deferred to ddl-generation task 13 by partitionkey-empty-residue, and it is security surface when the DDL emitter lands, which makes it the operator's.
 - **editing-sequence D5.** `DROP SEQUENCE ... CASCADE` drops domains, columns, functions and constraints that name the sequence, rather than detaching them (`crates/core/src/editing/impact/sequence_defaults.rs:26-50`).
-- **fs D4 (security surface).** Load and save refuse symbolic-link project files (`recovery.rs:66-99`), with no recorded decision, although `specs/project-save-load/spec.md:11` supports externally edited files.
+- **fs D4 (security surface, the operator's).** Load and save refuse symbolic-link project files (`recovery.rs:66-99`), with no recorded decision, although `specs/project-save-load/spec.md:11` supports externally edited files.
 - **Model-file string-literal convention.** Whether introspection pins `standard_conforming_strings=on` (`crates/adapter-pg/src/gateway/config.rs:53`; `docs/reference/model-files.md:119-128`; ADR-008).
   - Recommendation: CHANGE — add the option and state the convention in `docs/reference/model-files.md` and ADR-008.
-  - Grade: major. It is product behavior, and it reaches every session, as the search_path pin (9c8c11a) did.
+  - Grade: major, on reach: it changes recorded model text and the setting of every session, as the search_path pin (9c8c11a) did. Above `moderate`, so the decision is the operator's by weight.
   - The re-apply consequence is deduced and not driven. Step 1 is correct either way.
 - **F12-A1.** `routines::split_default_expressions` mis-splits defaults that call quoted comma- or paren-bearing function names (`crates/adapter-pg/src/introspection/routines.rs:313-360`).
 - **F12-A2.** `triggers::extract_when_expression` finds ` WHEN (` with a quote-unaware search (`triggers.rs:308-311`).
 - **F12-A3.** `reconstruct_partitioning` compares raw entries. Its quoted half is step 13.
 - **The routine-comment drift of F12-D1** (`routines.rs:71-90`, `:311-312`). Comment-only; not folded into step 1.
-- **Dependency currency gate 5 is red** at HEAD: a yanked `yoke-derive 0.8.3`, 17 patch updates, and about 80 minor or major updates past grace. It is reported as it stands, never forced, and it blocks READY until the operator acts.
+- **Dependency currency gate 5 is red** at HEAD (the operator's): a yanked `yoke-derive 0.8.3`, 17 patch updates, and about 80 minor or major updates past grace. It is reported as it stands, never forced, and it blocks READY until the operator acts.
 - **Everything recorded in `docs/decisions.md`** (container-test-hang, data-type-qualification-scope, partitionkey-empty-residue, partition-key-delete-disclosure, partition-column-delete-cascade, partition-key-expression-entry-on-column-delete). Untouched.
 
 ## Verification and closeout
@@ -2067,7 +2075,7 @@ Adjacent or pre-existing items that belong to the operator. This plan carries th
   - The reviewer is spawned fresh with the step's diff or commit range, this plan's step text, and the owning spec, plan and tasks.
   - The validator is spawned fresh after the reviewer, with the reviewer's findings and repository access. It re-drives inputs; it does not only read the diff.
   - The coordinating session synthesizes, records the six-field decision in the commit body, and commits the step alone.
-  - Documentation-only steps and arms (step 18; the KEEP arm of option (A) in step 20; the KEEP arm of step 24) take the operator-and-session review path and `scripts/check-docs.sh --full`, not the production cascade. The (iii) arm of step 19 adds one production branch and one `CommitError` variant in `commit.rs`, so it runs the cascade. Step 25 adds tests, so it runs the cascade.
+  - Documentation-only steps and arms (step 18; the KEEP arm of step 24) take the operator-and-session review path and `scripts/check-docs.sh --full`, not the production cascade. The decided arm (ii) of step 19 adds one production branch in `commit.rs`, and the ruled arm (C) of step 20 adds production code in the core and the editor, so both run the production cascade. Step 25 adds tests, so it runs the cascade. Arms that do not run under the decisions and the ruling (the (i) and (iii) arms of step 19, the (A) and (B) arms of step 20 including the KEEP arm of option (A), and step 26 unless the OD-6 decision is re-derived to CHANGE) take the path their content calls for if they are ever chosen: the production cascade for any arm that changes production code, and the documentation path for a KEEP arm.
 - **Driving, not reading.** A repair that replaces a refusal, adds a refusal, or rewrites a stored value is verified by driving its input range with the step's named independent oracle, and by beating the step's case count. A test that pins only the reported example does not verify a step. The validator reproduces the red run against the parent and kills the step's listed mutations. Each mutation run ends with `git diff` empty.
 - **Build isolation.**
   - Every executor, reviewer, validator and re-verifier builds in its own private worktree and its own `CARGO_TARGET_DIR`. A target directory shared between worktrees serves one agent's mutated build to another, because path-crate artifact hashes are workspace-relative. Results produced in a shared target while another worktree mutated sources are discarded and re-run.
@@ -2089,7 +2097,7 @@ Adjacent or pre-existing items that belong to the operator. This plan carries th
   - its killed mutations;
   - its documentation, diagram and traceability changes under the amendment protocol;
   - that no step touched a file outside its list, and that no `Cargo.toml` or `Cargo.lock` changed;
-  - that every blocked step ran only after its operator decision was ruled, with the ruling quoted;
+  - that every step that executes the ruled joint question (steps 20–24) quotes the ruling, and that every session-decided step (19, 25, and 26 if it runs) records its six-field decision in its commit body with its grade and its measured reach;
   - that the `docs/decisions.md` appends landed one commit each, newest last, with the docs lint clean before each;
   - that steps 12 and 21 together leave no refusal the independent oracle would not make, outside the recorded collision worlds;
   - that no step contains an interim refusal that a later ruled step removes;
