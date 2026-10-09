@@ -1702,3 +1702,50 @@ them is not a decision yet and does not belong here.
   production change confined to `unrendered_invalid_key`, a new
   `fieldless_refusal_key` and one assignment in `confirm_delete`. The remedies'
   grades are estimates and were not built.
+
+## `import-wizard-cancel-race-flake`
+
+- **Decision** — whether to schedule the repair of an intermittent failure of
+  `the_wizard_flow_covers_success_blocked_cancel_and_step0_fallback_scenarios`
+  in `crates/ui/tests/import_wizard_qml.rs`, or to leave it unscheduled.
+- **How things stand** — the cancel scenario asserts that `resultKind` is
+  `cancelled` after `cancelImport()` and a late outcome. In one of three
+  full-workspace nextest runs it read `success`; in eight isolated runs it
+  passed every time. The failure is a real race in the product, not only in
+  the test. No entry records it, and the test is unchanged.
+- **Why they stand that way** — the cancellation guard is a per-attempt token
+  checked in `ImportWizardState::start_import` at
+  `crates/ui/src/import_wizard_state.rs:382`, on the thread that delivers the
+  outcome. `ImportWizardBridge::cancel_import`
+  (`crates/ui/src/import_wizard.rs:523`) invalidates the token on the Qt
+  thread. Between the two sits the closure that `on_complete` queues onto the
+  Qt thread (`crates/ui/src/import_wizard.rs:455-456`), and that closure does
+  not re-check the token. An outcome that passes the check before the cancel
+  and runs after it therefore emits `importSucceeded`, and
+  `ImportWizard.qml`'s `onImportSucceeded` (line 255) overwrites the
+  `cancelled` result that `cancelTheImport` (line 210) set, and the retained
+  workspace model is replaced by the late import. A user can reach this
+  window by pressing Cancel as the extraction finishes. The test widens the
+  window: its background thread delivers after a fixed 60 ms sleep, and the
+  cancel runs through `Qt.callLater`, so on a loaded machine the two land on
+  either side of the token check. The unit tests in `import_wizard_state.rs`
+  cannot see it, because they drive the token on one thread.
+- **Recommendation** — KEEP: nothing changes, and the repair is not scheduled
+  here; scheduling it is a separate graded decision not taken here. KEEP is
+  not a claim that the race is harmless: it is a product defect with a narrow
+  window. The repair is to re-check the attempt token inside the queued
+  closure on the Qt thread, before it touches the bridge or the workspace
+  model, with a regression test that queues the outcome, cancels, then runs
+  the queue and asserts no `importSucceeded` and an untouched workspace model.
+  Its grade is minor: one guard in one closure in `crates/ui`, plus a test,
+  with no persisted shape, no QML file, no other crate and no spec change.
+  That grade is an estimate and was not built.
+- **Grade** — low: leaving the flake unscheduled changes nothing.
+- **Where verified** — read at source in `crates/ui/tests/import_wizard_qml.rs`
+  (`scenario_cancel`, `FakeIntrospector::drain_extract`),
+  `crates/ui/src/import_wizard_state.rs` (`start_import`,
+  `invalidate_import_attempt`), `crates/ui/src/import_wizard.rs`
+  (`start_import`, `cancel_import`) and `crates/ui/qml/ImportWizard.qml`
+  (`cancelTheImport`, `onImportSucceeded`). The interleaving was derived from
+  the code and the observed 1-of-3 failure and was not reproduced
+  deterministically; the grade of the repair is an estimate.
