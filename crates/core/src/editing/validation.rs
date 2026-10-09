@@ -33,7 +33,7 @@ mod uniqueness;
 
 pub use contradictions::validate_contradictory_definitions;
 pub use field_path::FieldPath;
-pub(in crate::editing) use uniqueness::input_argument_types;
+pub(crate) use uniqueness::input_argument_types;
 pub use uniqueness::validate_name_uniqueness;
 
 /// PostgreSQL `NAMEDATALEN` - 1: the maximum identifier length in bytes.

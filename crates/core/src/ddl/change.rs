@@ -1,5 +1,6 @@
 //! Change-set types and pairwise [`diff`] of schemas, tables, columns,
-//! constraints, and indexes (`specs/ddl-generation/tasks.md` tasks 2–3).
+//! constraints, indexes, triggers, views, materialized views, functions,
+//! and procedures (`specs/ddl-generation/tasks.md` tasks 2–4).
 //!
 //! [`EntityIdentity`] is the C4 identity carriage FR-007 later reuses:
 //! C4 addressing (`schema` + `kind` + `name`, as [`ObjectName`]) plus the
@@ -8,19 +9,22 @@
 //! for table-scoped kinds. Addressing rules are reused from
 //! [`EntityRef`] — this type does not mint a second `EntityKind`.
 //!
-//! [`diff`] pairs entities by qualified name, never by [`EntityId`]: a
-//! fresh introspection mints OID-derived ids while the model holds
+//! [`diff`] pairs entities by qualified name — plus the input argument
+//! types for an overloadable routine — never by [`EntityId`]: a fresh
+//! introspection mints OID-derived ids while the model holds
 //! editor-minted ones, so an id key would turn an identical database into
 //! drop+create. Pairing a renamed entity by [`EntityId`] is task 6's
 //! (spec.md's ambiguous-identity exception); until then a rename is a
 //! Drop of the old name plus a Create of the new.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
-use crate::editing::{EntityKind, EntityRef, EntityRefError};
+use crate::editing::{EntityKind, EntityRef, EntityRefError, input_argument_types};
 use crate::model::{
-    Column, Constraint, ConstraintKind, EntityId, Extension, Index, ObjectName, SchemaModel, Table,
+    Column, Constraint, ConstraintKind, EntityId, Extension, Function, Index, MaterializedView,
+    ObjectName, Procedure, Reference, SchemaModel, Table, Trigger, View,
 };
 
 /// One create / alter / drop in a [`ChangeSet`] (C4 `ChangeOp`).
@@ -159,12 +163,42 @@ impl ChangeSet {
 /// `pg_get_*` forms on both sides). Full generation is `diff(empty, model)`;
 /// a diff script is `diff(introspected, model)`.
 ///
-/// Schemas pair by name, tables by name within the paired schema, and
-/// columns, constraints, and indexes by name within the paired table;
-/// [`EntityId`] never takes part in pairing or in attribute comparison. A
-/// renamed entity is therefore a Drop plus a Create — pairing it by
-/// [`EntityId`] is task 6's. An Alter carries the target's identity, a
-/// Drop the base's.
+/// Schemas pair by name; tables, views, and materialized views by name
+/// within the paired schema; functions and procedures by name plus input
+/// argument types within the paired schema; columns, constraints,
+/// indexes, and triggers by name within the paired table, and a
+/// materialized view's indexes by name within the paired materialized
+/// view. [`EntityId`] never takes part in pairing or in attribute
+/// comparison. A renamed entity is therefore a Drop plus a Create —
+/// pairing it by [`EntityId`] is task 6's. An Alter carries the target's
+/// identity, a Drop the base's; for an overloaded routine, the id is what
+/// resolves the identity to one family member in that side's model.
+///
+/// Routine key: PostgreSQL 14–17 identify a function or procedure by
+/// `(proname, proargtypes, pronamespace)` (`pg_proc_proname_args_nsp_index`),
+/// and `proargtypes` holds the input arguments only — IN, INOUT, and
+/// VARIADIC, never OUT or `RETURNS TABLE` columns. The key is the name
+/// plus those input types in order, the same projection model validation
+/// checks routine uniqueness with (`editing::validation::uniqueness`). So an overload
+/// family's members pair one-to-one, a member whose input types change is
+/// a Drop plus a Create and never an Alter of a sibling, and a change to
+/// an OUT argument, an argument name or default, or IN to INOUT over the
+/// same type is an Alter of the one member.
+///
+/// Kind changes: functions and procedures share that one `pg_proc` key,
+/// and tables, views, and materialized views share `pg_class`'s
+/// `(relname, relnamespace)` key (`pg_class_relname_nsp_index`), so no two
+/// of those kinds coexist under one key. Each kind still pairs only
+/// against its own kind: a function that becomes a procedure, or a table
+/// that becomes a view, is a Drop of the old kind plus a Create of the
+/// new, the name-key ruling applied per kind. Ordering the Drop before
+/// the Create is task 8's.
+///
+/// Triggers pair within their table. PostgreSQL also accepts triggers on
+/// views (`pg_trigger_tgrelid_tgname_index` keys any relation), but the
+/// model nests a trigger only under its table
+/// (`docs/reference/model-files.md`, Trigger) and a view carries none, so
+/// a trigger's `parent_table` is always a table here.
 ///
 /// Name scope: PostgreSQL 14–17 keep constraint names unique per table
 /// (the unique catalog index `pg_constraint_conrelid_contypid_conname_index`
@@ -179,25 +213,32 @@ impl ChangeSet {
 /// whichever scope pairs it, and the table key yields that with no
 /// second pass.
 ///
-/// A paired constraint or index whose attributes differ is one
-/// [`ChangeOp::Alter`], whatever statement form emission later renders
-/// it as (most constraint and index changes have no in-place `ALTER` in
-/// PostgreSQL and are rendered as drop plus re-add — task 14's).
-/// Definition text (check expressions, predicates, index expressions) is
-/// compared as stored; equating server-rewritten forms is task 7's.
-/// Materialized-view indexes belong to the materialized-view diff
-/// (task 4); triggers, RLS policies, row-security flags, partitioning,
-/// and the other schema-level arrays (views, functions, sequences, …) are
-/// ignored here, and extensions until the sequences/enums/extensions
-/// task.
+/// A paired entity whose attributes differ is one [`ChangeOp::Alter`],
+/// whatever statement form emission later renders it as (most constraint,
+/// index, trigger, view, and routine changes have no in-place `ALTER` in
+/// PostgreSQL and are rendered as a replace or a drop plus re-add — task
+/// 14's). Definition text (check expressions, predicates, index
+/// expressions, view and materialized-view queries, routine bodies,
+/// trigger `WHEN` conditions) is compared as stored; equating
+/// server-rewritten forms is task 7's. A view's or materialized view's
+/// derived `columns` carry no identity of their own and compare whole as
+/// its attribute; its `dependencies` compare by qualified name. Every
+/// reference — a foreign key's target, a view's dependency, a trigger's
+/// function or constraint table — ignores [`Reference::external`], which
+/// records the import selection, not database state. Sequences, enums,
+/// domains, composites, partitions, RLS policies, row-security flags, and
+/// extensions are ignored here (task 5).
 ///
-/// A created table emits a [`ChangeOp::Create`] for itself, then each
-/// column, constraint, and index; a dropped table emits the reverse —
-/// an explicit [`ChangeOp::Drop`] for each index, constraint, and column,
-/// then the table.
+/// A created entity emits a [`ChangeOp::Create`] for itself, then one for
+/// each member: a table's columns, constraints, indexes, and triggers, a
+/// materialized view's indexes. A dropped entity emits the reverse — an
+/// explicit [`ChangeOp::Drop`] for each member, then the entity. A
+/// created schema creates its tables, views, materialized views,
+/// functions, and procedures in that order; a dropped schema drops them
+/// in the reverse order, then itself. Cross-entity ordering is task 8's.
 ///
-/// Precondition: sibling names are unique within their parent. Should two
-/// siblings share a name, only the last one is compared. Model validation
+/// Precondition: sibling keys are unique within their parent. Should two
+/// siblings share a key, only the last one is compared. Model validation
 /// enforces uniqueness on the edit path and PostgreSQL on the introspected
 /// side; a loaded project file passes no semantic gate.
 pub fn diff(
@@ -207,45 +248,72 @@ pub fn diff(
     _target_extensions: &[Extension],
 ) -> ChangeSet {
     let mut changes = Vec::new();
-    let base_by_name = index_by_name(base_schemas, SchemaModel::name);
-    let target_by_name = index_by_name(target_schemas, SchemaModel::name);
-
-    for target in target_schemas {
-        match base_by_name.get(target.name()) {
-            None => push_schema_create(&mut changes, target),
-            Some(base) => diff_matching_schema(&mut changes, base, target),
+    for pairing in pairings(base_schemas, target_schemas, SchemaModel::name) {
+        match pairing {
+            Pairing::Created(target) => push_schema_create(&mut changes, target),
+            Pairing::Matched(base, target) => diff_matching_schema(&mut changes, base, target),
+            Pairing::Dropped(base) => push_schema_drop(&mut changes, base),
         }
     }
-    for base in base_schemas {
-        if !target_by_name.contains_key(base.name()) {
-            push_schema_drop(&mut changes, base);
-        }
-    }
-
     ChangeSet::new(changes)
 }
 
-/// The pairing key: an entity's name within its already-paired parent.
-fn index_by_name<T>(items: &[T], name_of: impl Fn(&T) -> &ObjectName) -> HashMap<&ObjectName, &T> {
-    items.iter().map(|item| (name_of(item), item)).collect()
+/// One outcome of pairing a base sibling list with a target one.
+enum Pairing<'a, T> {
+    /// A target entity no base entity shares a key with.
+    Created(&'a T),
+    /// A base entity and the target entity sharing its key.
+    Matched(&'a T, &'a T),
+    /// A base entity no target entity shares a key with.
+    Dropped(&'a T),
+}
+
+/// Pairs `base` with `target` by `key` within an already-paired parent,
+/// never by [`EntityId`] or position: every target entity in target
+/// order, created or matched, then every unmatched base entity in base
+/// order, dropped. Of two base siblings sharing a key, the last is
+/// matched ([`diff`]'s precondition).
+fn pairings<'a, T, K: Eq + Hash>(
+    base: &'a [T],
+    target: &'a [T],
+    key: impl Fn(&'a T) -> K,
+) -> Vec<Pairing<'a, T>> {
+    let base_by_key: HashMap<K, &T> = base.iter().map(|item| (key(item), item)).collect();
+    let target_keys: HashSet<K> = target.iter().map(&key).collect();
+    let mut outcomes: Vec<Pairing<'a, T>> = target
+        .iter()
+        .map(|item| match base_by_key.get(&key(item)) {
+            None => Pairing::Created(item),
+            Some(&matched) => Pairing::Matched(matched, item),
+        })
+        .collect();
+    outcomes.extend(
+        base.iter()
+            .filter(|&item| !target_keys.contains(&key(item)))
+            .map(Pairing::Dropped),
+    );
+    outcomes
+}
+
+/// Qualified names only, in order: [`Reference::external`] records
+/// whether the import selection held the target
+/// (`docs/reference/model-files.md`, References between entities), not
+/// database state.
+fn same_targets(base: &[Reference], target: &[Reference]) -> bool {
+    base.iter()
+        .map(Reference::qualified_name)
+        .eq(target.iter().map(Reference::qualified_name))
 }
 
 fn schema_identity(schema: &SchemaModel) -> EntityIdentity {
     EntityIdentity::for_schema(schema.id().clone(), schema.name().clone())
 }
 
-fn table_identity(schema_name: &ObjectName, table: &Table) -> EntityIdentity {
-    EntityIdentity::new(
-        table.id().clone(),
-        schema_name.clone(),
-        table.name().clone(),
-        EntityKind::Table,
-    )
-    .expect("EntityKind::Table is not table-scoped, so EntityIdentity::new cannot reject it")
-}
-
-/// A table member — column, constraint, or index — as the diff pairs and
-/// compares it: by name within its owning table, never by [`EntityId`].
+/// A member of a table or materialized view — column, constraint, index,
+/// or trigger — as the diff pairs and compares it: by name within its
+/// owning relation, never by [`EntityId`]. The owner is the identity's
+/// `parent_table`; a materialized view's index takes the materialized
+/// view there, as [`crate::editing::EntityDraft::Index`] does.
 trait TableMember {
     const KIND: EntityKind;
 
@@ -320,6 +388,277 @@ impl TableMember for Index {
     }
 }
 
+impl TableMember for Trigger {
+    const KIND: EntityKind = EntityKind::Trigger;
+
+    fn id(&self) -> &EntityId {
+        Trigger::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        Trigger::name(self)
+    }
+
+    /// Every field; the trigger function and a constraint trigger's
+    /// constraint table compare by qualified name only, as
+    /// [`same_targets`] does.
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.timing() != target.timing()
+            || self.events() != target.events()
+            || self.level() != target.level()
+            || self.function().qualified_name() != target.function().qualified_name()
+            || self.arguments() != target.arguments()
+            || self.columns() != target.columns()
+            || self.when_expression() != target.when_expression()
+            || self.old_transition_table_name() != target.old_transition_table_name()
+            || self.new_transition_table_name() != target.new_transition_table_name()
+            || self.enabled() != target.enabled()
+            || self.is_constraint_trigger() != target.is_constraint_trigger()
+            || self.deferrable() != target.deferrable()
+            || self.initially_deferred() != target.initially_deferred()
+            || self.constraint_table().map(Reference::qualified_name)
+                != target.constraint_table().map(Reference::qualified_name)
+            || self.comment() != target.comment()
+    }
+}
+
+/// The key a schema-scoped entity pairs on within its schema: its name
+/// and, for a function or procedure, its input argument types — empty
+/// for every other kind.
+type PairingKey<'a> = (&'a ObjectName, Vec<&'a str>);
+
+/// A schema-scoped entity — table, view, materialized view, function, or
+/// procedure — as the diff pairs and compares it within its paired
+/// schema. Each kind pairs only against its own kind ([`diff`]: a kind
+/// change is a Drop plus a Create).
+trait SchemaMember {
+    /// Never table-scoped and never [`EntityKind::Schema`].
+    const KIND: EntityKind;
+
+    fn id(&self) -> &EntityId;
+
+    fn name(&self) -> &ObjectName;
+
+    fn key(&self) -> PairingKey<'_> {
+        (self.name(), Vec::new())
+    }
+
+    /// Attributes only: the key pairs, the id never takes part, and
+    /// nested members belong to [`SchemaMember::diff_members`].
+    fn attrs_differ(&self, target: &Self) -> bool;
+
+    /// Pushes `op` (Create or Drop) for every nested member, in create
+    /// order for a Create and in reverse for a Drop.
+    fn push_members(&self, _changes: &mut Vec<Change>, _schema_name: &ObjectName, _op: ChangeOp) {}
+
+    /// Diffs the nested members of a paired entity.
+    fn diff_members(
+        _base: &Self,
+        _target: &Self,
+        _changes: &mut Vec<Change>,
+        _schema_name: &ObjectName,
+    ) {
+    }
+}
+
+impl SchemaMember for Table {
+    const KIND: EntityKind = EntityKind::Table;
+
+    fn id(&self) -> &EntityId {
+        Table::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        Table::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.comment() != target.comment() || self.unlogged() != target.unlogged()
+    }
+
+    /// Columns, constraints, indexes, then triggers.
+    fn push_members(&self, changes: &mut Vec<Change>, schema_name: &ObjectName, op: ChangeOp) {
+        let parent = self.name();
+        if op == ChangeOp::Drop {
+            push_table_members(changes, schema_name, parent, self.triggers(), op);
+            push_table_members(changes, schema_name, parent, self.indexes(), op);
+            push_table_members(changes, schema_name, parent, self.constraints(), op);
+            push_table_members(changes, schema_name, parent, self.columns(), op);
+        } else {
+            push_table_members(changes, schema_name, parent, self.columns(), op);
+            push_table_members(changes, schema_name, parent, self.constraints(), op);
+            push_table_members(changes, schema_name, parent, self.indexes(), op);
+            push_table_members(changes, schema_name, parent, self.triggers(), op);
+        }
+    }
+
+    fn diff_members(
+        base: &Self,
+        target: &Self,
+        changes: &mut Vec<Change>,
+        schema_name: &ObjectName,
+    ) {
+        let parent = target.name();
+        diff_table_members(
+            changes,
+            schema_name,
+            parent,
+            base.columns(),
+            target.columns(),
+        );
+        diff_table_members(
+            changes,
+            schema_name,
+            parent,
+            base.constraints(),
+            target.constraints(),
+        );
+        diff_table_members(
+            changes,
+            schema_name,
+            parent,
+            base.indexes(),
+            target.indexes(),
+        );
+        diff_table_members(
+            changes,
+            schema_name,
+            parent,
+            base.triggers(),
+            target.triggers(),
+        );
+    }
+}
+
+/// A view's derived output `columns` (`docs/reference/model-files.md`,
+/// View) carry no identity of their own, so they compare whole — a
+/// column comment included — as the view's own attribute, as do its
+/// `dependencies` by qualified name ([`same_targets`]).
+impl SchemaMember for View {
+    const KIND: EntityKind = EntityKind::View;
+
+    fn id(&self) -> &EntityId {
+        View::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        View::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.columns() != target.columns()
+            || self.definition() != target.definition()
+            || !same_targets(self.dependencies(), target.dependencies())
+            || self.check_option() != target.check_option()
+            || self.security_barrier() != target.security_barrier()
+            || self.security_invoker() != target.security_invoker()
+            || self.comment() != target.comment()
+    }
+}
+
+/// Columns and dependencies compare as a view's do; indexes are nested
+/// members with the materialized view as their `parent_table`.
+impl SchemaMember for MaterializedView {
+    const KIND: EntityKind = EntityKind::MaterializedView;
+
+    fn id(&self) -> &EntityId {
+        MaterializedView::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        MaterializedView::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.columns() != target.columns()
+            || self.definition() != target.definition()
+            || !same_targets(self.dependencies(), target.dependencies())
+            || self.populated() != target.populated()
+            || self.comment() != target.comment()
+    }
+
+    fn push_members(&self, changes: &mut Vec<Change>, schema_name: &ObjectName, op: ChangeOp) {
+        push_table_members(changes, schema_name, self.name(), self.indexes(), op);
+    }
+
+    fn diff_members(
+        base: &Self,
+        target: &Self,
+        changes: &mut Vec<Change>,
+        schema_name: &ObjectName,
+    ) {
+        diff_table_members(
+            changes,
+            schema_name,
+            target.name(),
+            base.indexes(),
+            target.indexes(),
+        );
+    }
+}
+
+/// Keyed on name plus input argument types: an overload family's members
+/// share a name and differ only there. The whole argument list — names,
+/// modes, defaults, OUT arguments — is still compared as an attribute.
+impl SchemaMember for Function {
+    const KIND: EntityKind = EntityKind::Function;
+
+    fn id(&self) -> &EntityId {
+        Function::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        Function::name(self)
+    }
+
+    fn key(&self) -> PairingKey<'_> {
+        (self.name(), input_argument_types(self.arguments()))
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.arguments() != target.arguments()
+            || self.return_type() != target.return_type()
+            || self.returns_set() != target.returns_set()
+            || self.language() != target.language()
+            || self.volatility() != target.volatility()
+            || self.security() != target.security()
+            || self.config_parameters() != target.config_parameters()
+            || self.strict() != target.strict()
+            || self.parallel_safety() != target.parallel_safety()
+            || self.leakproof() != target.leakproof()
+            || self.estimated_cost() != target.estimated_cost()
+            || self.estimated_rows() != target.estimated_rows()
+            || self.source_code() != target.source_code()
+            || self.comment() != target.comment()
+    }
+}
+
+/// Keyed as [`Function`] is.
+impl SchemaMember for Procedure {
+    const KIND: EntityKind = EntityKind::Procedure;
+
+    fn id(&self) -> &EntityId {
+        Procedure::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        Procedure::name(self)
+    }
+
+    fn key(&self) -> PairingKey<'_> {
+        (self.name(), input_argument_types(self.arguments()))
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.arguments() != target.arguments()
+            || self.language() != target.language()
+            || self.security() != target.security()
+            || self.config_parameters() != target.config_parameters()
+            || self.source_code() != target.source_code()
+            || self.comment() != target.comment()
+    }
+}
+
 /// `kind` with a foreign key's selection flag cleared ([`Constraint`]'s
 /// `attrs_differ`); every other field compares as stored.
 fn comparable_kind(kind: &ConstraintKind) -> Cow<'_, ConstraintKind> {
@@ -355,29 +694,42 @@ fn member_identity<M: TableMember>(
     .expect("every TableMember kind is table-scoped, so with_parent_table cannot reject it")
 }
 
-// The `*_attrs_differ` helpers compare attributes only: names are the
-// pairing key, ids never take part, and nested collections belong to
-// their own diff step.
+fn schema_member_identity<M: SchemaMember>(schema_name: &ObjectName, member: &M) -> EntityIdentity {
+    EntityIdentity::new(
+        member.id().clone(),
+        schema_name.clone(),
+        member.name().clone(),
+        M::KIND,
+    )
+    .expect("no SchemaMember kind is table-scoped or Schema, so EntityIdentity::new accepts it")
+}
 
+/// Compares attributes only: the name is the pairing key, the id never
+/// takes part, and nested collections belong to their own diff step.
 fn schema_attrs_differ(base: &SchemaModel, target: &SchemaModel) -> bool {
     base.comment() != target.comment()
 }
 
-fn table_attrs_differ(base: &Table, target: &Table) -> bool {
-    base.comment() != target.comment() || base.unlogged() != target.unlogged()
-}
-
+/// The schema, then its tables, views, materialized views, functions,
+/// and procedures, each followed by its own members.
 fn push_schema_create(changes: &mut Vec<Change>, schema: &SchemaModel) {
     changes.push(Change::new(schema_identity(schema), ChangeOp::Create));
-    for table in schema.tables() {
-        push_table_create(changes, schema.name(), table);
-    }
+    let name = schema.name();
+    push_all_created(changes, name, schema.tables());
+    push_all_created(changes, name, schema.views());
+    push_all_created(changes, name, schema.materialized_views());
+    push_all_created(changes, name, schema.functions());
+    push_all_created(changes, name, schema.procedures());
 }
 
+/// The reverse of [`push_schema_create`].
 fn push_schema_drop(changes: &mut Vec<Change>, schema: &SchemaModel) {
-    for table in schema.tables() {
-        push_table_drop(changes, schema.name(), table);
-    }
+    let name = schema.name();
+    push_all_dropped(changes, name, schema.procedures());
+    push_all_dropped(changes, name, schema.functions());
+    push_all_dropped(changes, name, schema.materialized_views());
+    push_all_dropped(changes, name, schema.views());
+    push_all_dropped(changes, name, schema.tables());
     changes.push(Change::new(schema_identity(schema), ChangeOp::Drop));
 }
 
@@ -385,90 +737,81 @@ fn diff_matching_schema(changes: &mut Vec<Change>, base: &SchemaModel, target: &
     if schema_attrs_differ(base, target) {
         changes.push(Change::new(schema_identity(target), ChangeOp::Alter));
     }
-    diff_tables(changes, target.name(), base.tables(), target.tables());
+    let name = target.name();
+    diff_schema_members(changes, name, base.tables(), target.tables());
+    diff_schema_members(changes, name, base.views(), target.views());
+    diff_schema_members(
+        changes,
+        name,
+        base.materialized_views(),
+        target.materialized_views(),
+    );
+    diff_schema_members(changes, name, base.functions(), target.functions());
+    diff_schema_members(changes, name, base.procedures(), target.procedures());
 }
 
-fn diff_tables(
+fn push_all_created<M: SchemaMember>(
     changes: &mut Vec<Change>,
     schema_name: &ObjectName,
-    base_tables: &[Table],
-    target_tables: &[Table],
+    members: &[M],
 ) {
-    let base_by_name = index_by_name(base_tables, Table::name);
-    let target_by_name = index_by_name(target_tables, Table::name);
-
-    for target in target_tables {
-        match base_by_name.get(target.name()) {
-            None => push_table_create(changes, schema_name, target),
-            Some(base) => diff_matching_table(changes, schema_name, base, target),
-        }
-    }
-    for base in base_tables {
-        if !target_by_name.contains_key(base.name()) {
-            push_table_drop(changes, schema_name, base);
-        }
+    for member in members {
+        push_created(changes, schema_name, member);
     }
 }
 
-fn push_table_create(changes: &mut Vec<Change>, schema_name: &ObjectName, table: &Table) {
+fn push_all_dropped<M: SchemaMember>(
+    changes: &mut Vec<Change>,
+    schema_name: &ObjectName,
+    members: &[M],
+) {
+    for member in members {
+        push_dropped(changes, schema_name, member);
+    }
+}
+
+/// The entity, then its own members.
+fn push_created<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &ObjectName, member: &M) {
     changes.push(Change::new(
-        table_identity(schema_name, table),
+        schema_member_identity(schema_name, member),
         ChangeOp::Create,
     ));
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.columns(),
-        ChangeOp::Create,
-    );
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.constraints(),
-        ChangeOp::Create,
-    );
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.indexes(),
-        ChangeOp::Create,
-    );
+    member.push_members(changes, schema_name, ChangeOp::Create);
 }
 
-/// The reverse of [`push_table_create`]: indexes, constraints, columns,
-/// then the table.
-fn push_table_drop(changes: &mut Vec<Change>, schema_name: &ObjectName, table: &Table) {
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.indexes(),
-        ChangeOp::Drop,
-    );
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.constraints(),
-        ChangeOp::Drop,
-    );
-    push_members(
-        changes,
-        schema_name,
-        table.name(),
-        table.columns(),
-        ChangeOp::Drop,
-    );
+/// The entity's own members, then the entity.
+fn push_dropped<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &ObjectName, member: &M) {
+    member.push_members(changes, schema_name, ChangeOp::Drop);
     changes.push(Change::new(
-        table_identity(schema_name, table),
+        schema_member_identity(schema_name, member),
         ChangeOp::Drop,
     ));
 }
 
-fn push_members<M: TableMember>(
+fn diff_schema_members<M: SchemaMember>(
+    changes: &mut Vec<Change>,
+    schema_name: &ObjectName,
+    base_members: &[M],
+    target_members: &[M],
+) {
+    for pairing in pairings(base_members, target_members, M::key) {
+        match pairing {
+            Pairing::Created(target) => push_created(changes, schema_name, target),
+            Pairing::Matched(base, target) => {
+                if base.attrs_differ(target) {
+                    changes.push(Change::new(
+                        schema_member_identity(schema_name, target),
+                        ChangeOp::Alter,
+                    ));
+                }
+                M::diff_members(base, target, changes, schema_name);
+            }
+            Pairing::Dropped(base) => push_dropped(changes, schema_name, base),
+        }
+    }
+}
+
+fn push_table_members<M: TableMember>(
     changes: &mut Vec<Change>,
     schema_name: &ObjectName,
     parent_table: &ObjectName,
@@ -483,72 +826,26 @@ fn push_members<M: TableMember>(
     }
 }
 
-fn diff_matching_table(
-    changes: &mut Vec<Change>,
-    schema_name: &ObjectName,
-    base: &Table,
-    target: &Table,
-) {
-    if table_attrs_differ(base, target) {
-        changes.push(Change::new(
-            table_identity(schema_name, target),
-            ChangeOp::Alter,
-        ));
-    }
-    let parent_table = target.name();
-    diff_members(
-        changes,
-        schema_name,
-        parent_table,
-        base.columns(),
-        target.columns(),
-    );
-    diff_members(
-        changes,
-        schema_name,
-        parent_table,
-        base.constraints(),
-        target.constraints(),
-    );
-    diff_members(
-        changes,
-        schema_name,
-        parent_table,
-        base.indexes(),
-        target.indexes(),
-    );
-}
-
-fn diff_members<M: TableMember>(
+fn diff_table_members<M: TableMember>(
     changes: &mut Vec<Change>,
     schema_name: &ObjectName,
     parent_table: &ObjectName,
     base_members: &[M],
     target_members: &[M],
 ) {
-    let base_by_name = index_by_name(base_members, M::name);
-    let target_by_name = index_by_name(target_members, M::name);
-
-    for target in target_members {
-        match base_by_name.get(target.name()) {
-            None => changes.push(Change::new(
-                member_identity(schema_name, parent_table, target),
-                ChangeOp::Create,
-            )),
-            Some(base) if base.attrs_differ(target) => changes.push(Change::new(
-                member_identity(schema_name, parent_table, target),
-                ChangeOp::Alter,
-            )),
-            Some(_) => {}
-        }
-    }
-    for base in base_members {
-        if !target_by_name.contains_key(base.name()) {
-            changes.push(Change::new(
-                member_identity(schema_name, parent_table, base),
-                ChangeOp::Drop,
-            ));
-        }
+    for pairing in pairings(base_members, target_members, M::name) {
+        let (member, op) = match pairing {
+            Pairing::Created(target) => (target, ChangeOp::Create),
+            Pairing::Matched(base, target) if base.attrs_differ(target) => {
+                (target, ChangeOp::Alter)
+            }
+            Pairing::Matched(..) => continue,
+            Pairing::Dropped(base) => (base, ChangeOp::Drop),
+        };
+        changes.push(Change::new(
+            member_identity(schema_name, parent_table, member),
+            op,
+        ));
     }
 }
 
@@ -576,9 +873,12 @@ impl DdlEngine {
 mod tests {
     use super::*;
     use crate::model::{
-        AccessMethod, CheckConstraintDetails, Column, ColumnGenerationRule, ColumnOrExpression,
-        Constraint, ConstraintKind, DataType, Deferrability, DeleteAction, Index, IndexColumn,
-        MatchType, Reference, ReferentialAction, RowSecurity, Table,
+        AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
+        ColumnOrExpression, Constraint, ConstraintKind, ConstraintTriggerDetails, DataType,
+        Deferrability, Definition, DeleteAction, Function, Index, IndexColumn, Language, MatchType,
+        MaterializedView, ParallelSafety, Procedure, Reference, ReferentialAction, RoutineSecurity,
+        RowSecurity, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View,
+        ViewColumn, Volatility,
     };
 
     fn id(value: &str) -> EntityId {
@@ -1764,17 +2064,1080 @@ mod tests {
         );
     }
 
+    fn definition(value: &str) -> Definition {
+        Definition::new(value).unwrap()
+    }
+
+    fn view(id_value: &str, name_value: &str, query: &str) -> View {
+        View::new(
+            id(id_value),
+            name(name_value),
+            vec![ViewColumn::new(name("id"), data_type("integer"), None)],
+            definition(query),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn materialized_view(
+        id_value: &str,
+        name_value: &str,
+        query: &str,
+        indexes: Vec<Index>,
+    ) -> MaterializedView {
+        MaterializedView::new(
+            id(id_value),
+            name(name_value),
+            vec![ViewColumn::new(name("id"), data_type("integer"), None)],
+            definition(query),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            true,
+            indexes,
+            None,
+        )
+    }
+
+    fn arguments(modes_and_types: &[(ArgumentMode, &str)]) -> Vec<Argument> {
+        modes_and_types
+            .iter()
+            .map(|&(mode, type_value)| Argument::new(None, data_type(type_value), mode, None))
+            .collect()
+    }
+
+    fn input_arguments(types: &[&str]) -> Vec<Argument> {
+        types
+            .iter()
+            .map(|type_value| Argument::new(None, data_type(type_value), ArgumentMode::In, None))
+            .collect()
+    }
+
+    fn function_with(
+        id_value: &str,
+        name_value: &str,
+        arguments: Vec<Argument>,
+        body: &str,
+    ) -> Function {
+        Function::new(
+            id(id_value),
+            name(name_value),
+            arguments,
+            data_type("integer"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Invoker,
+            vec![],
+            false,
+            ParallelSafety::Unsafe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new(body).unwrap(),
+            None,
+        )
+    }
+
+    fn function(id_value: &str, name_value: &str, arg_types: &[&str], body: &str) -> Function {
+        function_with(id_value, name_value, input_arguments(arg_types), body)
+    }
+
+    fn procedure(id_value: &str, name_value: &str, arg_types: &[&str], body: &str) -> Procedure {
+        Procedure::new(
+            id(id_value),
+            name(name_value),
+            input_arguments(arg_types),
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new(body).unwrap(),
+            None,
+        )
+    }
+
+    fn trigger(id_value: &str, name_value: &str, function_name: &str, enabled: bool) -> Trigger {
+        trigger_calling(id_value, name_value, function_name, false, enabled)
+    }
+
+    fn trigger_calling(
+        id_value: &str,
+        name_value: &str,
+        function_name: &str,
+        external: bool,
+        enabled: bool,
+    ) -> Trigger {
+        Trigger::new(
+            id(id_value),
+            name(name_value),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            Reference::new(function_name, external).unwrap(),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            enabled,
+            None,
+            None,
+        )
+    }
+
+    fn table_with_triggers(id_value: &str, name_value: &str, triggers: Vec<Trigger>) -> Table {
+        Table::new(
+            id(id_value),
+            name(name_value),
+            None,
+            false,
+            vec![column(
+                &format!("{id_value}_col"),
+                "id",
+                "integer",
+                true,
+                None,
+            )],
+            vec![],
+            vec![],
+            triggers,
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        )
+    }
+
+    fn schema_of(
+        id_value: &str,
+        tables: Vec<Table>,
+        views: Vec<View>,
+        materialized_views: Vec<MaterializedView>,
+        functions: Vec<Function>,
+        procedures: Vec<Procedure>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(id_value),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            tables,
+            views,
+            materialized_views,
+            functions,
+            procedures,
+        )
+    }
+
+    /// `sales` holding one of each task-4 kind; `prefix` mints every id.
+    fn sales_with_every_kind(prefix: &str) -> SchemaModel {
+        schema_of(
+            &format!("{prefix}_sales"),
+            vec![table_with_triggers(
+                &format!("{prefix}_orders"),
+                "orders",
+                vec![trigger(
+                    &format!("{prefix}_trg"),
+                    "orders_audit",
+                    "audit.log_change",
+                    true,
+                )],
+            )],
+            vec![view(&format!("{prefix}_v"), "v", "SELECT 1")],
+            vec![materialized_view(
+                &format!("{prefix}_m"),
+                "m",
+                "SELECT 2",
+                vec![index(&format!("{prefix}_m_idx"), "m_idx", "id", None)],
+            )],
+            vec![function(
+                &format!("{prefix}_f"),
+                "f",
+                &["integer"],
+                "SELECT 3",
+            )],
+            vec![procedure(&format!("{prefix}_p"), "p", &[], "SELECT 4")],
+        )
+    }
+
+    fn parent_of(change_set: &ChangeSet, kind: EntityKind) -> Vec<Option<String>> {
+        change_set
+            .changes()
+            .iter()
+            .filter(|change| change.identity().kind() == kind)
+            .map(|change| {
+                change
+                    .identity()
+                    .parent_table()
+                    .map(|parent| parent.as_str().to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn created_schema_creates_every_task_4_kind_after_its_tables() {
+        let change_set = diff(&[], &[], &[sales_with_every_kind("x")], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Schema, ChangeOp::Create, "sales".to_string()),
+                (EntityKind::Table, ChangeOp::Create, "orders".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
+                (
+                    EntityKind::Trigger,
+                    ChangeOp::Create,
+                    "orders_audit".to_string()
+                ),
+                (EntityKind::View, ChangeOp::Create, "v".to_string()),
+                (
+                    EntityKind::MaterializedView,
+                    ChangeOp::Create,
+                    "m".to_string()
+                ),
+                (EntityKind::Index, ChangeOp::Create, "m_idx".to_string()),
+                (EntityKind::Function, ChangeOp::Create, "f".to_string()),
+                (EntityKind::Procedure, ChangeOp::Create, "p".to_string()),
+            ]
+        );
+        assert_eq!(
+            parent_of(&change_set, EntityKind::Trigger),
+            vec![Some("orders".to_string())]
+        );
+        assert_eq!(
+            parent_of(&change_set, EntityKind::Index),
+            vec![Some("m".to_string())],
+            "a materialized-view index carries its materialized view as parent"
+        );
+        for kind in [
+            EntityKind::View,
+            EntityKind::MaterializedView,
+            EntityKind::Function,
+            EntityKind::Procedure,
+        ] {
+            assert_eq!(parent_of(&change_set, kind), vec![None]);
+        }
+    }
+
+    #[test]
+    fn dropped_schema_drops_every_task_4_kind_in_reverse() {
+        let change_set = diff(&[sales_with_every_kind("x")], &[], &[], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Procedure, ChangeOp::Drop, "p".to_string()),
+                (EntityKind::Function, ChangeOp::Drop, "f".to_string()),
+                (EntityKind::Index, ChangeOp::Drop, "m_idx".to_string()),
+                (
+                    EntityKind::MaterializedView,
+                    ChangeOp::Drop,
+                    "m".to_string()
+                ),
+                (EntityKind::View, ChangeOp::Drop, "v".to_string()),
+                (
+                    EntityKind::Trigger,
+                    ChangeOp::Drop,
+                    "orders_audit".to_string()
+                ),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+                (EntityKind::Schema, ChangeOp::Drop, "sales".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn materialized_view_on_a_paired_schema_creates_and_drops_its_indexes() {
+        let with_matview = |prefix: &str| {
+            schema_of(
+                "sch_sales",
+                vec![],
+                vec![],
+                vec![materialized_view(
+                    &format!("{prefix}_m"),
+                    "m",
+                    "SELECT 1",
+                    vec![
+                        index(&format!("{prefix}_a"), "m_a", "id", None),
+                        index(&format!("{prefix}_b"), "m_b", "id", Some("id > 0")),
+                    ],
+                )],
+                vec![],
+                vec![],
+            )
+        };
+        let empty = schema_of("sch_sales", vec![], vec![], vec![], vec![], vec![]);
+
+        let created = diff(std::slice::from_ref(&empty), &[], &[with_matview("t")], &[]);
+        assert_eq!(
+            summaries(&created),
+            vec![
+                (
+                    EntityKind::MaterializedView,
+                    ChangeOp::Create,
+                    "m".to_string()
+                ),
+                (EntityKind::Index, ChangeOp::Create, "m_a".to_string()),
+                (EntityKind::Index, ChangeOp::Create, "m_b".to_string()),
+            ]
+        );
+
+        let dropped = diff(&[with_matview("b")], &[], &[empty], &[]);
+        assert_eq!(
+            summaries(&dropped),
+            vec![
+                (EntityKind::Index, ChangeOp::Drop, "m_a".to_string()),
+                (EntityKind::Index, ChangeOp::Drop, "m_b".to_string()),
+                (
+                    EntityKind::MaterializedView,
+                    ChangeOp::Drop,
+                    "m".to_string()
+                ),
+            ]
+        );
+        assert!(
+            dropped.changes().iter().all(|change| change
+                .identity()
+                .id()
+                .as_str()
+                .starts_with("b_")),
+            "a Drop carries the base identity"
+        );
+        assert_eq!(
+            parent_of(&dropped, EntityKind::Index),
+            vec![Some("m".to_string()), Some("m".to_string())]
+        );
+    }
+
+    #[test]
+    fn reminted_task_4_ids_diff_empty() {
+        let change_set = diff(
+            &[sales_with_every_kind("base")],
+            &[],
+            &[sales_with_every_kind("target")],
+            &[],
+        );
+        assert!(change_set.is_empty(), "{change_set:?}");
+    }
+
+    /// The one change `diff(base, [], [target], [])` yields, as
+    /// (kind, op, name, id, parent).
+    fn only_change(
+        base: &SchemaModel,
+        target: SchemaModel,
+    ) -> (EntityKind, ChangeOp, String, String, Option<String>) {
+        let change_set = diff(std::slice::from_ref(base), &[], &[target], &[]);
+        assert_eq!(change_set.changes().len(), 1, "{change_set:?}");
+        let change = &change_set.changes()[0];
+        let identity = change.identity();
+        (
+            identity.kind(),
+            change.op(),
+            identity.name().as_str().to_string(),
+            identity.id().as_str().to_string(),
+            identity.parent_table().map(|t| t.as_str().to_string()),
+        )
+    }
+
+    #[test]
+    fn view_attribute_change_alters_only_the_view() {
+        let one_view = |v: View| schema_of("sch_sales", vec![], vec![v], vec![], vec![], vec![]);
+        let base = one_view(view("vw_base", "v", "SELECT 1"));
+
+        assert_eq!(
+            only_change(&base, one_view(view("vw_target", "v", "SELECT 2"))),
+            (
+                EntityKind::View,
+                ChangeOp::Alter,
+                "v".to_string(),
+                "vw_target".to_string(),
+                None
+            )
+        );
+
+        let commented_column = View::new(
+            id("vw_target"),
+            name("v"),
+            vec![ViewColumn::new(
+                name("id"),
+                data_type("integer"),
+                Some("order id".to_string()),
+            )],
+            definition("SELECT 1"),
+            vec![Reference::new("sales.orders", false).unwrap()],
+            None,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            only_change(&base, one_view(commented_column)).1,
+            ChangeOp::Alter,
+            "a view column comment is the view's attribute"
+        );
+    }
+
+    // A view's dependency, like a foreign key's target, compares by
+    // qualified name; its selection flag never makes two views differ.
+    #[test]
+    fn view_dependency_compares_the_name_not_its_selection_flag() {
+        let with_dependency = |qualified_name: &str, external: bool| {
+            let v = View::new(
+                id("vw_v"),
+                name("v"),
+                vec![],
+                definition("SELECT 1"),
+                vec![Reference::new(qualified_name, external).unwrap()],
+                None,
+                false,
+                false,
+                None,
+            );
+            schema_of("sch_sales", vec![], vec![v], vec![], vec![], vec![])
+        };
+        let internal = with_dependency("sales.orders", false);
+        assert!(
+            diff(
+                std::slice::from_ref(&internal),
+                &[],
+                &[with_dependency("sales.orders", true)],
+                &[]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            only_change(&internal, with_dependency("sales.invoices", false)).1,
+            ChangeOp::Alter
+        );
+    }
+
+    #[test]
+    fn materialized_view_and_its_index_change_independently() {
+        let one_matview = |populated: bool, predicate: Option<&str>, prefix: &str| {
+            let m = MaterializedView::new(
+                id(&format!("{prefix}_m")),
+                name("m"),
+                vec![],
+                definition("SELECT 1"),
+                vec![],
+                populated,
+                vec![index(&format!("{prefix}_idx"), "m_idx", "id", predicate)],
+                None,
+            );
+            schema_of("sch_sales", vec![], vec![], vec![m], vec![], vec![])
+        };
+        let base = one_matview(true, None, "base");
+        assert_eq!(
+            only_change(&base, one_matview(false, None, "target")),
+            (
+                EntityKind::MaterializedView,
+                ChangeOp::Alter,
+                "m".to_string(),
+                "target_m".to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            only_change(&base, one_matview(true, Some("id > 0"), "target")),
+            (
+                EntityKind::Index,
+                ChangeOp::Alter,
+                "m_idx".to_string(),
+                "target_idx".to_string(),
+                Some("m".to_string())
+            ),
+            "an index change is its own Alter under the materialized view"
+        );
+    }
+
+    #[test]
+    fn routine_attribute_change_alters_only_that_routine() {
+        let routines = |f: Function, p: Procedure| {
+            schema_of("sch_sales", vec![], vec![], vec![], vec![f], vec![p])
+        };
+        let base = routines(
+            function("fn_base", "f", &["integer"], "SELECT 1"),
+            procedure("pr_base", "p", &["text"], "SELECT 1"),
+        );
+        assert_eq!(
+            only_change(
+                &base,
+                routines(
+                    function("fn_target", "f", &["integer"], "SELECT 2"),
+                    procedure("pr_target", "p", &["text"], "SELECT 1"),
+                )
+            ),
+            (
+                EntityKind::Function,
+                ChangeOp::Alter,
+                "f".to_string(),
+                "fn_target".to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            only_change(
+                &base,
+                routines(
+                    function("fn_target", "f", &["integer"], "SELECT 1"),
+                    procedure("pr_target", "p", &["text"], "SELECT 2"),
+                )
+            ),
+            (
+                EntityKind::Procedure,
+                ChangeOp::Alter,
+                "p".to_string(),
+                "pr_target".to_string(),
+                None
+            )
+        );
+
+        // One field at a time, every other field as in `base`.
+        let function_varying = |returns_set: bool,
+                                language: &str,
+                                config: &[&str],
+                                strict: bool,
+                                parallel_safety: ParallelSafety,
+                                leakproof: bool,
+                                estimated_rows: f64| {
+            Function::new(
+                id("fn_target"),
+                name("f"),
+                input_arguments(&["integer"]),
+                data_type("integer"),
+                returns_set,
+                Language::new(language).unwrap(),
+                Volatility::Immutable,
+                RoutineSecurity::Invoker,
+                config.iter().map(|entry| entry.to_string()).collect(),
+                strict,
+                parallel_safety,
+                leakproof,
+                100.0,
+                estimated_rows,
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )
+        };
+        let unchanged_procedure = || procedure("pr_target", "p", &["text"], "SELECT 1");
+        let pinned = ["search_path=pg_catalog, pg_temp"];
+        let unsafe_ = ParallelSafety::Unsafe;
+        for (field, changed) in [
+            (
+                "returns_set",
+                function_varying(true, "sql", &[], false, unsafe_, false, 0.0),
+            ),
+            (
+                "language",
+                function_varying(false, "plpgsql", &[], false, unsafe_, false, 0.0),
+            ),
+            (
+                "config_parameters",
+                function_varying(false, "sql", &pinned, false, unsafe_, false, 0.0),
+            ),
+            (
+                "strict",
+                function_varying(false, "sql", &[], true, unsafe_, false, 0.0),
+            ),
+            (
+                "parallel_safety",
+                function_varying(false, "sql", &[], false, ParallelSafety::Safe, false, 0.0),
+            ),
+            (
+                "leakproof",
+                function_varying(false, "sql", &[], false, unsafe_, true, 0.0),
+            ),
+            (
+                "estimated_rows",
+                function_varying(false, "sql", &[], false, unsafe_, false, 10.0),
+            ),
+        ] {
+            assert_eq!(
+                only_change(&base, routines(changed, unchanged_procedure())),
+                (
+                    EntityKind::Function,
+                    ChangeOp::Alter,
+                    "f".to_string(),
+                    "fn_target".to_string(),
+                    None
+                ),
+                "function {field}"
+            );
+        }
+
+        let procedure_varying = |language: &str, config: &[&str]| {
+            Procedure::new(
+                id("pr_target"),
+                name("p"),
+                input_arguments(&["text"]),
+                Language::new(language).unwrap(),
+                RoutineSecurity::Invoker,
+                config.iter().map(|entry| entry.to_string()).collect(),
+                SourceCode::new("SELECT 1").unwrap(),
+                None,
+            )
+        };
+        let unchanged_function = || function("fn_target", "f", &["integer"], "SELECT 1");
+        for (field, changed) in [
+            ("language", procedure_varying("plpgsql", &[])),
+            ("config_parameters", procedure_varying("sql", &pinned)),
+        ] {
+            assert_eq!(
+                only_change(&base, routines(unchanged_function(), changed)),
+                (
+                    EntityKind::Procedure,
+                    ChangeOp::Alter,
+                    "p".to_string(),
+                    "pr_target".to_string(),
+                    None
+                ),
+                "procedure {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn trigger_attribute_change_alters_only_that_trigger() {
+        let orders = |t: Trigger| {
+            schema_of(
+                "sch_sales",
+                vec![table_with_triggers("tbl_orders", "orders", vec![t])],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+        };
+        let base = orders(trigger(
+            "trg_base",
+            "orders_audit",
+            "audit.log_change",
+            true,
+        ));
+        assert_eq!(
+            only_change(
+                &base,
+                orders(trigger(
+                    "trg_target",
+                    "orders_audit",
+                    "audit.log_change",
+                    false
+                ))
+            ),
+            (
+                EntityKind::Trigger,
+                ChangeOp::Alter,
+                "orders_audit".to_string(),
+                "trg_target".to_string(),
+                Some("orders".to_string())
+            )
+        );
+        // The trigger function compares by qualified name, never by its
+        // selection flag.
+        let external = orders(trigger_calling(
+            "trg_target",
+            "orders_audit",
+            "audit.log_change",
+            true,
+            true,
+        ));
+        assert!(diff(std::slice::from_ref(&base), &[], &[external], &[]).is_empty());
+        assert_eq!(
+            only_change(
+                &base,
+                orders(trigger("trg_target", "orders_audit", "audit.other", true))
+            )
+            .1,
+            ChangeOp::Alter
+        );
+
+        // One field at a time, every other field as in `base`.
+        let trigger_varying =
+            |old_table: Option<&str>,
+             new_table: Option<&str>,
+             constraint_table: Option<(&str, bool)>| {
+                Trigger::new(
+                    id("trg_target"),
+                    name("orders_audit"),
+                    TriggerTiming::After,
+                    vec![TriggerEvent::Insert],
+                    TriggerLevel::Row,
+                    Reference::new("audit.log_change", false).unwrap(),
+                    vec![],
+                    None,
+                    None,
+                    old_table.map(name),
+                    new_table.map(name),
+                    true,
+                    constraint_table.map(|(table, external)| {
+                        ConstraintTriggerDetails::new(
+                            Deferrability::NotDeferrable,
+                            Some(Reference::new(table, external).unwrap()),
+                        )
+                    }),
+                    None,
+                )
+            };
+        let expected_alter = (
+            EntityKind::Trigger,
+            ChangeOp::Alter,
+            "orders_audit".to_string(),
+            "trg_target".to_string(),
+            Some("orders".to_string()),
+        );
+        for (field, changed) in [
+            (
+                "old_transition_table_name",
+                trigger_varying(Some("old_rows"), None, None),
+            ),
+            (
+                "new_transition_table_name",
+                trigger_varying(None, Some("new_rows"), None),
+            ),
+        ] {
+            assert_eq!(
+                only_change(&base, orders(changed)),
+                expected_alter.clone(),
+                "trigger {field}"
+            );
+        }
+
+        // A constraint trigger's constraint table compares by qualified
+        // name; its selection flag never makes two triggers differ.
+        let constraint_base = orders(trigger_varying(None, None, Some(("sales.a", false))));
+        assert!(
+            diff(
+                std::slice::from_ref(&constraint_base),
+                &[],
+                &[orders(trigger_varying(None, None, Some(("sales.a", true))))],
+                &[]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            only_change(
+                &constraint_base,
+                orders(trigger_varying(None, None, Some(("sales.b", false))))
+            ),
+            expected_alter,
+            "trigger constraint_table"
+        );
+    }
+
+    fn routines_schema(functions: Vec<Function>, procedures: Vec<Procedure>) -> SchemaModel {
+        schema_of("sch_sales", vec![], vec![], vec![], functions, procedures)
+    }
+
+    // An overload family shares one name; each member pairs by its input
+    // argument types, so permuting the family and re-minting every id
+    // diffs empty, and a body change alters exactly the member it belongs
+    // to.
+    #[test]
+    fn overload_family_pairs_by_signature_not_position() {
+        let base = routines_schema(
+            vec![
+                function("base_fi", "f", &["integer"], "SELECT 1"),
+                function("base_ft", "f", &["text"], "SELECT 2"),
+                function("base_f0", "f", &[], "SELECT 3"),
+            ],
+            vec![],
+        );
+        let permuted = routines_schema(
+            vec![
+                function("target_f0", "f", &[], "SELECT 3"),
+                function("target_ft", "f", &["text"], "SELECT 2"),
+                function("target_fi", "f", &["integer"], "SELECT 1"),
+            ],
+            vec![],
+        );
+        assert!(diff(std::slice::from_ref(&base), &[], &[permuted], &[]).is_empty());
+
+        let text_body_changed = routines_schema(
+            vec![
+                function("target_ft", "f", &["text"], "SELECT 20"),
+                function("target_fi", "f", &["integer"], "SELECT 1"),
+                function("target_f0", "f", &[], "SELECT 3"),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            only_change(&base, text_body_changed),
+            (
+                EntityKind::Function,
+                ChangeOp::Alter,
+                "f".to_string(),
+                "target_ft".to_string(),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn overload_member_signature_change_is_drop_and_create() {
+        let base = routines_schema(
+            vec![
+                function("base_fi", "f", &["integer"], "SELECT 1"),
+                function("base_ft", "f", &["text"], "SELECT 2"),
+            ],
+            vec![procedure("base_p", "p", &["integer"], "SELECT 3")],
+        );
+        let retyped = routines_schema(
+            vec![
+                function("target_ft", "f", &["text"], "SELECT 2"),
+                function("target_fi", "f", &["bigint"], "SELECT 1"),
+            ],
+            vec![procedure("target_p", "p", &["bigint"], "SELECT 3")],
+        );
+        let change_set = diff(&[base], &[], &[retyped], &[]);
+        let observed: Vec<(EntityKind, ChangeOp, String)> = change_set
+            .changes()
+            .iter()
+            .map(|change| {
+                (
+                    change.identity().kind(),
+                    change.op(),
+                    change.identity().id().as_str().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    EntityKind::Function,
+                    ChangeOp::Create,
+                    "target_fi".to_string()
+                ),
+                (EntityKind::Function, ChangeOp::Drop, "base_fi".to_string()),
+                (
+                    EntityKind::Procedure,
+                    ChangeOp::Create,
+                    "target_p".to_string()
+                ),
+                (EntityKind::Procedure, ChangeOp::Drop, "base_p".to_string()),
+            ],
+            "a signature change never Alters a sibling of the family"
+        );
+    }
+
+    // PostgreSQL's routine identity is `pg_proc.proargtypes`: input
+    // arguments only (IN, INOUT, VARIADIC). An OUT argument, an argument
+    // name, or IN becoming INOUT over the same type keeps the pairing and
+    // is an attribute change.
+    #[test]
+    fn non_input_argument_changes_keep_the_routine_paired() {
+        let base = routines_schema(
+            vec![function_with(
+                "base_f",
+                "f",
+                arguments(&[(ArgumentMode::In, "integer")]),
+                "SELECT 1",
+            )],
+            vec![],
+        );
+        for changed in [
+            arguments(&[(ArgumentMode::In, "integer"), (ArgumentMode::Out, "text")]),
+            arguments(&[(ArgumentMode::InOut, "integer")]),
+            vec![Argument::new(
+                Some(name("p_id")),
+                data_type("integer"),
+                ArgumentMode::In,
+                None,
+            )],
+        ] {
+            let target = routines_schema(
+                vec![function_with("target_f", "f", changed, "SELECT 1")],
+                vec![],
+            );
+            assert_eq!(
+                only_change(&base, target),
+                (
+                    EntityKind::Function,
+                    ChangeOp::Alter,
+                    "f".to_string(),
+                    "target_f".to_string(),
+                    None
+                )
+            );
+        }
+    }
+
+    // Functions and procedures share `pg_proc`'s
+    // (proname, proargtypes, pronamespace) key, so a function and a
+    // procedure of one signature cannot coexist: turning one into the
+    // other is a Drop of one kind and a Create of the other.
+    #[test]
+    fn function_becoming_a_procedure_is_drop_and_create() {
+        let base = routines_schema(
+            vec![function("fn_f", "f", &["integer"], "SELECT 1")],
+            vec![],
+        );
+        let target = routines_schema(
+            vec![],
+            vec![procedure("pr_f", "f", &["integer"], "SELECT 1")],
+        );
+        assert_eq!(
+            summaries(&diff(&[base], &[], &[target], &[])),
+            vec![
+                (EntityKind::Function, ChangeOp::Drop, "f".to_string()),
+                (EntityKind::Procedure, ChangeOp::Create, "f".to_string()),
+            ]
+        );
+    }
+
+    // Tables, views, and materialized views share `pg_class`'s
+    // (relname, relnamespace) key: a relation that changes kind under one
+    // name is a Drop of the old kind plus a Create of the new.
+    #[test]
+    fn relation_changing_kind_is_drop_and_create() {
+        let as_table = schema_of(
+            "sch_sales",
+            vec![table_with_triggers("tbl_orders", "orders", vec![])],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let as_view = schema_of(
+            "sch_sales",
+            vec![],
+            vec![view("vw_orders", "orders", "SELECT 1")],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let as_matview = schema_of(
+            "sch_sales",
+            vec![],
+            vec![],
+            vec![materialized_view("mv_orders", "orders", "SELECT 1", vec![])],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            summaries(&diff(
+                std::slice::from_ref(&as_table),
+                &[],
+                std::slice::from_ref(&as_view),
+                &[]
+            )),
+            vec![
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+                (EntityKind::View, ChangeOp::Create, "orders".to_string()),
+            ]
+        );
+        assert_eq!(
+            summaries(&diff(&[as_view], &[], &[as_matview], &[])),
+            vec![
+                (EntityKind::View, ChangeOp::Drop, "orders".to_string()),
+                (
+                    EntityKind::MaterializedView,
+                    ChangeOp::Create,
+                    "orders".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn permuted_task_4_kinds_pair_by_key_not_position() {
+        let build = |names: [&str; 3]| -> SchemaModel {
+            let triggers = names
+                .iter()
+                .map(|n| trigger(&format!("trg_{n}"), n, &format!("audit.{n}"), true))
+                .collect();
+            let views = names
+                .iter()
+                .map(|n| {
+                    view(
+                        &format!("vw_{n}"),
+                        &format!("v{n}"),
+                        &format!("SELECT '{n}'"),
+                    )
+                })
+                .collect();
+            let matview_indexes = names
+                .iter()
+                .map(|n| {
+                    index(
+                        &format!("mi_{n}"),
+                        &format!("m_{n}"),
+                        "id",
+                        Some(&format!("id <> '{n}'")),
+                    )
+                })
+                .collect();
+            let functions = names
+                .iter()
+                .map(|n| {
+                    function(
+                        &format!("fn_{n}"),
+                        &format!("f{n}"),
+                        &[],
+                        &format!("SELECT '{n}'"),
+                    )
+                })
+                .collect();
+            let procedures = names
+                .iter()
+                .map(|n| {
+                    procedure(
+                        &format!("pr_{n}"),
+                        &format!("p{n}"),
+                        &[],
+                        &format!("SELECT '{n}'"),
+                    )
+                })
+                .collect();
+            schema_of(
+                "sch_sales",
+                vec![table_with_triggers("tbl_orders", "orders", triggers)],
+                views,
+                vec![materialized_view("mv_m", "m", "SELECT 1", matview_indexes)],
+                functions,
+                procedures,
+            )
+        };
+        let change_set = diff(
+            &[build(PERMUTATION_BASE)],
+            &[],
+            &[build(PERMUTATION_TARGET)],
+            &[],
+        );
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Trigger, ChangeOp::Create, "d".to_string()),
+                (EntityKind::Trigger, ChangeOp::Drop, "b".to_string()),
+                (EntityKind::View, ChangeOp::Create, "vd".to_string()),
+                (EntityKind::View, ChangeOp::Drop, "vb".to_string()),
+                (EntityKind::Index, ChangeOp::Create, "m_d".to_string()),
+                (EntityKind::Index, ChangeOp::Drop, "m_b".to_string()),
+                (EntityKind::Function, ChangeOp::Create, "fd".to_string()),
+                (EntityKind::Function, ChangeOp::Drop, "fb".to_string()),
+                (EntityKind::Procedure, ChangeOp::Create, "pd".to_string()),
+                (EntityKind::Procedure, ChangeOp::Drop, "pb".to_string()),
+            ]
+        );
+    }
+
     /// Generated models diffed against (a) a copy with every id re-minted,
-    /// every sibling list shuffled, and every foreign key's selection flag
-    /// flipped, and (b) such a copy carrying one attribute change. The
-    /// oracle is the generator itself: it knows by construction that (a)
-    /// has equal names and attributes, and which qualified name (b)
-    /// changed, so it never consults the comparison under test.
+    /// every sibling list shuffled (overload families included), and
+    /// every reference's selection flag flipped, and (b) such a copy
+    /// carrying one mutation. The oracle is the generator itself: it knows
+    /// by construction that (a) has equal keys and attributes, and which
+    /// entity (b) changed and whether the change kept its key (one Alter)
+    /// or moved a routine to a fresh signature (a Create plus a Drop), so
+    /// it never consults the comparison under test.
     mod driven_range {
         use super::*;
         use crate::model::{
-            ExclusionElement, IdentityGeneration, IdentitySequence, NullsOrder, OperatorClass,
-            SortOrder,
+            CheckOption, ConstraintTriggerDetails, ExclusionElement, IdentityGeneration,
+            IdentitySequence, NullsOrder, OperatorClass, SortOrder,
         };
         use proptest::prelude::*;
         use proptest::sample::Index as Pick;
@@ -1783,6 +3146,58 @@ mod tests {
         use std::collections::BTreeMap;
 
         const CASES: usize = 4000;
+        const BASE: &str = "base";
+        const TARGET: &str = "target";
+        /// Input-argument type lists. Member `j` of an overload family
+        /// takes signature `j`, so a family's members never collide.
+        const SIGNATURES: [&[&str]; 5] = [
+            &[],
+            &["integer"],
+            &["text"],
+            &["integer", "text"],
+            &["bigint"],
+        ];
+        /// Never generated: a family holds at most `FAMILY_MAX` members,
+        /// which take signatures `0..FAMILY_MAX`. A signature mutation
+        /// moves one member onto it.
+        const FRESH_SIGNATURE: usize = SIGNATURES.len() - 1;
+        const FAMILY_MAX: usize = FRESH_SIGNATURE;
+        const CHECK_OPTIONS: [Option<CheckOption>; 3] =
+            [None, Some(CheckOption::Local), Some(CheckOption::Cascaded)];
+        const VOLATILITIES: [Volatility; 3] = [
+            Volatility::Immutable,
+            Volatility::Stable,
+            Volatility::Volatile,
+        ];
+        const LANGUAGES: [&str; 2] = ["sql", "plpgsql"];
+        const CONFIGS: [&[&str]; 3] = [
+            &[],
+            &["search_path=pg_catalog, pg_temp"],
+            &["search_path=public", "work_mem=64MB"],
+        ];
+        const PARALLEL_SAFETIES: [ParallelSafety; 3] = [
+            ParallelSafety::Unsafe,
+            ParallelSafety::Restricted,
+            ParallelSafety::Safe,
+        ];
+        const TIMINGS: [TriggerTiming; 3] = [
+            TriggerTiming::Before,
+            TriggerTiming::After,
+            TriggerTiming::InsteadOf,
+        ];
+        const EVENT_SETS: [&[TriggerEvent]; 3] = [
+            &[TriggerEvent::Insert],
+            &[TriggerEvent::Update, TriggerEvent::Delete],
+            &[
+                TriggerEvent::Insert,
+                TriggerEvent::Update,
+                TriggerEvent::Delete,
+                TriggerEvent::Truncate,
+            ],
+        ];
+        /// No constraint-trigger facet, or one of the three
+        /// deferrabilities.
+        const TRIGGER_CONSTRAINTS: usize = 1 + DEFERRABILITIES;
         const DATA_TYPES: [&str; 4] = ["integer", "text", "numeric", "bigint"];
         const COLLATIONS: [Option<&str>; 3] = [None, Some("C"), Some("POSIX")];
         const RULES: usize = 4;
@@ -1825,18 +3240,188 @@ mod tests {
         }
 
         #[derive(Debug, Clone, PartialEq)]
+        struct TriggerSpec {
+            timing: usize,
+            events: usize,
+            statement: bool,
+            function: u8,
+            arguments: bool,
+            columns: bool,
+            when: Option<u8>,
+            enabled: bool,
+            constraint: usize,
+            /// The constraint table's name; reaches the model only when
+            /// `constraint` sets a constraint-trigger facet.
+            constraint_table: u8,
+            old_table: Option<u8>,
+            new_table: Option<u8>,
+            comment: Option<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
         struct TableSpec {
             comment: Option<u8>,
             unlogged: bool,
             columns: Vec<ColumnSpec>,
             constraints: Vec<ConstraintSpec>,
             indexes: Vec<IndexSpec>,
+            triggers: Vec<TriggerSpec>,
         }
 
+        #[derive(Debug, Clone, PartialEq)]
+        struct ViewSpec {
+            definition: u8,
+            column_type: usize,
+            column_comment: Option<u8>,
+            dependency: u8,
+            check_option: usize,
+            security_barrier: bool,
+            security_invoker: bool,
+            comment: Option<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct MatviewSpec {
+            definition: u8,
+            column_type: usize,
+            dependency: u8,
+            populated: bool,
+            comment: Option<u8>,
+            indexes: Vec<IndexSpec>,
+        }
+
+        /// A function or procedure. `signature` indexes [`SIGNATURES`];
+        /// the family generator sets it to the member's position.
+        /// `return_type`, `returns_set`, `volatility`, `strict`,
+        /// `parallel_safety`, `leakproof`, `cost`, and `rows` only reach a
+        /// function.
+        #[derive(Debug, Clone, PartialEq)]
+        struct RoutineSpec {
+            signature: usize,
+            inout: bool,
+            out_argument: bool,
+            return_type: usize,
+            returns_set: bool,
+            language: usize,
+            volatility: usize,
+            security: bool,
+            config: usize,
+            strict: bool,
+            parallel_safety: usize,
+            leakproof: bool,
+            cost: u8,
+            rows: u8,
+            body: u8,
+            comment: Option<u8>,
+        }
+
+        /// `functions` and `procedures` are overload families: every
+        /// member of family `k` is named `f{k}` (or `p{k}`).
         #[derive(Debug, Clone, PartialEq)]
         struct SchemaSpec {
             comment: Option<u8>,
             tables: Vec<TableSpec>,
+            views: Vec<ViewSpec>,
+            materialized_views: Vec<MatviewSpec>,
+            functions: Vec<Vec<RoutineSpec>>,
+            procedures: Vec<Vec<RoutineSpec>>,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum ViewChange {
+            Definition,
+            ColumnType,
+            ColumnComment,
+            Dependency,
+            CheckOption,
+            SecurityBarrier,
+            SecurityInvoker,
+            Comment,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum MatviewChange {
+            Definition,
+            ColumnType,
+            Dependency,
+            Populated,
+            Comment,
+            IndexPredicate,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RoutineKind {
+            Function,
+            Procedure,
+        }
+
+        impl RoutineKind {
+            fn families(self, schema: &SchemaSpec) -> &[Vec<RoutineSpec>] {
+                match self {
+                    Self::Function => &schema.functions,
+                    Self::Procedure => &schema.procedures,
+                }
+            }
+
+            fn families_mut(self, schema: &mut SchemaSpec) -> &mut [Vec<RoutineSpec>] {
+                match self {
+                    Self::Function => &mut schema.functions,
+                    Self::Procedure => &mut schema.procedures,
+                }
+            }
+
+            fn entity_kind(self) -> EntityKind {
+                match self {
+                    Self::Function => EntityKind::Function,
+                    Self::Procedure => EntityKind::Procedure,
+                }
+            }
+
+            fn letter(self) -> char {
+                match self {
+                    Self::Function => 'f',
+                    Self::Procedure => 'p',
+                }
+            }
+        }
+
+        /// `Signature` changes the pairing key; every other change keeps
+        /// it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RoutineChange {
+            Signature,
+            InOut,
+            OutArgument,
+            ReturnType,
+            ReturnsSet,
+            Language,
+            Volatility,
+            Security,
+            ConfigParameters,
+            Strict,
+            ParallelSafety,
+            Leakproof,
+            Cost,
+            EstimatedRows,
+            Body,
+            Comment,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum TriggerChange {
+            Timing,
+            Events,
+            Level,
+            Function,
+            Arguments,
+            Columns,
+            When,
+            Enabled,
+            Constraint,
+            ConstraintTable,
+            OldTransitionTable,
+            NewTransitionTable,
+            Comment,
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1860,9 +3445,13 @@ mod tests {
             IndexInclude,
             IndexNullsNotDistinct,
             IndexPredicate,
+            View(ViewChange),
+            Matview(MatviewChange),
+            Routine(RoutineKind, RoutineChange),
+            Trigger(TriggerChange),
         }
 
-        const MUTATIONS: [Mutation; 19] = [
+        const MUTATIONS: [Mutation; 70] = [
             Mutation::SchemaComment,
             Mutation::TableComment,
             Mutation::TableUnlogged,
@@ -1882,6 +3471,57 @@ mod tests {
             Mutation::IndexInclude,
             Mutation::IndexNullsNotDistinct,
             Mutation::IndexPredicate,
+            Mutation::View(ViewChange::Definition),
+            Mutation::View(ViewChange::ColumnType),
+            Mutation::View(ViewChange::ColumnComment),
+            Mutation::View(ViewChange::Dependency),
+            Mutation::View(ViewChange::CheckOption),
+            Mutation::View(ViewChange::SecurityBarrier),
+            Mutation::View(ViewChange::SecurityInvoker),
+            Mutation::View(ViewChange::Comment),
+            Mutation::Matview(MatviewChange::Definition),
+            Mutation::Matview(MatviewChange::ColumnType),
+            Mutation::Matview(MatviewChange::Dependency),
+            Mutation::Matview(MatviewChange::Populated),
+            Mutation::Matview(MatviewChange::Comment),
+            Mutation::Matview(MatviewChange::IndexPredicate),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Signature),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::InOut),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::OutArgument),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::ReturnType),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Volatility),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Security),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Cost),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Body),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Comment),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::ReturnsSet),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Language),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::ConfigParameters),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Strict),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::ParallelSafety),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::Leakproof),
+            Mutation::Routine(RoutineKind::Function, RoutineChange::EstimatedRows),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::Signature),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::InOut),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::OutArgument),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::Security),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::Body),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::Comment),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::Language),
+            Mutation::Routine(RoutineKind::Procedure, RoutineChange::ConfigParameters),
+            Mutation::Trigger(TriggerChange::Timing),
+            Mutation::Trigger(TriggerChange::Events),
+            Mutation::Trigger(TriggerChange::Level),
+            Mutation::Trigger(TriggerChange::Function),
+            Mutation::Trigger(TriggerChange::Arguments),
+            Mutation::Trigger(TriggerChange::Columns),
+            Mutation::Trigger(TriggerChange::When),
+            Mutation::Trigger(TriggerChange::Enabled),
+            Mutation::Trigger(TriggerChange::Constraint),
+            Mutation::Trigger(TriggerChange::ConstraintTable),
+            Mutation::Trigger(TriggerChange::OldTransitionTable),
+            Mutation::Trigger(TriggerChange::NewTransitionTable),
+            Mutation::Trigger(TriggerChange::Comment),
         ];
 
         fn column_spec() -> impl Strategy<Value = ColumnSpec> {
@@ -1951,6 +3591,54 @@ mod tests {
                 )
         }
 
+        fn trigger_spec() -> impl Strategy<Value = TriggerSpec> {
+            (
+                0..TIMINGS.len(),
+                0..EVENT_SETS.len(),
+                any::<bool>(),
+                0u8..3,
+                any::<bool>(),
+                any::<bool>(),
+                proptest::option::of(0u8..3),
+                any::<bool>(),
+                (
+                    0..TRIGGER_CONSTRAINTS,
+                    0u8..3,
+                    proptest::option::of(0u8..3),
+                    proptest::option::of(0u8..3),
+                ),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(
+                    |(
+                        timing,
+                        events,
+                        statement,
+                        function,
+                        arguments,
+                        columns,
+                        when,
+                        enabled,
+                        (constraint, constraint_table, old_table, new_table),
+                        comment,
+                    )| TriggerSpec {
+                        timing,
+                        events,
+                        statement,
+                        function,
+                        arguments,
+                        columns,
+                        when,
+                        enabled,
+                        constraint,
+                        constraint_table,
+                        old_table,
+                        new_table,
+                        comment,
+                    },
+                )
+        }
+
         fn table_spec() -> impl Strategy<Value = TableSpec> {
             (
                 proptest::option::of(0u8..3),
@@ -1958,28 +3646,180 @@ mod tests {
                 proptest::collection::vec(column_spec(), 0..4),
                 proptest::collection::vec(constraint_spec(), 0..4),
                 proptest::collection::vec(index_spec(), 0..4),
+                proptest::collection::vec(trigger_spec(), 0..3),
             )
-                .prop_map(|(comment, unlogged, columns, constraints, indexes)| {
-                    TableSpec {
+                .prop_map(
+                    |(comment, unlogged, columns, constraints, indexes, triggers)| TableSpec {
                         comment,
                         unlogged,
                         columns,
                         constraints,
                         indexes,
-                    }
-                })
+                        triggers,
+                    },
+                )
+        }
+
+        fn view_spec() -> impl Strategy<Value = ViewSpec> {
+            (
+                0u8..3,
+                0..DATA_TYPES.len(),
+                proptest::option::of(0u8..3),
+                0u8..3,
+                0..CHECK_OPTIONS.len(),
+                any::<bool>(),
+                any::<bool>(),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(
+                    |(
+                        definition,
+                        column_type,
+                        column_comment,
+                        dependency,
+                        check_option,
+                        security_barrier,
+                        security_invoker,
+                        comment,
+                    )| ViewSpec {
+                        definition,
+                        column_type,
+                        column_comment,
+                        dependency,
+                        check_option,
+                        security_barrier,
+                        security_invoker,
+                        comment,
+                    },
+                )
+        }
+
+        fn matview_spec() -> impl Strategy<Value = MatviewSpec> {
+            (
+                0u8..3,
+                0..DATA_TYPES.len(),
+                0u8..3,
+                any::<bool>(),
+                proptest::option::of(0u8..3),
+                proptest::collection::vec(index_spec(), 0..4),
+            )
+                .prop_map(
+                    |(definition, column_type, dependency, populated, comment, indexes)| {
+                        MatviewSpec {
+                            definition,
+                            column_type,
+                            dependency,
+                            populated,
+                            comment,
+                            indexes,
+                        }
+                    },
+                )
+        }
+
+        fn routine_spec() -> impl Strategy<Value = RoutineSpec> {
+            (
+                any::<bool>(),
+                any::<bool>(),
+                0..DATA_TYPES.len(),
+                0..VOLATILITIES.len(),
+                any::<bool>(),
+                0u8..3,
+                0u8..3,
+                proptest::option::of(0u8..3),
+                (
+                    any::<bool>(),
+                    0..LANGUAGES.len(),
+                    0..CONFIGS.len(),
+                    any::<bool>(),
+                    0..PARALLEL_SAFETIES.len(),
+                    any::<bool>(),
+                    0u8..3,
+                ),
+            )
+                .prop_map(
+                    |(
+                        inout,
+                        out_argument,
+                        return_type,
+                        volatility,
+                        security,
+                        cost,
+                        body,
+                        comment,
+                        (returns_set, language, config, strict, parallel_safety, leakproof, rows),
+                    )| {
+                        RoutineSpec {
+                            signature: 0,
+                            inout,
+                            out_argument,
+                            return_type,
+                            returns_set,
+                            language,
+                            volatility,
+                            security,
+                            config,
+                            strict,
+                            parallel_safety,
+                            leakproof,
+                            cost,
+                            rows,
+                            body,
+                            comment,
+                        }
+                    },
+                )
+        }
+
+        /// Overload families: member `j` takes signature `j`.
+        fn families() -> impl Strategy<Value = Vec<Vec<RoutineSpec>>> {
+            proptest::collection::vec(
+                proptest::collection::vec(routine_spec(), 0..=FAMILY_MAX),
+                0..3,
+            )
+            .prop_map(|families| {
+                families
+                    .into_iter()
+                    .map(|members| {
+                        members
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, member)| RoutineSpec {
+                                signature: j,
+                                ..member
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+        }
+
+        fn schema_spec() -> impl Strategy<Value = SchemaSpec> {
+            (
+                proptest::option::of(0u8..3),
+                proptest::collection::vec(table_spec(), 0..4),
+                proptest::collection::vec(view_spec(), 0..3),
+                proptest::collection::vec(matview_spec(), 0..3),
+                families(),
+                families(),
+            )
+                .prop_map(
+                    |(comment, tables, views, materialized_views, functions, procedures)| {
+                        SchemaSpec {
+                            comment,
+                            tables,
+                            views,
+                            materialized_views,
+                            functions,
+                            procedures,
+                        }
+                    },
+                )
         }
 
         fn world() -> impl Strategy<Value = (Vec<SchemaSpec>, usize, Pick, u64)> {
             (
-                proptest::collection::vec(
-                    (
-                        proptest::option::of(0u8..3),
-                        proptest::collection::vec(table_spec(), 0..4),
-                    )
-                        .prop_map(|(comment, tables)| SchemaSpec { comment, tables }),
-                    0..4,
-                ),
+                proptest::collection::vec(schema_spec(), 0..4),
                 0..MUTATIONS.len(),
                 any::<Pick>(),
                 any::<u64>(),
@@ -2181,8 +4021,9 @@ mod tests {
         }
 
         /// Builds the model; `prefix` mints every id, names never depend on
-        /// it, `shuffler` permutes each sibling list, and `external` sets
-        /// every foreign key's selection flag.
+        /// it, `shuffler` permutes each sibling list (an overload family's
+        /// members included), and `external` sets every reference's
+        /// selection flag.
         fn build(
             specs: &[SchemaSpec],
             prefix: &str,
@@ -2192,31 +4033,262 @@ mod tests {
             shuffler
                 .order(specs)
                 .into_iter()
-                .map(|s| {
-                    let schema_spec = &specs[s];
-                    let tables: Vec<Table> = shuffler
-                        .order(&schema_spec.tables)
+                .map(|s| build_schema(&specs[s], prefix, s, shuffler, external))
+                .collect()
+        }
+
+        fn build_schema(
+            spec: &SchemaSpec,
+            prefix: &str,
+            s: usize,
+            shuffler: &mut Shuffler,
+            external: bool,
+        ) -> SchemaModel {
+            let tables = shuffler
+                .order(&spec.tables)
+                .into_iter()
+                .map(|t| build_table(&spec.tables[t], prefix, s, t, shuffler, external))
+                .collect();
+            let views = shuffler
+                .order(&spec.views)
+                .into_iter()
+                .map(|v| {
+                    build_view(
+                        &spec.views[v],
+                        &format!("{prefix}_s{s}_v{v}"),
+                        &format!("v{v}"),
+                        external,
+                    )
+                })
+                .collect();
+            let materialized_views = shuffler
+                .order(&spec.materialized_views)
+                .into_iter()
+                .map(|m| {
+                    let matview = &spec.materialized_views[m];
+                    let indexes = shuffler
+                        .order(&matview.indexes)
                         .into_iter()
-                        .map(|t| {
-                            build_table(&schema_spec.tables[t], prefix, s, t, shuffler, external)
+                        .map(|i| {
+                            build_index(
+                                &matview.indexes[i],
+                                &format!("{prefix}_s{s}_m{m}_i{i}"),
+                                &format!("m{m}_i{i}"),
+                            )
                         })
                         .collect();
-                    SchemaModel::new(
-                        id(&format!("{prefix}_s{s}")),
-                        name(&format!("s{s}")),
-                        comment_text(schema_spec.comment),
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
-                        tables,
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
+                    MaterializedView::new(
+                        id(&format!("{prefix}_s{s}_m{m}")),
+                        name(&format!("m{m}")),
+                        view_columns(matview.column_type, None),
+                        definition(&format!("SELECT {}", matview.definition)),
+                        dependencies(matview.dependency, external),
+                        matview.populated,
+                        indexes,
+                        comment_text(matview.comment),
+                    )
+                })
+                .collect();
+            let functions = routines(spec, RoutineKind::Function, prefix, s, shuffler)
+                .into_iter()
+                .map(|(routine, id_value, name_value)| {
+                    build_function(routine, &id_value, &name_value)
+                })
+                .collect();
+            let procedures = routines(spec, RoutineKind::Procedure, prefix, s, shuffler)
+                .into_iter()
+                .map(|(routine, id_value, name_value)| {
+                    build_procedure(routine, &id_value, &name_value)
+                })
+                .collect();
+            SchemaModel::new(
+                id(&format!("{prefix}_s{s}")),
+                name(&format!("s{s}")),
+                comment_text(spec.comment),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                tables,
+                views,
+                materialized_views,
+                functions,
+                procedures,
+            )
+        }
+
+        fn view_columns(column_type: usize, comment: Option<u8>) -> Vec<ViewColumn> {
+            vec![ViewColumn::new(
+                name("c0"),
+                data_type(DATA_TYPES[column_type]),
+                comment_text(comment),
+            )]
+        }
+
+        fn dependencies(dependency: u8, external: bool) -> Vec<Reference> {
+            vec![Reference::new(format!("s0.t{dependency}"), external).unwrap()]
+        }
+
+        fn build_view(spec: &ViewSpec, id_value: &str, name_value: &str, external: bool) -> View {
+            View::new(
+                id(id_value),
+                name(name_value),
+                view_columns(spec.column_type, spec.column_comment),
+                definition(&format!("SELECT {}", spec.definition)),
+                dependencies(spec.dependency, external),
+                CHECK_OPTIONS[spec.check_option],
+                spec.security_barrier,
+                spec.security_invoker,
+                comment_text(spec.comment),
+            )
+        }
+
+        /// Every member of every `kind` family, flattened and shuffled
+        /// as one sibling list, with its id and name.
+        fn routines<'a>(
+            spec: &'a SchemaSpec,
+            kind: RoutineKind,
+            prefix: &str,
+            s: usize,
+            shuffler: &mut Shuffler,
+        ) -> Vec<(&'a RoutineSpec, String, String)> {
+            let letter = kind.letter();
+            let members: Vec<(usize, usize, &RoutineSpec)> = kind
+                .families(spec)
+                .iter()
+                .enumerate()
+                .flat_map(|(k, family)| {
+                    family
+                        .iter()
+                        .enumerate()
+                        .map(move |(j, member)| (k, j, member))
+                })
+                .collect();
+            let specs: Vec<&RoutineSpec> = members.iter().map(|&(_, _, member)| member).collect();
+            shuffler
+                .order(&specs)
+                .into_iter()
+                .map(|position| {
+                    let (k, j, member) = members[position];
+                    (
+                        member,
+                        format!("{prefix}_s{s}_{letter}{k}_{j}"),
+                        format!("{letter}{k}"),
                     )
                 })
                 .collect()
+        }
+
+        /// Input arguments from the signature (IN, or INOUT when `inout`),
+        /// then an OUT argument when `out_argument`.
+        fn routine_arguments(spec: &RoutineSpec) -> Vec<Argument> {
+            let mode = if spec.inout {
+                ArgumentMode::InOut
+            } else {
+                ArgumentMode::In
+            };
+            let mut arguments: Vec<Argument> = SIGNATURES[spec.signature]
+                .iter()
+                .map(|type_value| Argument::new(None, data_type(type_value), mode, None))
+                .collect();
+            if spec.out_argument {
+                arguments.push(Argument::new(
+                    None,
+                    data_type("text"),
+                    ArgumentMode::Out,
+                    None,
+                ));
+            }
+            arguments
+        }
+
+        fn routine_security(definer: bool) -> RoutineSecurity {
+            if definer {
+                RoutineSecurity::Definer
+            } else {
+                RoutineSecurity::Invoker
+            }
+        }
+
+        fn build_function(spec: &RoutineSpec, id_value: &str, name_value: &str) -> Function {
+            Function::new(
+                id(id_value),
+                name(name_value),
+                routine_arguments(spec),
+                data_type(DATA_TYPES[spec.return_type]),
+                spec.returns_set,
+                Language::new(LANGUAGES[spec.language]).unwrap(),
+                VOLATILITIES[spec.volatility],
+                routine_security(spec.security),
+                config_parameters(spec.config),
+                spec.strict,
+                PARALLEL_SAFETIES[spec.parallel_safety],
+                spec.leakproof,
+                100.0 + f64::from(spec.cost),
+                f64::from(spec.rows),
+                SourceCode::new(format!("SELECT {}", spec.body)).unwrap(),
+                comment_text(spec.comment),
+            )
+        }
+
+        fn config_parameters(config: usize) -> Vec<String> {
+            CONFIGS[config]
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect()
+        }
+
+        fn build_procedure(spec: &RoutineSpec, id_value: &str, name_value: &str) -> Procedure {
+            Procedure::new(
+                id(id_value),
+                name(name_value),
+                routine_arguments(spec),
+                Language::new(LANGUAGES[spec.language]).unwrap(),
+                routine_security(spec.security),
+                config_parameters(spec.config),
+                SourceCode::new(format!("SELECT {}", spec.body)).unwrap(),
+                comment_text(spec.comment),
+            )
+        }
+
+        fn build_trigger(
+            spec: &TriggerSpec,
+            id_value: &str,
+            name_value: &str,
+            external: bool,
+        ) -> Trigger {
+            Trigger::new(
+                id(id_value),
+                name(name_value),
+                TIMINGS[spec.timing],
+                EVENT_SETS[spec.events].to_vec(),
+                if spec.statement {
+                    TriggerLevel::Statement
+                } else {
+                    TriggerLevel::Row
+                },
+                Reference::new(format!("s0.f{}", spec.function), external).unwrap(),
+                if spec.arguments {
+                    vec!["x".to_string()]
+                } else {
+                    vec![]
+                },
+                spec.columns.then(|| vec!["c0".to_string()]),
+                spec.when.map(|n| format!("new.c0 > {n}")),
+                spec.old_table.map(|n| name(&format!("old_rows{n}"))),
+                spec.new_table.map(|n| name(&format!("new_rows{n}"))),
+                spec.enabled,
+                (spec.constraint > 0).then(|| {
+                    ConstraintTriggerDetails::new(
+                        deferrability(spec.constraint - 1),
+                        Some(
+                            Reference::new(format!("s0.t{}", spec.constraint_table), external)
+                                .unwrap(),
+                        ),
+                    )
+                }),
+                comment_text(spec.comment),
+            )
         }
 
         fn build_table(
@@ -2268,6 +4340,18 @@ mod tests {
                     )
                 })
                 .collect();
+            let triggers = shuffler
+                .order(&spec.triggers)
+                .into_iter()
+                .map(|g| {
+                    build_trigger(
+                        &spec.triggers[g],
+                        &format!("{prefix}_s{s}_t{t}_g{g}"),
+                        &format!("t{t}_g{g}"),
+                        external,
+                    )
+                })
+                .collect();
             Table::new(
                 id(&format!("{prefix}_s{s}_t{t}")),
                 name(&format!("t{t}")),
@@ -2276,7 +4360,7 @@ mod tests {
                 columns,
                 constraints,
                 indexes,
-                vec![],
+                triggers,
                 RowSecurity::new(false, false),
                 vec![],
                 None,
@@ -2284,12 +4368,304 @@ mod tests {
             )
         }
 
-        /// The Alter the oracle expects: kind, schema, parent table, name, id.
+        /// The identity the oracle expects: kind, schema, parent table,
+        /// name, id.
         type Expected = (EntityKind, String, Option<String>, String, String);
 
-        /// Applies `mutation` to the entity `pick` selects at its level, or
-        /// returns `None` when that level holds no entity.
+        /// Applies `mutation` to the entity `pick` selects at its level and
+        /// returns the changes the oracle expects, or `None` when that
+        /// level holds no entity.
         fn mutate(
+            specs: &mut [SchemaSpec],
+            mutation: Mutation,
+            pick: &Pick,
+        ) -> Option<Vec<(ChangeOp, Expected)>> {
+            match mutation {
+                Mutation::View(change) => mutate_view(specs, change, pick),
+                Mutation::Matview(change) => mutate_matview(specs, change, pick),
+                Mutation::Routine(kind, change) => mutate_routine(specs, kind, change, pick),
+                Mutation::Trigger(change) => mutate_trigger(specs, change, pick),
+                _ => mutate_table_level(specs, mutation, pick, TARGET)
+                    .map(|expected| vec![(ChangeOp::Alter, expected)]),
+            }
+        }
+
+        fn expected(
+            kind: EntityKind,
+            s: usize,
+            parent: Option<String>,
+            name_value: String,
+            prefix: &str,
+            path: &str,
+        ) -> Expected {
+            (
+                kind,
+                format!("s{s}"),
+                parent,
+                name_value,
+                format!("{prefix}_{path}"),
+            )
+        }
+
+        fn mutate_view(
+            specs: &mut [SchemaSpec],
+            change: ViewChange,
+            pick: &Pick,
+        ) -> Option<Vec<(ChangeOp, Expected)>> {
+            let paths: Vec<(usize, usize)> = specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| (0..schema.views.len()).map(move |v| (s, v)))
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, v) = paths[pick.index(paths.len())];
+            let view = &mut specs[s].views[v];
+            match change {
+                ViewChange::Definition => view.definition += 1,
+                ViewChange::ColumnType => {
+                    view.column_type = (view.column_type + 1) % DATA_TYPES.len();
+                }
+                ViewChange::ColumnComment => view.column_comment = toggled(view.column_comment),
+                ViewChange::Dependency => view.dependency += 1,
+                ViewChange::CheckOption => {
+                    view.check_option = (view.check_option + 1) % CHECK_OPTIONS.len();
+                }
+                ViewChange::SecurityBarrier => view.security_barrier = !view.security_barrier,
+                ViewChange::SecurityInvoker => view.security_invoker = !view.security_invoker,
+                ViewChange::Comment => view.comment = toggled(view.comment),
+            }
+            Some(vec![(
+                ChangeOp::Alter,
+                expected(
+                    EntityKind::View,
+                    s,
+                    None,
+                    format!("v{v}"),
+                    TARGET,
+                    &format!("s{s}_v{v}"),
+                ),
+            )])
+        }
+
+        fn mutate_matview(
+            specs: &mut [SchemaSpec],
+            change: MatviewChange,
+            pick: &Pick,
+        ) -> Option<Vec<(ChangeOp, Expected)>> {
+            if change == MatviewChange::IndexPredicate {
+                let paths: Vec<(usize, usize, usize)> = specs
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(s, schema)| {
+                        schema.materialized_views.iter().enumerate().flat_map(
+                            move |(m, matview)| (0..matview.indexes.len()).map(move |i| (s, m, i)),
+                        )
+                    })
+                    .collect();
+                if paths.is_empty() {
+                    return None;
+                }
+                let (s, m, i) = paths[pick.index(paths.len())];
+                let index = &mut specs[s].materialized_views[m].indexes[i];
+                index.predicate = toggled(index.predicate);
+                return Some(vec![(
+                    ChangeOp::Alter,
+                    expected(
+                        EntityKind::Index,
+                        s,
+                        Some(format!("m{m}")),
+                        format!("m{m}_i{i}"),
+                        TARGET,
+                        &format!("s{s}_m{m}_i{i}"),
+                    ),
+                )]);
+            }
+            let paths: Vec<(usize, usize)> = specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| (0..schema.materialized_views.len()).map(move |m| (s, m)))
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, m) = paths[pick.index(paths.len())];
+            let matview = &mut specs[s].materialized_views[m];
+            match change {
+                MatviewChange::Definition => matview.definition += 1,
+                MatviewChange::ColumnType => {
+                    matview.column_type = (matview.column_type + 1) % DATA_TYPES.len();
+                }
+                MatviewChange::Dependency => matview.dependency += 1,
+                MatviewChange::Populated => matview.populated = !matview.populated,
+                MatviewChange::Comment => matview.comment = toggled(matview.comment),
+                MatviewChange::IndexPredicate => unreachable!("handled above"),
+            }
+            Some(vec![(
+                ChangeOp::Alter,
+                expected(
+                    EntityKind::MaterializedView,
+                    s,
+                    None,
+                    format!("m{m}"),
+                    TARGET,
+                    &format!("s{s}_m{m}"),
+                ),
+            )])
+        }
+
+        /// A signature change moves the member onto [`FRESH_SIGNATURE`]:
+        /// its key changes, so the oracle expects a Create of the target
+        /// member and a Drop of the base member, never an Alter of a
+        /// sibling. Every other change keeps the key and is one Alter.
+        fn mutate_routine(
+            specs: &mut [SchemaSpec],
+            kind: RoutineKind,
+            change: RoutineChange,
+            pick: &Pick,
+        ) -> Option<Vec<(ChangeOp, Expected)>> {
+            let paths: Vec<(usize, usize, usize)> = specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| {
+                    kind.families(schema)
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(k, family)| {
+                            family
+                                .iter()
+                                .enumerate()
+                                // INOUT over no input argument changes nothing.
+                                .filter(move |(_, member)| {
+                                    change != RoutineChange::InOut
+                                        || !SIGNATURES[member.signature].is_empty()
+                                })
+                                .map(move |(j, _)| (s, k, j))
+                        })
+                })
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, k, j) = paths[pick.index(paths.len())];
+            let routine = &mut kind.families_mut(&mut specs[s])[k][j];
+            let letter = kind.letter();
+            let path = format!("s{s}_{letter}{k}_{j}");
+            let identity = |prefix: &str| {
+                expected(
+                    kind.entity_kind(),
+                    s,
+                    None,
+                    format!("{letter}{k}"),
+                    prefix,
+                    &path,
+                )
+            };
+            match change {
+                RoutineChange::Signature => {
+                    routine.signature = FRESH_SIGNATURE;
+                    return Some(vec![
+                        (ChangeOp::Create, identity(TARGET)),
+                        (ChangeOp::Drop, identity(BASE)),
+                    ]);
+                }
+                RoutineChange::InOut => routine.inout = !routine.inout,
+                RoutineChange::OutArgument => routine.out_argument = !routine.out_argument,
+                RoutineChange::ReturnType => {
+                    routine.return_type = (routine.return_type + 1) % DATA_TYPES.len();
+                }
+                RoutineChange::Volatility => {
+                    routine.volatility = (routine.volatility + 1) % VOLATILITIES.len();
+                }
+                RoutineChange::Security => routine.security = !routine.security,
+                RoutineChange::ReturnsSet => routine.returns_set = !routine.returns_set,
+                RoutineChange::Language => {
+                    routine.language = (routine.language + 1) % LANGUAGES.len();
+                }
+                RoutineChange::ConfigParameters => {
+                    routine.config = (routine.config + 1) % CONFIGS.len();
+                }
+                RoutineChange::Strict => routine.strict = !routine.strict,
+                RoutineChange::ParallelSafety => {
+                    routine.parallel_safety =
+                        (routine.parallel_safety + 1) % PARALLEL_SAFETIES.len();
+                }
+                RoutineChange::Leakproof => routine.leakproof = !routine.leakproof,
+                RoutineChange::EstimatedRows => routine.rows += 1,
+                RoutineChange::Cost => routine.cost += 1,
+                RoutineChange::Body => routine.body += 1,
+                RoutineChange::Comment => routine.comment = toggled(routine.comment),
+            }
+            Some(vec![(ChangeOp::Alter, identity(TARGET))])
+        }
+
+        fn mutate_trigger(
+            specs: &mut [SchemaSpec],
+            change: TriggerChange,
+            pick: &Pick,
+        ) -> Option<Vec<(ChangeOp, Expected)>> {
+            let paths: Vec<(usize, usize, usize)> = specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| {
+                    schema
+                        .tables
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(t, table)| {
+                            table
+                                .triggers
+                                .iter()
+                                .enumerate()
+                                // Only a constraint trigger carries a
+                                // constraint table.
+                                .filter(move |(_, trigger)| {
+                                    change != TriggerChange::ConstraintTable
+                                        || trigger.constraint > 0
+                                })
+                                .map(move |(g, _)| (s, t, g))
+                        })
+                })
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, t, g) = paths[pick.index(paths.len())];
+            let trigger = &mut specs[s].tables[t].triggers[g];
+            match change {
+                TriggerChange::Timing => trigger.timing = (trigger.timing + 1) % TIMINGS.len(),
+                TriggerChange::Events => trigger.events = (trigger.events + 1) % EVENT_SETS.len(),
+                TriggerChange::Level => trigger.statement = !trigger.statement,
+                TriggerChange::Function => trigger.function += 1,
+                TriggerChange::Arguments => trigger.arguments = !trigger.arguments,
+                TriggerChange::Columns => trigger.columns = !trigger.columns,
+                TriggerChange::When => trigger.when = toggled(trigger.when),
+                TriggerChange::Enabled => trigger.enabled = !trigger.enabled,
+                TriggerChange::Constraint => {
+                    trigger.constraint = (trigger.constraint + 1) % TRIGGER_CONSTRAINTS;
+                }
+                TriggerChange::ConstraintTable => trigger.constraint_table += 1,
+                TriggerChange::OldTransitionTable => trigger.old_table = toggled(trigger.old_table),
+                TriggerChange::NewTransitionTable => trigger.new_table = toggled(trigger.new_table),
+                TriggerChange::Comment => trigger.comment = toggled(trigger.comment),
+            }
+            Some(vec![(
+                ChangeOp::Alter,
+                expected(
+                    EntityKind::Trigger,
+                    s,
+                    Some(format!("t{t}")),
+                    format!("t{t}_g{g}"),
+                    TARGET,
+                    &format!("s{s}_t{t}_g{g}"),
+                ),
+            )])
+        }
+
+        /// Schema, table, column, constraint, and index mutations (tasks
+        /// 2–3): each is one Alter.
+        fn mutate_table_level(
             specs: &mut [SchemaSpec],
             mutation: Mutation,
             pick: &Pick,
@@ -2445,37 +4821,79 @@ mod tests {
             )
         }
 
+        /// Entity counts over the range.
+        #[derive(Debug, Default)]
+        struct Counts {
+            entities: usize,
+            constraints: usize,
+            indexes: usize,
+            triggers: usize,
+            views: usize,
+            materialized_views: usize,
+            matview_indexes: usize,
+            functions: usize,
+            procedures: usize,
+            overload_families: usize,
+        }
+
+        impl Counts {
+            fn add(&mut self, specs: &[SchemaSpec], models: &[SchemaModel]) {
+                for schema in models {
+                    self.entities += 1;
+                    for table in schema.tables() {
+                        self.entities += 1
+                            + table.columns().len()
+                            + table.constraints().len()
+                            + table.indexes().len()
+                            + table.triggers().len();
+                        self.constraints += table.constraints().len();
+                        self.indexes += table.indexes().len();
+                        self.triggers += table.triggers().len();
+                    }
+                    let matview_indexes: usize = schema
+                        .materialized_views()
+                        .iter()
+                        .map(|matview| matview.indexes().len())
+                        .sum();
+                    self.views += schema.views().len();
+                    self.materialized_views += schema.materialized_views().len();
+                    self.matview_indexes += matview_indexes;
+                    self.functions += schema.functions().len();
+                    self.procedures += schema.procedures().len();
+                    self.entities += schema.views().len()
+                        + schema.materialized_views().len()
+                        + matview_indexes
+                        + schema.functions().len()
+                        + schema.procedures().len();
+                }
+                self.overload_families += specs
+                    .iter()
+                    .flat_map(|schema| schema.functions.iter().chain(&schema.procedures))
+                    .filter(|family| family.len() > 1)
+                    .count();
+            }
+        }
+
         #[test]
-        fn reminted_ids_diff_empty_and_one_attribute_change_is_exactly_one_alter() {
+        fn reminted_ids_diff_empty_and_one_mutation_yields_exactly_the_expected_changes() {
             let mut runner = TestRunner::new_with_rng(
                 Config::default(),
                 TestRng::deterministic_rng(RngAlgorithm::ChaCha),
             );
             let strategy = world();
             let mut applied = [0usize; MUTATIONS.len()];
-            let mut entities = 0usize;
-            let mut constraints = 0usize;
-            let mut indexes = 0usize;
+            let mut counts = Counts::default();
             let mut moved = 0usize;
             let mut discriminating = 0usize;
+            let mut drop_create_pairs = 0usize;
             for _ in 0..CASES {
                 let (specs, mutation_index, pick, seed) =
                     strategy.new_tree(&mut runner).unwrap().current();
-                let base = build(&specs, "base", &mut Shuffler::identity(), false);
-                for schema in &base {
-                    entities += 1;
-                    for table in schema.tables() {
-                        entities += 1
-                            + table.columns().len()
-                            + table.constraints().len()
-                            + table.indexes().len();
-                        constraints += table.constraints().len();
-                        indexes += table.indexes().len();
-                    }
-                }
+                let base = build(&specs, BASE, &mut Shuffler::identity(), false);
+                counts.add(&specs, &base);
 
                 let mut shuffler = Shuffler::seeded(seed);
-                let reminted = build(&specs, "target", &mut shuffler, true);
+                let reminted = build(&specs, TARGET, &mut shuffler, true);
                 moved += shuffler.moved;
                 discriminating += shuffler.discriminating;
                 let change_set = diff(&base, &[], &reminted, &[]);
@@ -2486,11 +4904,14 @@ mod tests {
 
                 let mut mutated_specs = specs.clone();
                 let mutation = MUTATIONS[mutation_index];
-                let Some(expected) = mutate(&mut mutated_specs, mutation, &pick, "target") else {
+                let Some(expected) = mutate(&mut mutated_specs, mutation, &pick) else {
                     continue;
                 };
                 applied[mutation_index] += 1;
-                let mutated = build(&mutated_specs, "target", &mut Shuffler::seeded(seed), true);
+                if expected.len() == 2 {
+                    drop_create_pairs += 1;
+                }
+                let mutated = build(&mutated_specs, TARGET, &mut Shuffler::seeded(seed), true);
                 let change_set = diff(&base, &[], &mutated, &[]);
                 assert_eq!(
                     change_set
@@ -2498,14 +4919,14 @@ mod tests {
                         .iter()
                         .map(|change| (change.op(), observed(change)))
                         .collect::<Vec<_>>(),
-                    vec![(ChangeOp::Alter, expected)],
+                    expected,
                     "{mutation:?} on {specs:?}"
                 );
             }
             eprintln!(
-                "cases {CASES}, entities {entities} (constraints {constraints}, indexes {indexes}), \
-                 sibling swaps {moved}, discriminating permutations {discriminating}, \
-                 mutations applied {applied:?}"
+                "cases {CASES}, {counts:?}, sibling swaps {moved}, \
+                 discriminating permutations {discriminating}, \
+                 signature drop+create pairs {drop_create_pairs}, mutations applied {applied:?}"
             );
             assert!(moved > CASES / 2, "the target side must reorder siblings");
             assert!(
@@ -2513,9 +4934,20 @@ mod tests {
                 "position pairing must be refuted by unequal siblings: {discriminating}"
             );
             assert!(
-                constraints > CASES && indexes > CASES,
+                counts.constraints > CASES && counts.indexes > CASES,
                 "the range must hold constraints and indexes"
             );
+            for (kind, count) in [
+                ("triggers", counts.triggers),
+                ("views", counts.views),
+                ("materialized views", counts.materialized_views),
+                ("materialized-view indexes", counts.matview_indexes),
+                ("functions", counts.functions),
+                ("procedures", counts.procedures),
+                ("overload families", counts.overload_families),
+            ] {
+                assert!(count > CASES / 2, "the range must hold {kind}: {count}");
+            }
             assert!(
                 applied.iter().all(|&count| count > 0),
                 "every mutation kind must be exercised: {applied:?}"
@@ -2524,7 +4956,7 @@ mod tests {
                 applied.iter().sum::<usize>() >= CASES / 2,
                 "too few cases carried a mutation: {applied:?}"
             );
-            assert!(entities > CASES, "the range must hold real models");
+            assert!(counts.entities > CASES, "the range must hold real models");
         }
     }
 }
