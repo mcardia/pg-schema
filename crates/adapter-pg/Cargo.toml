@@ -88,7 +88,7 @@ rustls-native-certs = "0.8.4"
 # provider (`rustls`'s own "ring" feature above; `gateway::tls`'s module
 # doc has the full rationale) -- no separate justification needed here.
 rcgen = "0.14.8"
-rstest = "0.26.1"
+rstest = "0.27.0"
 # The round-trip integration file's independent reference walk reads the
 # written project files as `serde_json::Value`s (a workspace dependency
 # already locked for core, adapter-fs and adapter-config).
