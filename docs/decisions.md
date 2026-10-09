@@ -1164,8 +1164,8 @@ them is not a decision yet and does not belong here.
   (`routines.rs:71-90`, `:311-312`) quotes a passage of `paren_text`
   that `paren_text` does not carry and calls it not quote-aware; comment-only.
   Not recorded here: the symbolic-link refusal, the free-text `partitionKey`
-  authoring, the model-file string-literal convention and the red
-  dependency-currency gate, which are the operator's (the security surface, or
+  authoring and the model-file string-literal convention, which are the
+  operator's (the security surface, or
   graded above `moderate`) and are recorded when ruled; the inherited-column
   rename on a partition and a parent column rename that leaves its partitions'
   columns, which belong to `partition-column-delete-cascade`; and the entries
@@ -1749,3 +1749,49 @@ them is not a decision yet and does not belong here.
   (`cancelTheImport`, `onImportSucceeded`). The interleaving was derived from
   the code and the observed 1-of-3 failure and was not reproduced
   deterministically; the grade of the repair is an estimate.
+
+## `deps-currency-residue`
+
+- **Decision** — whether to schedule the dependency-currency residue that no
+  change inside this repository can clear, or to leave it unscheduled.
+- **How things stand** — `scripts/check-deps-currency.sh` exits 1 with no
+  patch line. Every remaining line is a minor or major bump. The one direct
+  dependency among them is `testcontainers` 0.27.3 -> 0.28.0, which the
+  latest `testcontainers-modules` (0.15.0) holds back by requiring
+  `testcontainers ^0.27.0`; both crates are dev-dependencies of `adapter-pg`
+  and `app`. The other lines are transitive and clear only when their parents
+  release. Six properties of the script add to or distort the output: (c) it
+  skips a dependency only when the locked version equals the latest, so the
+  locked prerelease `bollard-stubs` 1.52.1-rc.29.1.3 is compared with the
+  latest non-prerelease 1.41.0 and reported as a bump to a lower version;
+  (d) it dates only the latest release, so a dependency whose latest release
+  is inside the 30-day window is reported as a note even when an older
+  release outside the window exists, so the gate never asks for the newest
+  release outside the window; the repository adopts that release by hand
+  (`jsonschema` 0.55.1 and `syn` 3.0.6, whose latest releases are inside the
+  window and stay notes); (e) it reports any `cargo audit --deny
+  warnings` failure as "an advisory", though a yanked crate fails the same
+  way; (f) its skip notes say "CI enforces this", while the repository holds
+  no CI configuration (no `.github/`); (g) it writes the audit output to
+  `/tmp/cargo-audit-out.$$`.
+- **Why they stand that way** — (a) is a ceiling set by another crate: the
+  repository cannot move `testcontainers` without `testcontainers-modules`
+  releasing a version that accepts it. (b) is the same ceiling one level
+  down. Items (c) to (g) are defects of the script, and changing the gate is
+  not a repository bump. The gate stays red as it stands: it is never edited
+  past, allowlisted or widened, because relaxing the dependency policy is the
+  operator's.
+- **Recommendation** — KEEP: nothing changes, and none of (a) to (g) is
+  scheduled here. Fixing (c) to (g) is a separate graded decision not taken
+  here; (a) and (b) clear when upstream releases.
+- **Grade** — low: leaving the residue unscheduled changes no code and no
+  persisted shape, and the dependencies it concerns are not security
+  advisories.
+- **Where verified** — the lines of `scripts/check-deps-currency.sh` that
+  hold the equality-only skip (`[ "$latest" = "$version" ] && continue`), the
+  audit failure message, the "CI enforces this" notes and the
+  `/tmp/cargo-audit-out.$$` redirect; `Cargo.lock` for the locked
+  `bollard-stubs`; the crates.io index for the `testcontainers-modules`
+  dependency requirement and for the `jsonschema` and `syn` release dates;
+  the repository root for the absent `.github/`. The gate was run through a
+  copy whose scratch path was redirected out of `/tmp`.
