@@ -44,7 +44,7 @@ cxx-qt-build = { workspace = true }
 # rationale; F1's own verification (this task's final report) confirms a
 # `cargo build -p app --release` never activates it.
 ui = { path = ".", features = ["test-support"] }
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 tempfile = "3.27.0"
 # Dev-only, integration-test-only: `tests/workspace_recovery_warning_qml.rs`
 # needs a real `DefinitionStore` (corrupt-file recovery is `adapter-config`'s

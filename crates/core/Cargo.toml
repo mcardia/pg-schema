@@ -12,8 +12,8 @@ description = "Schema model, diff/DDL engine, layout and orthogonal-routing engi
 # (`specs/project-save-load/tasks.md` task 6) -- crates.io's most
 # established Rust JSON Schema implementation (Apache-2.0/MIT is what
 # crates.io lists; the crate's own published `license` is `MIT`), no open
-# RUSTSEC advisory as of this task, and pinned at its current latest
-# stable (0.49.2). `default-features = false` drops every one of its
+# RUSTSEC advisory as of this task, and pinned at the newest stable release
+# older than the dependency-currency window (0.55.1). `default-features = false` drops every one of its
 # default features (`resolve-http`, `resolve-file`, `tls-aws-lc-rs`),
 # which otherwise pull in `reqwest` and a TLS stack purely for fetching a
 # remote/local `$ref` this crate never needs: every schema
@@ -25,7 +25,7 @@ description = "Schema model, diff/DDL engine, layout and orthogonal-routing engi
 # default features off, `Cargo.lock` gains no `reqwest`/`rustls`/`tokio`
 # transitively through this dependency (`rustls`/`tokio` already exist in
 # the lock file from other crates' own unrelated dependencies).
-jsonschema = { version = "0.49.2", default-features = false }
+jsonschema = { version = "0.55.1", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
