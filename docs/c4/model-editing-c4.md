@@ -9,7 +9,7 @@ traces to the spec set. It carries no PlantUML.
 The C4 view zooms into the `editing` bounded context of `crates/core` — the only
 place editing semantics live, since the domain core is pure and the UI is a
 driving adapter that contributes no logic (ADR-003, ADR-005). It models the
-domain seam types, not the internal fields of each entity type.
+domain seam types and the free functions the commit calls, not the internal fields of each entity type.
 
 ## Elements and their sources
 
@@ -50,13 +50,14 @@ domain seam types, not the internal fields of each entity type.
   snapshot and lists it in `changed`; the saved project then keeps the
   extension, and the delete leaves no dangling install-schema reference.
 
-- **`ExternalReferenceReclassifier` / `ReferenceLookup`** — after a create or an
+- **`reclassify_external_references` / `reference_target_present`** (free
+  functions, not types) — after a create or an
   update is applied to the candidate, every `external` reference whose target now
   resolves is rebuilt as internal in the same commit, so the model never holds an
   external reference to a target it contains (spec, External references). The
   entity rebuild is the one the import assembly already uses, shared in the
   domain model rather than duplicated. Whether a target resolves is decided by
-  `ReferenceLookup`, the project reader's own per-site rule (project-save-load's
+  `reference_target_present`, the project reader's own per-site rule (project-save-load's
   semantic validator), never by a second copy of the namespace rules, so the
   editor and the loader cannot disagree. The references the operation's own draft
   carries are kept as typed, and a foreign key that would resolve to a table
@@ -64,7 +65,7 @@ domain seam types, not the internal fields of each entity type.
   The flipped referrers, and the table that owns each flipped foreign key, are
   listed in `changed`.
 
-- **`ModelValidator`** — the project reader's pass 2 (identity uniqueness and
+- **`validate_model`** (a free function) — the project reader's pass 2 (identity uniqueness and
   reference resolution) applied to the in-memory candidate: the commit rejects a
   create, update or delete whose candidate the reader would refuse when the
   current model passes, so every committed state is one a saved project reloads

@@ -1587,3 +1587,118 @@ them is not a decision yet and does not belong here.
   `load.rs`, `save.rs`, `project_wiring.rs`) and the remedy (the three tests
   and their mutation proofs). It read the code, the plan and the recorded
   measurements and did not run them. Not driven: the reported dialog hint.
+
+## `minor-review-items-of-steps-19-23-left-unscheduled`
+
+- **Decision** — whether to schedule the minor items the per-step reviews of
+  steps 19 to 23 of `plans/plan-readiness-fixes-reverification.md` raised that
+  map to no other entry, or to leave them unscheduled; and which grade step 22
+  carries.
+- **How things stand** — by step.
+  Step 19, the detached extension: the extension's explanatory comment is not
+  pinned by a test (the code keeps it); the first regression is red at the
+  in-memory assertion, not at write-then-load; only 500 of the 2,916 driven
+  deletes start from a model the reader accepts, because the `ExternalNamed`
+  host puts `external: true` on a present schema. One item is a real gap: the
+  schema-delete dialog does not list the detached extension, so the user
+  confirms a delete whose effect on the extension is not disclosed before
+  confirm; the extension is listed in the commit's `changed` set and the
+  detach is exact under undo and redo. The step's commit body accepts it; it
+  is not an item of step 19's repair.
+  Step 20, the external-flag reclassification: three lossy-rebuild mutants
+  outside the step's list survive (a trigger's `constraintTable` when only the
+  function flips, a sequence's `min_value`, a sequence's `data_type`), because
+  the lossless fixture uses the substituted values; no committed test drives
+  more than one flipped foreign key in a single commit, so the de-duplication
+  mutant and the first-flip-only column-check mutant survive;
+  `rewrite_schema` deep-clones every schema when nothing flips (O(model), +0.55
+  ms p95 measured); the mutant `self.flips.clear()` is equivalent. The
+  code-level C4 naming two seam types the code does not have is resolved by
+  the documentation commit that carries this entry, so it has no item here.
+  Step 21, the commit gate: a mutant that skips Delete candidates is not
+  pinned, because no Delete witness can be built through `apply`; a gate
+  refusal anchored at a rendered field of a Partition or Table Update also
+  raises the generic banner `error-edit-invalid-elsewhere`; the lazy
+  current-state guard is silent on test fixtures that already hold a duplicate
+  id; the edit-commit flowchart's new gate node hangs on a terse decision.
+  Step 22, the specific banners: the table-like Update fallback ignores the
+  diagnostic kind, so a refusal of `ExternalReferenceResolves` anchored at an
+  unrendered field of the drafted table shows the generic key; the field-less
+  Warning and `confirm_delete` mutants are equivalent (no field-less Warning
+  producer exists, no Delete refusal is constructible);
+  `error-edit-external-resolves-elsewhere` is reached only by the mapping unit
+  test, because under the ruling that reclassifies the flag no driven input
+  produces such a refusal.
+  Step 23, the property test: the plan's mutation "drop step 6's seeding"
+  cannot be killed from `crates/core`, because the seeding lives in
+  `crates/ui`; no probe drives an Update that carries a reference field, so a
+  gate that skips Update candidates is killed only by a `commit.rs` unit test;
+  no generator arm makes a foreign key's referenced column absent; the
+  property raised from 32 to 256 cases (about 0.5 s to 5.5-7.3 s) and the new
+  exhaustive test (6.5 s standalone, about 29 s under the full workspace run)
+  leave the core suite's wall time unchanged; `docs/decisions.md:620` still
+  says the generator creates no sequences (a statement of an earlier entry,
+  left as it stands). One item is a real weakening:
+  since step 21's gate refuses a colliding create,
+  `every_session_over_a_reloaded_model_mints_unique_ids_over_a_seeded_range`
+  (step 6) now tallies the refusals and no longer detects lost seeding. Its
+  guard of the seeding is gone, and the seeding itself is unchanged.
+  File-scope deviations, content correct: the commit of step 20 (the external
+  flag's reclassification) also edits `docs/c4/model-editing-c3.puml`, which
+  step 21's file list owns (three added lines: a component, a relation and a
+  note bullet naming the reclassification); the commit of step 21 edits
+  `crates/ui/src/edit_session_bridge.rs`, which step 21's file list omits (one
+  added line in its test module, which ticks the trigger function external
+  where a test had committed a refused state).
+  The step 22 grade: the commit body of step 22 records "minor"; the plan's
+  step 22 reads "moderate".
+- **Why they stand that way** — each minor item is a test-gap, wording,
+  runtime, mutant-equivalence or file-scope item that a per-step reviewer or
+  validator raised, that no validator ruled over-flagged, and that was rated
+  minor; none changes shipped behavior. The two real items are not test gaps.
+  The undisclosed extension in the delete dialog is a disclosure gap of a
+  behavior the step shipped. The lost seeding detection is a guard that the
+  next step's gate disarmed: the property still passes when seeding is
+  removed. Neither is repaired by the step that raised it, and neither was
+  scheduled by a decision since. For the grade of step 22: the commit body
+  grades by the reach of the change as built, the plan by its estimate before
+  it was built. The change as built is one function widened and one assignment
+  in one existing branch of `crates/ui/src/edit_session_state.rs`, two
+  catalog keys in two locales, and tests; no bridge property, no QML file, no
+  production crate other than `ui`, no persisted shape and no behavior of the
+  commit changes, because the gate's refusals already existed. `confirm_delete`
+  now sets a banner on a refused delete where it set none before; that path is
+  unreachable through `apply`, since no Delete refusal is constructible.
+- **Recommendation** — KEEP every minor item above at grade low: nothing
+  changes, and each stays unscheduled. For the two real items: they are real;
+  scheduling their repair is a separate graded decision not taken here, and
+  KEEP is not a claim that either is harmless. Their grades are given by what
+  a repair would change. Restoring the seeding detection is test-only in
+  `crates/ui` (a seeded range that tallies commits or asserts the minted ids
+  over a path the gate does not refuse, with the mutation proof that removing
+  the seeding fails it): minor. Listing the detached extension in the delete
+  dialog adds a disclosed-effects list to the delete impact report, the
+  bridge property and invokable, the dialog, catalog keys in two locales, the
+  spec and its diagrams and tests: moderate, a size estimate not built. The
+  file-scope deviations are KEEP, grade low: the content is correct. For the
+  step 22 grade: KEEP the commit body's "minor" as the grade of the change as
+  built, which this entry verifies; the plan's "moderate" is its estimate
+  before the build. Both grades are at or below the threshold at which the
+  session decides, so no authority changes, and the plan text is not edited
+  by this entry.
+- **Grade** — low: the deferral of the minor items and the keeping of step
+  22's label change nothing; the change step 22 made is minor, as verified
+  above.
+- **Where verified** — the per-step review cascade of each step: a fresh
+  reviewer on the step's diff and a fresh validator, the coordinating session
+  synthesising; the evidence of each item is the reviewer's or validator's own
+  (counts, runtimes, mutants above) and was not re-driven for this entry. The
+  file-scope deviations were read from `git show --stat` of the commits of
+  steps 20 and 21 against the file lists of steps 20, 21 and 22 in the plan
+  (`docs/c4/model-editing-c3.puml` appears in step 21's list only;
+  `edit_session_bridge.rs` in none). The grade of step 22 was read from the
+  diff of its commit: four files (`en.ftl`, `pt-BR.ftl`,
+  `edit_session_state.rs`, `model_editing_entry_points_qml.rs`), the
+  production change confined to `unrendered_invalid_key`, a new
+  `fieldless_refusal_key` and one assignment in `confirm_delete`. The remedies'
+  grades are estimates and were not built.
