@@ -167,8 +167,12 @@ impl Change {
     }
 }
 
-/// What a [`Warning`] reports (C4 `WarningKind`). The variants the
-/// emission stage reports are its own to add (task 16).
+/// What a [`Warning`] reports (C4 `WarningKind`): the diff's identity
+/// caveats, a scope's notices, and the script's own caveats, which
+/// [`super::assemble`](fn@super::assemble) adds — a state the script cannot
+/// express, a statement PostgreSQL 14–17 refuse or may refuse, and what a
+/// statement destroys. Each subject is the identity of the change whose
+/// statements the caveat is about, unless its variant names another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarningKind {
     /// The subject is a prerequisite of a change a generation scope keeps,
@@ -192,6 +196,138 @@ pub enum WarningKind {
     /// as `ALTER TABLE … SET SCHEMA`, which keeps its OID), emitted as a
     /// drop plus a create and never reconciled ([`diff`], Moves).
     IdentityMoved,
+    /// The subject's statement uses a form PostgreSQL 15 introduced, which
+    /// PostgreSQL 14 rejects: an unlogged sequence, a sequence's `SET
+    /// LOGGED` or `SET UNLOGGED`, `NULLS NOT DISTINCT` on a unique key or
+    /// index, a foreign key's `ON DELETE SET NULL` or `SET DEFAULT` column
+    /// list, or a view's `security_invoker`.
+    RequiresPostgres15,
+    /// The subject, a foreign key, states `MATCH PARTIAL`, which
+    /// PostgreSQL 14–17 reject as not yet implemented.
+    MatchPartial,
+    /// The subject, a `NOT VALID` foreign key, is added to a partitioned
+    /// table, which PostgreSQL 14–17 refuse.
+    NotValidForeignKeyOnPartitionedTable,
+    /// The subject, a sequence, is owned by a column of a table in another
+    /// schema than its own, which PostgreSQL refuses.
+    OwnedByAcrossSchemas,
+    /// The subject, a `c` function or procedure, is stated with its link
+    /// symbol alone: the model holds no library, so the statement fails.
+    RoutineWithoutLibrary,
+    /// The subject, a procedure, holds a `table`-mode argument, which no
+    /// procedure statement can state, so it is left out.
+    ProcedureTableArgumentDropped,
+    /// The subject, a trigger, lists `UPDATE OF` columns while its events
+    /// hold no `UPDATE`, so the columns are left out, or lists none, which
+    /// PostgreSQL rejects.
+    TriggerColumnsWithoutUpdate,
+    /// The subject, a trigger of a table, fires `INSTEAD OF`, which
+    /// PostgreSQL allows only on a view.
+    InsteadOfTriggerOnTable,
+    /// The subject, a `sql` function or procedure, holds a SQL-standard
+    /// body not spelled as introspection reads one (`BEGIN ATOMIC …` or
+    /// `RETURN …`), so it is quoted as a string body, which PostgreSQL
+    /// rejects.
+    SqlBodySpelling,
+    /// The subject's statement writes an expression, query, or body whose
+    /// last line holds `--`: a line comment there would swallow the rest of
+    /// the statement.
+    TextEndsInLineComment,
+    /// The subject, a function, holds an estimated cost that is not a
+    /// positive finite number, which PostgreSQL rejects.
+    InvalidRoutineCost,
+    /// The subject's alter has no in-place form and drops the entity, then
+    /// creates it again, without `CASCADE`: it fails where another object
+    /// depends on the entity, and the entity's data and grants are lost.
+    Rebuild,
+    /// The subject, a column, changes its type in place without `USING`:
+    /// it fails where the old type has no implicit or assignment cast to
+    /// the new one, or where a default it keeps has no assignment cast.
+    ColumnRetyped,
+    /// The subject, a column, changes its type in place while a view or
+    /// materialized view that reads its table stands, which PostgreSQL
+    /// refuses.
+    ColumnRetypedUnderView,
+    /// The subject, a column of a table that exists, becomes `NOT NULL`, or
+    /// is added `NOT NULL` with no default: it fails where a row holds or
+    /// would hold a null, which the model cannot see.
+    NotNullOnExistingRows,
+    /// The subject, a sequence or an identity column, raises its minimum or
+    /// lowers its maximum: it fails where the sequence's current value,
+    /// which the model does not hold, falls outside.
+    SequenceBoundsAgainstCurrentValue,
+    /// The subject, an enum, gains labels by `ADD VALUE`: within one
+    /// transaction PostgreSQL refuses to use a label before it commits.
+    EnumValueAdded,
+    /// The subject, an enum, domain, or composite, is rebuilt or has an
+    /// attribute retyped while a column of a table the change set keeps
+    /// uses it, which PostgreSQL refuses.
+    TypeInUse,
+    /// The subject, a column of a partitioned table, drops `NOT NULL`,
+    /// which also drops it from a partition whose column the model keeps
+    /// `NOT NULL`. Only the table's own partitions are read: where an
+    /// intermediate partitioned child drops `NOT NULL` with the root and a
+    /// partition of that child keeps it, the warning lands on the
+    /// intermediate child's column, not the root's.
+    PartitionNotNullDropped,
+    /// The subject, a table, changes its partition strategy or key, or
+    /// becomes or stops being partitioned, which has no statement: the
+    /// table stays as it was (`docs/decisions.md`,
+    /// `partitioning-change-not-rebuilt`). A key entry that is a lone
+    /// identifier is compared as the column it names, renamed, PostgreSQL
+    /// carrying the key across `RENAME COLUMN`; an expression entry cannot
+    /// be mapped, the core holding no SQL parser, so renaming a column an
+    /// expression entry reads is warned as a change.
+    PartitioningChanged,
+    /// The subject, a table that exists, ends with its columns in another
+    /// order than the model's: a column is added only at the end, and none
+    /// moves.
+    ColumnOrderDiffers,
+    /// The subject, a generated column added to a table that exists, comes
+    /// before another column added with it: if its expression reads that
+    /// column, no form adds both (`docs/decisions.md`,
+    /// `generated-column-forward-reference`).
+    GeneratedColumnBeforeAddedColumn,
+    /// The subject, an identity column, has a sequence typed unlike the
+    /// column, so its start, increment, bounds, cache, and cycle flag are
+    /// not stated.
+    IdentityOptionsUnstated,
+    /// The subject, an identity column, has a sequence whose persistence
+    /// differs from its table's, which no statement states.
+    IdentityPersistenceUnstated,
+    /// The subject's statement names a collation, operator class, or
+    /// exclusion operator by bare name, which resolves through the
+    /// session's `search_path`.
+    ResolvedThroughSearchPath,
+    /// The subject, an extension, is created with others in an order the
+    /// model does not hold, so one that requires another may come first.
+    ExtensionOrderUnmodeled,
+    /// The subject, a view in a cycle, opens with placeholder columns typed
+    /// without collation, so PostgreSQL 15+ refuse its next statement
+    /// where a real column has another collation (`docs/decisions.md`,
+    /// `deferred-view-column-collation`).
+    DeferredViewCollation,
+    /// The subject, a check, index, or row trigger of a partition whose
+    /// parent the model does not hold, is stated although the partition
+    /// may take it from its parent, and then fails (`docs/decisions.md`,
+    /// `partition-inherited-items-introspected`).
+    PartitionParentOutsideModel,
+    /// The subject, a partition's index alike one of its parent's, emits
+    /// nothing, and PostgreSQL clones the parent's under a generated name
+    /// other than the subject's (`docs/decisions.md`,
+    /// `partition-inherited-items-introspected`). The generated name is
+    /// known by its shape only, `<partition>_<anything>_idx` or
+    /// `<partition>_<anything>_idx<N>`: its middle comes from the parent
+    /// index's own attribute names, which the model does not hold, so a
+    /// subject of that shape is not warned.
+    PartitionIndexRenamed,
+    /// The subject, a partition's clone of its parent's row trigger, emits
+    /// nothing, so its own comment and disabled state are lost.
+    ClonedTriggerStateLost,
+    /// The subject, a partitioned table, has an empty key, a blank key
+    /// entry, or a key entry naming a column it lacks, which PostgreSQL
+    /// rejects.
+    PartitionKeyInvalid,
 }
 
 /// One caveat about one entity (C4 `Warning`). It carries no text: the
@@ -10084,8 +10220,8 @@ mod tests {
                         WarningKind::DropAddAmbiguity => ambiguity_warnings += 1,
                         WarningKind::IdentityReconciled => reconciled_warnings += 1,
                         WarningKind::IdentityMoved => moved_warnings += 1,
-                        WarningKind::AssumedToExist => {
-                            unreachable!("the diff never assumes an entity to exist")
+                        other => {
+                            unreachable!("the diff raises no {other:?} warning")
                         }
                     }
                 }

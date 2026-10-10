@@ -15,6 +15,9 @@ use crate::model::{
 use std::collections::{BTreeMap, HashSet};
 
 mod alter;
+mod caveats;
+
+pub(super) use caveats::caveats;
 
 /// The script of `changes`, the [`super::order`](fn@super::order)ed
 /// change set from `base_schemas` and `base_extensions` to `target_schemas`
@@ -37,9 +40,11 @@ mod alter;
 ///
 /// Rendered: the [`ChangeOp::Create`], [`ChangeOp::Alter`], and
 /// [`ChangeOp::Drop`] of every kind, and the two statements of every
-/// deferred change ([`ChangeSet::deferred_closings`]). The warnings for
-/// what a statement cannot express, and for what a rebuild destroys, are
-/// task 16's.
+/// deferred change ([`ChangeSet::deferred_closings`]). What a statement
+/// cannot express, what PostgreSQL refuses or may refuse in it, and what a
+/// rebuild destroys are [`super::WarningKind`]s that
+/// [`super::assemble`](fn@super::assemble) lists with the script; below,
+/// each such limit names its kind.
 ///
 /// A deferred change's opening is emitted at its own position, and its
 /// closing right after the change at [`super::DeferredClosing::after`],
@@ -57,7 +62,8 @@ mod alter;
 ///   the script would otherwise install the server's default one. The
 ///   order between extensions is not modeled: a dependent that sorts
 ///   before what it requires (`bool_plperl`, `hstore_plperl`, or
-///   `jsonb_plperl` before `plperl`) fails on an empty database;
+///   `jsonb_plperl` before `plperl`) fails on an empty database
+///   ([`super::WarningKind::ExtensionOrderUnmodeled`]);
 /// - a schema: `CREATE SCHEMA IF NOT EXISTS`, then its comment. `IF NOT
 ///   EXISTS` because a fresh PostgreSQL 14–17 database already holds
 ///   `public`, so a full-generation script of a model holding `public`
@@ -69,7 +75,8 @@ mod alter;
 ///   comment, then `ALTER SEQUENCE … OWNED BY` its owning column, as
 ///   `pg_dump` writes it. `CREATE UNLOGGED SEQUENCE` is PostgreSQL 15+
 ///   syntax, emitted whenever the sequence is unlogged; PostgreSQL 14
-///   rejects it. Deferred, its opening is the create and the
+///   rejects it ([`super::WarningKind::RequiresPostgres15`], as for every
+///   PostgreSQL 15+ form below). Deferred, its opening is the create and the
 ///   comment and its closing the `OWNED BY`
 ///   ([`super::order`](fn@super::order), Deferral). The owning column is
 ///   spelled by the schema, table, and column of the target model whose
@@ -77,7 +84,7 @@ mod alter;
 ///   otherwise by that name split at its first and its last dot.
 ///   PostgreSQL rejects `OWNED BY` a column of a table in another schema
 ///   than the sequence's (`sequence must be in same schema as table it is
-///   linked to`), and saying so is task 16's;
+///   linked to`; [`super::WarningKind::OwnedByAcrossSchemas`]);
 /// - an enum: `CREATE TYPE name AS ENUM (…)`, each label a literal, in the
 ///   model's order, then its comment;
 /// - a domain: `CREATE DOMAIN name AS` its base type, `COLLATE`, `DEFAULT
@@ -96,8 +103,10 @@ mod alter;
 ///   its key entries as stored, `pg_get_partkeydef`'s pieces. The key and
 ///   the bound are not checked: an empty key (`PARTITION BY RANGE ()`), a
 ///   blank entry, or an entry naming a column the table lacks, as a column
-///   or inside an expression, fails at the server, and reporting it is
-///   task 16's (`docs/decisions.md`, `partitionkey-empty-residue` and
+///   or inside an expression, fails at the server
+///   ([`super::WarningKind::PartitionKeyInvalid`] for all but an
+///   expression, which is not parsed; `docs/decisions.md`,
+///   `partitionkey-empty-residue` and
 ///   `partition-key-expression-entry-on-column-delete`); then, for a
 ///   partition, each default it drops (Partitions); then its
 ///   comment, its columns' comments, and `ENABLE ROW LEVEL SECURITY` and
@@ -164,8 +173,9 @@ mod alter;
 ///   exists`) and is a second index otherwise. The name is not matched,
 ///   being generated, so a clone under another name than the generated
 ///   one, attached or renamed, is created under the generated name, not
-///   its own (`docs/decisions.md`, `partition-inherited-items-introspected`,
-///   names task 16's warning and task 17's exclusion);
+///   its own ([`super::WarningKind::PartitionIndexRenamed`];
+///   `docs/decisions.md`, `partition-inherited-items-introspected`, names
+///   task 17's exclusion);
 /// - a trigger named as a `FOR EACH ROW` trigger of its parent: PostgreSQL
 ///   clones every row trigger under the parent trigger's name, so a
 ///   partition holds no other trigger of that name, and creating it again
@@ -178,8 +188,9 @@ mod alter;
 /// takes from its own; with no such table, nothing is matched, so the
 /// partition's inherited checks, index clones, and row-trigger clones are
 /// stated again and fail (`constraint … already exists`, `relation …
-/// already exists`); saying so is task 16's warning, and task 17's
-/// exclusion (`docs/decisions.md`, `partition-inherited-items-introspected`).
+/// already exists`; [`super::WarningKind::PartitionParentOutsideModel`]),
+/// and task 17 excludes the case (`docs/decisions.md`,
+/// `partition-inherited-items-introspected`).
 /// What a partition's columns hold of their own on top of the parent's
 /// column of the same name is stated: `PARTITION OF parent (column NOT NULL DEFAULT
 /// (…), …)` lists each column with `NOT NULL` where the parent's column is
@@ -191,7 +202,7 @@ mod alter;
 /// a state PostgreSQL refuses, and is not stated. A cloned trigger's own
 /// comment and disabled state are lost: they would have to follow the
 /// parent's trigger, an edge [`super::order`](fn@super::order) does not
-/// draw. Saying so is task 16's.
+/// draw ([`super::WarningKind::ClonedTriggerStateLost`]).
 ///
 /// Views: the query is the stored definition, `pg_get_viewdef` text that
 /// ends in `;`, written on the line after `AS` with that `;` and any
@@ -211,7 +222,8 @@ mod alter;
 /// `columns`), and PostgreSQL 15+ refuses to replace a view whose column
 /// collation changes, so the closing of a view whose column has another
 /// collation fails there. The limit is recorded and deferred
-/// (`docs/decisions.md`, `deferred-view-column-collation`).
+/// (`docs/decisions.md`, `deferred-view-column-collation`;
+/// [`super::WarningKind::DeferredViewCollation`]).
 ///
 /// Routines, as `pg_get_functiondef` writes them, on one line:
 /// `name(arguments)`, each argument as its mode (`IN` left unstated), name,
@@ -242,8 +254,8 @@ mod alter;
 /// routine by its input argument types (`IN`, `INOUT`, `VARIADIC`), its
 /// signature (`crate::editing`'s pairing key). A `c` routine's body is its
 /// link symbol alone, the model carrying no library
-/// (`docs/reference/model-files.md`), so its statement fails; saying so is
-/// task 16's.
+/// (`docs/reference/model-files.md`), so its statement fails
+/// ([`super::WarningKind::RoutineWithoutLibrary`]).
 ///
 /// Triggers, as `pg_get_triggerdef` writes them: `BEFORE`, `AFTER`, or
 /// `INSTEAD OF`, the events in the model's order joined by `OR`, `UPDATE`
@@ -266,12 +278,12 @@ mod alter;
 /// they differ from `MATCH SIMPLE` and `NO ACTION`, with `ON DELETE`'s
 /// column list where set. `MATCH PARTIAL` is stated as stored, although
 /// PostgreSQL 14–17 reject it (`not yet implemented`); introspection never
-/// records it, and saying so is task 16's warnings channel. `ADD
-/// CONSTRAINT` is the one form that keeps `NOT VALID`: written inline in
-/// `CREATE TABLE`, PostgreSQL validates the constraint at once. PostgreSQL
-/// 14–17 reject a `NOT VALID` foreign key on a partitioned table (`cannot
-/// add NOT VALID foreign key on partitioned table`), and saying so is task
-/// 16's. The
+/// records it ([`super::WarningKind::MatchPartial`]). `ADD CONSTRAINT` is
+/// the one form that keeps `NOT VALID`: written inline in `CREATE TABLE`,
+/// PostgreSQL validates the constraint at once. PostgreSQL 14–17 reject a
+/// `NOT VALID` foreign key on a partitioned table (`cannot add NOT VALID
+/// foreign key on partitioned table`;
+/// [`super::WarningKind::NotValidForeignKeyOnPartitionedTable`]). The
 /// referenced table is the target model's table whose schema and table
 /// names, joined by a dot, are the reference's qualified name, so that a
 /// name holding a dot is quoted whole; a table the model does not hold is
@@ -301,10 +313,11 @@ mod alter;
 /// sequence's data type cannot be stated there (PostgreSQL 14–17 reject
 /// `AS` among identity options, the type being the column's), so a
 /// sequence typed unlike its column — the two compared as stored — states
-/// no option at all, since its bounds may not fit the column's type. Its
-/// persistence is never stated: an identity sequence takes its table's on
-/// PostgreSQL 15+ and is always logged on 14, which has no `UNLOGGED` or
-/// `LOGGED` identity option.
+/// no option at all, since its bounds may not fit the column's type
+/// ([`super::WarningKind::IdentityOptionsUnstated`]). Its persistence is
+/// never stated: an identity sequence takes its table's on PostgreSQL 15+
+/// and is always logged on 14, which has no `UNLOGGED` or `LOGGED` identity
+/// option ([`super::WarningKind::IdentityPersistenceUnstated`]).
 ///
 /// Spelling: an identifier is bare where PostgreSQL's `quote_ident()`
 /// leaves it so, else double-quoted with each `"` doubled; a comment is a
@@ -313,7 +326,9 @@ mod alter;
 /// `standard_conforming_strings` is. Expression text is
 /// emitted as stored, already qualified (`docs/reference/model-files.md`,
 /// `dataType` convention), so the script assumes no `search_path`; a
-/// collation is stored by name alone and resolves through the session's.
+/// collation is stored by name alone and resolves through the session's
+/// ([`super::WarningKind::ResolvedThroughSearchPath`], as for an operator
+/// class and an exclusion operator).
 ///
 /// What the `ADD COLUMN` form cannot carry: a generated column whose
 /// expression reads a column after it in the table's order, which a
@@ -321,7 +336,11 @@ mod alter;
 /// before that column exists, so a diff script adding both to a table
 /// that exists fails. The dependency sits only in expression text, and no
 /// statement adds a column before an existing one. The limit is recorded
-/// (`docs/decisions.md`, `generated-column-forward-reference`).
+/// (`docs/decisions.md`, `generated-column-forward-reference`;
+/// [`super::WarningKind::GeneratedColumnBeforeAddedColumn`]), and a column
+/// added before an existing one, or any other order the model gives the
+/// columns of a table that exists, is not the order the script leaves
+/// ([`super::WarningKind::ColumnOrderDiffers`]).
 ///
 /// Alters: one alter, its statements, each written only where the base
 /// and target entities differ: first `ALTER … RENAME TO` for a rename,
@@ -346,13 +365,14 @@ mod alter;
 ///   the model does not hold, so raising `MINVALUE` above it or lowering
 ///   `MAXVALUE` below it fails, even on a sequence never used, whose current
 ///   value is its base start; an identity's `SET MINVALUE` and `SET
-///   MAXVALUE` alike (column). Saying so is task 16's warning;
+///   MAXVALUE` alike (column;
+///   [`super::WarningKind::SequenceBoundsAgainstCurrentValue`]);
 /// - an enum: each label the target inserts among the base's, which it
 ///   keeps in their order, as `ADD VALUE` after the label before it, or,
 ///   first, before the first base label; else each label it replaces, in
 ///   place, with one the base does not hold, as `RENAME VALUE`. PostgreSQL
 ///   accepts a label added in a transaction but refuses its use there
-///   before the commit;
+///   before the commit ([`super::WarningKind::EnumValueAdded`]);
 /// - a domain: `SET DEFAULT (…)` or `DROP DEFAULT`, `SET NOT NULL` or `DROP
 ///   NOT NULL`, then, its checks compared as a multiset, `DROP CONSTRAINT`
 ///   for each check the target lacks, `VALIDATE CONSTRAINT` for each named
@@ -369,8 +389,8 @@ mod alter;
 ///   PARTITION` with the bound as stored; then `ENABLE` or `DISABLE ROW
 ///   LEVEL SECURITY` and `FORCE` or `NO FORCE ROW LEVEL SECURITY`. A
 ///   changed partition strategy or key has no statement, PostgreSQL making
-///   no table partitioned, or otherwise partitioned, in place; saying so is
-///   task 16's warning (`docs/decisions.md`,
+///   no table partitioned, or otherwise partitioned, in place
+///   ([`super::WarningKind::PartitioningChanged`]; `docs/decisions.md`,
 ///   `partitioning-change-not-rebuilt`);
 /// - a column: `RENAME COLUMN`; then the removals, `DROP IDENTITY`, `DROP
 ///   DEFAULT`, or `DROP EXPRESSION`; `DROP NOT NULL`; `TYPE` with its
@@ -383,10 +403,11 @@ mod alter;
 ///   cast from the base's (`text` to `integer`) fails; and a default the
 ///   column holds across the alter, the same or another expression, stays
 ///   in place during `TYPE`, which fails where that default has no
-///   assignment cast to the new type, `USING` or not. `SET NOT NULL`, and a
+///   assignment cast to the new type, `USING` or not
+///   ([`super::WarningKind::ColumnRetyped`]). `SET NOT NULL`, and a
 ///   created column's `ADD COLUMN … NOT NULL` with no default, fail on a
-///   table holding a row whose column is null, which the model cannot see.
-///   Saying so is task 16's warning. A
+///   table holding a row whose column is null, which the model cannot see
+///   ([`super::WarningKind::NotNullOnExistingRows`]). A
 ///   partitioned table's `SET DEFAULT`, and its `DROP DEFAULT` to no
 ///   default, read `ALTER TABLE ONLY`, so that each partition keeps its
 ///   own. A partition's column states what it holds of its own: `DROP NOT
@@ -398,7 +419,8 @@ mod alter;
 ///   NOT NULL` with `ONLY` on a partitioned table that has partitions, so a
 ///   parent's `DROP NOT NULL` also removes a partition's own `NOT NULL`,
 ///   and a partition whose `NOT NULL` is unchanged in the model diverges
-///   from it, the script applying; saying so is task 16's warning;
+///   from it, the script applying
+///   ([`super::WarningKind::PartitionNotNullDropped`]);
 /// - a constraint: `RENAME CONSTRAINT`, then `VALIDATE CONSTRAINT` for a
 ///   foreign key or check that only becomes valid, or `ALTER CONSTRAINT`
 ///   with its deferrability, every part stated, for a foreign key whose
@@ -445,19 +467,21 @@ mod alter;
 /// procedure whose arguments' modes, names, or types change, or that loses
 /// a default, none of which `CREATE OR REPLACE` accepts. A rebuild states
 /// no `CASCADE`, so it fails where another object depends on what it
-/// drops, and the rebuilt object's data and grants are lost; saying so is
-/// task 16's. [`super::order`](fn@super::order) puts the drops of a type's
+/// drops, and the rebuilt object's data and grants are lost
+/// ([`super::WarningKind::Rebuild`]). [`super::order`](fn@super::order) puts
+/// the drops of a type's
 /// readers before an enum, domain, or composite rebuild, and before a
 /// composite attribute retyped in place, which PostgreSQL also refuses
 /// while a column uses the composite; a reader altered, not dropped, to
 /// stop using the type, such as a column retyped away from it, is not put
-/// before it, and the type's statement can then fail, which is task 16's
-/// warning too. Likewise, a column retyped in place while a view that
-/// reads it stands, altered or rebuilt but not dropped, fails (`cannot
-/// alter type of a column used by a view or rule`), since
+/// before it, and the type's statement can then fail
+/// ([`super::WarningKind::TypeInUse`]). Likewise, a column retyped in place
+/// while a view that reads it stands, altered or rebuilt but not dropped,
+/// fails (`cannot alter type of a column used by a view or rule`), since
 /// [`super::order`](fn@super::order) puts only the drops of a column's
-/// readers before its alter and a view's alter after it; saying so is task
-/// 16's warning. A deferred view alter opens, renamed, with `CREATE OR
+/// readers before its alter and a view's alter after it
+/// ([`super::WarningKind::ColumnRetypedUnderView`]). A deferred view alter
+/// opens, renamed, with `CREATE OR
 /// REPLACE VIEW` yielding the target's columns as placeholders, or, for a
 /// rebuild, with `DROP VIEW` and a placeholder `CREATE VIEW` of the
 /// target's columns; it closes with `CREATE OR REPLACE VIEW` with its query
@@ -930,6 +954,16 @@ fn create_sequence(
 /// by dots, are the reference's qualified name; otherwise the name split
 /// at its first and its last dot ([`emit`]).
 fn owning_column(target_schemas: &[SchemaModel], reference: &Reference) -> String {
+    owning_parts(target_schemas, reference)
+        .into_iter()
+        .map(quote_identifier)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The schema, table, and column names a sequence's `ownedBy` splits into
+/// ([`owning_column`]).
+fn owning_parts<'r>(target_schemas: &[SchemaModel], reference: &'r Reference) -> Vec<&'r str> {
     let qualified_name = reference.qualified_name();
     let modeled = target_schemas.iter().find_map(|schema| {
         let in_schema = qualified_name
@@ -943,28 +977,17 @@ fn owning_column(target_schemas: &[SchemaModel], reference: &Reference) -> Strin
                 .columns()
                 .iter()
                 .any(|column| column.name().as_str() == column_name);
-            held.then(|| {
-                format!(
-                    "{}.{}",
-                    qualified(schema, table.name()),
-                    quote_identifier(column_name)
-                )
-            })
+            let schema_name = &qualified_name[..schema.name().as_str().len()];
+            let table_name = &in_schema[..table.name().as_str().len()];
+            held.then_some(vec![schema_name, table_name, column_name])
         })
     });
-    modeled.unwrap_or_else(|| {
-        let parts = match qualified_name.split_once('.') {
-            Some((schema, rest)) => match rest.rsplit_once('.') {
-                Some((table, column)) => vec![schema, table, column],
-                None => vec![schema, rest],
-            },
-            None => vec![qualified_name],
-        };
-        parts
-            .into_iter()
-            .map(quote_identifier)
-            .collect::<Vec<_>>()
-            .join(".")
+    modeled.unwrap_or_else(|| match qualified_name.split_once('.') {
+        Some((schema, rest)) => match rest.rsplit_once('.') {
+            Some((table, column)) => vec![schema, table, column],
+            None => vec![schema, rest],
+        },
+        None => vec![qualified_name],
     })
 }
 
@@ -1778,9 +1801,7 @@ fn list_names(value: &str) -> Vec<String> {
 /// does not hold ([`emit`], Routines).
 fn routine_body(language: &Language, source: &SourceCode, kind: &str) -> String {
     let source = source.as_str();
-    let standard = language.as_str() == "sql"
-        && (source.starts_with("BEGIN ATOMIC") || source.starts_with("RETURN "));
-    if standard {
+    if standard_body(language, source) {
         return format!(" {source}");
     }
     let mut tag = format!("${kind}");
@@ -1789,6 +1810,13 @@ fn routine_body(language: &Language, source: &SourceCode, kind: &str) -> String 
     }
     tag.push('$');
     format!(" AS {tag}{source}{tag}")
+}
+
+/// Whether a routine's body is written bare, as a SQL-standard body
+/// spelled as introspection reads one ([`emit`], Routines).
+fn standard_body(language: &Language, source: &str) -> bool {
+    language.as_str() == "sql"
+        && (source.starts_with("BEGIN ATOMIC") || source.starts_with("RETURN "))
 }
 
 /// The trigger as `pg_get_triggerdef` writes it, then its disabling and
@@ -2032,6 +2060,7 @@ mod tests {
 
     mod alter_and_drop;
     mod selection;
+    mod warnings;
 
     fn id(value: &str) -> EntityId {
         EntityId::new(value).unwrap()

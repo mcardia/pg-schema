@@ -4,6 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::caveats::{
+    column_names, column_states, composite_names, constraint_names, constraint_states,
+    deferred_view, domain_names, domain_states, function_states, index_names, index_states,
+    introduced, key_column, lost_trigger_state, materialized_view_states, owned_across,
+    policy_states, procedure_states, renamed_clone, searched, trigger_states, view_states,
+    without_library,
+};
 use super::{
     Part, Target, add_column, add_constraint, cloned_index, cloned_trigger, create_composite,
     create_domain, create_enum, create_function, create_index, create_materialized_view,
@@ -12,7 +19,9 @@ use super::{
     procedure_statement, qualified, quote_identifier, quote_literal, referenced_relation,
     signature, view_statement,
 };
-use crate::ddl::change::{Change, ChangeOp, EntityIdentity, comparable_kind, same_members};
+use crate::ddl::change::{
+    Change, ChangeOp, EntityIdentity, Warning, WarningKind, comparable_kind, same_members,
+};
 use crate::editing::{EntityKind, input_argument_types};
 use crate::model::{
     Argument, Column, ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType,
@@ -43,6 +52,9 @@ pub(super) struct Base<'m> {
     dropped_columns: HashSet<(String, String, String)>,
     /// `(schema, name)` of each table the change set drops.
     dropped_tables: HashSet<(String, String)>,
+    /// `(schema, name)` of each view and materialized view the change set
+    /// drops.
+    dropped_views: HashSet<(String, String)>,
     /// `(schema, name)` of each materialized view the change set rebuilds,
     /// as its alter addresses it.
     rebuilt_views: HashSet<(String, String)>,
@@ -63,6 +75,7 @@ impl<'m> Base<'m> {
             dropped_types: HashSet::new(),
             dropped_columns: HashSet::new(),
             dropped_tables: HashSet::new(),
+            dropped_views: HashSet::new(),
             rebuilt_views: HashSet::new(),
         };
         for schema in schemas {
@@ -109,6 +122,9 @@ impl<'m> Base<'m> {
                 (ChangeOp::Drop, kind) => {
                     if kind == EntityKind::Table {
                         base.dropped_tables.insert(key());
+                    }
+                    if matches!(kind, EntityKind::View | EntityKind::MaterializedView) {
+                        base.dropped_views.insert(key());
                     }
                     if let Some(schema) = base.schema(identity.schema().as_str()) {
                         let is_type = matches!(
@@ -273,10 +289,7 @@ impl<'m> Base<'m> {
     /// have run: the type the base model holds under it, renamed, with its
     /// array suffix; any other spelling as it is.
     fn data_type(&self, data_type: &str, at: usize) -> String {
-        let mut element = data_type;
-        while let Some(stripped) = element.strip_suffix("[]") {
-            element = stripped;
-        }
+        let element = element_type(data_type);
         match self.types.get(element) {
             Some(&(schema, type_name)) => format!(
                 "{}{}",
@@ -356,6 +369,81 @@ impl<'m> Base<'m> {
     fn column(&self, schema: &str, table: &str, column: &str) -> String {
         self.renames.column(schema, table, column, FINAL).to_owned()
     }
+
+    /// Whether a column of a base table that the change set does not drop
+    /// is typed by the base type `type_name` of the base schema `schema`, or
+    /// by an array of it ([`WarningKind::TypeInUse`]). A dropped table's
+    /// columns are dropped changes of their own ([`super::emit`], Drops).
+    fn kept_reader(&self, schema: &SchemaModel, type_name: &ObjectName) -> bool {
+        let typed = spelled(schema.name().as_str(), type_name.as_str());
+        self.schemas.iter().any(|reader_schema| {
+            let schema_name = reader_schema.name().as_str();
+            let addressed = self.renames.schema(schema_name, FINAL).to_owned();
+            reader_schema.tables().iter().any(|table| {
+                let renamed = self
+                    .renames
+                    .relation(schema_name, table.name().as_str(), FINAL);
+                table.columns().iter().any(|column| {
+                    let gone = (
+                        addressed.clone(),
+                        renamed.to_owned(),
+                        column.name().as_str().to_owned(),
+                    );
+                    element_type(column.data_type().as_str()) == typed
+                        && !self.dropped_columns.contains(&gone)
+                })
+            })
+        })
+    }
+
+    /// Whether a base view or materialized view the change set does not
+    /// drop reads the table its target model names `schema.table`
+    /// ([`WarningKind::ColumnRetypedUnderView`]).
+    fn standing_reader(&self, schema: &str, table: &str) -> bool {
+        let read = format!("{schema}.{table}");
+        self.schemas.iter().any(|view_schema| {
+            let schema_name = view_schema.name().as_str();
+            let addressed = self.renames.schema(schema_name, FINAL);
+            let reads = |name: &ObjectName, dependencies: &[Reference]| {
+                let key = (addressed.to_owned(), name.as_str().to_owned());
+                !self.dropped_views.contains(&key)
+                    && dependencies
+                        .iter()
+                        .any(|dependency| self.reference(dependency, FINAL) == read)
+            };
+            view_schema
+                .views()
+                .iter()
+                .any(|view| reads(view.name(), view.dependencies()))
+                || view_schema
+                    .materialized_views()
+                    .iter()
+                    .any(|view| reads(view.name(), view.dependencies()))
+        })
+    }
+
+    /// The base table the target model names `table` in the schema it
+    /// names `schema`, and the base schema holding it.
+    fn table_named(&self, schema: &str, table: &str) -> Option<(&'m SchemaModel, &'m Table)> {
+        let base_schema = self.schema(schema)?;
+        let base_table = base_schema.tables().iter().find(|candidate| {
+            self.renames.relation(
+                base_schema.name().as_str(),
+                candidate.name().as_str(),
+                FINAL,
+            ) == table
+        })?;
+        Some((base_schema, base_table))
+    }
+}
+
+/// A type spelling without its array suffixes.
+fn element_type(data_type: &str) -> &str {
+    let mut element = data_type;
+    while let Some(stripped) = element.strip_suffix("[]") {
+        element = stripped;
+    }
+    element
 }
 
 /// An entity matched by name.
@@ -687,6 +775,442 @@ pub(super) fn alter_statements(
     }
 }
 
+/// The caveats of an alter ([`super::caveats::caveats`]): the warned states
+/// its target entity introduces, then what its statements risk.
+pub(super) fn alter_caveats(
+    change: &Change,
+    target: &Target,
+    base: &Base,
+    deferred: bool,
+) -> Vec<WarningKind> {
+    let identity = change.identity();
+    let Some(schema) = target
+        .schemas
+        .iter()
+        .find(|schema| schema.name() == identity.schema())
+    else {
+        return Vec::new();
+    };
+    let target_member = |name: &ObjectName| schema.tables().iter().find(|t| t.name() == name);
+    let alter = Alter {
+        change,
+        target,
+        base,
+        schema,
+        at: FINAL,
+    };
+    let kinds = match identity.kind() {
+        EntityKind::Sequence => alter
+            .pair(|s| s.sequences())
+            .map(|(was, sequence)| alter.sequence_caveats(was, sequence)),
+        EntityKind::Enum => alter
+            .pair(|s| s.enum_types())
+            .map(|(was, enum_type)| alter.enum_caveats(was, enum_type)),
+        EntityKind::Domain => alter
+            .pair(|s| s.domain_types())
+            .map(|(was, domain)| alter.domain_caveats(was, domain)),
+        EntityKind::Composite => alter
+            .pair(|s| s.composite_types())
+            .map(|(was, composite)| alter.composite_caveats(was, composite)),
+        EntityKind::Table => alter.pair(|s| s.tables()).map(|(was, table)| {
+            if alter.keeps_partitioning(was, table) {
+                Vec::new()
+            } else {
+                vec![WarningKind::PartitioningChanged]
+            }
+        }),
+        EntityKind::View => alter.pair(|s| s.views()).map(|(was, view)| {
+            let mut kinds = introduced(view_states(was), view_states(view));
+            if !alter.keeps_view_columns(was, view) {
+                kinds.push(WarningKind::Rebuild);
+            }
+            kinds.extend(deferred_view(deferred, view));
+            kinds
+        }),
+        EntityKind::MaterializedView => {
+            alter.pair(|s| s.materialized_views()).map(|(was, view)| {
+                let mut kinds = introduced(
+                    materialized_view_states(was),
+                    materialized_view_states(view),
+                );
+                if base.rebuilds_materialized_view(was, view) {
+                    kinds.push(WarningKind::Rebuild);
+                }
+                kinds
+            })
+        }
+        EntityKind::Function => alter
+            .routine(|s| s.functions(), Function::id, Function::arguments)
+            .map(|(was, function)| {
+                let replaceable = alter.replaceable_function(was, function);
+                let stated = !replaceable || redefines_function(was, function);
+                let mut kinds = introduced(function_states(was), function_states(function));
+                kinds.extend(without_library(function.language(), stated));
+                if !replaceable {
+                    kinds.push(WarningKind::Rebuild);
+                }
+                kinds
+            }),
+        EntityKind::Procedure => alter
+            .routine(|s| s.procedures(), Procedure::id, Procedure::arguments)
+            .map(|(was, procedure)| {
+                let replaceable = alter.replaceable(was.arguments(), procedure.arguments());
+                let stated = !replaceable || redefines_procedure(was, procedure);
+                let mut kinds = introduced(procedure_states(was), procedure_states(procedure));
+                kinds.extend(without_library(procedure.language(), stated));
+                if !replaceable {
+                    kinds.push(WarningKind::Rebuild);
+                }
+                kinds
+            }),
+        EntityKind::Column => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, column) = alter.member(table.columns(), |t: &Table| t.columns())?;
+                Some(alter.column_caveats(table, was, column))
+            }),
+        EntityKind::Constraint => {
+            identity
+                .parent_table()
+                .and_then(target_member)
+                .and_then(|table| {
+                    let (was, constraint) =
+                        alter.member(table.constraints(), |t: &Table| t.constraints())?;
+                    Some(alter.constraint_caveats(table, was, constraint))
+                })
+        }
+        EntityKind::Index => identity.parent_table().and_then(|owner| {
+            let (was, index, table) = match target_member(owner) {
+                Some(table) => {
+                    let (was, index) = alter.member(table.indexes(), |t: &Table| t.indexes())?;
+                    (was, index, Some(table))
+                }
+                None => {
+                    let view = schema
+                        .materialized_views()
+                        .iter()
+                        .find(|view| view.name() == owner)?;
+                    let (was, index) =
+                        alter.member(view.indexes(), |v: &MaterializedView| v.indexes())?;
+                    (was, index, None)
+                }
+            };
+            if table.is_some_and(|table| cloned_index(target.schemas, table, index)) {
+                return Some(renamed_clone(was.name() != index.name()));
+            }
+            let mut kinds = introduced(index_states(was), index_states(index));
+            kinds.extend(searched(index_names(was), index_names(index)));
+            if !base.rebuilds_owner_of(identity) && !alter.same_index(owner, was, index) {
+                kinds.push(WarningKind::Rebuild);
+            }
+            Some(kinds)
+        }),
+        EntityKind::Trigger => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, trigger) = alter.member(table.triggers(), |t: &Table| t.triggers())?;
+                if cloned_trigger(target.schemas, table, trigger) {
+                    let lost =
+                        was.comment() != trigger.comment() || was.enabled() != trigger.enabled();
+                    return Some(lost_trigger_state(lost));
+                }
+                let mut kinds = introduced(trigger_states(was), trigger_states(trigger));
+                if alter.redefines_trigger(table, was, trigger) {
+                    kinds.push(WarningKind::Rebuild);
+                }
+                Some(kinds)
+            }),
+        EntityKind::RlsPolicy => {
+            identity
+                .parent_table()
+                .and_then(target_member)
+                .and_then(|table| {
+                    let (was, policy) =
+                        alter.member(table.rls_policies(), |t: &Table| t.rls_policies())?;
+                    let mut kinds = introduced(policy_states(was), policy_states(policy));
+                    if rebuilds_policy(was, policy) {
+                        kinds.push(WarningKind::Rebuild);
+                    }
+                    Some(kinds)
+                })
+        }
+        _ => None,
+    };
+    kinds.unwrap_or_default()
+}
+
+/// The caveats of a drop ([`super::caveats::caveats`]): only a deferred
+/// view's, whose opening yields its base columns as placeholders.
+pub(super) fn drop_caveats(change: &Change, base: &Base, deferred: bool) -> Vec<WarningKind> {
+    if change.identity().kind() != EntityKind::View {
+        return Vec::new();
+    }
+    base.schema_member(change, |s| s.views())
+        .and_then(|view| deferred_view(deferred, view))
+        .into_iter()
+        .collect()
+}
+
+/// [`WarningKind::ColumnOrderDiffers`] for each table of the target model
+/// that its base model holds, whose columns end in another order than the
+/// target's: the base's columns the change set keeps, renamed, in their
+/// order, then the columns it adds or rebuilds, in change order, since
+/// `ADD COLUMN` adds at the end and nothing moves a column
+/// ([`super::caveats::caveats`]).
+pub(super) fn column_order_caveats(
+    changes: &[Change],
+    target: &Target,
+    base: &Base,
+) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    for schema in target.schemas {
+        let schema_name = schema.name().as_str();
+        for table in schema.tables() {
+            let Some((base_schema, was)) = base.table_named(schema_name, table.name().as_str())
+            else {
+                continue;
+            };
+            if ends_in_another_order(changes, schema_name, table, base, base_schema, was) {
+                let identity = EntityIdentity::new(
+                    table.id().clone(),
+                    schema.name().clone(),
+                    table.name().clone(),
+                    EntityKind::Table,
+                );
+                warnings.extend(
+                    identity
+                        .ok()
+                        .map(|subject| Warning::new(WarningKind::ColumnOrderDiffers, subject)),
+                );
+            }
+        }
+    }
+    warnings
+}
+
+/// Whether the columns of `table`, the target of the base table `was`,
+/// end in another order than its own ([`column_order_caveats`]).
+fn ends_in_another_order(
+    changes: &[Change],
+    schema_name: &str,
+    table: &Table,
+    base: &Base,
+    base_schema: &SchemaModel,
+    was: &Table,
+) -> bool {
+    let table_name = table.name().as_str();
+    let mut rebuilt = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    for old in was.columns() {
+        let dropped = (
+            schema_name.to_owned(),
+            table_name.to_owned(),
+            old.name().as_str().to_owned(),
+        );
+        if base.dropped_columns.contains(&dropped) {
+            continue;
+        }
+        let renamed = base.column(
+            base_schema.name().as_str(),
+            was.name().as_str(),
+            old.name().as_str(),
+        );
+        let column = table
+            .columns()
+            .iter()
+            .find(|c| c.name().as_str() == renamed);
+        if column.is_some_and(|column| rebuilds_column(old, column)) {
+            rebuilt.push(renamed);
+        } else {
+            order.push(renamed);
+        }
+    }
+    for change in changes {
+        let identity = change.identity();
+        let member = identity.kind() == EntityKind::Column
+            && identity.schema().as_str() == schema_name
+            && identity
+                .parent_table()
+                .is_some_and(|t| t.as_str() == table_name);
+        let name = identity.name().as_str();
+        let added = match change.op() {
+            ChangeOp::Create => true,
+            ChangeOp::Alter => rebuilt.iter().any(|r| r == name),
+            ChangeOp::Drop => false,
+        };
+        if member && added {
+            order.push(name.to_owned());
+        }
+    }
+    !order
+        .iter()
+        .map(String::as_str)
+        .eq(table.columns().iter().map(|c| c.name().as_str()))
+}
+
+impl Alter<'_, '_> {
+    /// What a sequence alter risks: `SET LOGGED` or `SET UNLOGGED`, an
+    /// owner restated in another schema, and a tightened bound.
+    fn sequence_caveats(&self, was: &Sequence, sequence: &Sequence) -> Vec<WarningKind> {
+        let mut kinds = Vec::new();
+        if was.unlogged() != sequence.unlogged() {
+            kinds.push(WarningKind::RequiresPostgres15);
+        }
+        if self.owner_changes(was, sequence)
+            && owned_across(self.target.schemas, self.schema, sequence)
+        {
+            kinds.push(WarningKind::OwnedByAcrossSchemas);
+        }
+        if tightened(
+            (was.min_value(), was.max_value()),
+            (sequence.min_value(), sequence.max_value()),
+        ) {
+            kinds.push(WarningKind::SequenceBoundsAgainstCurrentValue);
+        }
+        kinds
+    }
+
+    fn enum_caveats(&self, was: &EnumType, enum_type: &EnumType) -> Vec<WarningKind> {
+        if label_changes(was.values(), enum_type.values()).is_none() {
+            let mut kinds = vec![WarningKind::Rebuild];
+            kinds.extend(self.type_in_use(was.name()));
+            return kinds;
+        }
+        let added = added_labels(was.values(), enum_type.values());
+        if added.is_some_and(|added| !added.is_empty()) {
+            vec![WarningKind::EnumValueAdded]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn domain_caveats(&self, was: &DomainType, domain: &DomainType) -> Vec<WarningKind> {
+        let mut kinds = introduced(domain_states(was), domain_states(domain));
+        kinds.extend(searched(domain_names(was), domain_names(domain)));
+        if self.base.rebuilds_domain(was, domain) {
+            kinds.push(WarningKind::Rebuild);
+            kinds.extend(self.type_in_use(was.name()));
+        }
+        kinds
+    }
+
+    fn composite_caveats(
+        &self,
+        was: &CompositeType,
+        composite: &CompositeType,
+    ) -> Vec<WarningKind> {
+        let mut kinds: Vec<WarningKind> =
+            searched(composite_names(was), composite_names(composite))
+                .into_iter()
+                .collect();
+        if !attributes_in_order(was, composite) {
+            kinds.push(WarningKind::Rebuild);
+        }
+        if self.base.reshapes_composite(was, composite) {
+            kinds.extend(self.type_in_use(was.name()));
+        }
+        kinds
+    }
+
+    /// [`WarningKind::TypeInUse`] where a column the change set keeps uses
+    /// the base type `type_name` of this alter's base schema.
+    fn type_in_use(&self, type_name: &ObjectName) -> Option<WarningKind> {
+        let schema = self.base.schema(self.change.identity().schema().as_str())?;
+        self.base
+            .kept_reader(schema, type_name)
+            .then_some(WarningKind::TypeInUse)
+    }
+
+    fn column_caveats(&self, table: &Table, was: &Column, column: &Column) -> Vec<WarningKind> {
+        let sets_not_null = !was.not_null() && column.not_null();
+        if table.partition_membership().is_some() {
+            return if sets_not_null {
+                vec![WarningKind::NotNullOnExistingRows]
+            } else {
+                Vec::new()
+            };
+        }
+        let base_table = OwnerLookup::<Table>::owner_of(self.base, self.change.identity())
+            .map_or(table, |(_, owner)| owner);
+        let mut kinds = introduced(column_states(base_table, was), column_states(table, column));
+        kinds.extend(searched(column_names(was), column_names(column)));
+        if rebuilds_column(was, column) {
+            kinds.push(WarningKind::Rebuild);
+            return kinds;
+        }
+        if self.base.data_type(was.data_type().as_str(), FINAL) != column.data_type().as_str() {
+            kinds.push(WarningKind::ColumnRetyped);
+            let schema = self.change.identity().schema().as_str();
+            if self.base.standing_reader(schema, table.name().as_str()) {
+                kinds.push(WarningKind::ColumnRetypedUnderView);
+            }
+        }
+        if sets_not_null {
+            kinds.push(WarningKind::NotNullOnExistingRows);
+        }
+        if let (
+            ColumnGenerationRule::Identity(_, sequence),
+            ColumnGenerationRule::Identity(_, new_sequence),
+        ) = (was.generation_rule(), column.generation_rule())
+        {
+            let bounds = |s: &crate::model::IdentitySequence| (s.min_value(), s.max_value());
+            if new_sequence.data_type() == column.data_type()
+                && tightened(bounds(sequence), bounds(new_sequence))
+            {
+                kinds.push(WarningKind::SequenceBoundsAgainstCurrentValue);
+            }
+        }
+        if table.partitioning().is_some() && was.not_null() && !column.not_null() {
+            let kept_not_null = self.target.schemas.iter().any(|schema| {
+                schema.tables().iter().any(|partition| {
+                    partition_parent(self.target.schemas, partition)
+                        .is_some_and(|parent| std::ptr::eq(parent, table))
+                        && partition
+                            .columns()
+                            .iter()
+                            .any(|c| c.name() == column.name() && c.not_null())
+                })
+            });
+            if kept_not_null {
+                kinds.push(WarningKind::PartitionNotNullDropped);
+            }
+        }
+        kinds
+    }
+
+    fn constraint_caveats(
+        &self,
+        table: &Table,
+        was: &Constraint,
+        constraint: &Constraint,
+    ) -> Vec<WarningKind> {
+        if inherited_check(self.target.schemas, table, constraint) {
+            return Vec::new();
+        }
+        let base_table = OwnerLookup::<Table>::owner_of(self.base, self.change.identity())
+            .map_or(table, |(_, owner)| owner);
+        let mut kinds = introduced(
+            constraint_states(base_table, was),
+            constraint_states(table, constraint),
+        );
+        kinds.extend(searched(
+            constraint_names(was),
+            constraint_names(constraint),
+        ));
+        if self.in_place_constraint(table, was, constraint).is_none() {
+            kinds.push(WarningKind::Rebuild);
+        }
+        kinds
+    }
+}
+
+/// Whether bounds raise their minimum or lower their maximum.
+fn tightened(before: (i64, i64), after: (i64, i64)) -> bool {
+    after.0 > before.0 || after.1 < before.1
+}
+
 /// An extension moved, updated, or recommented. Whether it is relocatable
 /// is its version's control file's, which no statement sets
 /// ([`super::emit`], Alters).
@@ -732,6 +1256,33 @@ struct Alter<'a, 'm> {
 impl<'m> Alter<'_, 'm> {
     fn qualified(&self, name: &ObjectName) -> String {
         qualified(self.schema, name)
+    }
+
+    /// Whether a table keeps its partitioning
+    /// ([`WarningKind::PartitioningChanged`]): the same strategy, and a key
+    /// whose lone-identifier entries name the same columns once the change
+    /// set's renames have run, PostgreSQL carrying the key across
+    /// `RENAME COLUMN`. An expression entry is compared as written, the
+    /// core holding no SQL parser to map the columns it reads, so renaming
+    /// a column an expression entry reads still counts as a change.
+    fn keeps_partitioning(&self, was: &Table, table: &Table) -> bool {
+        let schema = self.change.identity().schema().as_str();
+        let base_schema = self
+            .base
+            .schema(schema)
+            .map_or(schema, |s| s.name().as_str());
+        let key = |t: &Table, column: &dyn Fn(String) -> String| {
+            t.partitioning().map(|p| {
+                let entries: Vec<Result<String, String>> = p
+                    .key()
+                    .iter()
+                    .map(|entry| key_column(entry.trim()).map(column).ok_or(entry.clone()))
+                    .collect();
+                (p.strategy(), entries)
+            })
+        };
+        let renamed = |c: String| self.base.column(base_schema, was.name().as_str(), &c);
+        key(was, &renamed) == key(table, &|c| c)
     }
 
     /// The base and target entities of a schema-scoped alter.
@@ -869,12 +1420,7 @@ impl<'m> Alter<'_, 'm> {
                 sequence.comment(),
             ));
         }
-        let owner = was
-            .owned_by()
-            .map(|owner| self.base.reference(owner, FINAL));
-        if part != Part::Opening
-            && owner.as_deref() != sequence.owned_by().map(Reference::qualified_name)
-        {
+        if part != Part::Opening && self.owner_changes(was, sequence) {
             let owner = sequence.owned_by().map_or_else(
                 || "NONE".to_owned(),
                 |owner| owning_column(self.target.schemas, owner),
@@ -882,6 +1428,15 @@ impl<'m> Alter<'_, 'm> {
             statements.push(format!("ALTER SEQUENCE {name} OWNED BY {owner}"));
         }
         statements
+    }
+
+    /// Whether a sequence's owner, the base one renamed, is not the
+    /// target's, so that its `OWNED BY` is stated again.
+    fn owner_changes(&self, was: &Sequence, sequence: &Sequence) -> bool {
+        let owner = was
+            .owned_by()
+            .map(|owner| self.base.reference(owner, FINAL));
+        owner.as_deref() != sequence.owned_by().map(Reference::qualified_name)
     }
 
     fn enum_type(&self, was: &EnumType, enum_type: &EnumType) -> Vec<String> {
@@ -1139,7 +1694,7 @@ impl<'m> Alter<'_, 'm> {
             return statements;
         }
         let (before, after) = (was.generation_rule(), column.generation_rule());
-        if matches!(after, ColumnGenerationRule::GeneratedExpression(_)) && before != after {
+        if rebuilds_column(was, column) {
             let mut statements = vec![format!(
                 "ALTER TABLE {table_name} DROP COLUMN {}",
                 quote_identifier(was.name().as_str())
@@ -1261,11 +1816,42 @@ impl<'m> Alter<'_, 'm> {
             return Vec::new();
         }
         let table_name = self.qualified(table.name());
+        let Some(action) = self.in_place_constraint(table, was, constraint) else {
+            return vec![
+                format!(
+                    "ALTER TABLE {table_name} DROP CONSTRAINT {}",
+                    quote_identifier(was.name().as_str())
+                ),
+                add_constraint(self.target.schemas, self.schema, table, constraint),
+            ];
+        };
+        let mut statements = Vec::new();
+        if was.name() != constraint.name() {
+            statements.push(format!(
+                "ALTER TABLE {table_name} RENAME CONSTRAINT {} TO {}",
+                quote_identifier(was.name().as_str()),
+                quote_identifier(constraint.name().as_str())
+            ));
+        }
+        statements.extend(action);
+        statements
+    }
+
+    /// A constraint alter's in-place action, `VALIDATE CONSTRAINT` or
+    /// `ALTER CONSTRAINT`, or none where only a rename or nothing changes;
+    /// `None` when the constraint is rebuilt ([`super::emit`], Alters).
+    fn in_place_constraint(
+        &self,
+        table: &Table,
+        was: &Constraint,
+        constraint: &Constraint,
+    ) -> Option<Option<String>> {
+        let table_name = self.qualified(table.name());
         let name = quote_identifier(constraint.name().as_str());
         let kind = constraint.kind();
         let mapped = self.mapped_kind(table.name().as_str(), was.kind());
         let same = |base: &ConstraintKind| comparable_kind(base) == comparable_kind(kind);
-        let in_place = if same(&mapped) {
+        if same(&mapped) {
             Some(None)
         } else if not_valid(&mapped) == Some(true)
             && not_valid(kind) == Some(false)
@@ -1284,25 +1870,7 @@ impl<'m> Alter<'_, 'm> {
                 ))),
                 _ => None,
             }
-        };
-        let Some(action) = in_place else {
-            return vec![
-                format!(
-                    "ALTER TABLE {table_name} DROP CONSTRAINT {}",
-                    quote_identifier(was.name().as_str())
-                ),
-                add_constraint(self.target.schemas, self.schema, table, constraint),
-            ];
-        };
-        let mut statements = Vec::new();
-        if was.name() != constraint.name() {
-            statements.push(format!(
-                "ALTER TABLE {table_name} RENAME CONSTRAINT {} TO {name}",
-                quote_identifier(was.name().as_str())
-            ));
         }
-        statements.extend(action);
-        statements
     }
 
     /// A base constraint kind with every name a rename changes renamed: its
@@ -1410,6 +1978,22 @@ impl<'m> Alter<'_, 'm> {
     }
 
     fn index(&self, owner: &ObjectName, was: &Index, index: &Index) -> Vec<String> {
+        if self.same_index(owner, was, index) {
+            return self
+                .rename("INDEX", was.name(), index.name())
+                .into_iter()
+                .collect();
+        }
+        vec![
+            format!("DROP INDEX {}", self.qualified(was.name())),
+            create_index(self.schema, owner, index),
+        ]
+    }
+
+    /// Whether an index alter keeps the definition, its columns renamed, so
+    /// that it is renamed at most; otherwise it is rebuilt ([`super::emit`],
+    /// Alters).
+    fn same_index(&self, owner: &ObjectName, was: &Index, index: &Index) -> bool {
         let schema = self.change.identity().schema().as_str();
         let base_schema = self
             .base
@@ -1445,22 +2029,12 @@ impl<'m> Alter<'_, 'm> {
             .iter()
             .map(|c| self.base.column(base_schema, base_owner, c))
             .collect();
-        let same = was.unique() == index.unique()
+        was.unique() == index.unique()
             && was.method() == index.method()
             && columns == index.columns()
             && include == index.include()
             && was.nulls_not_distinct() == index.nulls_not_distinct()
-            && was.predicate() == index.predicate();
-        if same {
-            return self
-                .rename("INDEX", was.name(), index.name())
-                .into_iter()
-                .collect();
-        }
-        vec![
-            format!("DROP INDEX {}", self.qualified(was.name())),
-            create_index(self.schema, owner, index),
-        ]
+            && was.predicate() == index.predicate()
     }
 
     fn trigger(&self, table: &Table, was: &Trigger, trigger: &Trigger) -> Vec<String> {
@@ -1469,43 +2043,7 @@ impl<'m> Alter<'_, 'm> {
         }
         let table_name = self.qualified(table.name());
         let name = quote_identifier(trigger.name().as_str());
-        let schema = self.change.identity().schema().as_str();
-        let base_schema = self
-            .base
-            .schema(schema)
-            .map_or(schema, |s| s.name().as_str());
-        let base_table = self
-            .base
-            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
-            .map_or(table.name().as_str(), |(_, t)| t.name().as_str());
-        let columns = was.columns().map(|columns| {
-            columns
-                .iter()
-                .map(|c| self.base.column(base_schema, base_table, c))
-                .collect::<Vec<_>>()
-        });
-        let same_columns = match (&columns, trigger.columns()) {
-            (Some(base), Some(target)) => same_members(base, target),
-            (base, target) => base.as_deref() == target,
-        };
-        let constraint_table = was
-            .constraint_table()
-            .map(|r| self.base.reference(r, FINAL));
-        let redefined = was.timing() != trigger.timing()
-            || !same_members(was.events(), trigger.events())
-            || was.level() != trigger.level()
-            || self.base.reference(was.function(), FINAL) != trigger.function().qualified_name()
-            || was.arguments() != trigger.arguments()
-            || !same_columns
-            || was.when_expression() != trigger.when_expression()
-            || was.old_transition_table_name() != trigger.old_transition_table_name()
-            || was.new_transition_table_name() != trigger.new_transition_table_name()
-            || was.is_constraint_trigger() != trigger.is_constraint_trigger()
-            || was.deferrable() != trigger.deferrable()
-            || was.initially_deferred() != trigger.initially_deferred()
-            || constraint_table.as_deref()
-                != trigger.constraint_table().map(Reference::qualified_name);
-        if redefined {
+        if self.redefines_trigger(table, was, trigger) {
             let mut statements = vec![format!(
                 "DROP TRIGGER {} ON {table_name}",
                 quote_identifier(was.name().as_str())
@@ -1543,16 +2081,52 @@ impl<'m> Alter<'_, 'm> {
         statements
     }
 
+    /// Whether a trigger alter changes more than its name, enabled state,
+    /// and comment, its columns, function, and constraint table renamed, so
+    /// that it is rebuilt ([`super::emit`], Rebuilds).
+    fn redefines_trigger(&self, table: &Table, was: &Trigger, trigger: &Trigger) -> bool {
+        let schema = self.change.identity().schema().as_str();
+        let base_schema = self
+            .base
+            .schema(schema)
+            .map_or(schema, |s| s.name().as_str());
+        let base_table = self
+            .base
+            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
+            .map_or(table.name().as_str(), |(_, t)| t.name().as_str());
+        let columns = was.columns().map(|columns| {
+            columns
+                .iter()
+                .map(|c| self.base.column(base_schema, base_table, c))
+                .collect::<Vec<_>>()
+        });
+        let same_columns = match (&columns, trigger.columns()) {
+            (Some(base), Some(target)) => same_members(base, target),
+            (base, target) => base.as_deref() == target,
+        };
+        let constraint_table = was
+            .constraint_table()
+            .map(|r| self.base.reference(r, FINAL));
+        was.timing() != trigger.timing()
+            || !same_members(was.events(), trigger.events())
+            || was.level() != trigger.level()
+            || self.base.reference(was.function(), FINAL) != trigger.function().qualified_name()
+            || was.arguments() != trigger.arguments()
+            || !same_columns
+            || was.when_expression() != trigger.when_expression()
+            || was.old_transition_table_name() != trigger.old_transition_table_name()
+            || was.new_transition_table_name() != trigger.new_transition_table_name()
+            || was.is_constraint_trigger() != trigger.is_constraint_trigger()
+            || was.deferrable() != trigger.deferrable()
+            || was.initially_deferred() != trigger.initially_deferred()
+            || constraint_table.as_deref()
+                != trigger.constraint_table().map(Reference::qualified_name)
+    }
+
     fn policy(&self, table: &Table, was: &RlsPolicy, policy: &RlsPolicy) -> Vec<String> {
         let table_name = self.qualified(table.name());
         let name = quote_identifier(policy.name().as_str());
-        let cleared =
-            |before: Option<&str>, after: Option<&str>| before.is_some() && after.is_none();
-        if was.permissive() != policy.permissive()
-            || was.command() != policy.command()
-            || cleared(was.using_expression(), policy.using_expression())
-            || cleared(was.with_check_expression(), policy.with_check_expression())
-        {
+        if rebuilds_policy(was, policy) {
             let mut statements = vec![format!(
                 "DROP POLICY {} ON {table_name}",
                 quote_identifier(was.name().as_str())
@@ -1601,21 +2175,28 @@ impl<'m> Alter<'_, 'm> {
         statements
     }
 
-    fn view(&self, was: &View, view: &View, part: Part) -> Vec<String> {
-        let name = self.qualified(view.name());
+    /// Whether a view alter keeps the base's columns, by name and type
+    /// renamed, followed by new ones, the one change `CREATE OR REPLACE
+    /// VIEW` makes; otherwise it is rebuilt ([`super::emit`], Rebuilds).
+    fn keeps_view_columns(&self, was: &View, view: &View) -> bool {
         let columns = view.columns();
-        let kept = was.columns().len() <= columns.len()
+        was.columns().len() <= columns.len()
             && was
                 .columns()
                 .iter()
                 .zip(columns)
-                .all(|(old, column)| self.base.same_view_column(old, column));
+                .all(|(old, column)| self.base.same_view_column(old, column))
+    }
+
+    fn view(&self, was: &View, view: &View, part: Part) -> Vec<String> {
+        let name = self.qualified(view.name());
+        let columns = view.columns();
         let placeholders = || {
             columns
                 .iter()
                 .map(|c| (c.name().as_str(), c.data_type().as_str().to_owned()))
         };
-        if !kept {
+        if !self.keeps_view_columns(was, view) {
             let dropped = format!("DROP VIEW {}", self.qualified(was.name()));
             return match part {
                 Part::Opening => vec![
@@ -1749,13 +2330,19 @@ impl<'m> Alter<'_, 'm> {
             })
     }
 
-    fn function(&self, was: &Function, function: &Function) -> Vec<String> {
-        let replaceable = self.replaceable(was.arguments(), function.arguments())
+    /// Whether `CREATE OR REPLACE FUNCTION` can turn the base function into
+    /// the target: replaceable arguments and the same return type, renamed,
+    /// and set flag; otherwise it is rebuilt ([`super::emit`], Rebuilds).
+    fn replaceable_function(&self, was: &Function, function: &Function) -> bool {
+        self.replaceable(was.arguments(), function.arguments())
             && self.base.data_type(was.return_type().as_str(), FINAL)
                 == function.return_type().as_str()
-            && was.returns_set() == function.returns_set();
+            && was.returns_set() == function.returns_set()
+    }
+
+    fn function(&self, was: &Function, function: &Function) -> Vec<String> {
         let old_signature = self.base_signature(was.name(), was.arguments());
-        if !replaceable {
+        if !self.replaceable_function(was, function) {
             let mut statements = vec![format!("DROP FUNCTION {old_signature}")];
             statements.extend(create_function(self.schema, function));
             return statements;
@@ -1767,18 +2354,7 @@ impl<'m> Alter<'_, 'm> {
                 quote_identifier(function.name().as_str())
             ));
         }
-        let redefined = new_defaults(was.arguments(), function.arguments())
-            || was.language() != function.language()
-            || was.volatility() != function.volatility()
-            || was.security() != function.security()
-            || !same_members(was.config_parameters(), function.config_parameters())
-            || was.strict() != function.strict()
-            || was.parallel_safety() != function.parallel_safety()
-            || was.leakproof() != function.leakproof()
-            || was.estimated_cost() != function.estimated_cost()
-            || was.estimated_rows() != function.estimated_rows()
-            || was.source_code() != function.source_code();
-        if redefined {
+        if redefines_function(was, function) {
             statements.push(function_statement(
                 "CREATE OR REPLACE FUNCTION",
                 self.schema,
@@ -1809,12 +2385,7 @@ impl<'m> Alter<'_, 'm> {
                 quote_identifier(procedure.name().as_str())
             ));
         }
-        let redefined = new_defaults(was.arguments(), procedure.arguments())
-            || was.language() != procedure.language()
-            || was.security() != procedure.security()
-            || !same_members(was.config_parameters(), procedure.config_parameters())
-            || was.source_code() != procedure.source_code();
-        if redefined {
+        if redefines_procedure(was, procedure) {
             statements.push(procedure_statement(
                 "CREATE OR REPLACE PROCEDURE",
                 self.schema,
@@ -1830,6 +2401,51 @@ impl<'m> Alter<'_, 'm> {
         ));
         statements
     }
+}
+
+/// Whether a replaceable function changes any attribute but its name and
+/// comment, so that `CREATE OR REPLACE FUNCTION` states it again.
+fn redefines_function(was: &Function, function: &Function) -> bool {
+    new_defaults(was.arguments(), function.arguments())
+        || was.language() != function.language()
+        || was.volatility() != function.volatility()
+        || was.security() != function.security()
+        || !same_members(was.config_parameters(), function.config_parameters())
+        || was.strict() != function.strict()
+        || was.parallel_safety() != function.parallel_safety()
+        || was.leakproof() != function.leakproof()
+        || was.estimated_cost() != function.estimated_cost()
+        || was.estimated_rows() != function.estimated_rows()
+        || was.source_code() != function.source_code()
+}
+
+/// Whether a replaceable procedure changes any attribute but its name and
+/// comment, so that `CREATE OR REPLACE PROCEDURE` states it again.
+fn redefines_procedure(was: &Procedure, procedure: &Procedure) -> bool {
+    new_defaults(was.arguments(), procedure.arguments())
+        || was.language() != procedure.language()
+        || was.security() != procedure.security()
+        || !same_members(was.config_parameters(), procedure.config_parameters())
+        || was.source_code() != procedure.source_code()
+}
+
+/// Whether a column alter has no in-place form: it is given a generated
+/// expression, or a new one ([`super::emit`], Rebuilds).
+fn rebuilds_column(was: &Column, column: &Column) -> bool {
+    matches!(
+        column.generation_rule(),
+        ColumnGenerationRule::GeneratedExpression(_)
+    ) && was.generation_rule() != column.generation_rule()
+}
+
+/// Whether a policy alter has no in-place form: its command or permissive
+/// flag changes, or it loses a clause ([`super::emit`], Rebuilds).
+fn rebuilds_policy(was: &RlsPolicy, policy: &RlsPolicy) -> bool {
+    let cleared = |before: Option<&str>, after: Option<&str>| before.is_some() && after.is_none();
+    was.permissive() != policy.permissive()
+        || was.command() != policy.command()
+        || cleared(was.using_expression(), policy.using_expression())
+        || cleared(was.with_check_expression(), policy.with_check_expression())
 }
 
 /// Whether a replaceable routine's argument defaults change, the one part
@@ -2251,10 +2867,7 @@ fn drop_table_member(base: &Base, identity: &EntityIdentity, at: usize) -> Optio
                 identity.schema().as_str().to_owned(),
                 table.name().as_str().to_owned(),
             ));
-            let mut element = column.data_type().as_str();
-            while let Some(stripped) = element.strip_suffix("[]") {
-                element = stripped;
-            }
+            let element = element_type(column.data_type().as_str());
             if table_dropped && !base.dropped_types.contains(element) {
                 return None;
             }

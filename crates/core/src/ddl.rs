@@ -8,14 +8,16 @@
 //! the cross-reference graph of its two models, breaking a cycle with
 //! [`DeferredClosing`]s or naming it in an [`OrderingError`]; [`emit`](fn@emit)
 //! renders the ordered set as PostgreSQL 14+ DDL text, the creates, alters,
-//! and drops of every entity kind. The rest of the warnings channel is a
-//! later task. Both
-//! stages stay pure functions — no I/O (ADR-003, ADR-009).
+//! and drops of every entity kind; [`assemble`] gathers that script and
+//! every [`Warning`] of the generation into a [`GenerationResult`], whose
+//! saved file carries the warnings as a comment header. Both stages stay
+//! pure functions — no I/O (ADR-003, ADR-009).
 
 mod change;
 mod emit;
 mod order;
 mod selection;
+mod warnings;
 
 pub use crate::editing::{EntityKind, EntityRefError};
 pub use change::{
@@ -24,3 +26,4 @@ pub use change::{
 pub use emit::emit;
 pub use order::{DeferredClosing, OrderingError, order};
 pub use selection::{EmptyScope, Scope, filter_selection};
+pub use warnings::{GenerationResult, assemble};

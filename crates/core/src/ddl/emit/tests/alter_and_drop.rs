@@ -8,19 +8,19 @@ mod driven_range;
 
 /// The members of a schema, all empty by default.
 #[derive(Default)]
-struct Contents {
-    sequences: Vec<Sequence>,
-    enums: Vec<EnumType>,
-    domains: Vec<DomainType>,
-    composites: Vec<CompositeType>,
-    tables: Vec<Table>,
-    views: Vec<View>,
-    materialized_views: Vec<MaterializedView>,
-    functions: Vec<Function>,
-    procedures: Vec<Procedure>,
+pub(super) struct Contents {
+    pub(super) sequences: Vec<Sequence>,
+    pub(super) enums: Vec<EnumType>,
+    pub(super) domains: Vec<DomainType>,
+    pub(super) composites: Vec<CompositeType>,
+    pub(super) tables: Vec<Table>,
+    pub(super) views: Vec<View>,
+    pub(super) materialized_views: Vec<MaterializedView>,
+    pub(super) functions: Vec<Function>,
+    pub(super) procedures: Vec<Procedure>,
 }
 
-fn schema_of(schema_name: &str, contents: Contents) -> SchemaModel {
+pub(super) fn schema_of(schema_name: &str, contents: Contents) -> SchemaModel {
     SchemaModel::new(
         id(&format!("sch_{schema_name}")),
         name(schema_name),
@@ -37,11 +37,11 @@ fn schema_of(schema_name: &str, contents: Contents) -> SchemaModel {
     )
 }
 
-fn app(contents: Contents) -> Vec<SchemaModel> {
+pub(super) fn app(contents: Contents) -> Vec<SchemaModel> {
     vec![schema_of("app", contents)]
 }
 
-fn tables(tables: Vec<Table>) -> Vec<SchemaModel> {
+pub(super) fn tables(tables: Vec<Table>) -> Vec<SchemaModel> {
     app(Contents {
         tables,
         ..Contents::default()
@@ -49,7 +49,7 @@ fn tables(tables: Vec<Table>) -> Vec<SchemaModel> {
 }
 
 /// A table with the given id and name and every member list given.
-fn table_with(
+pub(super) fn table_with(
     table_id: &str,
     table_name: &str,
     columns: Vec<Column>,
@@ -86,7 +86,7 @@ fn renamed_column(column_id: &str, column_name: &str, type_name: &str) -> Column
     )
 }
 
-fn full_column(
+pub(super) fn full_column(
     column_name: &str,
     type_name: &str,
     collation: Option<&str>,
@@ -117,7 +117,12 @@ fn named_constraint(
     Constraint::new(id(constraint_id), name(constraint_name), kind)
 }
 
-fn enum_of(enum_id: &str, enum_name: &str, labels: &[&str], comment: Option<&str>) -> EnumType {
+pub(super) fn enum_of(
+    enum_id: &str,
+    enum_name: &str,
+    labels: &[&str],
+    comment: Option<&str>,
+) -> EnumType {
     EnumType::new(
         id(enum_id),
         name(enum_name),
@@ -126,7 +131,7 @@ fn enum_of(enum_id: &str, enum_name: &str, labels: &[&str], comment: Option<&str
     )
 }
 
-fn domain_of(
+pub(super) fn domain_of(
     base_type: &str,
     not_null: bool,
     default: Option<&str>,
@@ -152,7 +157,7 @@ fn domain_check(
     DomainCheckConstraint::new(check_name.map(name), expression, not_valid)
 }
 
-fn composite_of(attributes: &[(&str, &str, Option<&str>)]) -> CompositeType {
+pub(super) fn composite_of(attributes: &[(&str, &str, Option<&str>)]) -> CompositeType {
     CompositeType::new(
         id("cmp_c"),
         name("c"),
@@ -171,7 +176,7 @@ fn composite_of(attributes: &[(&str, &str, Option<&str>)]) -> CompositeType {
     )
 }
 
-fn materialized(
+pub(super) fn materialized(
     view_name: &str,
     query: &str,
     populated: bool,
@@ -190,7 +195,7 @@ fn materialized(
     )
 }
 
-fn policy(
+pub(super) fn policy(
     policy_id: &str,
     policy_name: &str,
     command: PolicyCommand,
@@ -713,7 +718,11 @@ fn a_table_is_renamed_made_unlogged_secured_and_its_comment_cleared() {
     ");
 }
 
-fn partitioned(parent_id: &str, parent_name: &str, strategy: PartitionStrategy) -> Table {
+pub(super) fn partitioned(
+    parent_id: &str,
+    parent_name: &str,
+    strategy: PartitionStrategy,
+) -> Table {
     Table::new(
         id(parent_id),
         name(parent_name),
@@ -1537,7 +1546,7 @@ fn a_view_is_replaced_for_each_option_alone() {
 
 /// A table `item` holding `id` and, when `snapshot`, a column typed by the
 /// view `v`, which reads `item`.
-fn reading_world(
+pub(super) fn reading_world(
     view_columns: Vec<ViewColumn>,
     query: &str,
     snapshot: bool,
