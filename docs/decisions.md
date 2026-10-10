@@ -1981,3 +1981,49 @@ them is not a decision yet and does not belong here.
   (`cannot add column to a partition`) in the same disposable containers;
   `crates/core/src/ddl/order.rs` (`collect_table_members`, the column needs
   a table create would take on).
+
+## `deferred-view-column-collation`
+
+- **Decision** — whether `specs/ddl-generation/tasks.md` task 12 changes the
+  model so that a deferred view's placeholder columns carry their collation,
+  or defers that remedy and records the limit.
+- **How things stand** — a view in a cycle is created in two statements
+  (`crates/core/src/ddl/emit.rs`, `emit`, Views): an opening `CREATE VIEW
+  name AS SELECT NULL::type AS column, …` and a closing `CREATE OR REPLACE
+  VIEW` with the real query. The model's View and MaterializedView `columns`
+  carry a name, a data type and a comment, and no collation
+  (`docs/reference/model-files.md:909`, `:948`), so each placeholder column
+  takes its type's default collation. When a real output column has another
+  collation, PostgreSQL 15, 16 and 17 refuse the closing with `cannot change
+  collation of view column "n" from "default" to "C"`; PostgreSQL 14 accepts
+  the same pair. A full script of such a model therefore fails on 15+
+  (`specs/ddl-generation/spec.md:39`). The `emit` doc comment states the
+  limit. A view that is not deferred is created once with its real query and
+  is unaffected.
+- **Why they stand that way** — the opening can only spell what the model
+  records, and the model records no collation for a view's column; the core
+  does not parse the query to recover one (a pure-core SQL parser is
+  refused). The remedy is a model-shape change: a collation field on view
+  columns in `docs/reference/model-files.md`, which introspection
+  (`pg_attribute.attcollation` against the type's `typcollation`), the model
+  and the emitter would then carry, so that the placeholder is written
+  `NULL::type COLLATE name`.
+- **Recommendation** — KEEP / defer. Nothing changes in task 12 beyond the
+  doc comment. Scheduling the remedy is left to the operator. Until then task
+  16 warns on every deferred view that has columns, since the model cannot
+  tell whether a column's collation differs and `emit` takes no target
+  version, and the round-trip family of task 17
+  excludes a model holding a deferred view with a non-default-collation
+  column explicitly, citing this entry; no fixture may depend on it silently.
+- **Grade** — low for the deferral, because nothing changes: no code path and
+  no persisted shape. The remedy is estimated major and is the operator's: it
+  amends a persisted model shape that introspection, the model and the editor
+  carry.
+- **Where verified** — cause: the task 12 executor reproduced the refused
+  closing on disposable PostgreSQL 15, 16 and 17 containers and its
+  acceptance on 14; the first stage of the cascade review reproduced it on
+  disposable PostgreSQL 14, 15 and 17 containers, which refused the closing
+  on 15 and 17 and accepted it on 14. `emit.rs` (`create_view`, the opening's
+  placeholders). Remedy: `docs/reference/model-files.md:909` and `:948` for
+  the column shape lacking a collation; `crates/adapter-pg/src/introspection/views.rs`
+  for the view column read the field would extend.
