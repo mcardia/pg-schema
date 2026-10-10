@@ -472,12 +472,13 @@ pub(super) use caveats::caveats;
 /// and adds each back after it, as the base model holds it and named as it
 /// reads at that point: PostgreSQL refuses to drop a key under a foreign
 /// key, and one rebuilt or dropped has gone before it
-/// ([`super::order`](fn@super::order), Edges). Those foreign keys may be on
-/// other tables and are added back under lock. A key the
-/// change set replaces by a drop and a create, under a new name or of a new
-/// kind, is not an alter: its `DROP` still fails under a foreign key that
-/// stands (`cannot drop constraint … because other objects depend on it`).
-/// A rebuild states
+/// ([`super::order`](fn@super::order), Edges). Where the change set
+/// rebuilds or drops several keys on one table's columns, each such
+/// foreign key drops once and is added back once (Drops). Those foreign
+/// keys may be on other tables and are added back under lock. A key the
+/// change set
+/// replaces by a drop and a create, under a new name or of a new kind, is
+/// not an alter (Drops). A rebuild states
 /// no `CASCADE`, so it fails where another object depends on what it
 /// drops, and the rebuilt object's data and grants are lost
 /// ([`super::WarningKind::Rebuild`]). [`super::order`](fn@super::order) puts
@@ -535,6 +536,31 @@ pub(super) use caveats::caveats;
 ///   drop, or its table's, removes;
 /// - a partition's inherited check, index clone, row-trigger clone, and
 ///   column, which go with its parent's (Partitions).
+///
+/// A dropped primary key, unique constraint, or unique index of columns
+/// alone and with no predicate drops first each foreign key that may stand
+/// on it, as a rebuild does (Rebuilds), named and defined as it reads
+/// there, its own alter in place, which runs before the drop, applied.
+/// The drops and rebuilds of keys on one table's columns, a partition's
+/// index clone left out (its statements are its parent's), and the creates
+/// of keys there are taken together: each foreign key standing there drops
+/// once, before the first drop or rebuild, and is added back once, after
+/// the last where it is a rebuild, which leaves a key standing, or no
+/// create follows it, and otherwise after the first create that follows
+/// it. So a key replaced under a new name, of a new kind, or
+/// by a unique index leaves no foreign key standing on nothing. A target
+/// that keeps no key on those columns holds a foreign key nothing backs,
+/// and its add fails. The model holds no `conindid`, which key a foreign
+/// key stands on, so a drop or rebuild of any key on those columns drops
+/// and adds back every foreign key on them, one another key backs
+/// included, and each add of a valid one scans the referencing table again
+/// under lock.
+/// A primary key or unique constraint replaced by a unique index of its
+/// name while a foreign key standing on it is altered in place has no
+/// order: that alter follows the index, the index the key's drop, which
+/// needs the alter before it, and the alter is not deferred
+/// ([`super::order`](fn@super::order) returns an
+/// [`super::OrderingError`]).
 ///
 /// A deferred view drop opens with `CREATE OR REPLACE VIEW` yielding its
 /// base columns as placeholders, so it no longer reads what it read, and
@@ -705,11 +731,15 @@ fn statements(
     part: Part,
     at: usize,
 ) -> Vec<String> {
-    match change.op() {
+    let statements = match change.op() {
         ChangeOp::Create if base.rebuilds_owner_of(change.identity()) => Vec::new(),
         ChangeOp::Create => create_statements(change, target, part),
         ChangeOp::Alter => alter::alter_statements(change, target, base, part, at),
         ChangeOp::Drop => alter::drop_statements(change, base, part, at),
+    };
+    match part {
+        Part::Whole => alter::replaced_keys(target, base, at, statements),
+        Part::Opening | Part::Closing => statements,
     }
 }
 

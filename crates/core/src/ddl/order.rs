@@ -121,8 +121,10 @@ impl DeferredClosing {
 /// that [`super::emit`](fn@super::emit) makes a rebuild likewise precedes
 /// the rebuild of a key of the table it referenced, since PostgreSQL drops
 /// no key a foreign key stands on; a foreign key that stands, unchanged or
-/// altered in place, is dropped and added back by the key's own rebuild
-/// ([`super::emit`](fn@super::emit), Rebuilds). No drop orders against
+/// altered in place, is dropped before the first rebuild or drop of a key
+/// on its referenced columns and added back once a key there stands again,
+/// by the statements of those changes ([`super::emit`](fn@super::emit),
+/// Rebuilds and Drops), with no edge of its own. No drop orders against
 /// any other alter of a schema, extension, table, sequence, enum, domain,
 /// or composite: there an edge would make a cycle of a schema comment, a
 /// table's row security, or an enum value added beside a view altered to

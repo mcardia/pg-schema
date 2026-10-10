@@ -448,6 +448,171 @@ mod docker_gated {
         }
     }
 
+    /// The keys replaced by a drop and a create in
+    /// `a_key_replaced_under_a_foreign_key_syncs_and_then_diffs_empty`: a
+    /// name, the base's keys on `app.parent`, the statements PostgreSQL runs
+    /// on the model's copy between the foreign key's drop and its re-add,
+    /// and the drop the script must put after the foreign key's drop.
+    const REPLACED_KEYS: [(&str, &str, &str, &str); 6] = [
+        (
+            "primary key demoted to unique",
+            "ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;
+             ALTER TABLE app.parent ADD CONSTRAINT parent_id_key UNIQUE (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+        ),
+        (
+            "primary key turned into a unique index of its name",
+            "ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;
+             CREATE UNIQUE INDEX parent_pkey ON app.parent (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+        ),
+        (
+            "unique index turned into a primary key of its name",
+            "CREATE UNIQUE INDEX parent_pkey ON app.parent (id);",
+            "DROP INDEX app.parent_pkey;
+             ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);",
+            "DROP INDEX app.parent_pkey;",
+        ),
+        (
+            "primary key dropped beside a kept unique key",
+            "ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
+             ALTER TABLE app.parent ADD CONSTRAINT parent_id_key UNIQUE (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+        ),
+        (
+            "two keys on one column set replaced by a unique index",
+            "ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
+             ALTER TABLE app.parent ADD CONSTRAINT parent_id_key UNIQUE (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;
+             ALTER TABLE app.parent DROP CONSTRAINT parent_id_key;
+             CREATE UNIQUE INDEX parent_pkey ON app.parent (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+        ),
+        (
+            "a key rebuilt and another replaced on one column set",
+            "ALTER TABLE app.parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
+             ALTER TABLE app.parent ADD CONSTRAINT parent_id_key UNIQUE (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;
+             ALTER TABLE app.parent DROP CONSTRAINT parent_id_key;
+             ALTER TABLE app.parent ADD CONSTRAINT parent_id_key UNIQUE (id) INCLUDE (a);
+             CREATE UNIQUE INDEX parent_pkey ON app.parent (id);",
+            "ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;",
+        ),
+    ];
+
+    /// A key that a foreign key stands on, replaced by a drop and a create
+    /// (or dropped beside another key on its columns), syncs and then
+    /// diffs empty. The model is a copy of the synced database (`CREATE
+    /// DATABASE … TEMPLATE`) in which PostgreSQL itself replaces the key in
+    /// the one order it accepts: the foreign key dropped first and added
+    /// back last, so the key's ids differ while the foreign key keeps its
+    /// name and definition. PostgreSQL is the oracle: the script must
+    /// apply, so it never drops the key under the foreign key.
+    #[rstest]
+    fn a_key_replaced_under_a_foreign_key_syncs_and_then_diffs_empty(
+        #[values(14, 15, 16, 17)] major: u32,
+    ) {
+        let server = Server::start(&major.to_string());
+        for (case, (name, keys, replace, key_dropped)) in REPLACED_KEYS.into_iter().enumerate() {
+            let context = format!("PG {major} {name}");
+            let (synced, model_database) = (format!("synced_{case}"), format!("model_{case}"));
+            server.create_database(&synced);
+            server
+                .execute(
+                    &synced,
+                    &format!(
+                        "CREATE SCHEMA app;
+                         CREATE TABLE app.parent (id integer NOT NULL, a integer);
+                         {keys}
+                         CREATE TABLE app.child (pid integer);
+                         ALTER TABLE app.child ADD CONSTRAINT child_fk
+                             FOREIGN KEY (pid) REFERENCES app.parent (id);
+                         INSERT INTO app.parent VALUES (1, 10);
+                         INSERT INTO app.child VALUES (1);"
+                    ),
+                )
+                .unwrap_or_else(|error| panic!("{context}: the base fails: {error}"));
+            server
+                .execute(
+                    "postgres",
+                    &format!("CREATE DATABASE {model_database} TEMPLATE {synced}"),
+                )
+                .expect("copy a database");
+            server
+                .execute(
+                    &model_database,
+                    &format!(
+                        "ALTER TABLE app.child DROP CONSTRAINT child_fk;
+                         {replace}
+                         ALTER TABLE app.child ADD CONSTRAINT child_fk
+                             FOREIGN KEY (pid) REFERENCES app.parent (id);"
+                    ),
+                )
+                .unwrap_or_else(|error| panic!("{context}: the control order fails: {error}"));
+            let model = server.import(&model_database);
+
+            let (_, replaced) = diff_flow(&server, &synced, &model, &context);
+            server
+                .execute(&synced, replaced.script())
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{context}: the script fails: {error}\n{}",
+                        replaced.script()
+                    )
+                });
+            let lines: Vec<&str> = replaced.script().lines().collect();
+            let at = |statement: &str| {
+                lines
+                    .iter()
+                    .position(|line| line.starts_with(statement))
+                    .unwrap_or_else(|| {
+                        panic!("{context}: no {statement:?} in\n{}", replaced.script())
+                    })
+            };
+            let dropped = at("ALTER TABLE app.child DROP CONSTRAINT child_fk;");
+            let key = at(key_dropped);
+            let added = at("ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY");
+            assert!(
+                dropped < key && key < added,
+                "{context}: the foreign key must drop before the key and be added after it:\n{}",
+                replaced.script()
+            );
+            let count = |statement: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(statement))
+                    .count()
+            };
+            assert_eq!(
+                (
+                    count("ALTER TABLE app.child DROP CONSTRAINT child_fk;"),
+                    count("ALTER TABLE app.child ADD CONSTRAINT child_fk ")
+                ),
+                (1, 1),
+                "{context}: the foreign key drops and is added back once:\n{}",
+                replaced.script()
+            );
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains(" DROP "))
+                    .all(|line| !line.contains("CASCADE")),
+                "{context}: no CASCADE:\n{}",
+                replaced.script()
+            );
+            let (_, again) = diff_flow(&server, &synced, &model, &format!("{context}, again"));
+            assert_eq!(
+                again.script(),
+                "",
+                "{context}: the replaced pair must diff empty"
+            );
+            assert_eq!(again.warnings(), &[], "{context}: no warning once synced");
+        }
+    }
+
     /// Every entry of `EXCLUSIONS`, each kept in turn in a source database
     /// of its own, every other exclusion of its fixture applied.
     #[rstest]
