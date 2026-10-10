@@ -2,7 +2,8 @@
 //! schemas, sequences, enums, domains, composites, tables (partitions and
 //! row security included), columns, constraints, indexes, triggers, RLS
 //! policies, views, materialized views, functions, procedures, and
-//! extensions (`specs/ddl-generation/tasks.md` tasks 2–5).
+//! extensions (`specs/ddl-generation/tasks.md` tasks 2–5), with
+//! rename-vs-drop+add identity handling (task 6).
 //!
 //! [`EntityIdentity`] is the C4 identity carriage FR-007 later reuses:
 //! C4 addressing (`schema` + `kind` + `name`, as [`ObjectName`]) plus the
@@ -15,9 +16,14 @@
 //! types for an overloadable routine — never by [`EntityId`]: a fresh
 //! introspection mints OID-derived ids while the model holds
 //! editor-minted ones, so an id key would turn an identical database into
-//! drop+create. Pairing a renamed entity by [`EntityId`] is task 6's
-//! (spec.md's ambiguous-identity exception); until then a rename is a
-//! Drop of the old name plus a Create of the new.
+//! drop+create. Only after pairing does an [`EntityId`] take part: an
+//! entity left unpaired on both sides of one owner under one id is
+//! reconciled into one Alter with a [`WarningKind::IdentityReconciled`]
+//! warning, whatever still looks like a rename stays a Drop plus a Create
+//! with a [`WarningKind::DropAddAmbiguity`] warning, and an id dropped
+//! under one owner and created under another warns
+//! [`WarningKind::IdentityMoved`] (spec.md's ambiguous-identity exception;
+//! [`diff`], Renames and Moves).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -119,11 +125,26 @@ impl EntityIdentity {
 pub struct Change {
     identity: EntityIdentity,
     op: ChangeOp,
+    reconciled_from: Option<EntityIdentity>,
 }
 
 impl Change {
     pub fn new(identity: EntityIdentity, op: ChangeOp) -> Self {
-        Self { identity, op }
+        Self {
+            identity,
+            op,
+            reconciled_from: None,
+        }
+    }
+
+    /// The [`ChangeOp::Alter`] of an entity reconciled by [`EntityId`]
+    /// ([`diff`], Renames).
+    fn reconciled(identity: EntityIdentity, base: EntityIdentity) -> Self {
+        Self {
+            identity,
+            op: ChangeOp::Alter,
+            reconciled_from: Some(base),
+        }
     }
 
     pub fn identity(&self) -> &EntityIdentity {
@@ -133,32 +154,157 @@ impl Change {
     pub fn op(&self) -> ChangeOp {
         self.op
     }
+
+    /// The base identity of an entity whose pairing key changed while its
+    /// [`EntityId`] stayed — a rename, or an overloadable routine's new
+    /// input argument types — so that one Alter both addresses the target
+    /// ([`Change::identity`]) and names what it was ([`diff`], Renames).
+    /// `None` for every other change.
+    pub fn reconciled_from(&self) -> Option<&EntityIdentity> {
+        self.reconciled_from.as_ref()
+    }
+}
+
+/// What a [`Warning`] reports (C4 `WarningKind`). The variants the
+/// selection and emission stages report are theirs to add (tasks 15–16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningKind {
+    /// The subject is dropped while its owner gains an entity of the same
+    /// kind whose identity the diff could not establish as the subject's:
+    /// possibly a rename, emitted as a drop plus an add (spec.md, Diff
+    /// computation and DDL emission).
+    DropAddAmbiguity,
+    /// The subject — a reconciled Alter's target identity — was paired
+    /// with a differently keyed base entity only because both carry one
+    /// [`EntityId`]. An id match is a rename candidate, not proof: the
+    /// model names no source database, so two databases' ids may coincide
+    /// ([`diff`], Renames).
+    IdentityReconciled,
+    /// The subject is dropped while an entity carrying its [`EntityId`] is
+    /// created under another owner: possibly the same object moved (such
+    /// as `ALTER TABLE … SET SCHEMA`, which keeps its OID), emitted as a
+    /// drop plus a create and never reconciled ([`diff`], Moves).
+    IdentityMoved,
+}
+
+/// One caveat about one entity (C4 `Warning`). It carries no text: the
+/// domain core emits typed codes and the UI maps each to a message
+/// (`specs/i18n/spec.md`, Core error mapping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    kind: WarningKind,
+    subject: EntityIdentity,
+}
+
+impl Warning {
+    pub fn new(kind: WarningKind, subject: EntityIdentity) -> Self {
+        Self { kind, subject }
+    }
+
+    pub fn kind(&self) -> WarningKind {
+        self.kind
+    }
+
+    pub fn subject(&self) -> &EntityIdentity {
+        &self.subject
+    }
 }
 
 /// Pairwise-diff result consumed later by emission and by FR-007
-/// (C4 `ChangeSet`).
+/// (C4 `ChangeSet`), with the warnings the diff itself raises.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSet {
     changes: Vec<Change>,
+    warnings: Vec<Warning>,
 }
 
 impl ChangeSet {
     pub fn new(changes: Vec<Change>) -> Self {
-        Self { changes }
+        Self {
+            changes,
+            warnings: Vec::new(),
+        }
     }
 
     pub fn empty() -> Self {
-        Self {
-            changes: Vec::new(),
-        }
+        Self::new(Vec::new())
     }
 
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }
 
+    /// Reconciliation and drop+add warnings in change order of their
+    /// subjects, then the [`WarningKind::IdentityMoved`] ones in change
+    /// order ([`diff`], Renames and Moves).
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// No change. Every [`diff`] warning accompanies a change, so a change
+    /// set with no change has none.
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
+    }
+
+    fn push(&mut self, change: Change) {
+        self.changes.push(change);
+    }
+
+    /// A reconciled Alter, never silent: its
+    /// [`WarningKind::IdentityReconciled`] warning names the target.
+    fn push_reconciled(&mut self, target: EntityIdentity, base: EntityIdentity) {
+        self.warnings.push(Warning::new(
+            WarningKind::IdentityReconciled,
+            target.clone(),
+        ));
+        self.changes.push(Change::reconciled(target, base));
+    }
+
+    fn push_drop_add_ambiguity(&mut self, subject: EntityIdentity) {
+        self.warnings
+            .push(Warning::new(WarningKind::DropAddAmbiguity, subject));
+    }
+
+    /// One [`WarningKind::IdentityMoved`] warning per Drop whose
+    /// [`EntityId`] a Create under another owner carries, in change order.
+    fn push_identity_moves(&mut self) {
+        let mut created: HashMap<&EntityId, Vec<Owner<'_>>> = HashMap::new();
+        for change in self.changes.iter().filter(|c| c.op == ChangeOp::Create) {
+            created
+                .entry(change.identity.id())
+                .or_default()
+                .push(owner(&change.identity));
+        }
+        let moved: Vec<EntityIdentity> = self
+            .changes
+            .iter()
+            .filter(|change| change.op == ChangeOp::Drop)
+            .filter(|change| {
+                let dropped_owner = owner(&change.identity);
+                created
+                    .get(change.identity.id())
+                    .is_some_and(|owners| owners.iter().any(|o| *o != dropped_owner))
+            })
+            .map(|change| change.identity.clone())
+            .collect();
+        self.warnings.extend(
+            moved
+                .into_iter()
+                .map(|subject| Warning::new(WarningKind::IdentityMoved, subject)),
+        );
+    }
+}
+
+/// The owner an identity addresses: the database for a schema or an
+/// extension, else its schema and, for a table-scoped kind, its table or
+/// materialized view.
+type Owner<'a> = Option<(&'a ObjectName, Option<&'a ObjectName>)>;
+
+fn owner(identity: &EntityIdentity) -> Owner<'_> {
+    match identity.kind() {
+        EntityKind::Schema | EntityKind::Extension => None,
+        _ => Some((identity.schema(), identity.parent_table())),
     }
 }
 
@@ -175,10 +321,63 @@ impl ChangeSet {
 /// constraints, indexes, triggers, and RLS policies by name within the
 /// paired table, and a materialized view's indexes by name within the
 /// paired materialized view. [`EntityId`] never takes part in pairing or in attribute
-/// comparison. A renamed entity is therefore a Drop plus a Create —
-/// pairing it by [`EntityId`] is task 6's. An Alter carries the target's
-/// identity, a Drop the base's; for an overloaded routine, the id is what
-/// resolves the identity to one family member in that side's model.
+/// comparison; it only reconciles what pairing leaves unpaired (Renames
+/// below). An Alter carries the target's identity, a Drop the base's; for
+/// an overloaded routine, the id is what resolves the identity to one
+/// family member in that side's model.
+///
+/// Renames: an owner — the database for schemas, a paired schema for one
+/// kind of its members, a paired table or materialized view for one kind
+/// of its members — may hold a base entity and a target entity that
+/// pairing left unpaired yet that carry the same [`EntityId`], one that
+/// names exactly one of the owner's base siblings of that kind and exactly
+/// one of its target siblings. That id match is treated as a rename
+/// candidate, never as proof: introspection mints OID-anchored ids
+/// (`tbl_<oid>`, `col_<table oid>_<attnum>`, …) and an OID survives
+/// `ALTER … RENAME`, and editing keeps an entity's id across a rename, so
+/// a renamed entity usually keeps the id the other side holds — yet the
+/// model names no source database (`docs/reference/model-files.md`, No
+/// connection reference), so a model diffed against another database may
+/// share ids with unrelated objects. The pair is one [`ChangeOp::Alter`]
+/// at the target's place, carrying the target identity and the base one
+/// as [`Change::reconciled_from`], and always a
+/// [`WarningKind::IdentityReconciled`] warning on the target identity
+/// (spec.md: nothing silently); its members pair as a matched entity's
+/// do: a rename with changed attributes is that one Alter. A
+/// function or procedure whose input argument types change under a kept
+/// id reconciles the same way; that PostgreSQL cannot change a signature
+/// in place is the statement form's concern (task 14). Within a
+/// reconciled owner every member change addresses the owner by its target
+/// name, a member's Drop and `reconciled_from` included: the owner's
+/// rename is its own change. Each kind reconciles only within its own
+/// kind, so a kind change stays a Drop plus a Create. A schema's id is
+/// minted from its name (`sch_<name>`), so a schema renamed in the
+/// database is never reconciled, while one renamed in the model keeps its
+/// id and is. An editor-created entity carries a draft id
+/// (`tbl_draft_<n>`, …) that no OID-derived id equals, but a draft schema
+/// id `sch_draft_<n>` equals the name-derived id of a database schema
+/// named `draft_<n>`, and is then reconciled — with its warning — like
+/// any id match. Extensions are never reconciled: PostgreSQL has no
+/// rename for an extension (`ALTER EXTENSION` offers no `RENAME TO`), so
+/// another name is another extension.
+///
+/// Moves: reconciliation stays within one owner. A Drop and a Create
+/// anywhere in the change set that carry one [`EntityId`] under different
+/// owners — a table moved to another schema keeps its OID — stay a Drop
+/// plus a Create, and each such Drop's identity becomes a
+/// [`WarningKind::IdentityMoved`] warning, after every other warning, in
+/// change order. The owner is the database for a schema or an extension,
+/// else the schema and, for a table-scoped kind, the table or
+/// materialized view, each by the name the change addresses; a moved
+/// owner's members therefore warn too.
+///
+/// Drop+add ambiguity: what reconciliation leaves stays a Drop plus a
+/// Create. When an owner both loses and gains an entity of one kind, each
+/// such Drop's base identity becomes a [`WarningKind::DropAddAmbiguity`]
+/// warning (spec.md: "emitted as drop+add with an explicit warning"),
+/// in change order; the dropped side is the subject, the one whose state
+/// a drop+add destroys. A member of a created or dropped owner is never a
+/// subject, its owner having no counterpart, and neither is an extension.
 ///
 /// Routine key: PostgreSQL 14–17 identify a function or procedure by
 /// `(proname, proargtypes, pronamespace)` (`pg_proc_proname_args_nsp_index`),
@@ -285,26 +484,50 @@ pub fn diff(
     target_schemas: &[SchemaModel],
     target_extensions: &[Extension],
 ) -> ChangeSet {
-    let mut changes = Vec::new();
-    for pairing in pairings(base_schemas, target_schemas, SchemaModel::name) {
+    let mut changes = ChangeSet::empty();
+    let schemas = reconciled_pairings(
+        base_schemas,
+        target_schemas,
+        SchemaModel::name,
+        SchemaModel::id,
+    );
+    let ambiguous = drop_add_ambiguous(&schemas);
+    for pairing in schemas {
         match pairing {
             Pairing::Created(target) => push_schema_create(&mut changes, target),
-            Pairing::Matched(base, target) => diff_matching_schema(&mut changes, base, target),
-            Pairing::Dropped(base) => push_schema_drop(&mut changes, base),
+            Pairing::Matched {
+                base,
+                target,
+                reconciled,
+            } => {
+                if reconciled {
+                    changes.push_reconciled(schema_identity(target), schema_identity(base));
+                } else if schema_attrs_differ(base, target) {
+                    changes.push(Change::new(schema_identity(target), ChangeOp::Alter));
+                }
+                diff_schema_contents(&mut changes, base, target);
+            }
+            Pairing::Dropped(base) => {
+                push_schema_drop(&mut changes, base);
+                if ambiguous {
+                    changes.push_drop_add_ambiguity(schema_identity(base));
+                }
+            }
         }
     }
     for pairing in pairings(base_extensions, target_extensions, Extension::name) {
         let (extension, op) = match pairing {
             Pairing::Created(target) => (target, ChangeOp::Create),
-            Pairing::Matched(base, target) if extension_attrs_differ(base, target) => {
+            Pairing::Matched { base, target, .. } if extension_attrs_differ(base, target) => {
                 (target, ChangeOp::Alter)
             }
-            Pairing::Matched(..) => continue,
+            Pairing::Matched { .. } => continue,
             Pairing::Dropped(base) => (base, ChangeOp::Drop),
         };
         changes.push(Change::new(extension_identity(extension), op));
     }
-    ChangeSet::new(changes)
+    changes.push_identity_moves();
+    changes
 }
 
 /// Addressed by its install schema ([`EntityIdentity`]), the one
@@ -335,8 +558,13 @@ fn extension_attrs_differ(base: &Extension, target: &Extension) -> bool {
 enum Pairing<'a, T> {
     /// A target entity no base entity shares a key with.
     Created(&'a T),
-    /// A base entity and the target entity sharing its key.
-    Matched(&'a T, &'a T),
+    /// A base entity and the target entity sharing its key — or, when
+    /// `reconciled`, its [`EntityId`] ([`reconciled_pairings`]).
+    Matched {
+        base: &'a T,
+        target: &'a T,
+        reconciled: bool,
+    },
     /// A base entity no target entity shares a key with.
     Dropped(&'a T),
 }
@@ -357,7 +585,11 @@ fn pairings<'a, T, K: Eq + Hash>(
         .iter()
         .map(|item| match base_by_key.get(&key(item)) {
             None => Pairing::Created(item),
-            Some(&matched) => Pairing::Matched(matched, item),
+            Some(&matched) => Pairing::Matched {
+                base: matched,
+                target: item,
+                reconciled: false,
+            },
         })
         .collect();
     outcomes.extend(
@@ -366,6 +598,72 @@ fn pairings<'a, T, K: Eq + Hash>(
             .map(Pairing::Dropped),
     );
     outcomes
+}
+
+/// [`pairings`], then reconciliation by [`EntityId`] ([`diff`], Renames):
+/// a Created entity whose id names exactly one target sibling, and a
+/// Dropped entity carrying that id, which names exactly one base sibling,
+/// become one reconciled Matched at the Created's place; the Dropped
+/// leaves the list. The key stays the pairing; the id only joins what the
+/// key left unpaired.
+fn reconciled_pairings<'a, T, K: Eq + Hash>(
+    base: &'a [T],
+    target: &'a [T],
+    key: impl Fn(&'a T) -> K,
+    id: impl Fn(&'a T) -> &'a EntityId,
+) -> Vec<Pairing<'a, T>> {
+    let unique_ids = |side: &'a [T]| -> HashSet<&'a EntityId> {
+        let mut counts: HashMap<&EntityId, usize> = HashMap::new();
+        for item in side {
+            *counts.entry(id(item)).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .filter_map(|(entity_id, count)| (count == 1).then_some(entity_id))
+            .collect()
+    };
+    let (base_unique, target_unique) = (unique_ids(base), unique_ids(target));
+    let outcomes = pairings(base, target, key);
+    let dropped: HashMap<&EntityId, &T> = outcomes
+        .iter()
+        .filter_map(|outcome| match *outcome {
+            Pairing::Dropped(item) if base_unique.contains(id(item)) => Some((id(item), item)),
+            _ => None,
+        })
+        .collect();
+    let reconciled: HashMap<&EntityId, &T> = outcomes
+        .iter()
+        .filter_map(|outcome| match *outcome {
+            Pairing::Created(item) if target_unique.contains(id(item)) => dropped
+                .get(id(item))
+                .map(|&base_item| (id(item), base_item)),
+            _ => None,
+        })
+        .collect();
+    outcomes
+        .into_iter()
+        .filter_map(|outcome| match outcome {
+            Pairing::Created(item) => Some(match reconciled.get(id(item)) {
+                Some(&base_item) => Pairing::Matched {
+                    base: base_item,
+                    target: item,
+                    reconciled: true,
+                },
+                None => Pairing::Created(item),
+            }),
+            Pairing::Dropped(item) if reconciled.contains_key(id(item)) => None,
+            matched => Some(matched),
+        })
+        .collect()
+}
+
+/// Whether one reconciled sibling list creates: each of its Drops is then
+/// a possible rename whose identity was not established ([`diff`],
+/// Drop+add ambiguity).
+fn drop_add_ambiguous<T>(outcomes: &[Pairing<'_, T>]) -> bool {
+    outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, Pairing::Created(_)))
 }
 
 /// Qualified names only, in order: [`Reference::external`] records
@@ -547,13 +845,13 @@ trait SchemaMember {
     /// Pushes `op` (Create or Drop) for every nested member, member kinds
     /// in create order for a Create and in the reverse kind order for a
     /// Drop; items within one kind keep their model order either way.
-    fn push_members(&self, _changes: &mut Vec<Change>, _schema_name: &ObjectName, _op: ChangeOp) {}
+    fn push_members(&self, _changes: &mut ChangeSet, _schema_name: &ObjectName, _op: ChangeOp) {}
 
     /// Diffs the nested members of a paired entity.
     fn diff_members(
         _base: &Self,
         _target: &Self,
-        _changes: &mut Vec<Change>,
+        _changes: &mut ChangeSet,
         _schema_name: &ObjectName,
     ) {
     }
@@ -691,7 +989,7 @@ impl SchemaMember for Table {
     }
 
     /// Columns, constraints, indexes, triggers, then RLS policies.
-    fn push_members(&self, changes: &mut Vec<Change>, schema_name: &ObjectName, op: ChangeOp) {
+    fn push_members(&self, changes: &mut ChangeSet, schema_name: &ObjectName, op: ChangeOp) {
         let parent = self.name();
         if op == ChangeOp::Drop {
             push_table_members(changes, schema_name, parent, self.rls_policies(), op);
@@ -708,12 +1006,7 @@ impl SchemaMember for Table {
         }
     }
 
-    fn diff_members(
-        base: &Self,
-        target: &Self,
-        changes: &mut Vec<Change>,
-        schema_name: &ObjectName,
-    ) {
+    fn diff_members(base: &Self, target: &Self, changes: &mut ChangeSet, schema_name: &ObjectName) {
         let parent = target.name();
         diff_table_members(
             changes,
@@ -800,16 +1093,11 @@ impl SchemaMember for MaterializedView {
             || self.comment() != target.comment()
     }
 
-    fn push_members(&self, changes: &mut Vec<Change>, schema_name: &ObjectName, op: ChangeOp) {
+    fn push_members(&self, changes: &mut ChangeSet, schema_name: &ObjectName, op: ChangeOp) {
         push_table_members(changes, schema_name, self.name(), self.indexes(), op);
     }
 
-    fn diff_members(
-        base: &Self,
-        target: &Self,
-        changes: &mut Vec<Change>,
-        schema_name: &ObjectName,
-    ) {
+    fn diff_members(base: &Self, target: &Self, changes: &mut ChangeSet, schema_name: &ObjectName) {
         diff_table_members(
             changes,
             schema_name,
@@ -936,7 +1224,7 @@ fn schema_attrs_differ(base: &SchemaModel, target: &SchemaModel) -> bool {
 /// The schema, then its sequences, enums, domains, composites, tables,
 /// views, materialized views, functions, and procedures, each followed by
 /// its own members.
-fn push_schema_create(changes: &mut Vec<Change>, schema: &SchemaModel) {
+fn push_schema_create(changes: &mut ChangeSet, schema: &SchemaModel) {
     changes.push(Change::new(schema_identity(schema), ChangeOp::Create));
     let name = schema.name();
     push_all_created(changes, name, schema.sequences());
@@ -952,7 +1240,7 @@ fn push_schema_create(changes: &mut Vec<Change>, schema: &SchemaModel) {
 
 /// [`push_schema_create`]'s kinds in reverse kind order, each kind's
 /// items in model order, then the schema.
-fn push_schema_drop(changes: &mut Vec<Change>, schema: &SchemaModel) {
+fn push_schema_drop(changes: &mut ChangeSet, schema: &SchemaModel) {
     let name = schema.name();
     push_all_dropped(changes, name, schema.procedures());
     push_all_dropped(changes, name, schema.functions());
@@ -966,10 +1254,8 @@ fn push_schema_drop(changes: &mut Vec<Change>, schema: &SchemaModel) {
     changes.push(Change::new(schema_identity(schema), ChangeOp::Drop));
 }
 
-fn diff_matching_schema(changes: &mut Vec<Change>, base: &SchemaModel, target: &SchemaModel) {
-    if schema_attrs_differ(base, target) {
-        changes.push(Change::new(schema_identity(target), ChangeOp::Alter));
-    }
+/// The members of a paired schema, addressed by the target's name.
+fn diff_schema_contents(changes: &mut ChangeSet, base: &SchemaModel, target: &SchemaModel) {
     let name = target.name();
     diff_schema_members(changes, name, base.sequences(), target.sequences());
     diff_schema_members(changes, name, base.enum_types(), target.enum_types());
@@ -993,7 +1279,7 @@ fn diff_matching_schema(changes: &mut Vec<Change>, base: &SchemaModel, target: &
 }
 
 fn push_all_created<M: SchemaMember>(
-    changes: &mut Vec<Change>,
+    changes: &mut ChangeSet,
     schema_name: &ObjectName,
     members: &[M],
 ) {
@@ -1003,7 +1289,7 @@ fn push_all_created<M: SchemaMember>(
 }
 
 fn push_all_dropped<M: SchemaMember>(
-    changes: &mut Vec<Change>,
+    changes: &mut ChangeSet,
     schema_name: &ObjectName,
     members: &[M],
 ) {
@@ -1013,7 +1299,7 @@ fn push_all_dropped<M: SchemaMember>(
 }
 
 /// The entity, then its own members.
-fn push_created<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &ObjectName, member: &M) {
+fn push_created<M: SchemaMember>(changes: &mut ChangeSet, schema_name: &ObjectName, member: &M) {
     changes.push(Change::new(
         schema_member_identity(schema_name, member),
         ChangeOp::Create,
@@ -1022,7 +1308,7 @@ fn push_created<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &Object
 }
 
 /// The entity's own members, then the entity.
-fn push_dropped<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &ObjectName, member: &M) {
+fn push_dropped<M: SchemaMember>(changes: &mut ChangeSet, schema_name: &ObjectName, member: &M) {
     member.push_members(changes, schema_name, ChangeOp::Drop);
     changes.push(Change::new(
         schema_member_identity(schema_name, member),
@@ -1031,16 +1317,27 @@ fn push_dropped<M: SchemaMember>(changes: &mut Vec<Change>, schema_name: &Object
 }
 
 fn diff_schema_members<M: SchemaMember>(
-    changes: &mut Vec<Change>,
+    changes: &mut ChangeSet,
     schema_name: &ObjectName,
     base_members: &[M],
     target_members: &[M],
 ) {
-    for pairing in pairings(base_members, target_members, M::key) {
+    let pairings = reconciled_pairings(base_members, target_members, M::key, M::id);
+    let ambiguous = drop_add_ambiguous(&pairings);
+    for pairing in pairings {
         match pairing {
             Pairing::Created(target) => push_created(changes, schema_name, target),
-            Pairing::Matched(base, target) => {
-                if base.attrs_differ(target) {
+            Pairing::Matched {
+                base,
+                target,
+                reconciled,
+            } => {
+                if reconciled {
+                    changes.push_reconciled(
+                        schema_member_identity(schema_name, target),
+                        schema_member_identity(schema_name, base),
+                    );
+                } else if base.attrs_differ(target) {
                     changes.push(Change::new(
                         schema_member_identity(schema_name, target),
                         ChangeOp::Alter,
@@ -1048,13 +1345,18 @@ fn diff_schema_members<M: SchemaMember>(
                 }
                 M::diff_members(base, target, changes, schema_name);
             }
-            Pairing::Dropped(base) => push_dropped(changes, schema_name, base),
+            Pairing::Dropped(base) => {
+                push_dropped(changes, schema_name, base);
+                if ambiguous {
+                    changes.push_drop_add_ambiguity(schema_member_identity(schema_name, base));
+                }
+            }
         }
     }
 }
 
 fn push_table_members<M: TableMember>(
-    changes: &mut Vec<Change>,
+    changes: &mut ChangeSet,
     schema_name: &ObjectName,
     parent_table: &ObjectName,
     members: &[M],
@@ -1069,25 +1371,37 @@ fn push_table_members<M: TableMember>(
 }
 
 fn diff_table_members<M: TableMember>(
-    changes: &mut Vec<Change>,
+    changes: &mut ChangeSet,
     schema_name: &ObjectName,
     parent_table: &ObjectName,
     base_members: &[M],
     target_members: &[M],
 ) {
-    for pairing in pairings(base_members, target_members, M::name) {
-        let (member, op) = match pairing {
-            Pairing::Created(target) => (target, ChangeOp::Create),
-            Pairing::Matched(base, target) if base.attrs_differ(target) => {
-                (target, ChangeOp::Alter)
+    let identity = |member: &M| member_identity(schema_name, parent_table, member);
+    let pairings = reconciled_pairings(base_members, target_members, M::name, M::id);
+    let ambiguous = drop_add_ambiguous(&pairings);
+    for pairing in pairings {
+        match pairing {
+            Pairing::Created(target) => {
+                changes.push(Change::new(identity(target), ChangeOp::Create));
             }
-            Pairing::Matched(..) => continue,
-            Pairing::Dropped(base) => (base, ChangeOp::Drop),
-        };
-        changes.push(Change::new(
-            member_identity(schema_name, parent_table, member),
-            op,
-        ));
+            Pairing::Matched {
+                base,
+                target,
+                reconciled: true,
+            } => changes.push_reconciled(identity(target), identity(base)),
+            Pairing::Matched { base, target, .. } => {
+                if base.attrs_differ(target) {
+                    changes.push(Change::new(identity(target), ChangeOp::Alter));
+                }
+            }
+            Pairing::Dropped(base) => {
+                changes.push(Change::new(identity(base), ChangeOp::Drop));
+                if ambiguous {
+                    changes.push_drop_add_ambiguity(identity(base));
+                }
+            }
+        }
     }
 }
 
@@ -1555,111 +1869,6 @@ mod tests {
             summaries(&change_set),
             vec![(EntityKind::Schema, ChangeOp::Alter, "sales".to_string())]
         );
-    }
-
-    // Matching is by qualified name, so a rename at any level is a Drop
-    // of the old name plus a Create of the new one even when the
-    // EntityId is unchanged. Pairing the two into a rename is task 6's
-    // (spec.md: ambiguous identity is drop+add unless identity is
-    // established).
-    #[test]
-    fn matching_is_by_qualified_name_so_a_rename_is_drop_and_create() {
-        let schema_renamed = schema(
-            "sch_sales",
-            "billing",
-            None,
-            vec![table(
-                "tbl_orders",
-                "orders",
-                None,
-                vec![
-                    column("col_id", "id", "integer", true, None),
-                    column("col_amount", "amount", "numeric", false, None),
-                ],
-                vec![],
-            )],
-        );
-        let change_set = diff(&[sales_orders()], &[], &[schema_renamed], &[]);
-        assert_eq!(
-            summaries(&change_set),
-            vec![
-                (EntityKind::Schema, ChangeOp::Create, "billing".to_string()),
-                (EntityKind::Table, ChangeOp::Create, "orders".to_string()),
-                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
-                (EntityKind::Column, ChangeOp::Create, "amount".to_string()),
-                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
-                (EntityKind::Column, ChangeOp::Drop, "amount".to_string()),
-                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
-                (EntityKind::Schema, ChangeOp::Drop, "sales".to_string()),
-            ]
-        );
-        let schemas: Vec<&str> = change_set
-            .changes()
-            .iter()
-            .map(|change| change.identity().schema().as_str())
-            .collect();
-        assert_eq!(
-            schemas,
-            vec![
-                "billing", "billing", "billing", "billing", "sales", "sales", "sales", "sales"
-            ]
-        );
-
-        let table_renamed = schema(
-            "sch_sales",
-            "sales",
-            None,
-            vec![table(
-                "tbl_orders",
-                "purchases",
-                None,
-                vec![
-                    column("col_id", "id", "integer", true, None),
-                    column("col_amount", "amount", "numeric", false, None),
-                ],
-                vec![],
-            )],
-        );
-        let change_set = diff(&[sales_orders()], &[], &[table_renamed], &[]);
-        assert_eq!(
-            summaries(&change_set),
-            vec![
-                (EntityKind::Table, ChangeOp::Create, "purchases".to_string()),
-                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
-                (EntityKind::Column, ChangeOp::Create, "amount".to_string()),
-                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
-                (EntityKind::Column, ChangeOp::Drop, "amount".to_string()),
-                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
-            ]
-        );
-
-        let column_renamed = schema(
-            "sch_sales",
-            "sales",
-            None,
-            vec![table(
-                "tbl_orders",
-                "orders",
-                None,
-                vec![
-                    column("col_id", "order_id", "integer", true, None),
-                    column("col_amount", "amount", "numeric", false, None),
-                ],
-                vec![],
-            )],
-        );
-        let change_set = diff(&[sales_orders()], &[], &[column_renamed], &[]);
-        assert_eq!(
-            summaries(&change_set),
-            vec![
-                (EntityKind::Column, ChangeOp::Create, "order_id".to_string()),
-                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
-            ]
-        );
-        assert!(change_set.changes().iter().all(|change| {
-            change.identity().parent_table().map(ObjectName::as_str) == Some("orders")
-                && change.identity().id().as_str() == "col_id"
-        }));
     }
 
     // A fresh introspection mints OID-derived ids while the model holds
@@ -4522,15 +4731,1064 @@ mod tests {
         );
     }
 
+    /// (kind, schema, parent table, name, id) of one identity.
+    type Address = (EntityKind, String, Option<String>, String, String);
+
+    fn address(identity: &EntityIdentity) -> Address {
+        (
+            identity.kind(),
+            identity.schema().as_str().to_string(),
+            identity.parent_table().map(|t| t.as_str().to_string()),
+            identity.name().as_str().to_string(),
+            identity.id().as_str().to_string(),
+        )
+    }
+
+    fn addressed(
+        kind: EntityKind,
+        schema_value: &str,
+        parent: Option<&str>,
+        name_value: &str,
+        id_value: &str,
+    ) -> Address {
+        (
+            kind,
+            schema_value.to_string(),
+            parent.map(str::to_string),
+            name_value.to_string(),
+            id_value.to_string(),
+        )
+    }
+
+    /// Every change as (op, identity, reconciled_from).
+    fn reconciliations(change_set: &ChangeSet) -> Vec<(ChangeOp, Address, Option<Address>)> {
+        change_set
+            .changes()
+            .iter()
+            .map(|change| {
+                (
+                    change.op(),
+                    address(change.identity()),
+                    change.reconciled_from().map(address),
+                )
+            })
+            .collect()
+    }
+
+    fn warning_subjects(change_set: &ChangeSet) -> Vec<(WarningKind, Address)> {
+        change_set
+            .warnings()
+            .iter()
+            .map(|warning| (warning.kind(), address(warning.subject())))
+            .collect()
+    }
+
+    fn orders_columns() -> Vec<Column> {
+        sales_orders().tables()[0].columns().to_vec()
+    }
+
+    // spec.md: ambiguous identity is drop+add "unless identity is
+    // established". A rename keeping its EntityId — an OID-anchored id
+    // from introspection, or an id the editor kept — is one Alter
+    // carrying the target identity and, as reconciled_from, the base one.
+    #[test]
+    fn a_rename_keeping_its_id_is_one_alter_carrying_the_base_identity() {
+        let billing = schema(
+            "sch_sales",
+            "billing",
+            None,
+            sales_orders().tables().to_vec(),
+        );
+        let change_set = diff(&[sales_orders()], &[], &[billing], &[]);
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![(
+                ChangeOp::Alter,
+                addressed(EntityKind::Schema, "billing", None, "billing", "sch_sales"),
+                Some(addressed(
+                    EntityKind::Schema,
+                    "sales",
+                    None,
+                    "sales",
+                    "sch_sales"
+                )),
+            )]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![(
+                WarningKind::IdentityReconciled,
+                addressed(EntityKind::Schema, "billing", None, "billing", "sch_sales")
+            )]
+        );
+
+        let purchases = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_orders",
+                "purchases",
+                None,
+                orders_columns(),
+                vec![],
+            )],
+        );
+        let change_set = diff(&[sales_orders()], &[], &[purchases], &[]);
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![(
+                ChangeOp::Alter,
+                addressed(EntityKind::Table, "sales", None, "purchases", "tbl_orders"),
+                Some(addressed(
+                    EntityKind::Table,
+                    "sales",
+                    None,
+                    "orders",
+                    "tbl_orders"
+                )),
+            )]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![(
+                WarningKind::IdentityReconciled,
+                addressed(EntityKind::Table, "sales", None, "purchases", "tbl_orders")
+            )]
+        );
+
+        let order_id = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_orders",
+                "orders",
+                None,
+                vec![
+                    column("col_id", "order_id", "integer", true, None),
+                    column("col_amount", "amount", "numeric", false, None),
+                ],
+                vec![],
+            )],
+        );
+        let change_set = diff(&[sales_orders()], &[], &[order_id], &[]);
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![(
+                ChangeOp::Alter,
+                addressed(
+                    EntityKind::Column,
+                    "sales",
+                    Some("orders"),
+                    "order_id",
+                    "col_id"
+                ),
+                Some(addressed(
+                    EntityKind::Column,
+                    "sales",
+                    Some("orders"),
+                    "id",
+                    "col_id"
+                )),
+            )]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![(
+                WarningKind::IdentityReconciled,
+                addressed(
+                    EntityKind::Column,
+                    "sales",
+                    Some("orders"),
+                    "order_id",
+                    "col_id"
+                )
+            )]
+        );
+    }
+
+    // A reconciled owner pairs its members as a matched one does, and
+    // every member change addresses the owner by its target name.
+    #[test]
+    fn a_reconciled_owner_pairs_its_members_under_its_target_name() {
+        let purchases = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_orders",
+                "purchases",
+                None,
+                vec![
+                    column("col_amount", "amount", "bigint", false, None),
+                    column("col_note", "note", "text", false, None),
+                ],
+                vec![],
+            )],
+        );
+        let change_set = diff(&[sales_orders()], &[], &[purchases], &[]);
+        let member = |name_value: &str, id_value: &str| {
+            addressed(
+                EntityKind::Column,
+                "sales",
+                Some("purchases"),
+                name_value,
+                id_value,
+            )
+        };
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![
+                (
+                    ChangeOp::Alter,
+                    addressed(EntityKind::Table, "sales", None, "purchases", "tbl_orders"),
+                    Some(addressed(
+                        EntityKind::Table,
+                        "sales",
+                        None,
+                        "orders",
+                        "tbl_orders"
+                    )),
+                ),
+                (ChangeOp::Alter, member("amount", "col_amount"), None),
+                (ChangeOp::Create, member("note", "col_note"), None),
+                (ChangeOp::Drop, member("id", "col_id"), None),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![
+                (
+                    WarningKind::IdentityReconciled,
+                    addressed(EntityKind::Table, "sales", None, "purchases", "tbl_orders")
+                ),
+                (WarningKind::DropAddAmbiguity, member("id", "col_id")),
+            ]
+        );
+    }
+
+    // A rename with changed attributes stays one Alter: the rename and
+    // the attribute change ride on the same op.
+    #[test]
+    fn a_rename_with_changed_attributes_is_one_alter() {
+        let purchases = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_orders",
+                "purchases",
+                Some("renamed"),
+                orders_columns(),
+                vec![],
+            )],
+        );
+        let one_view = |v: View| schema_of("sch_sales", vec![], vec![v], vec![], vec![], vec![]);
+        let with_index = |index_value: Index| {
+            schema(
+                "sch_sales",
+                "sales",
+                None,
+                vec![table_with_indexes(
+                    "tbl_orders",
+                    "orders",
+                    None,
+                    orders_columns(),
+                    vec![],
+                    vec![index_value],
+                )],
+            )
+        };
+        for (base, target) in [
+            (sales_orders(), purchases),
+            (
+                one_view(view("vw", "v", "SELECT 1")),
+                one_view(view("vw", "w", "SELECT 2")),
+            ),
+            (
+                with_index(index("idx", "orders_a", "id", None)),
+                with_index(index("idx", "orders_b", "id", Some("id > 0"))),
+            ),
+        ] {
+            let change_set = diff(&[base], &[], &[target], &[]);
+            let observed = reconciliations(&change_set);
+            assert_eq!(observed.len(), 1, "{change_set:?}");
+            assert_eq!(observed[0].0, ChangeOp::Alter);
+            assert!(observed[0].2.is_some(), "{change_set:?}");
+            assert_eq!(
+                warning_subjects(&change_set),
+                vec![(WarningKind::IdentityReconciled, observed[0].1.clone())]
+            );
+        }
+    }
+
+    /// One owner holding a single entity of one kind named `name_value`.
+    type OneEntity = fn(&str) -> SchemaModel;
+
+    // Every renamable kind of tasks 2–5 reconciles within its own kind,
+    // through the schema-member and the table-member paths, a
+    // materialized view's index included.
+    #[test]
+    fn every_renamable_kind_keeping_its_id_reconciles() {
+        let cases: [(EntityKind, OneEntity); 15] = [
+            (EntityKind::Sequence, |n| {
+                schema_with_types(
+                    "sch",
+                    vec![SEQUENCE_BASE.build("q_id", n)],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::Enum, |n| {
+                schema_with_types(
+                    "sch",
+                    vec![],
+                    vec![enum_type("e_id", n, &["a"])],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::Domain, |n| {
+                schema_with_types(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![DOMAIN_BASE.build("d_id", n)],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::Composite, |n| {
+                schema_with_types(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![composite(
+                        "c_id",
+                        n,
+                        &[("street", "text", None, None)],
+                        None,
+                    )],
+                    vec![],
+                )
+            }),
+            (EntityKind::Table, |n| {
+                schema_with_types(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![plain_facets().build("t_id", n)],
+                )
+            }),
+            (EntityKind::View, |n| {
+                schema_of(
+                    "sch",
+                    vec![],
+                    vec![view("v_id", n, "SELECT 1")],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::MaterializedView, |n| {
+                schema_of(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![materialized_view("m_id", n, "SELECT 1", vec![])],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::Function, |n| {
+                routines_schema(vec![function("f_id", n, &["integer"], "SELECT 1")], vec![])
+            }),
+            (EntityKind::Procedure, |n| {
+                routines_schema(vec![], vec![procedure("p_id", n, &["integer"], "SELECT 1")])
+            }),
+            (EntityKind::Column, |n| {
+                schema(
+                    "sch",
+                    "sales",
+                    None,
+                    vec![table(
+                        "t",
+                        "orders",
+                        None,
+                        vec![column("c_id", n, "integer", true, None)],
+                        vec![],
+                    )],
+                )
+            }),
+            (EntityKind::Constraint, |n| {
+                schema(
+                    "sch",
+                    "sales",
+                    None,
+                    vec![table(
+                        "t",
+                        "orders",
+                        None,
+                        orders_columns(),
+                        vec![check("k_id", n, "id > 0")],
+                    )],
+                )
+            }),
+            (EntityKind::Index, |n| {
+                schema(
+                    "sch",
+                    "sales",
+                    None,
+                    vec![table_with_indexes(
+                        "t",
+                        "orders",
+                        None,
+                        orders_columns(),
+                        vec![],
+                        vec![index("i_id", n, "id", None)],
+                    )],
+                )
+            }),
+            (EntityKind::Trigger, |n| {
+                schema_of(
+                    "sch",
+                    vec![table_with_triggers(
+                        "t",
+                        "orders",
+                        vec![trigger("g_id", n, "audit.log_change", true)],
+                    )],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                )
+            }),
+            (EntityKind::RlsPolicy, |n| {
+                let mut facets = plain_facets();
+                facets.policies = vec![POLICY_BASE.build("r_id", n)];
+                schema_with_types(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![facets.build("t", "orders")],
+                )
+            }),
+            (EntityKind::Index, |n| {
+                schema_of(
+                    "sch",
+                    vec![],
+                    vec![],
+                    vec![materialized_view(
+                        "m",
+                        "m",
+                        "SELECT 1",
+                        vec![index("mi_id", n, "id", None)],
+                    )],
+                    vec![],
+                    vec![],
+                )
+            }),
+        ];
+        for (kind, one_entity) in cases {
+            let change_set = diff(&[one_entity("old")], &[], &[one_entity("new")], &[]);
+            let observed = reconciliations(&change_set);
+            assert_eq!(observed.len(), 1, "{kind:?}: {change_set:?}");
+            let (op, target, base) = &observed[0];
+            let base = base
+                .as_ref()
+                .expect("a reconciled Alter carries the base identity");
+            assert_eq!(
+                (*op, target.0, target.3.as_str(), base.0, base.3.as_str()),
+                (ChangeOp::Alter, kind, "new", kind, "old"),
+                "{change_set:?}"
+            );
+            assert_eq!(target.4, base.4, "one id on both sides");
+            assert_eq!(target.2, base.2, "one owner on both sides");
+            assert_eq!(
+                warning_subjects(&change_set),
+                vec![(WarningKind::IdentityReconciled, target.clone())],
+                "{kind:?}"
+            );
+        }
+    }
+
+    // An overload family's member keeping its id reconciles whether its
+    // name or its input argument types changed; re-minted, the new
+    // signature is a Drop plus a Create with a warning on the Drop.
+    #[test]
+    fn an_overloaded_routine_renamed_or_resigned_keeping_its_id_is_one_alter() {
+        let family = |member: Function| {
+            routines_schema(
+                vec![member, function("fn_text", "f", &["text"], "SELECT 2")],
+                vec![],
+            )
+        };
+        let base = family(function("fn_int", "f", &["integer"], "SELECT 1"));
+        let routine = |name_value: &str, id_value: &str| {
+            addressed(EntityKind::Function, "sales", None, name_value, id_value)
+        };
+
+        let renamed = diff(
+            std::slice::from_ref(&base),
+            &[],
+            &[family(function("fn_int", "g", &["integer"], "SELECT 1"))],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&renamed),
+            vec![(
+                ChangeOp::Alter,
+                routine("g", "fn_int"),
+                Some(routine("f", "fn_int"))
+            )]
+        );
+        assert_eq!(
+            warning_subjects(&renamed),
+            vec![(WarningKind::IdentityReconciled, routine("g", "fn_int"))]
+        );
+
+        let resigned = diff(
+            std::slice::from_ref(&base),
+            &[],
+            &[family(function("fn_int", "f", &["bigint"], "SELECT 1"))],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&resigned),
+            vec![(
+                ChangeOp::Alter,
+                routine("f", "fn_int"),
+                Some(routine("f", "fn_int"))
+            )]
+        );
+        assert_eq!(
+            warning_subjects(&resigned),
+            vec![(WarningKind::IdentityReconciled, routine("f", "fn_int"))]
+        );
+
+        let reminted = diff(
+            std::slice::from_ref(&base),
+            &[],
+            &[family(function("fn_bigint", "f", &["bigint"], "SELECT 1"))],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&reminted),
+            vec![
+                (ChangeOp::Create, routine("f", "fn_bigint"), None),
+                (ChangeOp::Drop, routine("f", "fn_int"), None),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&reminted),
+            vec![(WarningKind::DropAddAmbiguity, routine("f", "fn_int"))]
+        );
+
+        let procedures = |member: Procedure| routines_schema(vec![], vec![member]);
+        let renamed_procedure = diff(
+            &[procedures(procedure("prc", "p", &["integer"], "SELECT 1"))],
+            &[],
+            &[procedures(procedure("prc", "q", &["integer"], "SELECT 1"))],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&renamed_procedure),
+            vec![(
+                ChangeOp::Alter,
+                addressed(EntityKind::Procedure, "sales", None, "q", "prc"),
+                Some(addressed(EntityKind::Procedure, "sales", None, "p", "prc")),
+            )]
+        );
+    }
+
+    // A rename whose id was re-minted cannot establish identity: it stays
+    // a Drop plus a Create, and the Drop carries a drop+add ambiguity
+    // warning at every level. The schema's members keep their ids under
+    // the new schema, so their Drops also warn as moved.
+    #[test]
+    fn a_reminted_rename_is_drop_and_create_with_a_warning_on_the_drop() {
+        let billing = schema(
+            "sch_billing",
+            "billing",
+            None,
+            sales_orders().tables().to_vec(),
+        );
+        let change_set = diff(&[sales_orders()], &[], &[billing], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Schema, ChangeOp::Create, "billing".to_string()),
+                (EntityKind::Table, ChangeOp::Create, "orders".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "amount".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "amount".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+                (EntityKind::Schema, ChangeOp::Drop, "sales".to_string()),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![
+                (
+                    WarningKind::DropAddAmbiguity,
+                    addressed(EntityKind::Schema, "sales", None, "sales", "sch_sales")
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(EntityKind::Column, "sales", Some("orders"), "id", "col_id")
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(
+                        EntityKind::Column,
+                        "sales",
+                        Some("orders"),
+                        "amount",
+                        "col_amount"
+                    )
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(EntityKind::Table, "sales", None, "orders", "tbl_orders")
+                ),
+            ]
+        );
+
+        let purchases = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_purchases",
+                "purchases",
+                None,
+                orders_columns(),
+                vec![],
+            )],
+        );
+        let change_set = diff(&[sales_orders()], &[], &[purchases], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Table, ChangeOp::Create, "purchases".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "amount".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "amount".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![
+                (
+                    WarningKind::DropAddAmbiguity,
+                    addressed(EntityKind::Table, "sales", None, "orders", "tbl_orders")
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(EntityKind::Column, "sales", Some("orders"), "id", "col_id")
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(
+                        EntityKind::Column,
+                        "sales",
+                        Some("orders"),
+                        "amount",
+                        "col_amount"
+                    )
+                ),
+            ]
+        );
+
+        let order_id = schema(
+            "sch_sales",
+            "sales",
+            None,
+            vec![table(
+                "tbl_orders",
+                "orders",
+                None,
+                vec![
+                    column("col_order_id", "order_id", "integer", true, None),
+                    column("col_amount", "amount", "numeric", false, None),
+                ],
+                vec![],
+            )],
+        );
+        let change_set = diff(&[sales_orders()], &[], &[order_id], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Column, ChangeOp::Create, "order_id".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&change_set),
+            vec![(
+                WarningKind::DropAddAmbiguity,
+                addressed(EntityKind::Column, "sales", Some("orders"), "id", "col_id")
+            )]
+        );
+        assert!(
+            change_set
+                .changes()
+                .iter()
+                .all(|change| change.reconciled_from().is_none())
+        );
+    }
+
+    // A Drop is ambiguous only when its own owner gains an entity of the
+    // same kind: a lone Drop, a lone Create, a kind change, members of an
+    // owner that changed kind, and a member moving between owners carry
+    // no warning.
+    #[test]
+    fn a_drop_without_a_created_sibling_of_its_kind_carries_no_warning() {
+        let no_tables = schema("sch_sales", "sales", None, vec![]);
+        let dropped = diff(
+            &[sales_orders()],
+            &[],
+            std::slice::from_ref(&no_tables),
+            &[],
+        );
+        assert!(!dropped.is_empty());
+        assert!(dropped.warnings().is_empty(), "{dropped:?}");
+
+        let created = diff(&[no_tables], &[], &[sales_orders()], &[]);
+        assert!(!created.is_empty());
+        assert!(created.warnings().is_empty(), "{created:?}");
+
+        let became_view = schema_of(
+            "sch_sales",
+            vec![],
+            vec![view("vw_orders", "orders_v", "SELECT 1")],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let kind_change = diff(&[sales_orders()], &[], &[became_view], &[]);
+        assert!(kind_change.warnings().is_empty(), "{kind_change:?}");
+
+        let matview_m = schema_of(
+            "sch_sales",
+            vec![],
+            vec![],
+            vec![materialized_view(
+                "mv",
+                "m",
+                "SELECT 1",
+                vec![index("mv_idx", "m_idx", "id", None)],
+            )],
+            vec![],
+            vec![],
+        );
+        let table_m = schema_of(
+            "sch_sales",
+            vec![table_with_indexes(
+                "tbl_m",
+                "m",
+                None,
+                orders_columns(),
+                vec![],
+                vec![index("tbl_m_idx", "m_idx", "id", None)],
+            )],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let owner_changed_kind = diff(&[matview_m], &[], &[table_m], &[]);
+        assert!(
+            owner_changed_kind.warnings().is_empty(),
+            "{owner_changed_kind:?}"
+        );
+
+        let two_tables = |a_columns: Vec<Column>, b_columns: Vec<Column>| {
+            schema(
+                "sch_sales",
+                "sales",
+                None,
+                vec![
+                    table("tbl_a", "a", None, a_columns, vec![]),
+                    table("tbl_b", "b", None, b_columns, vec![]),
+                ],
+            )
+        };
+        let moved = diff(
+            &[two_tables(
+                vec![column("col_x", "x", "integer", false, None)],
+                vec![],
+            )],
+            &[],
+            &[two_tables(
+                vec![],
+                vec![column("col_y", "y", "integer", false, None)],
+            )],
+            &[],
+        );
+        assert_eq!(moved.changes().len(), 2, "{moved:?}");
+        assert!(moved.warnings().is_empty(), "{moved:?}");
+    }
+
+    // Identity is established only by an id that names one sibling on
+    // each side; a shared id leaves the Drop and the Creates unreconciled.
+    #[test]
+    fn an_id_shared_by_two_siblings_on_one_side_is_not_reconciled() {
+        let tables = |entries: &[(&str, &str)]| {
+            schema(
+                "sch_sales",
+                "sales",
+                None,
+                entries
+                    .iter()
+                    .map(|&(id_value, name_value)| {
+                        table(id_value, name_value, None, vec![], vec![])
+                    })
+                    .collect(),
+            )
+        };
+        let table_address =
+            |name_value: &str| addressed(EntityKind::Table, "sales", None, name_value, "tbl_x");
+
+        let two_targets = diff(
+            &[tables(&[("tbl_x", "a")])],
+            &[],
+            &[tables(&[("tbl_x", "b"), ("tbl_x", "c")])],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&two_targets),
+            vec![
+                (ChangeOp::Create, table_address("b"), None),
+                (ChangeOp::Create, table_address("c"), None),
+                (ChangeOp::Drop, table_address("a"), None),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&two_targets),
+            vec![(WarningKind::DropAddAmbiguity, table_address("a"))]
+        );
+
+        // The id is unique among the unpaired entities but shared with a
+        // sibling paired by name.
+        let shared_with_a_paired_sibling = diff(
+            &[tables(&[("tbl_x", "a"), ("tbl_x", "b")])],
+            &[],
+            &[tables(&[("tbl_y", "b"), ("tbl_x", "c")])],
+            &[],
+        );
+        assert_eq!(
+            reconciliations(&shared_with_a_paired_sibling),
+            vec![
+                (ChangeOp::Create, table_address("c"), None),
+                (ChangeOp::Drop, table_address("a"), None),
+            ]
+        );
+        assert_eq!(
+            warning_subjects(&shared_with_a_paired_sibling),
+            vec![(WarningKind::DropAddAmbiguity, table_address("a"))]
+        );
+    }
+
+    // PostgreSQL has no rename for an extension (ALTER EXTENSION offers
+    // no RENAME TO): a new name is another extension, never a rename, so
+    // it is neither reconciled nor ambiguous.
+    #[test]
+    fn an_extension_name_change_is_drop_and_create_without_a_warning() {
+        let hstore = EXTENSION_BASE.build("x_citext", "hstore");
+        let change_set = diff(&[], &[citext("x", false)], &[], &[hstore]);
+        let extension = |name_value: &str| {
+            addressed(
+                EntityKind::Extension,
+                "public",
+                None,
+                name_value,
+                "x_citext",
+            )
+        };
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![
+                (ChangeOp::Create, extension("hstore"), None),
+                (ChangeOp::Drop, extension("citext"), None),
+            ]
+        );
+        assert!(change_set.warnings().is_empty(), "{change_set:?}");
+    }
+
+    // A kind change is a Drop plus a Create even under one id: each kind
+    // reconciles only within itself.
+    #[test]
+    fn a_kind_change_keeping_its_id_is_not_reconciled() {
+        let as_table = schema_of(
+            "sch_sales",
+            vec![table("rel", "orders", None, vec![], vec![])],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let as_view = schema_of(
+            "sch_sales",
+            vec![],
+            vec![view("rel", "orders_v", "SELECT 1")],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let change_set = diff(&[as_table], &[], &[as_view], &[]);
+        assert_eq!(
+            reconciliations(&change_set),
+            vec![
+                (
+                    ChangeOp::Drop,
+                    addressed(EntityKind::Table, "sales", None, "orders", "rel"),
+                    None
+                ),
+                (
+                    ChangeOp::Create,
+                    addressed(EntityKind::View, "sales", None, "orders_v", "rel"),
+                    None
+                ),
+            ]
+        );
+        assert!(change_set.warnings().is_empty(), "{change_set:?}");
+    }
+
+    // A table moved to another schema keeps its OID (`ALTER TABLE … SET
+    // SCHEMA`): reconciliation stays within one owner, so it is a Drop
+    // plus a Create, and every Drop whose id reappears under another owner
+    // — the table and its columns — warns as moved. Re-minted ids, or a
+    // Drop and a Create under one owner, never do.
+    #[test]
+    fn an_id_dropped_under_one_owner_and_created_under_another_warns_as_moved() {
+        let two_schemas = |sales_tables: Vec<Table>, billing_tables: Vec<Table>| {
+            vec![
+                schema("sch_sales", "sales", None, sales_tables),
+                schema("sch_billing", "billing", None, billing_tables),
+            ]
+        };
+        let orders = |id_value: &str| table(id_value, "orders", None, orders_columns(), vec![]);
+        let moved = diff(
+            &two_schemas(vec![orders("tbl_orders")], vec![]),
+            &[],
+            &two_schemas(vec![], vec![orders("tbl_orders")]),
+            &[],
+        );
+        assert_eq!(
+            summaries(&moved),
+            vec![
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "amount".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+                (EntityKind::Table, ChangeOp::Create, "orders".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "amount".to_string()),
+            ]
+        );
+        assert!(
+            moved
+                .changes()
+                .iter()
+                .all(|c| c.reconciled_from().is_none())
+        );
+        assert_eq!(
+            warning_subjects(&moved),
+            vec![
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(EntityKind::Column, "sales", Some("orders"), "id", "col_id")
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(
+                        EntityKind::Column,
+                        "sales",
+                        Some("orders"),
+                        "amount",
+                        "col_amount"
+                    )
+                ),
+                (
+                    WarningKind::IdentityMoved,
+                    addressed(EntityKind::Table, "sales", None, "orders", "tbl_orders")
+                ),
+            ]
+        );
+
+        let reminted_table = table(
+            "tbl_billing_orders",
+            "orders",
+            None,
+            vec![
+                column("col_billing_id", "id", "integer", true, None),
+                column("col_billing_amount", "amount", "numeric", false, None),
+            ],
+            vec![],
+        );
+        let reminted = diff(
+            &two_schemas(vec![orders("tbl_orders")], vec![]),
+            &[],
+            &two_schemas(vec![], vec![reminted_table]),
+            &[],
+        );
+        assert_eq!(reminted.changes().len(), 6, "{reminted:?}");
+        assert!(reminted.warnings().is_empty(), "{reminted:?}");
+
+        let two_tables = |a_columns: Vec<Column>, b_columns: Vec<Column>| {
+            vec![schema(
+                "sch_sales",
+                "sales",
+                None,
+                vec![
+                    table("tbl_a", "a", None, a_columns, vec![]),
+                    table("tbl_b", "b", None, b_columns, vec![]),
+                ],
+            )]
+        };
+        let column_moved = diff(
+            &two_tables(vec![column("col_x", "x", "integer", false, None)], vec![]),
+            &[],
+            &two_tables(vec![], vec![column("col_x", "x", "integer", false, None)]),
+            &[],
+        );
+        assert_eq!(
+            warning_subjects(&column_moved),
+            vec![(
+                WarningKind::IdentityMoved,
+                addressed(EntityKind::Column, "sales", Some("a"), "x", "col_x")
+            )]
+        );
+    }
+
     /// Generated models and extension lists diffed against (a) a copy
     /// with every id re-minted, every sibling list shuffled (overload
     /// families and extensions included), and every reference's selection
-    /// flag flipped, and (b) such a copy carrying one mutation, one kind
-    /// per compared field. The oracle is the generator itself: it knows
-    /// by construction that (a) has equal keys and attributes, and which
-    /// entity (b) changed and whether the change kept its key (one Alter)
-    /// or moved a routine to a fresh signature (a Create plus a Drop), so
-    /// it never consults the comparison under test.
+    /// flag flipped, and (b) such a copy carrying one mutation: one kind
+    /// per compared field, or a rename of one entity of one kind (a
+    /// routine's move to a fresh signature included) with its id kept or
+    /// re-minted, or (c) the unmutated copy diffed against a base holding
+    /// one extra entity (a lone Drop). The oracle is the generator itself:
+    /// it knows by construction that (a) has equal keys and attributes,
+    /// which entity (b) changed, whether the change kept its key (one
+    /// Alter) or not, and whether a changed key kept the base id (one
+    /// reconciled Alter and its identity-reconciled warning) or not (a
+    /// Create and a Drop, the cascade of an owner's members, and a
+    /// drop+add ambiguity warning), and that (c) warns nothing; every
+    /// warning is compared, so a spurious one fails. It never consults the
+    /// comparison under test.
     mod driven_range {
         use super::*;
         use crate::model::{
@@ -5008,6 +6266,39 @@ mod tests {
             Comment,
         }
 
+        /// The entity a rename mutation targets: one per renamable kind
+        /// and owner path (a materialized view's index apart from a
+        /// table's), plus a routine's input-argument change.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RenameTarget {
+            Schema,
+            Table,
+            Column,
+            Constraint,
+            Index,
+            Trigger,
+            Policy,
+            Sequence,
+            Enum,
+            Domain,
+            Composite,
+            View,
+            Matview,
+            MatviewIndex,
+            /// `true` moves the member onto [`FRESH_SIGNATURE`] instead of
+            /// renaming it.
+            Routine(RoutineKind, bool),
+            Extension,
+        }
+
+        /// Whether the renamed entity keeps its base id (identity
+        /// established) or carries a re-minted one (drop+add ambiguity).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum IdFate {
+            Kept,
+            Reminted,
+        }
+
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Mutation {
             SchemaComment,
@@ -5040,9 +6331,22 @@ mod tests {
             Domain(DomainChange),
             Composite(CompositeChange),
             Extension(ExtensionChange),
+            Rename(RenameTarget, IdFate),
+            /// An entity only the base holds — a lone Drop — at each
+            /// pairing level.
+            Extra(ExtraTarget),
         }
 
-        const MUTATIONS: [Mutation; 118] = [
+        /// Where a base-only entity is appended: the last sibling, so no
+        /// generated name or id shifts.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum ExtraTarget {
+            Schema,
+            Sequence,
+            Column,
+        }
+
+        const MUTATIONS: [Mutation; 159] = [
             Mutation::SchemaComment,
             Mutation::TableComment,
             Mutation::TableUnlogged,
@@ -5161,6 +6465,71 @@ mod tests {
             Mutation::Extension(ExtensionChange::Relocatable),
             Mutation::Extension(ExtensionChange::InstallSchema),
             Mutation::Extension(ExtensionChange::Comment),
+            Mutation::Rename(RenameTarget::Schema, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Schema, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Table, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Table, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Column, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Column, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Constraint, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Constraint, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Index, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Index, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Trigger, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Trigger, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Policy, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Policy, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Sequence, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Sequence, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Enum, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Enum, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Domain, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Domain, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Composite, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Composite, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::View, IdFate::Kept),
+            Mutation::Rename(RenameTarget::View, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::Matview, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Matview, IdFate::Reminted),
+            Mutation::Rename(RenameTarget::MatviewIndex, IdFate::Kept),
+            Mutation::Rename(RenameTarget::MatviewIndex, IdFate::Reminted),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Function, false),
+                IdFate::Kept,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Function, false),
+                IdFate::Reminted,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Function, true),
+                IdFate::Kept,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Function, true),
+                IdFate::Reminted,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Procedure, false),
+                IdFate::Kept,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Procedure, false),
+                IdFate::Reminted,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Procedure, true),
+                IdFate::Kept,
+            ),
+            Mutation::Rename(
+                RenameTarget::Routine(RoutineKind::Procedure, true),
+                IdFate::Reminted,
+            ),
+            Mutation::Rename(RenameTarget::Extension, IdFate::Kept),
+            Mutation::Rename(RenameTarget::Extension, IdFate::Reminted),
+            Mutation::Extra(ExtraTarget::Schema),
+            Mutation::Extra(ExtraTarget::Sequence),
+            Mutation::Extra(ExtraTarget::Column),
         ];
 
         fn column_spec() -> impl Strategy<Value = ColumnSpec> {
@@ -5841,26 +7210,76 @@ mod tests {
             }
         }
 
-        /// Builds the model; `prefix` mints every id, names never depend on
-        /// it, `shuffler` permutes each sibling list (an overload family's
-        /// members included), and `external` sets every reference's
-        /// selection flag.
+        /// Appended to the renamed entity's generated name; no generated
+        /// name ends with it, so the new name collides with no sibling.
+        const RENAMED_SUFFIX: &str = "_r";
+
+        /// The one entity a rename mutation targets, by its id path.
+        /// `name` appends [`RENAMED_SUFFIX`] to its name; `keep_id` mints
+        /// its id under [`BASE`] whatever the build's prefix, so both sides
+        /// carry one id.
+        #[derive(Debug, Clone)]
+        struct Renamed {
+            path: String,
+            name: bool,
+            keep_id: bool,
+        }
+
+        /// Mints every id as `{prefix}_{path}` and keeps every generated
+        /// name, except the [`Renamed`] entity's.
+        #[derive(Clone, Copy)]
+        struct Ids<'a> {
+            prefix: &'a str,
+            renamed: Option<&'a Renamed>,
+        }
+
+        impl<'a> Ids<'a> {
+            fn plain(prefix: &'a str) -> Self {
+                Self {
+                    prefix,
+                    renamed: None,
+                }
+            }
+
+            /// (id, name) of the entity at `path` generated as `name_value`.
+            fn of(&self, path: &str, name_value: String) -> (String, String) {
+                match self.renamed.filter(|renamed| renamed.path == path) {
+                    None => (format!("{}_{path}", self.prefix), name_value),
+                    Some(renamed) => (
+                        format!(
+                            "{}_{path}",
+                            if renamed.keep_id { BASE } else { self.prefix }
+                        ),
+                        if renamed.name {
+                            format!("{name_value}{RENAMED_SUFFIX}")
+                        } else {
+                            name_value
+                        },
+                    ),
+                }
+            }
+        }
+
+        /// Builds the model; `ids` mints every id and name (names never
+        /// depend on its prefix), `shuffler` permutes each sibling list (an
+        /// overload family's members included), and `external` sets every
+        /// reference's selection flag.
         fn build(
             specs: &[SchemaSpec],
-            prefix: &str,
+            ids: Ids<'_>,
             shuffler: &mut Shuffler,
             external: bool,
         ) -> Vec<SchemaModel> {
             shuffler
                 .order(specs)
                 .into_iter()
-                .map(|s| build_schema(&specs[s], prefix, s, shuffler, external))
+                .map(|s| build_schema(&specs[s], ids, s, shuffler, external))
                 .collect()
         }
 
         fn build_schema(
             spec: &SchemaSpec,
-            prefix: &str,
+            ids: Ids<'_>,
             s: usize,
             shuffler: &mut Shuffler,
             external: bool,
@@ -5869,62 +7288,45 @@ mod tests {
                 .order(&spec.sequences)
                 .into_iter()
                 .map(|q| {
-                    build_sequence(
-                        &spec.sequences[q],
-                        &format!("{prefix}_s{s}_q{q}"),
-                        &format!("q{q}"),
-                        external,
-                    )
+                    let (id_value, name_value) = ids.of(&format!("s{s}_q{q}"), format!("q{q}"));
+                    build_sequence(&spec.sequences[q], &id_value, &name_value, external)
                 })
                 .collect();
             let enums = shuffler
                 .order(&spec.enums)
                 .into_iter()
                 .map(|e| {
-                    build_enum(
-                        &spec.enums[e],
-                        &format!("{prefix}_s{s}_en{e}"),
-                        &format!("en{e}"),
-                    )
+                    let (id_value, name_value) = ids.of(&format!("s{s}_en{e}"), format!("en{e}"));
+                    build_enum(&spec.enums[e], &id_value, &name_value)
                 })
                 .collect();
             let domains = shuffler
                 .order(&spec.domains)
                 .into_iter()
                 .map(|d| {
-                    build_domain(
-                        &spec.domains[d],
-                        &format!("{prefix}_s{s}_d{d}"),
-                        &format!("d{d}"),
-                    )
+                    let (id_value, name_value) = ids.of(&format!("s{s}_d{d}"), format!("d{d}"));
+                    build_domain(&spec.domains[d], &id_value, &name_value)
                 })
                 .collect();
             let composites = shuffler
                 .order(&spec.composites)
                 .into_iter()
                 .map(|c| {
-                    build_composite(
-                        &spec.composites[c],
-                        &format!("{prefix}_s{s}_ct{c}"),
-                        &format!("ct{c}"),
-                    )
+                    let (id_value, name_value) = ids.of(&format!("s{s}_ct{c}"), format!("ct{c}"));
+                    build_composite(&spec.composites[c], &id_value, &name_value)
                 })
                 .collect();
             let tables = shuffler
                 .order(&spec.tables)
                 .into_iter()
-                .map(|t| build_table(&spec.tables[t], prefix, s, t, shuffler, external))
+                .map(|t| build_table(&spec.tables[t], ids, s, t, shuffler, external))
                 .collect();
             let views = shuffler
                 .order(&spec.views)
                 .into_iter()
                 .map(|v| {
-                    build_view(
-                        &spec.views[v],
-                        &format!("{prefix}_s{s}_v{v}"),
-                        &format!("v{v}"),
-                        external,
-                    )
+                    let (id_value, name_value) = ids.of(&format!("s{s}_v{v}"), format!("v{v}"));
+                    build_view(&spec.views[v], &id_value, &name_value, external)
                 })
                 .collect();
             let materialized_views = shuffler
@@ -5936,16 +7338,15 @@ mod tests {
                         .order(&matview.indexes)
                         .into_iter()
                         .map(|i| {
-                            build_index(
-                                &matview.indexes[i],
-                                &format!("{prefix}_s{s}_m{m}_i{i}"),
-                                &format!("m{m}_i{i}"),
-                            )
+                            let (id_value, name_value) =
+                                ids.of(&format!("s{s}_m{m}_i{i}"), format!("m{m}_i{i}"));
+                            build_index(&matview.indexes[i], &id_value, &name_value)
                         })
                         .collect();
+                    let (id_value, name_value) = ids.of(&format!("s{s}_m{m}"), format!("m{m}"));
                     MaterializedView::new(
-                        id(&format!("{prefix}_s{s}_m{m}")),
-                        name(&format!("m{m}")),
+                        id(&id_value),
+                        name(&name_value),
                         view_columns(matview.column_type, None),
                         definition(&format!("SELECT {}", matview.definition)),
                         dependencies(matview.dependency, external),
@@ -5955,21 +7356,22 @@ mod tests {
                     )
                 })
                 .collect();
-            let functions = routines(spec, RoutineKind::Function, prefix, s, shuffler)
+            let functions = routines(spec, RoutineKind::Function, ids, s, shuffler)
                 .into_iter()
                 .map(|(routine, id_value, name_value)| {
                     build_function(routine, &id_value, &name_value)
                 })
                 .collect();
-            let procedures = routines(spec, RoutineKind::Procedure, prefix, s, shuffler)
+            let procedures = routines(spec, RoutineKind::Procedure, ids, s, shuffler)
                 .into_iter()
                 .map(|(routine, id_value, name_value)| {
                     build_procedure(routine, &id_value, &name_value)
                 })
                 .collect();
+            let (id_value, name_value) = ids.of(&format!("s{s}"), format!("s{s}"));
             SchemaModel::new(
-                id(&format!("{prefix}_s{s}")),
-                name(&format!("s{s}")),
+                id(&id_value),
+                name(&name_value),
                 comment_text(spec.comment),
                 sequences,
                 enums,
@@ -6093,7 +7495,7 @@ mod tests {
         /// sets every install schema's selection flag.
         fn build_extensions(
             specs: &[ExtensionSpec],
-            prefix: &str,
+            ids: Ids<'_>,
             shuffler: &mut Shuffler,
             external: bool,
         ) -> Vec<Extension> {
@@ -6102,9 +7504,10 @@ mod tests {
                 .into_iter()
                 .map(|x| {
                     let spec = &specs[x];
+                    let (id_value, name_value) = ids.of(&format!("x{x}"), format!("x{x}"));
                     Extension::new(
-                        id(&format!("{prefix}_x{x}")),
-                        name(&format!("x{x}")),
+                        id(&id_value),
+                        name(&name_value),
                         ExtensionVersion::new(format!("1.{}", spec.version)).unwrap(),
                         spec.relocatable,
                         Reference::new(format!("s{}", spec.install_schema), external).unwrap(),
@@ -6145,7 +7548,7 @@ mod tests {
         fn routines<'a>(
             spec: &'a SchemaSpec,
             kind: RoutineKind,
-            prefix: &str,
+            ids: Ids<'_>,
             s: usize,
             shuffler: &mut Shuffler,
         ) -> Vec<(&'a RoutineSpec, String, String)> {
@@ -6167,11 +7570,9 @@ mod tests {
                 .into_iter()
                 .map(|position| {
                     let (k, j, member) = members[position];
-                    (
-                        member,
-                        format!("{prefix}_s{s}_{letter}{k}_{j}"),
-                        format!("{letter}{k}"),
-                    )
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_{letter}{k}_{j}"), format!("{letter}{k}"));
+                    (member, id_value, name_value)
                 })
                 .collect()
         }
@@ -6290,7 +7691,7 @@ mod tests {
 
         fn build_table(
             spec: &TableSpec,
-            prefix: &str,
+            ids: Ids<'_>,
             s: usize,
             t: usize,
             shuffler: &mut Shuffler,
@@ -6301,9 +7702,11 @@ mod tests {
                 .into_iter()
                 .map(|c| {
                     let column = &spec.columns[c];
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_t{t}_c{c}"), format!("c{c}"));
                     Column::new(
-                        id(&format!("{prefix}_s{s}_t{t}_c{c}")),
-                        name(&format!("c{c}")),
+                        id(&id_value),
+                        name(&name_value),
                         data_type(DATA_TYPES[column.data_type]),
                         COLLATIONS[column.collation].map(str::to_string),
                         column.not_null,
@@ -6319,9 +7722,11 @@ mod tests {
                 .order(&spec.constraints)
                 .into_iter()
                 .map(|k| {
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_t{t}_k{k}"), format!("t{t}_k{k}"));
                     Constraint::new(
-                        id(&format!("{prefix}_s{s}_t{t}_k{k}")),
-                        name(&format!("t{t}_k{k}")),
+                        id(&id_value),
+                        name(&name_value),
                         constraint_kind(&spec.constraints[k], external),
                     )
                 })
@@ -6330,39 +7735,33 @@ mod tests {
                 .order(&spec.indexes)
                 .into_iter()
                 .map(|i| {
-                    build_index(
-                        &spec.indexes[i],
-                        &format!("{prefix}_s{s}_t{t}_i{i}"),
-                        &format!("t{t}_i{i}"),
-                    )
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_t{t}_i{i}"), format!("t{t}_i{i}"));
+                    build_index(&spec.indexes[i], &id_value, &name_value)
                 })
                 .collect();
             let triggers = shuffler
                 .order(&spec.triggers)
                 .into_iter()
                 .map(|g| {
-                    build_trigger(
-                        &spec.triggers[g],
-                        &format!("{prefix}_s{s}_t{t}_g{g}"),
-                        &format!("t{t}_g{g}"),
-                        external,
-                    )
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_t{t}_g{g}"), format!("t{t}_g{g}"));
+                    build_trigger(&spec.triggers[g], &id_value, &name_value, external)
                 })
                 .collect();
             let policies = shuffler
                 .order(&spec.policies)
                 .into_iter()
                 .map(|r| {
-                    build_policy(
-                        &spec.policies[r],
-                        &format!("{prefix}_s{s}_t{t}_r{r}"),
-                        &format!("t{t}_r{r}"),
-                    )
+                    let (id_value, name_value) =
+                        ids.of(&format!("s{s}_t{t}_r{r}"), format!("t{t}_r{r}"));
+                    build_policy(&spec.policies[r], &id_value, &name_value)
                 })
                 .collect();
+            let (id_value, name_value) = ids.of(&format!("s{s}_t{t}"), format!("t{t}"));
             Table::new(
-                id(&format!("{prefix}_s{s}_t{t}")),
-                name(&format!("t{t}")),
+                id(&id_value),
+                name(&name_value),
                 comment_text(spec.comment),
                 spec.unlogged,
                 columns,
@@ -6388,22 +7787,51 @@ mod tests {
         /// name, id.
         type Expected = (EntityKind, String, Option<String>, String, String);
 
+        /// One change the oracle expects: (op, identity, reconciled_from).
+        type ExpectedChange = (ChangeOp, Expected, Option<Expected>);
+
+        /// What the oracle expects of one mutated case.
+        struct Outcome {
+            /// In change order — except, when `cascade`, the changes
+            /// between the first and the last, which a created and a
+            /// dropped owner's members yield in the shuffled member order
+            /// and are compared as a multiset.
+            changes: Vec<ExpectedChange>,
+            /// Every warning, (kind, subject), in order: any other warning,
+            /// a spurious ambiguity included, fails the case.
+            warnings: Vec<(WarningKind, Expected)>,
+            /// The rename the mutated target build applies.
+            renamed: Option<Renamed>,
+            cascade: bool,
+            /// The mutated specs build the base side, diffed against the
+            /// unmutated target ([`Mutation::Extra`]).
+            extra_base: bool,
+        }
+
         /// Applies `mutation` to the entity `pick` selects at its level and
-        /// returns the changes the oracle expects, or `None` when that
-        /// level holds no entity.
+        /// returns what the oracle expects, or `None` when that level holds
+        /// no entity.
         fn mutate(
-            specs: &mut [SchemaSpec],
+            specs: &mut Vec<SchemaSpec>,
             extensions: &mut [ExtensionSpec],
             mutation: Mutation,
             pick: &Pick,
-        ) -> Option<Vec<(ChangeOp, Expected)>> {
+        ) -> Option<Outcome> {
             let alter = match mutation {
-                Mutation::View(change) => return mutate_view(specs, change, pick),
-                Mutation::Matview(change) => return mutate_matview(specs, change, pick),
-                Mutation::Routine(kind, change) => {
-                    return mutate_routine(specs, kind, change, pick);
+                Mutation::Rename(target, fate) => {
+                    return mutate_rename(specs, extensions, target, fate, pick);
                 }
-                Mutation::Trigger(change) => return mutate_trigger(specs, change, pick),
+                Mutation::Extra(target) => return add_extra(specs, target, pick),
+                Mutation::View(change) => return field_outcome(mutate_view(specs, change, pick)),
+                Mutation::Matview(change) => {
+                    return field_outcome(mutate_matview(specs, change, pick));
+                }
+                Mutation::Routine(kind, change) => {
+                    return field_outcome(mutate_routine(specs, kind, change, pick));
+                }
+                Mutation::Trigger(change) => {
+                    return field_outcome(mutate_trigger(specs, change, pick));
+                }
                 Mutation::Table(change) => mutate_table_facet(specs, change, pick),
                 Mutation::Policy(change) => mutate_policy(specs, change, pick),
                 Mutation::Sequence(change) => mutate_sequence(specs, change, pick),
@@ -6413,7 +7841,548 @@ mod tests {
                 Mutation::Extension(change) => mutate_extension(extensions, change, pick),
                 _ => mutate_table_level(specs, mutation, pick, TARGET),
             };
-            alter.map(|expected| vec![(ChangeOp::Alter, expected)])
+            field_outcome(alter.map(|expected| vec![(ChangeOp::Alter, expected)]))
+        }
+
+        /// A field mutation's changes. Its only Drop is a routine moved
+        /// onto a fresh signature under a re-minted id, beside the Create
+        /// of that routine: a drop+add whose identity is not established.
+        fn field_outcome(changes: Option<Vec<(ChangeOp, Expected)>>) -> Option<Outcome> {
+            let changes = changes?;
+            let warnings = changes
+                .iter()
+                .filter(|(op, _)| *op == ChangeOp::Drop)
+                .map(|(_, expected)| (WarningKind::DropAddAmbiguity, expected.clone()))
+                .collect();
+            Some(Outcome {
+                changes: changes
+                    .into_iter()
+                    .map(|(op, expected)| (op, expected, None))
+                    .collect(),
+                warnings,
+                renamed: None,
+                cascade: false,
+                extra_base: false,
+            })
+        }
+
+        /// Appends one entity at `target`'s level, in the schema or table
+        /// `pick` selects, for the base side only: the diff against the
+        /// unmutated target is that entity's lone Drop, and nothing is
+        /// created beside it, so no warning may accompany it.
+        fn add_extra(
+            specs: &mut Vec<SchemaSpec>,
+            target: ExtraTarget,
+            pick: &Pick,
+        ) -> Option<Outcome> {
+            let dropped = match target {
+                ExtraTarget::Schema => {
+                    let s = specs.len();
+                    specs.push(SchemaSpec {
+                        comment: None,
+                        sequences: vec![],
+                        enums: vec![],
+                        domains: vec![],
+                        composites: vec![],
+                        tables: vec![],
+                        views: vec![],
+                        materialized_views: vec![],
+                        functions: vec![],
+                        procedures: vec![],
+                    });
+                    expected(
+                        EntityKind::Schema,
+                        s,
+                        None,
+                        format!("s{s}"),
+                        BASE,
+                        &format!("s{s}"),
+                    )
+                }
+                ExtraTarget::Sequence => {
+                    if specs.is_empty() {
+                        return None;
+                    }
+                    let s = pick.index(specs.len());
+                    let q = specs[s].sequences.len();
+                    specs[s].sequences.push(SequenceSpec {
+                        data_type: 0,
+                        unlogged: false,
+                        start: 1,
+                        increment: 1,
+                        min: 1,
+                        max: 9,
+                        cache: 1,
+                        cycle: false,
+                        owned_by: None,
+                        comment: None,
+                    });
+                    expected(
+                        EntityKind::Sequence,
+                        s,
+                        None,
+                        format!("q{q}"),
+                        BASE,
+                        &format!("s{s}_q{q}"),
+                    )
+                }
+                ExtraTarget::Column => {
+                    let tables: Vec<(usize, usize)> = specs
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(s, schema)| (0..schema.tables.len()).map(move |t| (s, t)))
+                        .collect();
+                    if tables.is_empty() {
+                        return None;
+                    }
+                    let (s, t) = tables[pick.index(tables.len())];
+                    let c = specs[s].tables[t].columns.len();
+                    specs[s].tables[t].columns.push(ColumnSpec {
+                        data_type: 0,
+                        collation: 0,
+                        not_null: false,
+                        rule: 0,
+                        comment: None,
+                    });
+                    expected(
+                        EntityKind::Column,
+                        s,
+                        Some(format!("t{t}")),
+                        format!("c{c}"),
+                        BASE,
+                        &format!("s{s}_t{t}_c{c}"),
+                    )
+                }
+            };
+            Some(Outcome {
+                changes: vec![(ChangeOp::Drop, dropped, None)],
+                warnings: vec![],
+                renamed: None,
+                cascade: false,
+                extra_base: true,
+            })
+        }
+
+        /// An owner whose created or dropped copy carries members.
+        #[derive(Debug, Clone, Copy)]
+        enum Owner {
+            Schema(usize),
+            Table(usize, usize),
+            Matview(usize, usize),
+        }
+
+        /// One entity a rename mutation may target.
+        #[derive(Debug, Clone)]
+        struct Candidate {
+            kind: EntityKind,
+            /// The addressing schema: its own name for a schema, the
+            /// install schema for an extension.
+            schema: String,
+            parent: Option<String>,
+            name: String,
+            path: String,
+            owner: Option<Owner>,
+            /// (schema, family, member) of a routine.
+            routine: Option<(usize, usize, usize)>,
+        }
+
+        impl Candidate {
+            fn new(
+                kind: EntityKind,
+                schema: String,
+                parent: Option<String>,
+                name: String,
+                path: String,
+            ) -> Self {
+                Self {
+                    kind,
+                    schema,
+                    parent,
+                    name,
+                    path,
+                    owner: None,
+                    routine: None,
+                }
+            }
+        }
+
+        /// Every entity of `target`'s level.
+        fn rename_candidates(
+            specs: &[SchemaSpec],
+            extensions: &[ExtensionSpec],
+            target: RenameTarget,
+        ) -> Vec<Candidate> {
+            if target == RenameTarget::Extension {
+                return extensions
+                    .iter()
+                    .enumerate()
+                    .map(|(x, extension)| {
+                        Candidate::new(
+                            EntityKind::Extension,
+                            format!("s{}", extension.install_schema),
+                            None,
+                            format!("x{x}"),
+                            format!("x{x}"),
+                        )
+                    })
+                    .collect();
+            }
+            let mut found = Vec::new();
+            for (s, schema) in specs.iter().enumerate() {
+                let schema_name = format!("s{s}");
+                let in_schema = |kind: EntityKind, name_value: String| {
+                    let path = format!("s{s}_{name_value}");
+                    Candidate::new(kind, schema_name.clone(), None, name_value, path)
+                };
+                let in_owner =
+                    |kind: EntityKind, owner: String, name_value: String, path: String| {
+                        Candidate::new(kind, schema_name.clone(), Some(owner), name_value, path)
+                    };
+                match target {
+                    RenameTarget::Schema => found.push(Candidate {
+                        owner: Some(Owner::Schema(s)),
+                        ..Candidate::new(
+                            EntityKind::Schema,
+                            schema_name.clone(),
+                            None,
+                            schema_name.clone(),
+                            schema_name.clone(),
+                        )
+                    }),
+                    RenameTarget::Sequence => found.extend(
+                        (0..schema.sequences.len())
+                            .map(|q| in_schema(EntityKind::Sequence, format!("q{q}"))),
+                    ),
+                    RenameTarget::Enum => found.extend(
+                        (0..schema.enums.len())
+                            .map(|e| in_schema(EntityKind::Enum, format!("en{e}"))),
+                    ),
+                    RenameTarget::Domain => found.extend(
+                        (0..schema.domains.len())
+                            .map(|d| in_schema(EntityKind::Domain, format!("d{d}"))),
+                    ),
+                    RenameTarget::Composite => found.extend(
+                        (0..schema.composites.len())
+                            .map(|c| in_schema(EntityKind::Composite, format!("ct{c}"))),
+                    ),
+                    RenameTarget::View => found.extend(
+                        (0..schema.views.len())
+                            .map(|v| in_schema(EntityKind::View, format!("v{v}"))),
+                    ),
+                    RenameTarget::Table => {
+                        found.extend((0..schema.tables.len()).map(|t| Candidate {
+                            owner: Some(Owner::Table(s, t)),
+                            ..in_schema(EntityKind::Table, format!("t{t}"))
+                        }))
+                    }
+                    RenameTarget::Matview => {
+                        found.extend((0..schema.materialized_views.len()).map(|m| Candidate {
+                            owner: Some(Owner::Matview(s, m)),
+                            ..in_schema(EntityKind::MaterializedView, format!("m{m}"))
+                        }));
+                    }
+                    RenameTarget::MatviewIndex => {
+                        for (m, matview) in schema.materialized_views.iter().enumerate() {
+                            found.extend((0..matview.indexes.len()).map(|i| {
+                                in_owner(
+                                    EntityKind::Index,
+                                    format!("m{m}"),
+                                    format!("m{m}_i{i}"),
+                                    format!("s{s}_m{m}_i{i}"),
+                                )
+                            }));
+                        }
+                    }
+                    RenameTarget::Column
+                    | RenameTarget::Constraint
+                    | RenameTarget::Index
+                    | RenameTarget::Trigger
+                    | RenameTarget::Policy => {
+                        for (t, table) in schema.tables.iter().enumerate() {
+                            let (kind, count, name_of): (
+                                EntityKind,
+                                usize,
+                                fn(usize, usize) -> String,
+                            ) = match target {
+                                RenameTarget::Column => {
+                                    (EntityKind::Column, table.columns.len(), |_, c| {
+                                        format!("c{c}")
+                                    })
+                                }
+                                RenameTarget::Constraint => {
+                                    (EntityKind::Constraint, table.constraints.len(), |t, k| {
+                                        format!("t{t}_k{k}")
+                                    })
+                                }
+                                RenameTarget::Index => {
+                                    (EntityKind::Index, table.indexes.len(), |t, i| {
+                                        format!("t{t}_i{i}")
+                                    })
+                                }
+                                RenameTarget::Trigger => {
+                                    (EntityKind::Trigger, table.triggers.len(), |t, g| {
+                                        format!("t{t}_g{g}")
+                                    })
+                                }
+                                _ => (EntityKind::RlsPolicy, table.policies.len(), |t, r| {
+                                    format!("t{t}_r{r}")
+                                }),
+                            };
+                            let tag = match kind {
+                                EntityKind::Column => "c",
+                                EntityKind::Constraint => "k",
+                                EntityKind::Index => "i",
+                                EntityKind::Trigger => "g",
+                                _ => "r",
+                            };
+                            found.extend((0..count).map(|member| {
+                                in_owner(
+                                    kind,
+                                    format!("t{t}"),
+                                    name_of(t, member),
+                                    format!("s{s}_t{t}_{tag}{member}"),
+                                )
+                            }));
+                        }
+                    }
+                    RenameTarget::Routine(kind, _) => {
+                        let letter = kind.letter();
+                        for (k, family) in kind.families(schema).iter().enumerate() {
+                            found.extend((0..family.len()).map(|j| Candidate {
+                                routine: Some((s, k, j)),
+                                ..Candidate::new(
+                                    kind.entity_kind(),
+                                    schema_name.clone(),
+                                    None,
+                                    format!("{letter}{k}"),
+                                    format!("s{s}_{letter}{k}_{j}"),
+                                )
+                            }));
+                        }
+                    }
+                    RenameTarget::Extension => unreachable!("handled above"),
+                }
+            }
+            found
+        }
+
+        /// Every member a created or dropped copy of `owner` carries, the
+        /// owner named `owner_name` (a schema's own name for a schema), ids
+        /// minted under `prefix`.
+        fn cascade(
+            specs: &[SchemaSpec],
+            owner: Owner,
+            owner_name: &str,
+            prefix: &str,
+        ) -> Vec<Expected> {
+            let member = |kind: EntityKind,
+                          schema_name: &str,
+                          parent: Option<&str>,
+                          name_value: String,
+                          path: String| {
+                (
+                    kind,
+                    schema_name.to_string(),
+                    parent.map(str::to_string),
+                    name_value,
+                    format!("{prefix}_{path}"),
+                )
+            };
+            let table_members = |s: usize, t: usize, schema_name: &str, table_name: &str| {
+                let table = &specs[s].tables[t];
+                let mut found = Vec::new();
+                for (kind, count, tag, named_by_table) in [
+                    (EntityKind::Column, table.columns.len(), "c", false),
+                    (EntityKind::Constraint, table.constraints.len(), "k", true),
+                    (EntityKind::Index, table.indexes.len(), "i", true),
+                    (EntityKind::Trigger, table.triggers.len(), "g", true),
+                    (EntityKind::RlsPolicy, table.policies.len(), "r", true),
+                ] {
+                    found.extend((0..count).map(|n| {
+                        let name_value = if named_by_table {
+                            format!("t{t}_{tag}{n}")
+                        } else {
+                            format!("{tag}{n}")
+                        };
+                        member(
+                            kind,
+                            schema_name,
+                            Some(table_name),
+                            name_value,
+                            format!("s{s}_t{t}_{tag}{n}"),
+                        )
+                    }));
+                }
+                found
+            };
+            let matview_members = |s: usize, m: usize, schema_name: &str, matview_name: &str| {
+                (0..specs[s].materialized_views[m].indexes.len())
+                    .map(|i| {
+                        member(
+                            EntityKind::Index,
+                            schema_name,
+                            Some(matview_name),
+                            format!("m{m}_i{i}"),
+                            format!("s{s}_m{m}_i{i}"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match owner {
+                Owner::Table(s, t) => table_members(s, t, &format!("s{s}"), owner_name),
+                Owner::Matview(s, m) => matview_members(s, m, &format!("s{s}"), owner_name),
+                Owner::Schema(s) => {
+                    let spec = &specs[s];
+                    let mut found = Vec::new();
+                    let mut plain = |kind: EntityKind, count: usize, tag: &str| {
+                        found.extend((0..count).map(|n| {
+                            member(
+                                kind,
+                                owner_name,
+                                None,
+                                format!("{tag}{n}"),
+                                format!("s{s}_{tag}{n}"),
+                            )
+                        }));
+                    };
+                    plain(EntityKind::Sequence, spec.sequences.len(), "q");
+                    plain(EntityKind::Enum, spec.enums.len(), "en");
+                    plain(EntityKind::Domain, spec.domains.len(), "d");
+                    plain(EntityKind::Composite, spec.composites.len(), "ct");
+                    plain(EntityKind::Table, spec.tables.len(), "t");
+                    plain(EntityKind::View, spec.views.len(), "v");
+                    plain(
+                        EntityKind::MaterializedView,
+                        spec.materialized_views.len(),
+                        "m",
+                    );
+                    for t in 0..spec.tables.len() {
+                        found.extend(table_members(s, t, owner_name, &format!("t{t}")));
+                    }
+                    for m in 0..spec.materialized_views.len() {
+                        found.extend(matview_members(s, m, owner_name, &format!("m{m}")));
+                    }
+                    for kind in [RoutineKind::Function, RoutineKind::Procedure] {
+                        let letter = kind.letter();
+                        for (k, family) in kind.families(spec).iter().enumerate() {
+                            found.extend((0..family.len()).map(|j| {
+                                member(
+                                    kind.entity_kind(),
+                                    owner_name,
+                                    None,
+                                    format!("{letter}{k}"),
+                                    format!("s{s}_{letter}{k}_{j}"),
+                                )
+                            }));
+                        }
+                    }
+                    found
+                }
+            }
+        }
+
+        /// Renames the entity `pick` selects at `target`'s level — or
+        /// moves a routine onto [`FRESH_SIGNATURE`] — keeping or
+        /// re-minting its id per `fate`. Kept, identity is established:
+        /// one Alter carrying the base identity as `reconciled_from`, its
+        /// members untouched — except an extension, which PostgreSQL cannot
+        /// rename, so a Create plus a Drop. Re-minted: the Create of the
+        /// renamed entity with its members, their Drops, the Drop of the
+        /// base entity, and a drop+add ambiguity warning on that Drop —
+        /// except an extension, which carries none.
+        fn mutate_rename(
+            specs: &mut [SchemaSpec],
+            extensions: &[ExtensionSpec],
+            target: RenameTarget,
+            fate: IdFate,
+            pick: &Pick,
+        ) -> Option<Outcome> {
+            let candidates = rename_candidates(specs, extensions, target);
+            if candidates.is_empty() {
+                return None;
+            }
+            let candidate = candidates[pick.index(candidates.len())].clone();
+            let resigned = matches!(target, RenameTarget::Routine(_, true));
+            if let (Some((s, k, j)), RenameTarget::Routine(kind, true)) =
+                (candidate.routine, target)
+            {
+                kind.families_mut(&mut specs[s])[k][j].signature = FRESH_SIGNATURE;
+            }
+            let new_name = if resigned {
+                candidate.name.clone()
+            } else {
+                format!("{}{RENAMED_SUFFIX}", candidate.name)
+            };
+            let identity = |name_value: &str, prefix: &str| -> Expected {
+                let schema_name = if candidate.kind == EntityKind::Schema {
+                    name_value.to_string()
+                } else {
+                    candidate.schema.clone()
+                };
+                (
+                    candidate.kind,
+                    schema_name,
+                    candidate.parent.clone(),
+                    name_value.to_string(),
+                    format!("{prefix}_{}", candidate.path),
+                )
+            };
+            let extension = candidate.kind == EntityKind::Extension;
+            let renamed = Some(Renamed {
+                path: candidate.path.clone(),
+                name: !resigned,
+                keep_id: fate == IdFate::Kept,
+            });
+            let base = identity(&candidate.name, BASE);
+            if fate == IdFate::Kept {
+                let target_identity = identity(&new_name, BASE);
+                let (changes, warnings) = if extension {
+                    (
+                        vec![
+                            (ChangeOp::Create, target_identity, None),
+                            (ChangeOp::Drop, base, None),
+                        ],
+                        vec![],
+                    )
+                } else {
+                    (
+                        vec![(ChangeOp::Alter, target_identity.clone(), Some(base))],
+                        vec![(WarningKind::IdentityReconciled, target_identity)],
+                    )
+                };
+                return Some(Outcome {
+                    changes,
+                    warnings,
+                    renamed,
+                    cascade: false,
+                    extra_base: false,
+                });
+            }
+            let mut changes = vec![(ChangeOp::Create, identity(&new_name, TARGET), None)];
+            if let Some(owner) = candidate.owner {
+                changes.extend(
+                    cascade(specs, owner, &new_name, TARGET)
+                        .into_iter()
+                        .map(|expected| (ChangeOp::Create, expected, None)),
+                );
+                changes.extend(
+                    cascade(specs, owner, &candidate.name, BASE)
+                        .into_iter()
+                        .map(|expected| (ChangeOp::Drop, expected, None)),
+                );
+            }
+            changes.push((ChangeOp::Drop, base.clone(), None));
+            Some(Outcome {
+                changes,
+                warnings: if extension {
+                    vec![]
+                } else {
+                    vec![(WarningKind::DropAddAmbiguity, base)]
+                },
+                renamed,
+                cascade: candidate.owner.is_some(),
+                extra_base: false,
+            })
         }
 
         /// Every `(schema, member)` path of a schema-scoped list `list`
@@ -7147,15 +9116,31 @@ mod tests {
             }
         }
 
-        fn observed(change: &Change) -> Expected {
-            let identity = change.identity();
-            (
-                identity.kind(),
-                identity.schema().as_str().to_string(),
-                identity.parent_table().map(|t| t.as_str().to_string()),
-                identity.name().as_str().to_string(),
-                identity.id().as_str().to_string(),
-            )
+        /// Every change, and every warning as (kind, subject).
+        fn observed(change_set: &ChangeSet) -> (Vec<ExpectedChange>, Vec<(WarningKind, Expected)>) {
+            let changes = change_set
+                .changes()
+                .iter()
+                .map(|change| {
+                    (
+                        change.op(),
+                        address(change.identity()),
+                        change.reconciled_from().map(address),
+                    )
+                })
+                .collect();
+            (changes, warning_subjects(change_set))
+        }
+
+        /// `changes` with the run between the first and the last change
+        /// sorted, for an [`Outcome`] whose cascade follows the shuffled
+        /// member order.
+        fn cascade_sorted(mut changes: Vec<ExpectedChange>) -> Vec<ExpectedChange> {
+            if changes.len() > 2 {
+                let last = changes.len() - 1;
+                changes[1..last].sort_by_key(|change| format!("{change:?}"));
+            }
+            changes
         }
 
         /// Entity counts over the range.
@@ -7247,24 +9232,33 @@ mod tests {
             let mut moved = 0usize;
             let mut discriminating = 0usize;
             let mut drop_create_pairs = 0usize;
+            let mut reconciled_alters = 0usize;
+            let mut ambiguity_warnings = 0usize;
+            let mut reconciled_warnings = 0usize;
+            let mut moved_warnings = 0usize;
+            let mut lone_drops = 0usize;
+            let mut cascades = 0usize;
+            let mut kept_renames = 0usize;
+            let mut reminted_renames = 0usize;
             for _ in 0..CASES {
                 let (specs, extensions, mutation_index, pick, seed) =
                     strategy.new_tree(&mut runner).unwrap().current();
                 let mut identity = Shuffler::identity();
-                let base = build(&specs, BASE, &mut identity, false);
-                let base_extensions = build_extensions(&extensions, BASE, &mut identity, false);
+                let base = build(&specs, Ids::plain(BASE), &mut identity, false);
+                let base_extensions =
+                    build_extensions(&extensions, Ids::plain(BASE), &mut identity, false);
                 counts.add(&specs, &base);
                 counts.extensions += base_extensions.len();
 
                 let mut shuffler = Shuffler::seeded(seed);
-                let reminted = build(&specs, TARGET, &mut shuffler, true);
+                let reminted = build(&specs, Ids::plain(TARGET), &mut shuffler, true);
                 let reminted_extensions =
-                    build_extensions(&extensions, TARGET, &mut shuffler, true);
+                    build_extensions(&extensions, Ids::plain(TARGET), &mut shuffler, true);
                 moved += shuffler.moved;
                 discriminating += shuffler.discriminating;
                 let change_set = diff(&base, &base_extensions, &reminted, &reminted_extensions);
                 assert!(
-                    change_set.is_empty(),
+                    change_set.is_empty() && change_set.warnings().is_empty(),
                     "re-minted ids must diff empty: {specs:?} {extensions:?} -> {change_set:?}"
                 );
 
@@ -7277,28 +9271,80 @@ mod tests {
                     continue;
                 };
                 applied[mutation_index] += 1;
-                if expected.len() == 2 {
-                    drop_create_pairs += 1;
+                match mutation {
+                    Mutation::Rename(_, IdFate::Kept) => kept_renames += 1,
+                    Mutation::Rename(_, IdFate::Reminted) => reminted_renames += 1,
+                    Mutation::Extra(_) => lone_drops += 1,
+                    _ if expected.changes.len() == 2 => drop_create_pairs += 1,
+                    _ => {}
                 }
-                let mut shuffler = Shuffler::seeded(seed);
-                let mutated = build(&mutated_specs, TARGET, &mut shuffler, true);
-                let mutated_extensions =
-                    build_extensions(&mutated_extensions, TARGET, &mut shuffler, true);
-                let change_set = diff(&base, &base_extensions, &mutated, &mutated_extensions);
+                reconciled_alters += expected
+                    .changes
+                    .iter()
+                    .filter(|(_, _, from)| from.is_some())
+                    .count();
+                for (kind, _) in &expected.warnings {
+                    match kind {
+                        WarningKind::DropAddAmbiguity => ambiguity_warnings += 1,
+                        WarningKind::IdentityReconciled => reconciled_warnings += 1,
+                        WarningKind::IdentityMoved => moved_warnings += 1,
+                    }
+                }
+                cascades += usize::from(expected.cascade);
+                let change_set = if expected.extra_base {
+                    let mut identity = Shuffler::identity();
+                    let extra_base = build(&mutated_specs, Ids::plain(BASE), &mut identity, false);
+                    diff(
+                        &extra_base,
+                        &base_extensions,
+                        &reminted,
+                        &reminted_extensions,
+                    )
+                } else {
+                    let ids = Ids {
+                        prefix: TARGET,
+                        renamed: expected.renamed.as_ref(),
+                    };
+                    let mut shuffler = Shuffler::seeded(seed);
+                    let mutated = build(&mutated_specs, ids, &mut shuffler, true);
+                    let mutated_extensions =
+                        build_extensions(&mutated_extensions, ids, &mut shuffler, true);
+                    diff(&base, &base_extensions, &mutated, &mutated_extensions)
+                };
+                let (changes, warnings) = observed(&change_set);
+                let (changes, expected_changes) = if expected.cascade {
+                    (cascade_sorted(changes), cascade_sorted(expected.changes))
+                } else {
+                    (changes, expected.changes)
+                };
                 assert_eq!(
-                    change_set
-                        .changes()
-                        .iter()
-                        .map(|change| (change.op(), observed(change)))
-                        .collect::<Vec<_>>(),
-                    expected,
+                    changes, expected_changes,
+                    "{mutation:?} on {specs:?} {extensions:?}"
+                );
+                assert_eq!(
+                    warnings, expected.warnings,
                     "{mutation:?} on {specs:?} {extensions:?}"
                 );
             }
             eprintln!(
                 "cases {CASES}, {counts:?}, sibling swaps {moved}, \
                  discriminating permutations {discriminating}, \
-                 signature drop+create pairs {drop_create_pairs}, mutations applied {applied:?}"
+                 signature drop+create pairs {drop_create_pairs}, \
+                 renames kept {kept_renames} re-minted {reminted_renames}, \
+                 reconciled alters {reconciled_alters}, \
+                 warnings: drop+add ambiguity {ambiguity_warnings}, \
+                 identity reconciled {reconciled_warnings}, \
+                 identity moved {moved_warnings}, \
+                 lone drops {lone_drops}, \
+                 owner cascades {cascades}, mutations applied {applied:?}"
+            );
+            assert!(
+                lone_drops > 0 && reconciled_warnings == reconciled_alters,
+                "the range must drop alone, and warn on every reconciliation"
+            );
+            assert!(
+                reconciled_alters > 0 && ambiguity_warnings > 0 && cascades > 0,
+                "the range must reconcile, warn, and cascade"
             );
             assert!(moved > CASES / 2, "the target side must reorder siblings");
             assert!(
