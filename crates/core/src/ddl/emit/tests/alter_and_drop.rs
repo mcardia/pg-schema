@@ -1267,6 +1267,62 @@ fn a_foreign_key_to_a_renamed_table_and_column_is_not_rebuilt() {
     ");
 }
 
+// A referenced table renamed under a new id is dropped and created, its key
+// re-created under the name the dropped key frees; the foreign key rebuilt
+// onto it is deferred: it drops before the old key and is added after the
+// new one.
+#[test]
+fn a_foreign_key_rebuilt_around_a_key_recreated_under_its_name_drops_first_and_adds_last() {
+    let world = |parent_name: &str| {
+        let parent = Table::new(
+            id(&format!("tbl_{parent_name}")),
+            name(parent_name),
+            None,
+            false,
+            vec![column("id", "integer")],
+            vec![constraint(
+                "parent_pkey",
+                ConstraintKind::PrimaryKey {
+                    columns: strings(&["id"]),
+                    include: vec![],
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![],
+            vec![],
+            RowSecurity::new(false, false),
+            vec![],
+            None,
+            None,
+        );
+        let child = keyed_table(
+            "child",
+            vec![column("pid", "integer")],
+            vec![constraint(
+                "child_fk",
+                foreign_key(
+                    &["pid"],
+                    &format!("app.{parent_name}"),
+                    &["id"],
+                    DeleteAction::NoAction,
+                    ReferentialAction::NoAction,
+                    MatchType::Simple,
+                ),
+            )],
+            vec![],
+        );
+        tables(vec![parent, child])
+    };
+    insta::assert_snapshot!(script_between(&world("parent"), &world("guardian")), @r"
+    CREATE TABLE app.guardian (id integer);
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_pkey;
+    ALTER TABLE app.guardian ADD CONSTRAINT parent_pkey PRIMARY KEY (id);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.guardian(id);
+    DROP TABLE app.parent;
+    ");
+}
+
 #[test]
 fn an_index_is_renamed_in_place_or_rebuilt_for_a_new_definition() {
     let of = |index_name: &str, column_name: &str| {

@@ -485,7 +485,8 @@ pub(super) use caveats::caveats;
 /// REPLACE VIEW` yielding the target's columns as placeholders, or, for a
 /// rebuild, with `DROP VIEW` and a placeholder `CREATE VIEW` of the
 /// target's columns; it closes with `CREATE OR REPLACE VIEW` with its query
-/// and its comments.
+/// and its comments. A deferred foreign key rebuild opens with its `DROP
+/// CONSTRAINT` and closes with its `ADD CONSTRAINT`.
 ///
 /// Renames: a reference the base entity holds is compared with the
 /// target's as it reads once the change set's renames have run — a
@@ -580,11 +581,46 @@ pub(super) fn reshaped_types(
     target_schemas: &[SchemaModel],
     target_extensions: &[Extension],
 ) -> Vec<bool> {
+    each_change(
+        changes,
+        (base_schemas, base_extensions),
+        (target_schemas, target_extensions),
+        alter::reshapes_type,
+    )
+}
+
+/// For each change, whether it alters a constraint into a foreign key that
+/// is rebuilt ([`emit`], Rebuilds), whose `DROP CONSTRAINT` and `ADD
+/// CONSTRAINT` [`super::order`](fn@super::order) may part as an opening
+/// and a closing.
+pub(super) fn rebuilt_foreign_keys(
+    changes: &[Change],
+    base_schemas: &[SchemaModel],
+    base_extensions: &[Extension],
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> Vec<bool> {
+    each_change(
+        changes,
+        (base_schemas, base_extensions),
+        (target_schemas, target_extensions),
+        alter::rebuilds_foreign_key,
+    )
+}
+
+/// `predicate` of each change, read against the base and target models as
+/// [`emit`] reads them.
+fn each_change(
+    changes: &[Change],
+    (base_schemas, base_extensions): (&[SchemaModel], &[Extension]),
+    (target_schemas, target_extensions): (&[SchemaModel], &[Extension]),
+    predicate: fn(&Change, &Target, &alter::Base) -> bool,
+) -> Vec<bool> {
     let target = Target::of(changes, target_schemas, target_extensions);
     let base = alter::Base::new(changes, base_schemas, base_extensions, &target);
     changes
         .iter()
-        .map(|change| alter::reshapes_type(change, &target, &base))
+        .map(|change| predicate(change, &target, &base))
         .collect()
 }
 
@@ -617,9 +653,10 @@ impl<'m> Target<'m> {
 }
 
 /// Which statements of a change to render ([`emit`]): all of them, or the
-/// opening or the closing of a deferred one. Only a view's and a
-/// sequence's changes read it: [`super::order`](fn@super::order) defers
-/// views and sequences alone.
+/// opening or the closing of a deferred one. Only a view's, a sequence's,
+/// and a constraint alter's changes read it:
+/// [`super::order`](fn@super::order) defers views, sequences, and rebuilt
+/// foreign keys alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Whole,

@@ -638,6 +638,43 @@ pub(super) fn reshapes_type(change: &Change, target: &Target, base: &Base) -> bo
     }
 }
 
+/// Whether `change` alters a constraint into a foreign key that is rebuilt,
+/// `DROP CONSTRAINT` then `ADD CONSTRAINT` ([`super::emit`], Rebuilds): the
+/// two statements [`super::order`](fn@super::order) may part as an opening
+/// and a closing.
+pub(super) fn rebuilds_foreign_key(change: &Change, target: &Target, base: &Base) -> bool {
+    let identity = change.identity();
+    if change.op() != ChangeOp::Alter || identity.kind() != EntityKind::Constraint {
+        return false;
+    }
+    let Some(schema) = target
+        .schemas
+        .iter()
+        .find(|schema| schema.name() == identity.schema())
+    else {
+        return false;
+    };
+    let alter = Alter {
+        change,
+        target,
+        base,
+        schema,
+        at: FINAL,
+    };
+    identity
+        .parent_table()
+        .and_then(|owner| schema.tables().iter().find(|table| table.name() == owner))
+        .and_then(|table| {
+            let (was, constraint) =
+                alter.member(table.constraints(), |t: &Table| t.constraints())?;
+            Some(
+                matches!(constraint.kind(), ConstraintKind::ForeignKey { .. })
+                    && alter.in_place_constraint(table, was, constraint).is_none(),
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// The statements of an alter, or of its `part`, written once the changes
 /// before position `at` have run ([`super::emit`], Alters).
 pub(super) fn alter_statements(
@@ -729,7 +766,7 @@ pub(super) fn alter_statements(
             .and_then(|table| {
                 let (was, constraint) =
                     alter.member(table.constraints(), |t: &Table| t.constraints())?;
-                Some(alter.constraint(table, was, constraint))
+                Some(alter.constraint(table, was, constraint, part))
             })
             .unwrap_or_default(),
         EntityKind::Index if base.rebuilds_owner_of(identity) => Vec::new(),
@@ -1811,19 +1848,33 @@ impl<'m> Alter<'_, 'm> {
         statements
     }
 
-    fn constraint(&self, table: &Table, was: &Constraint, constraint: &Constraint) -> Vec<String> {
+    /// A rebuild deferred opens with its `DROP CONSTRAINT` and closes with
+    /// its `ADD CONSTRAINT`; only a foreign key's rebuild is deferred
+    /// ([`rebuilds_foreign_key`]).
+    fn constraint(
+        &self,
+        table: &Table,
+        was: &Constraint,
+        constraint: &Constraint,
+        part: Part,
+    ) -> Vec<String> {
         if inherited_check(self.target.schemas, table, constraint) {
             return Vec::new();
         }
         let table_name = self.qualified(table.name());
         let Some(action) = self.in_place_constraint(table, was, constraint) else {
-            return vec![
+            let drop = || {
                 format!(
                     "ALTER TABLE {table_name} DROP CONSTRAINT {}",
                     quote_identifier(was.name().as_str())
-                ),
-                add_constraint(self.target.schemas, self.schema, table, constraint),
-            ];
+                )
+            };
+            let add = || add_constraint(self.target.schemas, self.schema, table, constraint);
+            return match part {
+                Part::Opening => vec![drop()],
+                Part::Closing => vec![add()],
+                Part::Whole => vec![drop(), add()],
+            };
         };
         let mut statements = Vec::new();
         if was.name() != constraint.name() {

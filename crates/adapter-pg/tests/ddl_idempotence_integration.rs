@@ -182,6 +182,123 @@ mod docker_gated {
         );
     }
 
+    /// Where a renamed model's ids come from: the database it is imported
+    /// from is a copy (`CREATE DATABASE … TEMPLATE`, which copies the
+    /// catalog with its OIDs) of `synced` or of `source`, in which
+    /// PostgreSQL itself renames the table. PostgreSQL's rename is the oracle
+    /// of what a rename carries: the key keeps its name, and the foreign keys
+    /// follow the table.
+    #[derive(Debug, Clone, Copy)]
+    enum Renamed {
+        /// A copy of `synced`: every id is `synced`'s, so the rename is
+        /// reconciled, and PostgreSQL's rename alone carries the key and
+        /// its referrers.
+        FromSynced,
+        /// A copy of `source`, the model's own database: the ids are the
+        /// model's, which `synced`, built by a script, does not hold, so the
+        /// rename is a drop and a create of the table, and the foreign keys
+        /// that referenced it are rebuilt around its key, re-created under
+        /// the same name.
+        FromSource,
+    }
+
+    /// A table referenced by foreign keys, renamed after a sync, syncs and
+    /// then diffs empty, whether its rename is reconciled or not.
+    #[rstest]
+    fn a_referenced_table_renamed_after_a_sync_syncs_and_then_diffs_empty(
+        #[values(14, 15, 16, 17)] major: u32,
+        #[values(Renamed::FromSynced, Renamed::FromSource)] renamed_from: Renamed,
+    ) {
+        let server = Server::start(&major.to_string());
+        prepare_source(&server, "source", Fixture::Medium, None);
+        let model = server.import("source");
+        server.create_database("synced");
+        let (_, sync) = diff_flow(
+            &server,
+            "synced",
+            &model,
+            &format!("PG {major} Medium, first diff"),
+        );
+        server
+            .execute("synced", sync.script())
+            .unwrap_or_else(|error| panic!("PG {major} Medium: the sync fails: {error}"));
+        let template = match renamed_from {
+            Renamed::FromSynced => "synced",
+            Renamed::FromSource => "source",
+        };
+        server
+            .execute(
+                "postgres",
+                &format!("CREATE DATABASE renamed TEMPLATE {template}"),
+            )
+            .expect("copy a database");
+        server
+            .execute(
+                "renamed",
+                "ALTER TABLE billing.invoice RENAME TO probe_renamed",
+            )
+            .expect("rename the referenced table");
+        let renamed = server.import("renamed");
+
+        let context = format!("PG {major} Medium, renamed {renamed_from:?}");
+        let (_, rename) = diff_flow(&server, "synced", &renamed, &context);
+        match renamed_from {
+            Renamed::FromSynced => assert_eq!(
+                rename.script(),
+                "ALTER TABLE billing.invoice RENAME TO probe_renamed;\n",
+                "{context}: a reconciled rename carries its key and its referrers"
+            ),
+            Renamed::FromSource => {
+                let lines: Vec<&str> = rename.script().lines().collect();
+                let at = |statement: &str| {
+                    lines
+                        .iter()
+                        .position(|line| line.starts_with(statement))
+                        .unwrap_or_else(|| {
+                            panic!("{context}: no {statement:?} in\n{}", rename.script())
+                        })
+                };
+                assert!(
+                    !rename.script().contains("RENAME TO probe_renamed"),
+                    "{context}: the ids differ, so the table is dropped and created, not renamed"
+                );
+                let old_key = at("ALTER TABLE billing.invoice DROP CONSTRAINT invoice_pkey;");
+                let new_key =
+                    at("ALTER TABLE billing.probe_renamed ADD CONSTRAINT invoice_pkey PRIMARY KEY");
+                assert!(old_key < new_key, "{context}: {}", rename.script());
+                for (table, foreign_key) in [
+                    ("invoice_line", "invoice_line_invoice_id_fkey"),
+                    ("payment", "payment_invoice_id_fkey"),
+                ] {
+                    let dropped = at(&format!(
+                        "ALTER TABLE billing.{table} DROP CONSTRAINT {foreign_key};"
+                    ));
+                    let added = at(&format!(
+                        "ALTER TABLE billing.{table} ADD CONSTRAINT {foreign_key} FOREIGN KEY"
+                    ));
+                    assert!(
+                        dropped < old_key && new_key < added,
+                        "{context}: {foreign_key} must drop before the old key and be added \
+                         after the new one:\n{}",
+                        rename.script()
+                    );
+                }
+            }
+        }
+        server
+            .execute("synced", rename.script())
+            .unwrap_or_else(|error| {
+                panic!("{context}: the script fails: {error}\n{}", rename.script())
+            });
+        let (_, again) = diff_flow(&server, "synced", &renamed, &format!("{context}, again"));
+        assert_eq!(
+            again.script(),
+            "",
+            "{context}: the renamed pair must diff empty"
+        );
+        assert_eq!(again.warnings(), &[], "{context}: no warning once synced");
+    }
+
     /// Every entry of `EXCLUSIONS`, each kept in turn in a source database
     /// of its own, every other exclusion of its fixture applied.
     #[rstest]
