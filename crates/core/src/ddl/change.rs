@@ -168,9 +168,14 @@ impl Change {
 }
 
 /// What a [`Warning`] reports (C4 `WarningKind`). The variants the
-/// selection and emission stages report are theirs to add (tasks 15–16).
+/// emission stage reports are its own to add (task 16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarningKind {
+    /// The subject is a prerequisite of a change a generation scope keeps,
+    /// left out by that scope: not emitted, and assumed to exist as the
+    /// model holds it (spec.md, Generation scopes and entry points;
+    /// [`super::filter_selection`](fn@super::filter_selection)).
+    AssumedToExist,
     /// The subject is dropped while its owner gains an entity of the same
     /// kind whose identity the diff could not establish as the subject's:
     /// possibly a rename, emitted as a drop plus an add (spec.md, Diff
@@ -282,6 +287,33 @@ impl ChangeSet {
             changes,
             warnings: self.warnings,
             deferred_closings,
+        }
+    }
+
+    /// The changes whose `keep` entry is set, in their order, with the
+    /// warnings whose subject one of them carries as its identity
+    /// ([`super::filter_selection`](fn@super::filter_selection)). It holds
+    /// no deferred closing: it is taken before [`super::order`](fn@super::order).
+    pub(super) fn retained(self, keep: &[bool]) -> Self {
+        let changes: Vec<Change> = self
+            .changes
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(change, &kept)| kept.then_some(change))
+            .collect();
+        let warnings = self
+            .warnings
+            .into_iter()
+            .filter(|warning| {
+                changes
+                    .iter()
+                    .any(|change| change.identity == warning.subject)
+            })
+            .collect();
+        Self {
+            changes,
+            warnings,
+            deferred_closings: Vec::new(),
         }
     }
 
@@ -10052,6 +10084,9 @@ mod tests {
                         WarningKind::DropAddAmbiguity => ambiguity_warnings += 1,
                         WarningKind::IdentityReconciled => reconciled_warnings += 1,
                         WarningKind::IdentityMoved => moved_warnings += 1,
+                        WarningKind::AssumedToExist => {
+                            unreachable!("the diff never assumes an entity to exist")
+                        }
                     }
                 }
                 cascades += usize::from(expected.cascade);

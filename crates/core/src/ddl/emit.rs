@@ -2031,6 +2031,7 @@ mod tests {
     };
 
     mod alter_and_drop;
+    mod selection;
 
     fn id(value: &str) -> EntityId {
         EntityId::new(value).unwrap()

@@ -21,7 +21,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 12. Core emitters (CREATE): views, materialized views, functions, procedures, triggers
 - [x] 13. Core emitters (CREATE): sequences, enums, domains, composites, extensions, partitions, RLS policies
 - [x] 14. Core emitters: ALTER/DROP forms for diff scripts
-- [ ] 15. Core: selection filtering + assumed-to-exist notices + empty-selection handling
+- [x] 15. Core: selection filtering + assumed-to-exist notices + empty-selection handling
 - [ ] 16. Core: warnings channel — structured warnings, non-expressible states, saved-file comment-header format
 - [ ] 17. Integration: containerized PG 14–17 harness scaffolding + round-trip test family (ADR-009)
 - [ ] 18. Integration: idempotence test family + model-never-mutated / no-DB-write assertions

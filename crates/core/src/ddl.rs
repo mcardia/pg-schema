@@ -2,17 +2,20 @@
 //!
 //! Pairwise comparison of every FR-002 entity type produces a typed
 //! [`ChangeSet`], with rename-vs-drop+add identity handling and its
-//! drop+add ambiguity [`Warning`]s; [`order`](fn@order) sorts it topologically over
+//! drop+add ambiguity [`Warning`]s; [`filter_selection`] narrows a full
+//! generation's set to a [`Scope`], naming what it assumes to exist, or
+//! refuses an [`EmptyScope`]; [`order`](fn@order) sorts it topologically over
 //! the cross-reference graph of its two models, breaking a cycle with
 //! [`DeferredClosing`]s or naming it in an [`OrderingError`]; [`emit`](fn@emit)
 //! renders the ordered set as PostgreSQL 14+ DDL text, the creates, alters,
-//! and drops of every entity kind. Selection filtering and the rest of the
-//! warnings channel are later tasks. Both
+//! and drops of every entity kind. The rest of the warnings channel is a
+//! later task. Both
 //! stages stay pure functions — no I/O (ADR-003, ADR-009).
 
 mod change;
 mod emit;
 mod order;
+mod selection;
 
 pub use crate::editing::{EntityKind, EntityRefError};
 pub use change::{
@@ -20,3 +23,4 @@ pub use change::{
 };
 pub use emit::emit;
 pub use order::{DeferredClosing, OrderingError, order};
+pub use selection::{EmptyScope, Scope, filter_selection};

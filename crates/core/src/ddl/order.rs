@@ -467,13 +467,7 @@ fn dependencies(
     target: &Side,
     reshaped_types: &[bool],
 ) -> Vec<Dependency> {
-    let targets: Vec<Vec<usize>> = changes
-        .iter()
-        .map(|change| match change.op() {
-            ChangeOp::Drop => Vec::new(),
-            ChangeOp::Create | ChangeOp::Alter => target.at(change.identity()),
-        })
-        .collect();
+    let targets = target_entities(changes, target);
     let bases: Vec<Vec<usize>> = changes
         .iter()
         .zip(&targets)
@@ -486,12 +480,7 @@ fn dependencies(
             },
         )
         .collect();
-    let mut made = vec![Vec::new(); target.entities.len()];
-    for (position, entities) in targets.iter().enumerate() {
-        for &entity in entities {
-            made[entity].push(position);
-        }
-    }
+    let made = makers(&targets, target);
     let mut dropped = vec![Vec::new(); base.entities.len()];
     let mut reshaped = vec![Vec::new(); base.entities.len()];
     for (position, (change, entities)) in changes.iter().zip(&bases).enumerate() {
@@ -581,6 +570,56 @@ fn dependencies(
         }
     }
     dependencies
+}
+
+/// For each change, the target entities it matches ([`order`],
+/// Matching); none for a drop.
+fn target_entities(changes: &[Change], target: &Side) -> Vec<Vec<usize>> {
+    changes
+        .iter()
+        .map(|change| match change.op() {
+            ChangeOp::Drop => Vec::new(),
+            ChangeOp::Create | ChangeOp::Alter => target.at(change.identity()),
+        })
+        .collect()
+}
+
+/// For each target entity, the positions of the changes that create or
+/// alter it, from [`target_entities`].
+fn makers(targets: &[Vec<usize>], target: &Side) -> Vec<Vec<usize>> {
+    let mut made = vec![Vec::new(); target.entities.len()];
+    for (position, entities) in targets.iter().enumerate() {
+        for &entity in entities {
+            made[entity].push(position);
+        }
+    }
+    made
+}
+
+/// For each change of `changes`, the positions of the changes that create
+/// or alter what its target entity needs ([`order`], Edges), and none for
+/// a drop: the target side of the edges [`order`] draws, read as if
+/// nothing were deferred ([`super::filter_selection`](fn@super::filter_selection)).
+/// A created table's [`Entity::create_needs`] are left out: they are its
+/// columns' needs, and its columns' changes go with it.
+pub(super) fn prerequisites(
+    changes: &[Change],
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> Vec<Vec<usize>> {
+    let target = Side::of(target_schemas, target_extensions, &Renames::default());
+    let targets = target_entities(changes, &target);
+    let made = makers(&targets, &target);
+    targets
+        .iter()
+        .map(|entities| {
+            entities
+                .iter()
+                .flat_map(|&entity| &target.needs[entity])
+                .flat_map(|&(needed, _)| made[needed].iter().copied())
+                .collect()
+        })
+        .collect()
 }
 
 /// Whether an alter of an entity of `kind` can change what a reader of it
@@ -4559,6 +4598,263 @@ mod tests {
                     "{class}: the diff order violated only {violated}"
                 );
             }
+        }
+
+        /// Every (dependent, provider) label pair, without the op, of a full
+        /// generation of `specs`: the generator's own record of what each
+        /// change needs ([`order`], Edges, on the target side), a table's
+        /// create taking on its columns' types and owned sequences.
+        fn needs(specs: &[Spec]) -> Vec<(String, String)> {
+            let mut needs = Vec::new();
+            for (position, spec) in specs.iter().enumerate() {
+                let label = spec.label();
+                needs.push((label.clone(), format!("Schema s{0}.s{0}", spec.schema)));
+                let types: Vec<String> = spec
+                    .types
+                    .iter()
+                    .chain(&spec.returns)
+                    .map(|&(used, _)| specs[used].label())
+                    .collect();
+                match spec.kind {
+                    Kind::Table => {}
+                    Kind::Sequence => {
+                        if let Some(table) = spec.owned_by {
+                            needs.push((label, specs[table].member("Column", "id")));
+                        }
+                        continue;
+                    }
+                    _ => {
+                        needs.extend(types.into_iter().map(|used| (label.clone(), used)));
+                        for &read in &spec.reads {
+                            needs.push((label.clone(), specs[read].label()));
+                            if specs[read].kind == Kind::Table {
+                                for column in specs[read].columns() {
+                                    let column = specs[read].member("Column", &column);
+                                    needs.push((label.clone(), column));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let owners: Vec<String> = specs
+                    .iter()
+                    .filter(|other| other.owned_by == Some(position))
+                    .map(Spec::label)
+                    .collect();
+                let columns: Vec<String> = spec
+                    .columns()
+                    .iter()
+                    .map(|column| spec.member("Column", column))
+                    .collect();
+                let id_column = &columns[0];
+                for sequence in &owners {
+                    needs.push((label.clone(), sequence.clone()));
+                    needs.push((id_column.clone(), sequence.clone()));
+                }
+                for (used, used_type) in types.iter().enumerate() {
+                    needs.push((label.clone(), used_type.clone()));
+                    needs.push((
+                        spec.member("Column", &format!("c{used}")),
+                        used_type.clone(),
+                    ));
+                }
+                if let Some(parent) = spec.partition_of {
+                    for column in specs[parent].columns() {
+                        needs.push((label.clone(), specs[parent].member("Column", &column)));
+                    }
+                }
+                for (at, column) in columns.iter().enumerate() {
+                    needs.push((column.clone(), label.clone()));
+                    if at > 0 {
+                        needs.push((column.clone(), columns[at - 1].clone()));
+                    }
+                }
+                for (kind, user) in spec.column_users() {
+                    let user = spec.member(kind, &user);
+                    needs.push((user.clone(), label.clone()));
+                    for column in &columns {
+                        needs.push((user.clone(), column.clone()));
+                    }
+                }
+                if let Some(referenced) = spec.references {
+                    let key = &specs[referenced];
+                    let fk = spec.member("Constraint", &format!("{}_fk", spec.name));
+                    needs.push((
+                        fk.clone(),
+                        key.member("Constraint", &format!("{}_pkey", key.name)),
+                    ));
+                    if key.unique_index == Some(true) {
+                        needs.push((fk, key.member("Index", &format!("{}_idx", key.name))));
+                    }
+                }
+                if let Some(function) = spec.trigger_function {
+                    let trigger = spec.member("Trigger", &format!("{}_trg", spec.name));
+                    needs.push((trigger, specs[function].label()));
+                }
+            }
+            needs
+        }
+
+        /// A selection over a full generation, narrowed by
+        /// `filter_selection`: the kept changes are exactly
+        /// the selected entities with the members a schema or table carries,
+        /// in the generation's order; the notices are exactly the
+        /// generator's needs of a kept change that lie outside, once each,
+        /// in change order, a table's members left to the table's own
+        /// notice; and the kept set still orders.
+        #[test]
+        fn every_generated_selection_keeps_its_entities_and_assumes_what_they_need() {
+            use crate::ddl::{EmptyScope, Scope, filter_selection};
+            let mut rng = Rng(0x0DD1_0015);
+            let (mut scopes, mut schema_scopes, mut empty) = (0, 0, 0);
+            let (mut kept_changes, mut notices_named, mut folded) = (0, 0, 0);
+            for _ in 0..CASES {
+                let specs = world(&mut rng);
+                let all = vec![true; specs.len()];
+                let target = model(&mut rng, &specs, &all, &[]);
+                let full = diff(&[], &[], &target, &[]);
+                let full_labels: Vec<String> = full
+                    .changes()
+                    .iter()
+                    .map(|change| identity_label(change.identity()))
+                    .collect();
+                let mut owner_of: HashMap<String, String> = HashMap::new();
+                let mut carried: Vec<Vec<String>> = Vec::new();
+                for spec in &specs {
+                    let mut members: Vec<String> = Vec::new();
+                    if spec.kind == Kind::Table {
+                        members.extend(spec.columns().iter().map(|c| spec.member("Column", c)));
+                        members.extend(
+                            spec.column_users()
+                                .iter()
+                                .map(|(kind, user)| spec.member(kind, user)),
+                        );
+                    }
+                    for member in &members {
+                        owner_of.insert(member.clone(), spec.label());
+                    }
+                    carried.push(members);
+                }
+                let mut kept: HashSet<String> = HashSet::new();
+                let mut picked: Vec<String> = Vec::new();
+                let scope = if rng.chance(10) {
+                    let schema = rng.below(SCHEMAS);
+                    kept.insert(format!("Schema s{schema}.s{schema}"));
+                    for (spec, members) in specs.iter().zip(&carried) {
+                        if spec.schema == schema {
+                            kept.insert(spec.label());
+                            kept.extend(members.iter().cloned());
+                        }
+                    }
+                    schema_scopes += 1;
+                    Some(Scope::Schema(name(&format!("s{schema}"))))
+                } else if rng.chance(3) {
+                    Some(Scope::Selection(Vec::new()))
+                } else {
+                    None
+                };
+                let scope = scope.unwrap_or_else(|| {
+                    for schema in 0..SCHEMAS {
+                        if rng.chance(10) {
+                            picked.push(format!("Schema s{schema}.s{schema}"));
+                            kept.insert(format!("Schema s{schema}.s{schema}"));
+                            for (spec, members) in specs.iter().zip(&carried) {
+                                if spec.schema == schema {
+                                    kept.insert(spec.label());
+                                    kept.extend(members.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                    for (spec, members) in specs.iter().zip(&carried) {
+                        if rng.chance(30) {
+                            picked.push(spec.label());
+                            kept.insert(spec.label());
+                            kept.extend(members.iter().cloned());
+                        } else {
+                            for member in members {
+                                if rng.chance(15) {
+                                    picked.push(member.clone());
+                                    kept.insert(member.clone());
+                                }
+                            }
+                        }
+                    }
+                    Scope::Selection(
+                        picked
+                            .iter()
+                            .map(|wanted| {
+                                let at = full_labels
+                                    .iter()
+                                    .position(|label| label == wanted)
+                                    .unwrap_or_else(|| panic!("{wanted} is generated"));
+                                full.changes()[at].identity().clone()
+                            })
+                            .collect(),
+                    )
+                });
+                scopes += 1;
+                let result = filter_selection(full.clone(), &scope, &target, &[]);
+                if kept.is_empty() {
+                    assert_eq!(result, Err(EmptyScope));
+                    empty += 1;
+                    continue;
+                }
+                let (selected, notices) =
+                    result.unwrap_or_else(|_| panic!("a scope keeping {kept:?} is not empty"));
+                let expected_kept: Vec<&String> = full_labels
+                    .iter()
+                    .filter(|label| kept.contains(*label))
+                    .collect();
+                let actual_kept: Vec<String> = selected
+                    .changes()
+                    .iter()
+                    .map(|change| identity_label(change.identity()))
+                    .collect();
+                assert_eq!(actual_kept.iter().collect::<Vec<_>>(), expected_kept);
+                let outside: HashSet<String> = needs(&specs)
+                    .into_iter()
+                    .filter(|(dependent, provider)| {
+                        kept.contains(dependent) && !kept.contains(provider)
+                    })
+                    .map(|(_, provider)| provider)
+                    .collect();
+                let mut expected: Vec<&String> = outside
+                    .iter()
+                    .filter(|provider| {
+                        !owner_of
+                            .get(*provider)
+                            .is_some_and(|owner| outside.contains(owner))
+                    })
+                    .collect();
+                folded += outside.len() - expected.len();
+                expected.sort_by_key(|label| full_labels.iter().position(|l| l == *label));
+                let actual: Vec<String> = notices
+                    .iter()
+                    .map(|notice| {
+                        assert_eq!(notice.kind(), WarningKind::AssumedToExist);
+                        identity_label(notice.subject())
+                    })
+                    .collect();
+                assert_eq!(
+                    actual.iter().collect::<Vec<_>>(),
+                    expected,
+                    "kept {actual_kept:#?}"
+                );
+                order(selected, &[], &[], &target, &[]).unwrap_or_else(|error| {
+                    panic!("a kept part of an acyclic world orders: {error:?}")
+                });
+                kept_changes += actual_kept.len();
+                notices_named += actual.len();
+            }
+            println!(
+                "{scopes} scopes ({schema_scopes} schema scopes, {empty} empty), {kept_changes} kept changes, {notices_named} notices, {folded} members left to their table's notice"
+            );
+            assert!(schema_scopes >= 200, "only {schema_scopes} schema scopes");
+            assert!(empty >= 50, "only {empty} empty scopes");
+            assert!(notices_named >= 5000, "only {notices_named} notices");
+            assert!(folded >= 1000, "only {folded} folded members");
         }
 
         fn injected(kind: Kind, schema: usize, name: &str) -> Spec {
