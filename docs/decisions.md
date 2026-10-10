@@ -2086,3 +2086,55 @@ them is not a decision yet and does not belong here.
   and `docs/reference/model-files.md:253-269`. Remedy: the same
   sources, and `emit.rs` (`inherited_check`, `cloned_index`) for the
   emitter's dependence on the shape.
+
+## `partitioning-change-not-rebuilt`
+
+- **Decision** — whether to leave unscheduled any remedy for a table whose
+  partitioning strategy or key changes, or which becomes or stops being
+  partitioned. This entry decides only that deferral; whether to schedule a
+  remedy stays open as a separate decision, the operator's by weight at the
+  grade stated below.
+- **How things stand** — the diff reads such a table as changed
+  (`crates/core/src/ddl/change.rs`, `attrs_differ`), and the emitter's
+  table alter (`crates/core/src/ddl/emit/alter.rs`, `Alter::table`) emits
+  nothing for the change. The `emit` doc comment states it, and
+  `specs/ddl-generation/tasks.md` task 16 warns about it. The diff script
+  therefore does not bring the database to the model state for this class,
+  and a second diff against the database the script produced is not empty,
+  so `specs/ddl-generation/spec.md:42-43` (diff completeness and
+  idempotence) is unmet for it. The case is expressible only destructively.
+- **Why they stand that way** — PostgreSQL has no in-place form: no
+  `ALTER TABLE` makes a table partitioned, plain, or otherwise partitioned.
+  The only form is dropping and re-creating the table, and `DROP TABLE`
+  takes the partitions with their rows and the sequences the table owns,
+  and is refused while a foreign key references the table (checked on a
+  live PostgreSQL 17). The change set carries no Change for a partition
+  that did not change itself, so a rebuild must reach the partitions on its
+  own. A key that differs only in text, a column renamed through
+  `crates/core/src/editing/rename.rs` (the key remap around `:426-427`) or
+  an expression key spelled another way, would then trigger a destructive
+  rebuild. This revises, for this class and for these reasons, the
+  "rebuild with a warning" note in the "Context for later tasks" of commit
+  `9eb1221`. The options weighed: (a) a full table rebuild, which suppresses
+  the table's member changes, recurses into its partitions, re-owns its
+  sequences, and adds ordering edges and a table deferral — major; (b) a
+  narrow rebuild for a table with no partitions and no referrers, whose
+  predicate keeps growing (owned sequences, readers, row-type users,
+  renamed keys, expression keys) and which would still need this entry for
+  the remainder; (c) accept the limit and warn.
+- **Recommendation** — KEEP / defer. Nothing changes; no remedy is
+  scheduled. Task 16 warns on the case, and the round-trip family of task 17
+  excludes it explicitly, citing this entry; no fixture may depend on it
+  silently.
+- **Grade** — low for the deferral, because nothing changes: no code path
+  and no persisted shape. Scheduling any remedy is graded major and is the
+  operator's by weight: every remedy rebuilds the table, drops partition
+  rows, and changes the shape and ordering of the generated script.
+- **Where verified** — `crates/core/src/ddl/change.rs` (`attrs_differ`,
+  around `:1066-1069`); `crates/core/src/ddl/emit/alter.rs`
+  (`Alter::table`); `crates/core/src/ddl/emit.rs` (`emit` doc comment,
+  Partitions and Rebuilds); `crates/core/src/ddl/emit/tests/alter_and_drop.rs`
+  (`a_changed_partition_strategy_has_no_statement`);
+  `crates/core/src/ddl/order.rs` (`order` doc comment, Edges); the live
+  check on PostgreSQL 17; the operator-decision panel (lenses, synthesiser,
+  critic).

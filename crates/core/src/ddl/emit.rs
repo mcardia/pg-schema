@@ -1,6 +1,6 @@
 //! PostgreSQL 14+ DDL text for an ordered [`ChangeSet`]
 //! (`specs/ddl-generation/tasks.md` tasks 10 to 13: the CREATE forms of
-//! every entity kind).
+//! every entity kind; task 14: the ALTER and DROP forms of a diff script).
 
 use super::change::{Change, ChangeOp, ChangeSet};
 use crate::editing::{EntityKind, input_argument_types, is_bare_identifier};
@@ -14,27 +14,32 @@ use crate::model::{
 };
 use std::collections::{BTreeMap, HashSet};
 
+mod alter;
+
 /// The script of `changes`, the [`super::order`](fn@super::order)ed
-/// change set from some base to `target_schemas` and `target_extensions`:
-/// each change's statements in change order, each statement ended by `;`
-/// and a newline. An empty change set is an empty script.
+/// change set from `base_schemas` and `base_extensions` to `target_schemas`
+/// and `target_extensions`: each change's statements in change order, each
+/// statement ended by `;` and a newline. An empty change set is an empty
+/// script.
 ///
-/// A change carries only an identity, so what it creates is read from the
-/// target model, matched by name: an extension among `target_extensions`;
-/// a schema by its name; a table, view, materialized view, sequence, enum,
-/// domain, or composite within that schema; a column, constraint, trigger,
-/// or RLS policy within that table; an index within the table or
-/// materialized view holding it. A function or procedure is matched by its
-/// name and the identity's id, since the overloads of one name share it.
-/// Precondition, as for [`super::order`](fn@super::order): every change is
-/// one the diff of these models produced; a change whose entity the target
-/// does not hold emits nothing.
+/// A change carries only an identity, so what it creates or alters is read
+/// from the target model, matched by name: an extension among
+/// `target_extensions`; a schema by its name; a table, view, materialized
+/// view, sequence, enum, domain, or composite within that schema; a column,
+/// constraint, trigger, or RLS policy within that table; an index within
+/// the table or materialized view holding it. A function or procedure is
+/// matched by its name and the identity's id, since the overloads of one
+/// name share it. What an alter was and what a drop drops are read from
+/// the base model the same way, through the renames of the change set
+/// (Alters, Drops). Precondition, as for [`super::order`](fn@super::order):
+/// every change is one the diff of these models produced; a change whose
+/// entity a model it reads does not hold emits nothing.
 ///
-/// Rendered so far: the [`ChangeOp::Create`] of every kind, and the two
-/// statements of a deferred view or sequence create
-/// ([`ChangeSet::deferred_closings`]). The alter and drop forms and their
-/// closings are task 14's, and the warnings for what a statement cannot
-/// express task 16's.
+/// Rendered: the [`ChangeOp::Create`], [`ChangeOp::Alter`], and
+/// [`ChangeOp::Drop`] of every kind, and the two statements of every
+/// deferred change ([`ChangeSet::deferred_closings`]). The warnings for
+/// what a statement cannot express, and for what a rebuild destroys, are
+/// task 16's.
 ///
 /// A deferred change's opening is emitted at its own position, and its
 /// closing right after the change at [`super::DeferredClosing::after`],
@@ -317,26 +322,196 @@ use std::collections::{BTreeMap, HashSet};
 /// that exists fails. The dependency sits only in expression text, and no
 /// statement adds a column before an existing one. The limit is recorded
 /// (`docs/decisions.md`, `generated-column-forward-reference`).
+///
+/// Alters: one alter, its statements, each written only where the base
+/// and target entities differ: first `ALTER … RENAME TO` for a rename,
+/// naming the entity by its base name, then the in-place forms, then each
+/// comment that changes, as `COMMENT ON … IS NULL` when it is cleared. The
+/// base entity of an alter is the one [`super::order`](fn@super::order)
+/// matches: its `reconciled_from` for a rename, else the one of its name,
+/// and for a function or procedure the one of its `reconciled_from` id or
+/// else of the target's input argument types. The in-place forms:
+/// - a schema: `ALTER SCHEMA … RENAME TO`;
+/// - an extension: `ALTER EXTENSION … SET SCHEMA`, then `UPDATE TO` its
+///   version. Whether it is relocatable is its version's control file's,
+///   which no statement sets, so a change of it alone emits nothing;
+/// - a sequence: `ALTER SEQUENCE …` with each option that changed, in the
+///   order a create states them, then `SET LOGGED` or `SET UNLOGGED`
+///   (PostgreSQL 15+ syntax, emitted whenever the flag changes;
+///   PostgreSQL 14 rejects it), then `OWNED BY` its owning column or
+///   `NONE`, only where the base owner, renamed, is not the target's: an
+///   unchanged owner is not stated again. Deferred, the opening is
+///   everything but `OWNED BY`, the closing `OWNED BY`. PostgreSQL checks
+///   `MINVALUE` and `MAXVALUE` against the sequence's current value, which
+///   the model does not hold, so raising `MINVALUE` above it or lowering
+///   `MAXVALUE` below it fails, even on a sequence never used, whose current
+///   value is its base start; an identity's `SET MINVALUE` and `SET
+///   MAXVALUE` alike (column). Saying so is task 16's warning;
+/// - an enum: each label the target inserts among the base's, which it
+///   keeps in their order, as `ADD VALUE` after the label before it, or,
+///   first, before the first base label; else each label it replaces, in
+///   place, with one the base does not hold, as `RENAME VALUE`. PostgreSQL
+///   accepts a label added in a transaction but refuses its use there
+///   before the commit;
+/// - a domain: `SET DEFAULT (…)` or `DROP DEFAULT`, `SET NOT NULL` or `DROP
+///   NOT NULL`, then, its checks compared as a multiset, `DROP CONSTRAINT`
+///   for each check the target lacks, `VALIDATE CONSTRAINT` for each named
+///   check it holds as valid where the base held it not yet valid, and
+///   `ADD [CONSTRAINT name] CHECK (…) [NOT VALID]` for each one it adds;
+/// - a composite: `DROP ATTRIBUTE` for each attribute the target lacks,
+///   `ALTER ATTRIBUTE … TYPE … [COLLATE …]` for each one retyped, and `ADD
+///   ATTRIBUTE` for each one added, matched by name, while the target lists
+///   the kept attributes in their base order and the added ones after
+///   them, the one order `ADD ATTRIBUTE` can give;
+/// - a table: `SET LOGGED` or `SET UNLOGGED`; for a partition whose parent,
+///   bound, or default flag changes, `ALTER TABLE` its base parent
+///   `DETACH PARTITION`, then `ALTER TABLE` its target parent `ATTACH
+///   PARTITION` with the bound as stored; then `ENABLE` or `DISABLE ROW
+///   LEVEL SECURITY` and `FORCE` or `NO FORCE ROW LEVEL SECURITY`. A
+///   changed partition strategy or key has no statement, PostgreSQL making
+///   no table partitioned, or otherwise partitioned, in place; saying so is
+///   task 16's warning (`docs/decisions.md`,
+///   `partitioning-change-not-rebuilt`);
+/// - a column: `RENAME COLUMN`; then the removals, `DROP IDENTITY`, `DROP
+///   DEFAULT`, or `DROP EXPRESSION`; `DROP NOT NULL`; `TYPE` with its
+///   collation, where its type, renamed, or collation changes; `SET NOT
+///   NULL`; then `SET DEFAULT (…)`, `ADD GENERATED … AS IDENTITY (…)` as a
+///   create states it, or, for an identity that stays, `SET GENERATED` and
+///   `SET` each sequence option that changed, the options compared only
+///   where the sequence is typed as its column, as a create states them.
+///   `TYPE` states no `USING`, so a type with no implicit or assignment
+///   cast from the base's (`text` to `integer`) fails; and a default the
+///   column holds across the alter, the same or another expression, stays
+///   in place during `TYPE`, which fails where that default has no
+///   assignment cast to the new type, `USING` or not. `SET NOT NULL`, and a
+///   created column's `ADD COLUMN … NOT NULL` with no default, fail on a
+///   table holding a row whose column is null, which the model cannot see.
+///   Saying so is task 16's warning. A
+///   partitioned table's `SET DEFAULT`, and its `DROP DEFAULT` to no
+///   default, read `ALTER TABLE ONLY`, so that each partition keeps its
+///   own. A partition's column states what it holds of its own: `DROP NOT
+///   NULL` where its base parent's column is nullable, `SET NOT NULL`, and
+///   `SET DEFAULT (…)` or `DROP DEFAULT` between an expression and none,
+///   each where it changes; its name, type, collation, and generation come
+///   from its parent's, which PostgreSQL forbids changing on the partition
+///   and propagates from the parent's own alter. PostgreSQL refuses `DROP
+///   NOT NULL` with `ONLY` on a partitioned table that has partitions, so a
+///   parent's `DROP NOT NULL` also removes a partition's own `NOT NULL`,
+///   and a partition whose `NOT NULL` is unchanged in the model diverges
+///   from it, the script applying; saying so is task 16's warning;
+/// - a constraint: `RENAME CONSTRAINT`, then `VALIDATE CONSTRAINT` for a
+///   foreign key or check that only becomes valid, or `ALTER CONSTRAINT`
+///   with its deferrability, every part stated, for a foreign key whose
+///   deferrability alone changes, the one kind PostgreSQL 14–17 alter so,
+///   unless it is a partition's inherited check (Partitions);
+/// - an index: `ALTER INDEX … RENAME TO`, unless it is a partition's clone
+///   of its parent's (Partitions);
+/// - a trigger: `ALTER TRIGGER … ON … RENAME TO`, then `ALTER TABLE …
+///   ENABLE` or `DISABLE TRIGGER`, unless it is a partition's clone of its
+///   parent's (Partitions);
+/// - an RLS policy: `ALTER POLICY … RENAME TO`, then one `ALTER POLICY`
+///   with `TO` its roles, or `PUBLIC`, where they change as a multiset,
+///   and `USING (…)` and `WITH CHECK (…)` where each changes;
+/// - a view: `ALTER VIEW … RENAME TO`, then `CREATE OR REPLACE VIEW` with
+///   its options, query, and check option where any of them, its
+///   dependencies, or its number of columns changes, which replaces the
+///   view's options with the ones it states;
+/// - a materialized view: `ALTER MATERIALIZED VIEW … RENAME TO`, then
+///   `REFRESH MATERIALIZED VIEW [WITH NO DATA]` where it is populated, or
+///   no longer, by the alter;
+/// - a function or procedure: `ALTER FUNCTION` or `ALTER PROCEDURE`, named
+///   by its base signature, `RENAME TO`, then `CREATE OR REPLACE` with
+///   every attribute where any but its name or comment changes, which
+///   replaces each attribute with the one it states.
+///
+/// Rebuilds: an alter PostgreSQL 14–17 cannot make in place drops the base
+/// entity, named as it reads at that point, and creates the target one as a
+/// create does, comments included: an enum whose labels change otherwise;
+/// a domain whose base type, renamed, or collation changes, or that loses
+/// a check with no name; a composite whose attributes change their order;
+/// a column given a generated expression, or a new one, which PostgreSQL
+/// 14–16 cannot set (`DROP COLUMN` and `ADD COLUMN`, so the column moves to
+/// the end of its table and loses its data and what depends on it); a
+/// constraint whose definition changes otherwise, its columns and
+/// referenced table and columns renamed; an index whose definition changes,
+/// its columns renamed; a trigger whose definition changes beyond its name,
+/// enabled state, and comment; an RLS policy whose command or permissive
+/// flag changes, or that loses a clause, which `ALTER POLICY` cannot remove;
+/// a view whose columns, by name and type, renamed, are not the base's
+/// followed by new ones, since `CREATE OR REPLACE VIEW` can only append
+/// columns; a materialized view whose query, columns, or dependencies
+/// change, with each of its indexes, so that an index change of it emits
+/// nothing; a function whose return type or set flag, or a function or
+/// procedure whose arguments' modes, names, or types change, or that loses
+/// a default, none of which `CREATE OR REPLACE` accepts. A rebuild states
+/// no `CASCADE`, so it fails where another object depends on what it
+/// drops, and the rebuilt object's data and grants are lost; saying so is
+/// task 16's. [`super::order`](fn@super::order) puts the drops of a type's
+/// readers before an enum, domain, or composite rebuild, and before a
+/// composite attribute retyped in place, which PostgreSQL also refuses
+/// while a column uses the composite; a reader altered, not dropped, to
+/// stop using the type, such as a column retyped away from it, is not put
+/// before it, and the type's statement can then fail, which is task 16's
+/// warning too. Likewise, a column retyped in place while a view that
+/// reads it stands, altered or rebuilt but not dropped, fails (`cannot
+/// alter type of a column used by a view or rule`), since
+/// [`super::order`](fn@super::order) puts only the drops of a column's
+/// readers before its alter and a view's alter after it; saying so is task
+/// 16's warning. A deferred view alter opens, renamed, with `CREATE OR
+/// REPLACE VIEW` yielding the target's columns as placeholders, or, for a
+/// rebuild, with `DROP VIEW` and a placeholder `CREATE VIEW` of the
+/// target's columns; it closes with `CREATE OR REPLACE VIEW` with its query
+/// and its comments.
+///
+/// Renames: a reference the base entity holds is compared with the
+/// target's as it reads once the change set's renames have run — a
+/// renamed schema; table, view, materialized view, sequence, enum, domain,
+/// or composite; column of a table; or function — so that an entity whose
+/// only change is a renamed entity's new name emits nothing, PostgreSQL
+/// following a rename by OID: a foreign key's referenced table and
+/// columns, the columns of a key, index, or trigger's `UPDATE OF` list, a
+/// partition's parent, a sequence's owner, a trigger's function and
+/// constraint table, a view's dependencies, an extension's install schema,
+/// and every `dataType` naming a type of the base model. Text is not
+/// renamed: an expression, query, or body that names a renamed entity
+/// still differs, and is replaced or rebuilt. An alter's statements name
+/// its owner, and what its target entity references, by their target
+/// names, which [`super::order`](fn@super::order) puts after the renames
+/// that give them; a statement naming a base entity names it as it reads
+/// at its position in the script, each rename before it applied.
+///
+/// Drops: `DROP SCHEMA`, `DROP EXTENSION`, `DROP SEQUENCE`, `DROP TYPE` for
+/// an enum or composite, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW`, `DROP
+/// MATERIALIZED VIEW`, `DROP FUNCTION` and `DROP PROCEDURE` with their
+/// input argument types, `DROP INDEX`, `ALTER TABLE … DROP CONSTRAINT` and
+/// `DROP COLUMN`, `DROP TRIGGER … ON`, and `DROP POLICY … ON`, each named as
+/// it reads at its position in the script and none with `CASCADE`. The
+/// members of a dropped table or materialized view are dropped before it,
+/// as the change set orders them, since a later drop may wait on one, such
+/// as a function a trigger fires, except what PostgreSQL drops with
+/// something else:
+/// - a column of a dropped table, unless its type is one the change set
+///   drops, whose drop waits on it, since `DROP TABLE` removes the columns
+///   and a column may not be droppable alone (a partition key column, or
+///   one a generated column reads);
+/// - a sequence owned by a column the change set drops, which that column's
+///   drop, or its table's, removes;
+/// - a partition's inherited check, index clone, row-trigger clone, and
+///   column, which go with its parent's (Partitions).
+///
+/// A deferred view drop opens with `CREATE OR REPLACE VIEW` yielding its
+/// base columns as placeholders, so it no longer reads what it read, and
+/// closes with `DROP VIEW`; a deferred sequence drop is its closing alone.
 pub fn emit(
     changes: &ChangeSet,
+    base_schemas: &[SchemaModel],
+    base_extensions: &[Extension],
     target_schemas: &[SchemaModel],
     target_extensions: &[Extension],
 ) -> String {
     let all = changes.changes();
-    let target = Target {
-        schemas: target_schemas,
-        extensions: target_extensions,
-        created_tables: all
-            .iter()
-            .filter(|change| {
-                change.op() == ChangeOp::Create && change.identity().kind() == EntityKind::Table
-            })
-            .map(|change| {
-                let identity = change.identity();
-                (identity.schema().as_str(), identity.name().as_str())
-            })
-            .collect(),
-    };
+    let target = Target::of(all, target_schemas, target_extensions);
+    let base = alter::Base::new(all, base_schemas, base_extensions, &target);
     let mut deferred = vec![false; all.len()];
     let mut closings_after = vec![Vec::new(); all.len()];
     for closing in changes.deferred_closings() {
@@ -356,12 +531,37 @@ pub fn emit(
         } else {
             Part::Whole
         };
-        push(statements(change, &target, part));
+        push(statements(change, &target, &base, part, position));
         for &closed in &closings_after[position] {
-            push(statements(&all[closed], &target, Part::Closing));
+            push(statements(
+                &all[closed],
+                &target,
+                &base,
+                Part::Closing,
+                position + 1,
+            ));
         }
     }
     script
+}
+
+/// For each change, whether it alters an enum, domain, or composite so
+/// that a column still using the type makes it fail ([`emit`], Rebuilds),
+/// which [`super::order`](fn@super::order) puts after the drops of the
+/// type's readers.
+pub(super) fn reshaped_types(
+    changes: &[Change],
+    base_schemas: &[SchemaModel],
+    base_extensions: &[Extension],
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> Vec<bool> {
+    let target = Target::of(changes, target_schemas, target_extensions);
+    let base = alter::Base::new(changes, base_schemas, base_extensions, &target);
+    changes
+        .iter()
+        .map(|change| alter::reshapes_type(change, &target, &base))
+        .collect()
 }
 
 /// The target model a change's statements are read from ([`emit`]).
@@ -373,9 +573,28 @@ struct Target<'m> {
     created_tables: HashSet<(&'m str, &'m str)>,
 }
 
+impl<'m> Target<'m> {
+    fn of(changes: &'m [Change], schemas: &'m [SchemaModel], extensions: &'m [Extension]) -> Self {
+        Self {
+            schemas,
+            extensions,
+            created_tables: changes
+                .iter()
+                .filter(|change| {
+                    change.op() == ChangeOp::Create && change.identity().kind() == EntityKind::Table
+                })
+                .map(|change| {
+                    let identity = change.identity();
+                    (identity.schema().as_str(), identity.name().as_str())
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Which statements of a change to render ([`emit`]): all of them, or the
 /// opening or the closing of a deferred one. Only a view's and a
-/// sequence's create read it: [`super::order`](fn@super::order) defers
+/// sequence's changes read it: [`super::order`](fn@super::order) defers
 /// views and sequences alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -385,12 +604,26 @@ enum Part {
 }
 
 /// The statements of one change, or of its `part`, without their
-/// terminators ([`emit`]).
-fn statements(change: &Change, target: &Target, part: Part) -> Vec<String> {
-    let identity = change.identity();
-    if change.op() != ChangeOp::Create {
-        return Vec::new();
+/// terminators, written once the changes before position `at` have run
+/// ([`emit`]).
+fn statements(
+    change: &Change,
+    target: &Target,
+    base: &alter::Base,
+    part: Part,
+    at: usize,
+) -> Vec<String> {
+    match change.op() {
+        ChangeOp::Create if base.rebuilds_owner_of(change.identity()) => Vec::new(),
+        ChangeOp::Create => create_statements(change, target, part),
+        ChangeOp::Alter => alter::alter_statements(change, target, base, part, at),
+        ChangeOp::Drop => alter::drop_statements(change, base, part, at),
     }
+}
+
+/// The statements of a [`ChangeOp::Create`], or of its `part` ([`emit`]).
+fn create_statements(change: &Change, target: &Target, part: Part) -> Vec<String> {
+    let identity = change.identity();
     let named = identity.name();
     if identity.kind() == EntityKind::Extension {
         return target
@@ -1234,22 +1467,42 @@ fn create_index(schema: &SchemaModel, owner: &ObjectName, index: &Index) -> Stri
 fn create_view(schema: &SchemaModel, view: &View, part: Part) -> Vec<String> {
     let name = qualified(schema, view.name());
     if part == Part::Opening {
-        let placeholders: Vec<String> = view
-            .columns()
-            .iter()
-            .map(|column| {
-                format!(
-                    " NULL::{} AS {}",
-                    column.data_type().as_str(),
-                    quote_identifier(column.name().as_str())
-                )
-            })
-            .collect();
-        return vec![format!(
-            "CREATE VIEW {name} AS SELECT{}",
-            placeholders.join(",")
-        )];
+        let columns = view.columns().iter().map(|column| {
+            (
+                column.name().as_str(),
+                column.data_type().as_str().to_owned(),
+            )
+        });
+        return vec![placeholder_view("CREATE VIEW", &name, columns)];
     }
+    let verb = if part == Part::Closing {
+        "CREATE OR REPLACE VIEW"
+    } else {
+        "CREATE VIEW"
+    };
+    let mut statements = vec![view_statement(verb, &name, view)];
+    statements.extend(comment_on("VIEW", &name, view.comment()));
+    statements.extend(column_comments(&name, view.columns()));
+    statements
+}
+
+/// `verb name AS SELECT NULL::type AS column, …`: a view whose query reads
+/// nothing and yields `columns`, each a name and a type spelling ([`emit`],
+/// Views).
+fn placeholder_view<'c>(
+    verb: &str,
+    name: &str,
+    columns: impl Iterator<Item = (&'c str, String)>,
+) -> String {
+    let placeholders: Vec<String> = columns
+        .map(|(column, data_type)| format!(" NULL::{data_type} AS {}", quote_identifier(column)))
+        .collect();
+    format!("{verb} {name} AS SELECT{}", placeholders.join(","))
+}
+
+/// `verb name [WITH (…)] AS` the view's query and check option ([`emit`],
+/// Views).
+fn view_statement(verb: &str, name: &str, view: &View) -> String {
     let options: Vec<&str> = [
         (view.security_barrier(), "security_barrier=true"),
         (view.security_invoker(), "security_invoker=true"),
@@ -1267,18 +1520,10 @@ fn create_view(schema: &SchemaModel, view: &View, part: Part) -> Vec<String> {
         Some(CheckOption::Local) => " WITH LOCAL CHECK OPTION",
         Some(CheckOption::Cascaded) => " WITH CASCADED CHECK OPTION",
     };
-    let verb = if part == Part::Closing {
-        "CREATE OR REPLACE VIEW"
-    } else {
-        "CREATE VIEW"
-    };
-    let mut statements = vec![format!(
+    format!(
         "{verb} {name}{options} AS\n{}{check_option}",
         query(view.definition().as_str())
-    )];
-    statements.extend(comment_on("VIEW", &name, view.comment()));
-    statements.extend(column_comments(&name, view.columns()));
-    statements
+    )
 }
 
 fn create_materialized_view(schema: &SchemaModel, view: &MaterializedView) -> Vec<String> {
@@ -1319,6 +1564,19 @@ fn column_comments(relation: &str, columns: &[ViewColumn]) -> Vec<String> {
 /// ([`emit`], Routines).
 fn create_function(schema: &SchemaModel, function: &Function) -> Vec<String> {
     let name = qualified(schema, function.name());
+    let mut statements = vec![function_statement("CREATE FUNCTION", schema, function)];
+    statements.extend(comment_on(
+        "FUNCTION",
+        &signature(&name, function.arguments()),
+        function.comment(),
+    ));
+    statements
+}
+
+/// `verb name(arguments) RETURNS …` with every attribute, setting, and the
+/// body, as `pg_get_functiondef` writes it ([`emit`], Routines).
+fn function_statement(verb: &str, schema: &SchemaModel, function: &Function) -> String {
+    let name = qualified(schema, function.name());
     let arguments = function.arguments();
     let columns: Vec<String> = arguments
         .iter()
@@ -1333,7 +1591,7 @@ fn create_function(schema: &SchemaModel, function: &Function) -> Vec<String> {
         function.return_type().as_str().to_owned()
     };
     let mut statement = format!(
-        "CREATE FUNCTION {name}({}) RETURNS {returns} LANGUAGE {}",
+        "{verb} {name}({}) RETURNS {returns} LANGUAGE {}",
         argument_list(arguments),
         quote_identifier(function.language().as_str())
     );
@@ -1372,23 +1630,29 @@ fn create_function(schema: &SchemaModel, function: &Function) -> Vec<String> {
         function.source_code(),
         "function",
     ));
-    let mut statements = vec![statement];
-    statements.extend(comment_on(
-        "FUNCTION",
-        &signature(&name, arguments),
-        function.comment(),
-    ));
-    statements
+    statement
 }
 
 /// The procedure as `pg_get_functiondef` writes it, then its comment
 /// ([`emit`], Routines).
 fn create_procedure(schema: &SchemaModel, procedure: &Procedure) -> Vec<String> {
     let name = qualified(schema, procedure.name());
-    let arguments = procedure.arguments();
+    let mut statements = vec![procedure_statement("CREATE PROCEDURE", schema, procedure)];
+    statements.extend(comment_on(
+        "PROCEDURE",
+        &signature(&name, procedure.arguments()),
+        procedure.comment(),
+    ));
+    statements
+}
+
+/// `verb name(arguments)` with its attributes, settings, and body
+/// ([`emit`], Routines).
+fn procedure_statement(verb: &str, schema: &SchemaModel, procedure: &Procedure) -> String {
+    let name = qualified(schema, procedure.name());
     let mut statement = format!(
-        "CREATE PROCEDURE {name}({}) LANGUAGE {}",
-        argument_list(arguments),
+        "{verb} {name}({}) LANGUAGE {}",
+        argument_list(procedure.arguments()),
         quote_identifier(procedure.language().as_str())
     );
     statement.push_str(security(procedure.security()));
@@ -1398,13 +1662,7 @@ fn create_procedure(schema: &SchemaModel, procedure: &Procedure) -> Vec<String> 
         procedure.source_code(),
         "procedure",
     ));
-    let mut statements = vec![statement];
-    statements.extend(comment_on(
-        "PROCEDURE",
-        &signature(&name, arguments),
-        procedure.comment(),
-    ));
-    statements
+    statement
 }
 
 /// Every argument but the `table`-mode ones, separated by `, `.
@@ -1772,6 +2030,8 @@ mod tests {
         ViewColumn, Volatility,
     };
 
+    mod alter_and_drop;
+
     fn id(value: &str) -> EntityId {
         EntityId::new(value).unwrap()
     }
@@ -2132,7 +2392,7 @@ mod tests {
     /// The script of the ordered change set from `base` to `target`.
     fn script_between(base: &[SchemaModel], target: &[SchemaModel]) -> String {
         let ordered = order(diff(base, &[], target, &[]), base, &[], target, &[]).unwrap();
-        emit(&ordered, target, &[])
+        emit(&ordered, base, &[], target, &[])
     }
 
     /// The full-generation script of `target`.
@@ -2149,7 +2409,7 @@ mod tests {
             target,
             extensions,
         );
-        emit(&ordered.unwrap(), target, extensions)
+        emit(&ordered.unwrap(), &[], &[], target, extensions)
     }
 
     /// A schema holding the given sequences, types, and tables.
@@ -2323,7 +2583,7 @@ mod tests {
                 ),
             ),
         ];
-        // The table's comment changes too: an altered table lists nothing.
+        // The table's comment changes too: an altered table lists no column.
         let item = secured_table(
             "item",
             Some("now commented"),
@@ -2337,6 +2597,7 @@ mod tests {
             change.op() == ChangeOp::Alter && change.identity().kind() == EntityKind::Table
         }));
         insta::assert_snapshot!(script_between(&base, &target), @r#"
+        COMMENT ON TABLE app.item IS 'now commented';
         ALTER TABLE app.item ADD COLUMN code text COLLATE "C" NOT NULL DEFAULT (''::text);
         COMMENT ON COLUMN app.item.code IS 'Natural key';
         ALTER TABLE app.item ADD COLUMN n integer GENERATED BY DEFAULT AS IDENTITY (START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 CACHE 1 NO CYCLE);
@@ -2496,7 +2757,7 @@ mod tests {
         )];
         let ordered = order(diff(&[], &[], &schemas, &[]), &[], &[], &schemas, &[]).unwrap();
         assert_eq!(ordered.deferred_closings().len(), 1);
-        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @r"
+        insta::assert_snapshot!(emit(&ordered, &[], &[], &schemas, &[]), @r"
         CREATE SCHEMA IF NOT EXISTS app;
         CREATE SEQUENCE app.item_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
         COMMENT ON SEQUENCE app.item_id_seq IS 'Ids';
@@ -4041,7 +4302,7 @@ mod tests {
         )];
         let ordered = order(diff(&[], &[], &schemas, &[]), &[], &[], &schemas, &[]).unwrap();
         assert_eq!(ordered.deferred_closings().len(), 1);
-        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @r#"
+        insta::assert_snapshot!(emit(&ordered, &[], &[], &schemas, &[]), @r#"
         CREATE SCHEMA IF NOT EXISTS app;
         CREATE VIEW app."Item View" AS SELECT NULL::integer AS id, NULL::numeric(12,2) AS "Price";
         CREATE TABLE app.item (id integer, price numeric(12,2), "Snapshot" app."Item View");
@@ -4119,7 +4380,7 @@ mod tests {
         assert_eq!(closings.len(), 2);
         assert_eq!(closings[0].after(), closings[1].after());
         assert!(closings[0].change() < closings[1].change());
-        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @"
+        insta::assert_snapshot!(emit(&ordered, &[], &[], &schemas, &[]), @"
         CREATE SCHEMA IF NOT EXISTS app;
         CREATE VIEW app.a AS SELECT NULL::integer AS id;
         CREATE VIEW app.b AS SELECT NULL::integer AS id;
@@ -4871,27 +5132,6 @@ mod tests {
     }
 
     #[test]
-    fn alters_and_drops_emit_nothing_until_their_forms_land() {
-        let base = [
-            schema(
-                "app",
-                None,
-                vec![table("item", vec![column("id", "integer")])],
-            ),
-            schema("gone", None, vec![table("old", vec![column("x", "text")])]),
-        ];
-        let target = [schema(
-            "app",
-            Some("now commented"),
-            vec![table("item", vec![column("id", "bigint")])],
-        )];
-        let changes = diff(&base, &[], &target, &[]);
-        assert!(changes.changes().iter().any(|c| c.op() == ChangeOp::Alter));
-        assert!(changes.changes().iter().any(|c| c.op() == ChangeOp::Drop));
-        assert_eq!(script_between(&base, &target), "");
-    }
-
-    #[test]
     fn a_change_the_target_does_not_hold_emits_nothing() {
         let item = keyed_table(
             "item",
@@ -4952,7 +5192,7 @@ mod tests {
             table_member("trg_absent", "item", "absent", EntityKind::Trigger),
             table_member("trg_lost", "absent", "absent", EntityKind::Trigger),
         ]);
-        assert_eq!(emit(&routines_and_relations, &target, &[]), "");
+        assert_eq!(emit(&routines_and_relations, &[], &[], &target, &[]), "");
         let types_and_policies = ChangeSet::new(vec![
             member("seq_absent", "absent", EntityKind::Sequence),
             member("seq_v", "v", EntityKind::Sequence),
@@ -4963,7 +5203,7 @@ mod tests {
             table_member("pol_absent", "item", "absent", EntityKind::RlsPolicy),
             table_member("pol_lost", "absent", "absent", EntityKind::RlsPolicy),
         ]);
-        assert_eq!(emit(&types_and_policies, &target, &[]), "");
+        assert_eq!(emit(&types_and_policies, &[], &[], &target, &[]), "");
         let changes = ChangeSet::new(vec![
             missing(EntityIdentity::for_schema(id("sch_other"), name("other"))),
             missing(
@@ -5035,7 +5275,7 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        assert_eq!(emit(&changes, &target, &[]), "");
+        assert_eq!(emit(&changes, &[], &[], &target, &[]), "");
     }
 
     /// Deterministic worlds of schemas, tables, and columns whose every
@@ -7454,7 +7694,13 @@ mod tests {
         ) -> String {
             let changes = diff(base, base_extensions, target, target_extensions);
             let ordered = order(changes, base, base_extensions, target, target_extensions);
-            emit(&ordered.unwrap(), target, target_extensions)
+            emit(
+                &ordered.unwrap(),
+                base,
+                base_extensions,
+                target,
+                target_extensions,
+            )
         }
 
         #[test]

@@ -747,7 +747,7 @@ fn same_targets(base: &[Reference], target: &[Reference]) -> bool {
 /// Equal as multisets: the same elements, each as many times, in any
 /// order — for a list whose order PostgreSQL gives no meaning ([`diff`],
 /// Order-free lists).
-fn same_members<T: PartialEq>(base: &[T], target: &[T]) -> bool {
+pub(super) fn same_members<T: PartialEq>(base: &[T], target: &[T]) -> bool {
     let count = |list: &[T], item: &T| list.iter().filter(|other| *other == item).count();
     base.len() == target.len()
         && base
@@ -1262,7 +1262,7 @@ impl SchemaMember for Procedure {
 /// `ON DELETE SET NULL`/`SET DEFAULT` column list sorted, so that list
 /// compares as a multiset ([`Constraint`]'s `attrs_differ`); every other
 /// field compares as stored.
-fn comparable_kind(kind: &ConstraintKind) -> Cow<'_, ConstraintKind> {
+pub(super) fn comparable_kind(kind: &ConstraintKind) -> Cow<'_, ConstraintKind> {
     if !matches!(kind, ConstraintKind::ForeignKey { .. }) {
         return Cow::Borrowed(kind);
     }

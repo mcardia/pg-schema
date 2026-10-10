@@ -1,0 +1,2285 @@
+//! The [`ChangeOp::Alter`] and [`ChangeOp::Drop`] statements of
+//! [`super::emit`] (`specs/ddl-generation/tasks.md` task 14), read from the
+//! base model as well as the target one.
+
+use std::collections::{HashMap, HashSet};
+
+use super::{
+    Part, Target, add_column, add_constraint, cloned_index, cloned_trigger, create_composite,
+    create_domain, create_enum, create_function, create_index, create_materialized_view,
+    create_policy, create_procedure, create_trigger, create_view, function_statement, generation,
+    identifier_list, inherited_check, owning_column, partition_parent, placeholder_view,
+    procedure_statement, qualified, quote_identifier, quote_literal, referenced_relation,
+    signature, view_statement,
+};
+use crate::ddl::change::{Change, ChangeOp, EntityIdentity, comparable_kind, same_members};
+use crate::editing::{EntityKind, input_argument_types};
+use crate::model::{
+    Argument, Column, ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType,
+    Constraint, ConstraintKind, Deferrability, DomainCheckConstraint, DomainType, EnumType,
+    ExclusionElement, Extension, Function, IdentityGeneration, Index, IndexColumn,
+    MaterializedView, ObjectName, OperatorClass, Procedure, Reference, RlsPolicy, SchemaModel,
+    Sequence, Table, Trigger, View, ViewColumn,
+};
+
+/// Every rename of the change set has run: the names a comparison maps a
+/// base entity's references to ([`Renames`]).
+const FINAL: usize = usize::MAX;
+
+/// The base model and what the change set does to it, as the alter and
+/// drop statements read them ([`super::emit`], Alters and Drops).
+pub(super) struct Base<'m> {
+    schemas: &'m [SchemaModel],
+    extensions: &'m [Extension],
+    renames: Renames,
+    /// Each type of the base model by its `format_type()` spelling: its
+    /// schema and name.
+    types: HashMap<String, (&'m str, &'m str)>,
+    /// The type spellings, in the base model, of the types the change set
+    /// drops.
+    dropped_types: HashSet<String>,
+    /// `(schema, table, column)` of each column the change set drops, as
+    /// the drop addresses it.
+    dropped_columns: HashSet<(String, String, String)>,
+    /// `(schema, name)` of each table the change set drops.
+    dropped_tables: HashSet<(String, String)>,
+    /// `(schema, name)` of each materialized view the change set rebuilds,
+    /// as its alter addresses it.
+    rebuilt_views: HashSet<(String, String)>,
+}
+
+impl<'m> Base<'m> {
+    pub(super) fn new(
+        changes: &'m [Change],
+        schemas: &'m [SchemaModel],
+        extensions: &'m [Extension],
+        target: &Target<'m>,
+    ) -> Self {
+        let mut base = Self {
+            schemas,
+            extensions,
+            renames: Renames::of(changes),
+            types: HashMap::new(),
+            dropped_types: HashSet::new(),
+            dropped_columns: HashSet::new(),
+            dropped_tables: HashSet::new(),
+            rebuilt_views: HashSet::new(),
+        };
+        for schema in schemas {
+            let schema_name = schema.name().as_str();
+            let names = schema
+                .enum_types()
+                .iter()
+                .map(EnumType::name)
+                .chain(schema.domain_types().iter().map(DomainType::name))
+                .chain(schema.composite_types().iter().map(CompositeType::name))
+                .chain(schema.tables().iter().map(Table::name))
+                .chain(schema.views().iter().map(View::name))
+                .chain(
+                    schema
+                        .materialized_views()
+                        .iter()
+                        .map(MaterializedView::name),
+                );
+            for type_name in names {
+                base.types.insert(
+                    spelled(schema_name, type_name.as_str()),
+                    (schema_name, type_name.as_str()),
+                );
+            }
+        }
+        for change in changes {
+            let identity = change.identity();
+            let key = || {
+                (
+                    identity.schema().as_str().to_owned(),
+                    identity.name().as_str().to_owned(),
+                )
+            };
+            match (change.op(), identity.kind()) {
+                (ChangeOp::Drop, EntityKind::Column) => {
+                    if let Some(table) = identity.parent_table() {
+                        base.dropped_columns.insert((
+                            identity.schema().as_str().to_owned(),
+                            table.as_str().to_owned(),
+                            identity.name().as_str().to_owned(),
+                        ));
+                    }
+                }
+                (ChangeOp::Drop, kind) => {
+                    if kind == EntityKind::Table {
+                        base.dropped_tables.insert(key());
+                    }
+                    if let Some(schema) = base.schema(identity.schema().as_str()) {
+                        let is_type = matches!(
+                            kind,
+                            EntityKind::Enum
+                                | EntityKind::Domain
+                                | EntityKind::Composite
+                                | EntityKind::Table
+                                | EntityKind::View
+                                | EntityKind::MaterializedView
+                        );
+                        if is_type {
+                            let dropped = spelled(schema.name().as_str(), identity.name().as_str());
+                            base.dropped_types.insert(dropped);
+                        }
+                    }
+                }
+                (ChangeOp::Alter, EntityKind::MaterializedView) => {
+                    let pair = target
+                        .schemas
+                        .iter()
+                        .find(|schema| schema.name() == identity.schema())
+                        .and_then(|schema| {
+                            let view = schema
+                                .materialized_views()
+                                .iter()
+                                .find(|view| view.name() == identity.name())?;
+                            let was = base.schema_member(change, |s| s.materialized_views())?;
+                            Some((was, view))
+                        });
+                    if pair.is_some_and(|(was, view)| base.rebuilds_materialized_view(was, view)) {
+                        base.rebuilt_views.insert(key());
+                    }
+                }
+                _ => {}
+            }
+        }
+        base
+    }
+
+    /// Whether `identity` is an index of a materialized view the change set
+    /// rebuilds, which the rebuild creates ([`super::emit`], Alters).
+    pub(super) fn rebuilds_owner_of(&self, identity: &EntityIdentity) -> bool {
+        identity.kind() == EntityKind::Index
+            && identity.parent_table().is_some_and(|owner| {
+                self.rebuilt_views.contains(&(
+                    identity.schema().as_str().to_owned(),
+                    owner.as_str().to_owned(),
+                ))
+            })
+    }
+
+    /// The base schema a change addresses by `addressed`, its target name
+    /// when it is renamed.
+    fn schema(&self, addressed: &str) -> Option<&'m SchemaModel> {
+        self.schemas
+            .iter()
+            .find(|schema| self.renames.schema(schema.name().as_str(), FINAL) == addressed)
+    }
+
+    /// The base entity of a schema-scoped change: in the base schema it
+    /// addresses, the member named as its base entity is.
+    fn schema_member<T: Named>(
+        &self,
+        change: &Change,
+        members: impl Fn(&'m SchemaModel) -> &'m [T],
+    ) -> Option<&'m T> {
+        let schema = self.schema(change.identity().schema().as_str())?;
+        let named = base_name(change);
+        members(schema).iter().find(|member| member.name() == named)
+    }
+
+    /// The base table or materialized view a member change addresses, and
+    /// its schema.
+    fn owner<T: Named>(
+        &self,
+        identity: &EntityIdentity,
+        relations: impl Fn(&'m SchemaModel) -> &'m [T],
+    ) -> Option<(&'m SchemaModel, &'m T)> {
+        let schema = self.schema(identity.schema().as_str())?;
+        let addressed = identity.parent_table()?.as_str();
+        let owner = relations(schema).iter().find(|relation| {
+            self.renames
+                .relation(schema.name().as_str(), relation.name().as_str(), FINAL)
+                == addressed
+        })?;
+        Some((schema, owner))
+    }
+
+    /// Whether a materialized view alter has no in-place form: its query,
+    /// its columns' names or types, or what it reads changed ([`super::emit`],
+    /// Alters).
+    fn rebuilds_materialized_view(
+        &self,
+        base: &MaterializedView,
+        target: &MaterializedView,
+    ) -> bool {
+        base.definition() != target.definition()
+            || !self.same_view_columns(base.columns(), target.columns())
+            || !self.same_references(base.dependencies(), target.dependencies())
+    }
+
+    /// Whether a domain alter has no in-place form: its base type, renamed,
+    /// or its collation changes, or it loses a check with no name
+    /// ([`super::emit`], Rebuilds).
+    fn rebuilds_domain(&self, was: &DomainType, domain: &DomainType) -> bool {
+        let retyped = self.data_type(was.base_type().as_str(), FINAL)
+            != domain.base_type().as_str()
+            || was.collation() != domain.collation();
+        retyped
+            || domain_check_changes(was, domain)
+                .removed
+                .iter()
+                .any(|check| check.name().is_none())
+    }
+
+    /// Whether a kept composite attribute's type, renamed, or collation
+    /// changes ([`super::emit`], Alters).
+    fn retypes_attribute(&self, was: &CompositeAttribute, attribute: &CompositeAttribute) -> bool {
+        self.data_type(was.data_type().as_str(), FINAL) != attribute.data_type().as_str()
+            || was.collation() != attribute.collation()
+    }
+
+    /// Whether a composite alter is a rebuild or retypes a kept attribute,
+    /// either of which PostgreSQL refuses while a column uses the composite
+    /// (`cannot alter type … because column … uses it`).
+    fn reshapes_composite(&self, was: &CompositeType, composite: &CompositeType) -> bool {
+        !attributes_in_order(was, composite)
+            || was.attributes().iter().any(|old| {
+                composite
+                    .attributes()
+                    .iter()
+                    .find(|a| a.name() == old.name())
+                    .is_some_and(|attribute| self.retypes_attribute(old, attribute))
+            })
+    }
+
+    fn same_view_columns(&self, base: &[ViewColumn], target: &[ViewColumn]) -> bool {
+        base.len() == target.len()
+            && base
+                .iter()
+                .zip(target)
+                .all(|(was, column)| self.same_view_column(was, column))
+    }
+
+    fn same_view_column(&self, base: &ViewColumn, target: &ViewColumn) -> bool {
+        base.name() == target.name()
+            && self.data_type(base.data_type().as_str(), FINAL) == target.data_type().as_str()
+    }
+
+    /// Order-free, by qualified name with renames applied.
+    fn same_references(&self, base: &[Reference], target: &[Reference]) -> bool {
+        let base: Vec<String> = base.iter().map(|r| self.reference(r, FINAL)).collect();
+        let target: Vec<&str> = target.iter().map(Reference::qualified_name).collect();
+        same_members(
+            &base.iter().map(String::as_str).collect::<Vec<_>>(),
+            &target,
+        )
+    }
+
+    /// A base data type spelled as it reads once the renames before `at`
+    /// have run: the type the base model holds under it, renamed, with its
+    /// array suffix; any other spelling as it is.
+    fn data_type(&self, data_type: &str, at: usize) -> String {
+        let mut element = data_type;
+        while let Some(stripped) = element.strip_suffix("[]") {
+            element = stripped;
+        }
+        match self.types.get(element) {
+            Some(&(schema, type_name)) => format!(
+                "{}{}",
+                self.qualified_at(schema, type_name, at),
+                &data_type[element.len()..]
+            ),
+            None => data_type.to_owned(),
+        }
+    }
+
+    /// `schema.name` of a base object, quoted, as it reads once the renames
+    /// before `at` have run.
+    fn qualified_at(&self, schema: &str, object: &str, at: usize) -> String {
+        spelled(
+            self.renames.schema(schema, at),
+            self.renames.relation(schema, object, at),
+        )
+    }
+
+    /// A base reference's qualified name with the renames before `at`
+    /// applied: `schema.object` or `schema.table.column` of the base model;
+    /// any other name as it is.
+    fn reference(&self, reference: &Reference, at: usize) -> String {
+        let qualified_name = reference.qualified_name();
+        let Some((schema, rest)) = self.split_schema(qualified_name) else {
+            return qualified_name.to_owned();
+        };
+        let schema_name = schema.name().as_str();
+        let renamed_schema = self.renames.schema(schema_name, at);
+        let column = schema.tables().iter().find_map(|table| {
+            let column = rest
+                .strip_prefix(table.name().as_str())?
+                .strip_prefix('.')?;
+            let held = table.columns().iter().any(|c| c.name().as_str() == column);
+            held.then_some((table.name().as_str(), column))
+        });
+        if let Some((table, column)) = column {
+            return format!(
+                "{renamed_schema}.{}.{}",
+                self.renames.relation(schema_name, table, at),
+                self.renames.column(schema_name, table, column, at)
+            );
+        }
+        let object = if schema.functions().iter().any(|f| f.name().as_str() == rest) {
+            self.renames.function(schema_name, rest, at)
+        } else {
+            self.renames.relation(schema_name, rest, at)
+        };
+        format!("{renamed_schema}.{object}")
+    }
+
+    /// A base relation reference spelled `schema.relation`, quoted, as it
+    /// reads once the renames before `at` have run; for a relation the
+    /// base model does not hold, the name split at its first dot.
+    fn relation_at(&self, reference: &Reference, at: usize) -> String {
+        match self.split_schema(reference.qualified_name()) {
+            Some((schema, object)) => self.qualified_at(schema.name().as_str(), object, at),
+            None => referenced_relation(self.schemas, reference),
+        }
+    }
+
+    /// The base schema whose name, then a dot, opens `qualified_name`, the
+    /// longest such, and the rest of the name.
+    fn split_schema<'q>(&self, qualified_name: &'q str) -> Option<(&'m SchemaModel, &'q str)> {
+        self.schemas
+            .iter()
+            .filter_map(|schema| {
+                let rest = qualified_name
+                    .strip_prefix(schema.name().as_str())?
+                    .strip_prefix('.')?;
+                Some((schema, rest))
+            })
+            .max_by_key(|(schema, _)| schema.name().as_str().len())
+    }
+
+    /// A base column name of the table `table` of `schema`, renamed.
+    fn column(&self, schema: &str, table: &str, column: &str) -> String {
+        self.renames.column(schema, table, column, FINAL).to_owned()
+    }
+}
+
+/// An entity matched by name.
+trait Named {
+    fn name(&self) -> &ObjectName;
+}
+
+macro_rules! named {
+    ($($entity:ty),*) => {
+        $(impl Named for $entity {
+            fn name(&self) -> &ObjectName {
+                <$entity>::name(self)
+            }
+        })*
+    };
+}
+
+named!(
+    Sequence,
+    EnumType,
+    DomainType,
+    CompositeType,
+    Table,
+    View,
+    MaterializedView,
+    Column,
+    Constraint,
+    Index,
+    Trigger,
+    RlsPolicy,
+    Function,
+    Procedure
+);
+
+fn names<T: Named>(entities: &[T]) -> Vec<&ObjectName> {
+    entities.iter().map(Named::name).collect()
+}
+
+/// The name of a change's base entity: its `reconciled_from` for a
+/// rename, else its own.
+fn base_name(change: &Change) -> &ObjectName {
+    change
+        .reconciled_from()
+        .map_or(change.identity().name(), EntityIdentity::name)
+}
+
+/// `schema.object`, each identifier quoted as needed.
+fn spelled(schema: &str, object: &str) -> String {
+    format!("{}.{}", quote_identifier(schema), quote_identifier(object))
+}
+
+/// The renames a change set reconciles, keyed as its changes address
+/// them, each with the position of the change that renders it
+/// ([`super::emit`], Renames).
+#[derive(Default)]
+struct Renames {
+    /// Base name to target name.
+    schemas: HashMap<String, (String, usize)>,
+    /// `(target schema, base name)` to target name: tables, views,
+    /// materialized views, sequences, enums, domains, and composites.
+    relations: HashMap<(String, String), (String, usize)>,
+    /// `(target schema, target table, base name)` to target name.
+    columns: HashMap<(String, String, String), (String, usize)>,
+    /// `(target schema, base name)` to target name.
+    functions: HashMap<(String, String), (String, usize)>,
+}
+
+impl Renames {
+    fn of(changes: &[Change]) -> Self {
+        let mut renames = Self::default();
+        for (position, change) in changes.iter().enumerate() {
+            let Some(base) = change.reconciled_from() else {
+                continue;
+            };
+            let identity = change.identity();
+            let renamed = (identity.name().as_str().to_owned(), position);
+            let schema = identity.schema().as_str().to_owned();
+            let was = base.name().as_str().to_owned();
+            match identity.kind() {
+                EntityKind::Schema => {
+                    renames.schemas.insert(was, renamed);
+                }
+                EntityKind::Table
+                | EntityKind::View
+                | EntityKind::MaterializedView
+                | EntityKind::Sequence
+                | EntityKind::Enum
+                | EntityKind::Domain
+                | EntityKind::Composite => {
+                    renames.relations.insert((schema, was), renamed);
+                }
+                EntityKind::Column => {
+                    if let Some(table) = identity.parent_table() {
+                        let key = (schema, table.as_str().to_owned(), was);
+                        renames.columns.insert(key, renamed);
+                    }
+                }
+                EntityKind::Function => {
+                    renames.functions.insert((schema, was), renamed);
+                }
+                _ => {}
+            }
+        }
+        renames
+    }
+
+    /// The name `(target, position)` renames `base` to, if it has run
+    /// before `at`.
+    fn after<'n>(entry: Option<&'n (String, usize)>, base: &'n str, at: usize) -> &'n str {
+        match entry {
+            Some((target, position)) if *position < at => target,
+            _ => base,
+        }
+    }
+
+    fn schema<'n>(&'n self, base: &'n str, at: usize) -> &'n str {
+        Self::after(self.schemas.get(base), base, at)
+    }
+
+    /// A base relation or type `object` of the base schema `schema`.
+    fn relation<'n>(&'n self, schema: &str, object: &'n str, at: usize) -> &'n str {
+        let key = (self.schema(schema, FINAL).to_owned(), object.to_owned());
+        Self::after(self.relations.get(&key), object, at)
+    }
+
+    /// A base column of the base table `table` of the base schema `schema`.
+    fn column<'n>(&'n self, schema: &str, table: &str, column: &'n str, at: usize) -> &'n str {
+        let key = (
+            self.schema(schema, FINAL).to_owned(),
+            self.relation(schema, table, FINAL).to_owned(),
+            column.to_owned(),
+        );
+        Self::after(self.columns.get(&key), column, at)
+    }
+
+    fn function<'n>(&'n self, schema: &str, function: &'n str, at: usize) -> &'n str {
+        let key = (self.schema(schema, FINAL).to_owned(), function.to_owned());
+        Self::after(self.functions.get(&key), function, at)
+    }
+}
+
+/// `COMMENT ON` an object whose comment changes: the target's, or `NULL`
+/// to clear it ([`super::emit`], Alters).
+fn comment_change(
+    object_kind: &str,
+    object: &str,
+    base: Option<&str>,
+    target: Option<&str>,
+) -> Option<String> {
+    (base != target).then(|| {
+        let comment = target.map_or_else(|| "NULL".to_owned(), quote_literal);
+        format!("COMMENT ON {object_kind} {object} IS {comment}")
+    })
+}
+
+/// Whether `change` alters an enum, domain, or composite so that a column
+/// still using the type makes it fail: a rebuild, whose `DROP TYPE` or
+/// `DROP DOMAIN` PostgreSQL refuses while the type has dependents, or a
+/// composite attribute retyped in place ([`super::emit`], Rebuilds).
+pub(super) fn reshapes_type(change: &Change, target: &Target, base: &Base) -> bool {
+    let identity = change.identity();
+    if change.op() != ChangeOp::Alter {
+        return false;
+    }
+    let Some(schema) = target
+        .schemas
+        .iter()
+        .find(|schema| schema.name() == identity.schema())
+    else {
+        return false;
+    };
+    let alter = Alter {
+        change,
+        target,
+        base,
+        schema,
+        at: FINAL,
+    };
+    match identity.kind() {
+        EntityKind::Enum => alter
+            .pair(|s| s.enum_types())
+            .is_some_and(|(was, enum_type)| {
+                label_changes(was.values(), enum_type.values()).is_none()
+            }),
+        EntityKind::Domain => alter
+            .pair(|s| s.domain_types())
+            .is_some_and(|(was, domain)| base.rebuilds_domain(was, domain)),
+        EntityKind::Composite => alter
+            .pair(|s| s.composite_types())
+            .is_some_and(|(was, composite)| base.reshapes_composite(was, composite)),
+        _ => false,
+    }
+}
+
+/// The statements of an alter, or of its `part`, written once the changes
+/// before position `at` have run ([`super::emit`], Alters).
+pub(super) fn alter_statements(
+    change: &Change,
+    target: &Target,
+    base: &Base,
+    part: Part,
+    at: usize,
+) -> Vec<String> {
+    let identity = change.identity();
+    if identity.kind() == EntityKind::Extension {
+        let named = |extension: &&Extension| extension.name() == identity.name();
+        let pair = base
+            .extensions
+            .iter()
+            .find(named)
+            .zip(target.extensions.iter().find(named));
+        return pair
+            .map(|(was, extension)| alter_extension(base, was, extension))
+            .unwrap_or_default();
+    }
+    let Some(schema) = target
+        .schemas
+        .iter()
+        .find(|schema| schema.name() == identity.schema())
+    else {
+        return Vec::new();
+    };
+    let target_member = |name: &ObjectName| schema.tables().iter().find(|t| t.name() == name);
+    let alter = Alter {
+        change,
+        target,
+        base,
+        schema,
+        at,
+    };
+    match identity.kind() {
+        EntityKind::Schema => base
+            .schema(identity.schema().as_str())
+            .map(|was| alter.schema(was))
+            .unwrap_or_default(),
+        EntityKind::Sequence => alter
+            .pair(|s| s.sequences())
+            .map(|(was, sequence)| alter.sequence(was, sequence, part))
+            .unwrap_or_default(),
+        EntityKind::Enum => alter
+            .pair(|s| s.enum_types())
+            .map(|(was, enum_type)| alter.enum_type(was, enum_type))
+            .unwrap_or_default(),
+        EntityKind::Domain => alter
+            .pair(|s| s.domain_types())
+            .map(|(was, domain)| alter.domain(was, domain))
+            .unwrap_or_default(),
+        EntityKind::Composite => alter
+            .pair(|s| s.composite_types())
+            .map(|(was, composite)| alter.composite(was, composite))
+            .unwrap_or_default(),
+        EntityKind::Table => alter
+            .pair(|s| s.tables())
+            .map(|(was, table)| alter.table(was, table))
+            .unwrap_or_default(),
+        EntityKind::View => alter
+            .pair(|s| s.views())
+            .map(|(was, view)| alter.view(was, view, part))
+            .unwrap_or_default(),
+        EntityKind::MaterializedView => alter
+            .pair(|s| s.materialized_views())
+            .map(|(was, view)| alter.materialized_view(was, view))
+            .unwrap_or_default(),
+        EntityKind::Function => alter
+            .routine(|s| s.functions(), Function::id, Function::arguments)
+            .map(|(was, function)| alter.function(was, function))
+            .unwrap_or_default(),
+        EntityKind::Procedure => alter
+            .routine(|s| s.procedures(), Procedure::id, Procedure::arguments)
+            .map(|(was, procedure)| alter.procedure(was, procedure))
+            .unwrap_or_default(),
+        EntityKind::Column => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, column) = alter.member(table.columns(), |t: &Table| t.columns())?;
+                Some(alter.column(table, was, column))
+            })
+            .unwrap_or_default(),
+        EntityKind::Constraint => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, constraint) =
+                    alter.member(table.constraints(), |t: &Table| t.constraints())?;
+                Some(alter.constraint(table, was, constraint))
+            })
+            .unwrap_or_default(),
+        EntityKind::Index if base.rebuilds_owner_of(identity) => Vec::new(),
+        EntityKind::Index => identity
+            .parent_table()
+            .and_then(|owner| match target_member(owner) {
+                Some(table) => {
+                    let (was, index) = alter.member(table.indexes(), |t: &Table| t.indexes())?;
+                    if cloned_index(target.schemas, table, index) {
+                        return Some(Vec::new());
+                    }
+                    Some(alter.index(owner, was, index))
+                }
+                None => {
+                    let view = schema
+                        .materialized_views()
+                        .iter()
+                        .find(|view| view.name() == owner)?;
+                    let (was, index) =
+                        alter.member(view.indexes(), |v: &MaterializedView| v.indexes())?;
+                    Some(alter.index(owner, was, index))
+                }
+            })
+            .unwrap_or_default(),
+        EntityKind::Trigger => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, trigger) = alter.member(table.triggers(), |t: &Table| t.triggers())?;
+                Some(alter.trigger(table, was, trigger))
+            })
+            .unwrap_or_default(),
+        EntityKind::RlsPolicy => identity
+            .parent_table()
+            .and_then(target_member)
+            .and_then(|table| {
+                let (was, policy) =
+                    alter.member(table.rls_policies(), |t: &Table| t.rls_policies())?;
+                Some(alter.policy(table, was, policy))
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// An extension moved, updated, or recommented. Whether it is relocatable
+/// is its version's control file's, which no statement sets
+/// ([`super::emit`], Alters).
+fn alter_extension(base: &Base, was: &Extension, extension: &Extension) -> Vec<String> {
+    let name = quote_identifier(extension.name().as_str());
+    let mut statements = Vec::new();
+    let install_schema = extension.install_schema().qualified_name();
+    if base
+        .renames
+        .schema(was.install_schema().qualified_name(), FINAL)
+        != install_schema
+    {
+        statements.push(format!(
+            "ALTER EXTENSION {name} SET SCHEMA {}",
+            quote_identifier(install_schema)
+        ));
+    }
+    if was.version() != extension.version() {
+        statements.push(format!(
+            "ALTER EXTENSION {name} UPDATE TO {}",
+            quote_literal(extension.version().as_str())
+        ));
+    }
+    statements.extend(comment_change(
+        "EXTENSION",
+        &name,
+        was.comment(),
+        extension.comment(),
+    ));
+    statements
+}
+
+/// One alter and the models it reads ([`alter_statements`]).
+struct Alter<'a, 'm> {
+    change: &'a Change,
+    target: &'a Target<'m>,
+    base: &'a Base<'m>,
+    /// The target schema the change addresses.
+    schema: &'m SchemaModel,
+    at: usize,
+}
+
+impl<'m> Alter<'_, 'm> {
+    fn qualified(&self, name: &ObjectName) -> String {
+        qualified(self.schema, name)
+    }
+
+    /// The base and target entities of a schema-scoped alter.
+    fn pair<T: Named>(
+        &self,
+        members: impl Fn(&'m SchemaModel) -> &'m [T],
+    ) -> Option<(&'m T, &'m T)> {
+        let named = self.change.identity().name();
+        let entity = members(self.schema).iter().find(|m| m.name() == named)?;
+        Some((self.base.schema_member(self.change, members)?, entity))
+    }
+
+    /// The base and target routines of an alter: the target by its name
+    /// and id, the base by its `reconciled_from` id or by the target's
+    /// input argument types, the key the diff paired them by.
+    fn routine<T: Named>(
+        &self,
+        members: impl Fn(&'m SchemaModel) -> &'m [T],
+        id: impl Fn(&T) -> &crate::model::EntityId,
+        arguments: impl Fn(&T) -> &[Argument],
+    ) -> Option<(&'m T, &'m T)> {
+        let identity = self.change.identity();
+        let routine = members(self.schema)
+            .iter()
+            .find(|r| r.name() == identity.name() && id(r) == identity.id())?;
+        let base_schema = self.base.schema(identity.schema().as_str())?;
+        let was = members(base_schema)
+            .iter()
+            .find(|r| match self.change.reconciled_from() {
+                Some(from) => r.name() == from.name() && id(r) == from.id(),
+                None => {
+                    r.name() == identity.name()
+                        && input_argument_types(arguments(r))
+                            == input_argument_types(arguments(routine))
+                }
+            })?;
+        Some((was, routine))
+    }
+
+    /// The base and target members of a member alter; `of` lists a base
+    /// owner's members.
+    fn member<O: 'm, T: Named>(
+        &self,
+        targets: &'m [T],
+        of: impl Fn(&'m O) -> &'m [T],
+    ) -> Option<(&'m T, &'m T)>
+    where
+        Base<'m>: OwnerLookup<'m, O>,
+    {
+        let identity = self.change.identity();
+        let entity = targets.iter().find(|m| m.name() == identity.name())?;
+        let (_, owner) = OwnerLookup::<O>::owner_of(self.base, identity)?;
+        let named = base_name(self.change);
+        let was = of(owner).iter().find(|m| m.name() == named)?;
+        Some((was, entity))
+    }
+
+    fn schema(&self, was: &SchemaModel) -> Vec<String> {
+        let target = self.schema;
+        let name = quote_identifier(target.name().as_str());
+        let mut statements = Vec::new();
+        if was.name() != target.name() {
+            statements.push(format!(
+                "ALTER SCHEMA {} RENAME TO {name}",
+                quote_identifier(was.name().as_str())
+            ));
+        }
+        statements.extend(comment_change(
+            "SCHEMA",
+            &name,
+            was.comment(),
+            target.comment(),
+        ));
+        statements
+    }
+
+    /// `ALTER … RENAME TO` the target name, when the alter renames.
+    fn rename(&self, object_kind: &str, was: &ObjectName, name: &ObjectName) -> Option<String> {
+        (was != name).then(|| {
+            format!(
+                "ALTER {object_kind} {} RENAME TO {}",
+                self.qualified(was),
+                quote_identifier(name.as_str())
+            )
+        })
+    }
+
+    fn sequence(&self, was: &Sequence, sequence: &Sequence, part: Part) -> Vec<String> {
+        let name = self.qualified(sequence.name());
+        let mut statements = Vec::new();
+        if part != Part::Closing {
+            statements.extend(self.rename("SEQUENCE", was.name(), sequence.name()));
+            let mut options = Vec::new();
+            let data_type = sequence.data_type().as_str();
+            if self.base.data_type(was.data_type().as_str(), FINAL) != data_type {
+                options.push(format!("AS {data_type}"));
+            }
+            let numbered = [
+                ("START WITH", was.start_value(), sequence.start_value()),
+                ("INCREMENT BY", was.increment_by(), sequence.increment_by()),
+                ("MINVALUE", was.min_value(), sequence.min_value()),
+                ("MAXVALUE", was.max_value(), sequence.max_value()),
+                ("CACHE", was.cache_size(), sequence.cache_size()),
+            ];
+            for (option, before, after) in numbered {
+                if before != after {
+                    options.push(format!("{option} {after}"));
+                }
+            }
+            if was.cycle() != sequence.cycle() {
+                options.push(
+                    if sequence.cycle() {
+                        "CYCLE"
+                    } else {
+                        "NO CYCLE"
+                    }
+                    .to_owned(),
+                );
+            }
+            if !options.is_empty() {
+                statements.push(format!("ALTER SEQUENCE {name} {}", options.join(" ")));
+            }
+            if was.unlogged() != sequence.unlogged() {
+                let persistence = if sequence.unlogged() {
+                    "UNLOGGED"
+                } else {
+                    "LOGGED"
+                };
+                statements.push(format!("ALTER SEQUENCE {name} SET {persistence}"));
+            }
+            statements.extend(comment_change(
+                "SEQUENCE",
+                &name,
+                was.comment(),
+                sequence.comment(),
+            ));
+        }
+        let owner = was
+            .owned_by()
+            .map(|owner| self.base.reference(owner, FINAL));
+        if part != Part::Opening
+            && owner.as_deref() != sequence.owned_by().map(Reference::qualified_name)
+        {
+            let owner = sequence.owned_by().map_or_else(
+                || "NONE".to_owned(),
+                |owner| owning_column(self.target.schemas, owner),
+            );
+            statements.push(format!("ALTER SEQUENCE {name} OWNED BY {owner}"));
+        }
+        statements
+    }
+
+    fn enum_type(&self, was: &EnumType, enum_type: &EnumType) -> Vec<String> {
+        let name = self.qualified(enum_type.name());
+        let Some(label_changes) = label_changes(was.values(), enum_type.values()) else {
+            let mut statements = vec![format!("DROP TYPE {}", self.qualified(was.name()))];
+            statements.extend(create_enum(self.schema, enum_type));
+            return statements;
+        };
+        let mut statements: Vec<String> = self
+            .rename("TYPE", was.name(), enum_type.name())
+            .into_iter()
+            .collect();
+        statements.extend(
+            label_changes
+                .into_iter()
+                .map(|label_change| format!("ALTER TYPE {name} {label_change}")),
+        );
+        statements.extend(comment_change(
+            "TYPE",
+            &name,
+            was.comment(),
+            enum_type.comment(),
+        ));
+        statements
+    }
+
+    fn domain(&self, was: &DomainType, domain: &DomainType) -> Vec<String> {
+        let name = self.qualified(domain.name());
+        if self.base.rebuilds_domain(was, domain) {
+            let mut statements = vec![format!("DROP DOMAIN {}", self.qualified(was.name()))];
+            statements.extend(create_domain(self.schema, domain));
+            return statements;
+        }
+        let CheckChanges {
+            removed,
+            validated,
+            added,
+        } = domain_check_changes(was, domain);
+        let mut statements: Vec<String> = self
+            .rename("DOMAIN", was.name(), domain.name())
+            .into_iter()
+            .collect();
+        if was.default_expression() != domain.default_expression() {
+            statements.push(match domain.default_expression() {
+                Some(default) => format!("ALTER DOMAIN {name} SET DEFAULT ({default})"),
+                None => format!("ALTER DOMAIN {name} DROP DEFAULT"),
+            });
+        }
+        if was.not_null() != domain.not_null() {
+            let verb = if domain.not_null() { "SET" } else { "DROP" };
+            statements.push(format!("ALTER DOMAIN {name} {verb} NOT NULL"));
+        }
+        let check_name = |check: &DomainCheckConstraint| {
+            check
+                .name()
+                .map(|n| quote_identifier(n.as_str()))
+                .unwrap_or_default()
+        };
+        for check in removed {
+            statements.push(format!(
+                "ALTER DOMAIN {name} DROP CONSTRAINT {}",
+                check_name(check)
+            ));
+        }
+        for check in validated {
+            statements.push(format!(
+                "ALTER DOMAIN {name} VALIDATE CONSTRAINT {}",
+                check_name(check)
+            ));
+        }
+        for check in added {
+            let constraint = check
+                .name()
+                .map(|n| format!("CONSTRAINT {} ", quote_identifier(n.as_str())))
+                .unwrap_or_default();
+            let not_valid = if check.not_valid() { " NOT VALID" } else { "" };
+            statements.push(format!(
+                "ALTER DOMAIN {name} ADD {constraint}CHECK ({}){not_valid}",
+                check.expression()
+            ));
+        }
+        statements.extend(comment_change(
+            "DOMAIN",
+            &name,
+            was.comment(),
+            domain.comment(),
+        ));
+        statements
+    }
+
+    fn composite(&self, was: &CompositeType, composite: &CompositeType) -> Vec<String> {
+        let name = self.qualified(composite.name());
+        let attributes = composite.attributes();
+        let held = |attribute: &ObjectName| attributes.iter().any(|a| a.name() == attribute);
+        let (kept, added) = kept_and_added_attributes(was, composite);
+        if !attributes_in_order(was, composite) {
+            let mut statements = vec![format!("DROP TYPE {}", self.qualified(was.name()))];
+            statements.extend(create_composite(self.schema, composite));
+            return statements;
+        }
+        let mut statements: Vec<String> = self
+            .rename("TYPE", was.name(), composite.name())
+            .into_iter()
+            .collect();
+        let typed = |data_type: &str, collation: Option<&str>| match collation {
+            Some(collation) => format!("{data_type} COLLATE {}", quote_identifier(collation)),
+            None => data_type.to_owned(),
+        };
+        for dropped in was.attributes().iter().filter(|a| !held(a.name())) {
+            statements.push(format!(
+                "ALTER TYPE {name} DROP ATTRIBUTE {}",
+                quote_identifier(dropped.name().as_str())
+            ));
+        }
+        for old in &kept {
+            let Some(attribute) = attributes.iter().find(|a| a.name() == old.name()) else {
+                continue;
+            };
+            if self.base.retypes_attribute(old, attribute) {
+                statements.push(format!(
+                    "ALTER TYPE {name} ALTER ATTRIBUTE {} TYPE {}",
+                    quote_identifier(attribute.name().as_str()),
+                    typed(attribute.data_type().as_str(), attribute.collation())
+                ));
+            }
+        }
+        for attribute in &added {
+            statements.push(format!(
+                "ALTER TYPE {name} ADD ATTRIBUTE {} {}",
+                quote_identifier(attribute.name().as_str()),
+                typed(attribute.data_type().as_str(), attribute.collation())
+            ));
+        }
+        statements.extend(comment_change(
+            "TYPE",
+            &name,
+            was.comment(),
+            composite.comment(),
+        ));
+        for attribute in attributes {
+            let before = kept
+                .iter()
+                .find(|old| old.name() == attribute.name())
+                .and_then(|old| old.comment());
+            let commented = format!("{name}.{}", quote_identifier(attribute.name().as_str()));
+            statements.extend(comment_change(
+                "COLUMN",
+                &commented,
+                before,
+                attribute.comment(),
+            ));
+        }
+        statements
+    }
+
+    fn table(&self, was: &Table, table: &Table) -> Vec<String> {
+        let name = self.qualified(table.name());
+        let mut statements: Vec<String> = self
+            .rename("TABLE", was.name(), table.name())
+            .into_iter()
+            .collect();
+        if was.unlogged() != table.unlogged() {
+            let persistence = if table.unlogged() {
+                "UNLOGGED"
+            } else {
+                "LOGGED"
+            };
+            statements.push(format!("ALTER TABLE {name} SET {persistence}"));
+        }
+        let membership = |table: &Table| {
+            table
+                .partition_membership()
+                .map(|m| (m.bound().to_owned(), m.is_default()))
+        };
+        let was_parent = was.partition_of().map(|p| self.base.reference(p, FINAL));
+        let parent = table.partition_of().map(Reference::qualified_name);
+        if was_parent.as_deref() != parent || membership(was) != membership(table) {
+            if let Some(old) = was.partition_of() {
+                statements.push(format!(
+                    "ALTER TABLE {} DETACH PARTITION {name}",
+                    self.base.relation_at(old, self.at)
+                ));
+            }
+            if let Some(member) = table.partition_membership() {
+                statements.push(format!(
+                    "ALTER TABLE {} ATTACH PARTITION {name} {}",
+                    referenced_relation(self.target.schemas, member.parent()),
+                    member.bound()
+                ));
+            }
+        }
+        let (before, after) = (was.row_security(), table.row_security());
+        if before.enabled() != after.enabled() {
+            let verb = if after.enabled() { "ENABLE" } else { "DISABLE" };
+            statements.push(format!("ALTER TABLE {name} {verb} ROW LEVEL SECURITY"));
+        }
+        if before.forced() != after.forced() {
+            let verb = if after.forced() { "FORCE" } else { "NO FORCE" };
+            statements.push(format!("ALTER TABLE {name} {verb} ROW LEVEL SECURITY"));
+        }
+        statements.extend(comment_change(
+            "TABLE",
+            &name,
+            was.comment(),
+            table.comment(),
+        ));
+        statements
+    }
+
+    /// What a partition's column states of its own: `DROP NOT NULL` where
+    /// its base parent's column is nullable, the partition's own
+    /// constraint then, `SET NOT NULL`, and `SET` or `DROP DEFAULT`, each
+    /// where it changes; its default only between an expression and none
+    /// ([`super::emit`], Alters).
+    fn partition_column(&self, table_name: &str, was: &Column, column: &Column) -> Vec<String> {
+        let name = quote_identifier(column.name().as_str());
+        let alter = |action: &str| format!("ALTER TABLE {table_name} ALTER COLUMN {name} {action}");
+        let mut statements = Vec::new();
+        let parent_nullable = OwnerLookup::<Table>::owner_of(self.base, self.change.identity())
+            .and_then(|(_, owner)| partition_parent(self.base.schemas, owner))
+            .and_then(|parent| parent.columns().iter().find(|c| c.name() == was.name()))
+            .is_none_or(|inherited| !inherited.not_null());
+        if was.not_null() && !column.not_null() && parent_nullable {
+            statements.push(alter("DROP NOT NULL"));
+        }
+        if !was.not_null() && column.not_null() {
+            statements.push(alter("SET NOT NULL"));
+        }
+        match (was.generation_rule(), column.generation_rule()) {
+            (before, ColumnGenerationRule::DefaultExpression(expression))
+                if matches!(
+                    before,
+                    ColumnGenerationRule::None | ColumnGenerationRule::DefaultExpression(_)
+                ) && before != column.generation_rule() =>
+            {
+                statements.push(alter(&format!("SET DEFAULT ({expression})")));
+            }
+            (ColumnGenerationRule::DefaultExpression(_), ColumnGenerationRule::None) => {
+                statements.push(alter("DROP DEFAULT"));
+            }
+            _ => {}
+        }
+        statements
+    }
+
+    fn column(&self, table: &Table, was: &Column, column: &Column) -> Vec<String> {
+        let table_name = self.qualified(table.name());
+        let name = quote_identifier(column.name().as_str());
+        let commented = format!("{table_name}.{name}");
+        let comment = comment_change("COLUMN", &commented, was.comment(), column.comment());
+        if table.partition_membership().is_some() {
+            let mut statements = self.partition_column(&table_name, was, column);
+            statements.extend(comment);
+            return statements;
+        }
+        let (before, after) = (was.generation_rule(), column.generation_rule());
+        if matches!(after, ColumnGenerationRule::GeneratedExpression(_)) && before != after {
+            let mut statements = vec![format!(
+                "ALTER TABLE {table_name} DROP COLUMN {}",
+                quote_identifier(was.name().as_str())
+            )];
+            statements.extend(add_column(self.schema, table, column));
+            return statements;
+        }
+        let alter =
+            |action: String| format!("ALTER TABLE {table_name} ALTER COLUMN {name} {action}");
+        // A partitioned table's default is set or dropped on it alone, so
+        // that each partition keeps its own.
+        let only = if table.partitioning().is_some() {
+            "ONLY "
+        } else {
+            ""
+        };
+        let alter_default =
+            |action: String| format!("ALTER TABLE {only}{table_name} ALTER COLUMN {name} {action}");
+        let mut statements = Vec::new();
+        if was.name() != column.name() {
+            statements.push(format!(
+                "ALTER TABLE {table_name} RENAME COLUMN {} TO {name}",
+                quote_identifier(was.name().as_str())
+            ));
+        }
+        match (before, after) {
+            (ColumnGenerationRule::Identity(..), ColumnGenerationRule::Identity(..)) => {}
+            (ColumnGenerationRule::Identity(..), _) => {
+                statements.push(alter("DROP IDENTITY".to_owned()))
+            }
+            (
+                ColumnGenerationRule::DefaultExpression(_),
+                ColumnGenerationRule::DefaultExpression(_),
+            ) => {}
+            (ColumnGenerationRule::DefaultExpression(_), ColumnGenerationRule::None) => {
+                statements.push(alter_default("DROP DEFAULT".to_owned()));
+            }
+            (ColumnGenerationRule::DefaultExpression(_), _) => {
+                statements.push(alter("DROP DEFAULT".to_owned()));
+            }
+            (ColumnGenerationRule::GeneratedExpression(_), _) => {
+                statements.push(alter("DROP EXPRESSION".to_owned()));
+            }
+            (ColumnGenerationRule::None, _) => {}
+        }
+        if was.not_null() && !column.not_null() {
+            statements.push(alter("DROP NOT NULL".to_owned()));
+        }
+        let data_type = column.data_type().as_str();
+        if self.base.data_type(was.data_type().as_str(), FINAL) != data_type
+            || was.collation() != column.collation()
+        {
+            let collation = column
+                .collation()
+                .map(|collation| format!(" COLLATE {}", quote_identifier(collation)))
+                .unwrap_or_default();
+            statements.push(alter(format!("TYPE {data_type}{collation}")));
+        }
+        if !was.not_null() && column.not_null() {
+            statements.push(alter("SET NOT NULL".to_owned()));
+        }
+        match (before, after) {
+            (_, ColumnGenerationRule::DefaultExpression(expression)) if before != after => {
+                statements.push(alter_default(format!("SET DEFAULT ({expression})")));
+            }
+            (
+                ColumnGenerationRule::Identity(mode, sequence),
+                ColumnGenerationRule::Identity(new_mode, new_sequence),
+            ) => {
+                let mut actions = Vec::new();
+                if mode != new_mode {
+                    actions.push(format!("SET GENERATED {}", identity_mode(*new_mode)));
+                }
+                if new_sequence.data_type() == column.data_type() {
+                    let numbered = [
+                        (
+                            "START WITH",
+                            sequence.start_value(),
+                            new_sequence.start_value(),
+                        ),
+                        (
+                            "INCREMENT BY",
+                            sequence.increment_by(),
+                            new_sequence.increment_by(),
+                        ),
+                        ("MINVALUE", sequence.min_value(), new_sequence.min_value()),
+                        ("MAXVALUE", sequence.max_value(), new_sequence.max_value()),
+                        ("CACHE", sequence.cache_size(), new_sequence.cache_size()),
+                    ];
+                    for (option, old, new) in numbered {
+                        if old != new {
+                            actions.push(format!("SET {option} {new}"));
+                        }
+                    }
+                    if sequence.cycle() != new_sequence.cycle() {
+                        let cycle = if new_sequence.cycle() {
+                            "SET CYCLE"
+                        } else {
+                            "SET NO CYCLE"
+                        };
+                        actions.push(cycle.to_owned());
+                    }
+                }
+                if !actions.is_empty() {
+                    statements.push(alter(actions.join(" ")));
+                }
+            }
+            (_, ColumnGenerationRule::Identity(..)) => {
+                statements.push(alter(format!("ADD{}", generation(column))));
+            }
+            _ => {}
+        }
+        statements.extend(comment);
+        statements
+    }
+
+    fn constraint(&self, table: &Table, was: &Constraint, constraint: &Constraint) -> Vec<String> {
+        if inherited_check(self.target.schemas, table, constraint) {
+            return Vec::new();
+        }
+        let table_name = self.qualified(table.name());
+        let name = quote_identifier(constraint.name().as_str());
+        let kind = constraint.kind();
+        let mapped = self.mapped_kind(table.name().as_str(), was.kind());
+        let same = |base: &ConstraintKind| comparable_kind(base) == comparable_kind(kind);
+        let in_place = if same(&mapped) {
+            Some(None)
+        } else if not_valid(&mapped) == Some(true)
+            && not_valid(kind) == Some(false)
+            && same(&validated(&mapped))
+        {
+            Some(Some(format!(
+                "ALTER TABLE {table_name} VALIDATE CONSTRAINT {name}"
+            )))
+        } else {
+            match kind {
+                ConstraintKind::ForeignKey {
+                    deferrability: new, ..
+                } if same(&with_deferrability(&mapped, *new)) => Some(Some(format!(
+                    "ALTER TABLE {table_name} ALTER CONSTRAINT {name} {}",
+                    deferrability_clause(*new)
+                ))),
+                _ => None,
+            }
+        };
+        let Some(action) = in_place else {
+            return vec![
+                format!(
+                    "ALTER TABLE {table_name} DROP CONSTRAINT {}",
+                    quote_identifier(was.name().as_str())
+                ),
+                add_constraint(self.target.schemas, self.schema, table, constraint),
+            ];
+        };
+        let mut statements = Vec::new();
+        if was.name() != constraint.name() {
+            statements.push(format!(
+                "ALTER TABLE {table_name} RENAME CONSTRAINT {} TO {name}",
+                quote_identifier(was.name().as_str())
+            ));
+        }
+        statements.extend(action);
+        statements
+    }
+
+    /// A base constraint kind with every name a rename changes renamed: its
+    /// own table's columns, and a foreign key's referenced table and
+    /// columns ([`super::emit`], Renames).
+    fn mapped_kind(&self, table: &str, kind: &ConstraintKind) -> ConstraintKind {
+        let schema = self.change.identity().schema().as_str();
+        let base_schema = self
+            .base
+            .schema(schema)
+            .map_or(schema, |s| s.name().as_str());
+        let base_table = self
+            .base
+            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
+            .map_or(table, |(_, t)| t.name().as_str());
+        let own = |columns: &[String]| -> Vec<String> {
+            columns
+                .iter()
+                .map(|c| self.base.column(base_schema, base_table, c))
+                .collect()
+        };
+        let mut mapped = kind.clone();
+        match &mut mapped {
+            ConstraintKind::PrimaryKey {
+                columns, include, ..
+            } => {
+                *columns = own(columns);
+                *include = own(include);
+            }
+            ConstraintKind::Unique {
+                columns, include, ..
+            } => {
+                *columns = own(columns);
+                *include = own(include);
+            }
+            ConstraintKind::ForeignKey {
+                columns,
+                referenced_table,
+                referenced_columns,
+                on_delete,
+                ..
+            } => {
+                *columns = own(columns);
+                if let crate::model::DeleteAction::SetNull { columns: Some(set) }
+                | crate::model::DeleteAction::SetDefault { columns: Some(set) } = on_delete
+                {
+                    *set = own(set);
+                }
+                if let Some((referenced_schema, rest)) =
+                    self.base.split_schema(referenced_table.qualified_name())
+                {
+                    let referenced_schema = referenced_schema.name().as_str();
+                    *referenced_columns = referenced_columns
+                        .iter()
+                        .map(|c| self.base.column(referenced_schema, rest, c))
+                        .collect();
+                }
+                let renamed = self.base.reference(referenced_table, FINAL);
+                *referenced_table =
+                    Reference::new(renamed, false).expect("a renamed qualified name is non-blank");
+            }
+            ConstraintKind::Exclusion {
+                elements, include, ..
+            } => {
+                *include = own(include);
+                *elements = elements
+                    .iter()
+                    .map(|element| {
+                        ExclusionElement::new(
+                            self.mapped_target(element.target(), base_schema, base_table),
+                            element.operator_class().map(|class| {
+                                OperatorClass::new(
+                                    class,
+                                    element
+                                        .operator_class_parameters()
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                )
+                            }),
+                            element.sort_order(),
+                            element.nulls_order(),
+                            element.collation().map(str::to_owned),
+                            element.operator(),
+                        )
+                    })
+                    .collect();
+            }
+            ConstraintKind::Check(_) => {}
+        }
+        mapped
+    }
+
+    fn mapped_target(
+        &self,
+        target: &ColumnOrExpression,
+        schema: &str,
+        table: &str,
+    ) -> ColumnOrExpression {
+        match target {
+            ColumnOrExpression::Column(column) => {
+                ColumnOrExpression::Column(self.base.column(schema, table, column))
+            }
+            expression => expression.clone(),
+        }
+    }
+
+    fn index(&self, owner: &ObjectName, was: &Index, index: &Index) -> Vec<String> {
+        let schema = self.change.identity().schema().as_str();
+        let base_schema = self
+            .base
+            .schema(schema)
+            .map_or(schema, |s| s.name().as_str());
+        let base_owner = self
+            .base
+            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
+            .map_or(owner.as_str(), |(_, t)| t.name().as_str());
+        let columns: Vec<IndexColumn> = was
+            .columns()
+            .iter()
+            .map(|column| {
+                IndexColumn::new(
+                    self.mapped_target(column.target(), base_schema, base_owner),
+                    column.operator_class().map(|class| {
+                        OperatorClass::new(
+                            class,
+                            column
+                                .operator_class_parameters()
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
+                    }),
+                    column.sort_order(),
+                    column.nulls_order(),
+                    column.collation().map(str::to_owned),
+                )
+            })
+            .collect();
+        let include: Vec<String> = was
+            .include()
+            .iter()
+            .map(|c| self.base.column(base_schema, base_owner, c))
+            .collect();
+        let same = was.unique() == index.unique()
+            && was.method() == index.method()
+            && columns == index.columns()
+            && include == index.include()
+            && was.nulls_not_distinct() == index.nulls_not_distinct()
+            && was.predicate() == index.predicate();
+        if same {
+            return self
+                .rename("INDEX", was.name(), index.name())
+                .into_iter()
+                .collect();
+        }
+        vec![
+            format!("DROP INDEX {}", self.qualified(was.name())),
+            create_index(self.schema, owner, index),
+        ]
+    }
+
+    fn trigger(&self, table: &Table, was: &Trigger, trigger: &Trigger) -> Vec<String> {
+        if cloned_trigger(self.target.schemas, table, trigger) {
+            return Vec::new();
+        }
+        let table_name = self.qualified(table.name());
+        let name = quote_identifier(trigger.name().as_str());
+        let schema = self.change.identity().schema().as_str();
+        let base_schema = self
+            .base
+            .schema(schema)
+            .map_or(schema, |s| s.name().as_str());
+        let base_table = self
+            .base
+            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
+            .map_or(table.name().as_str(), |(_, t)| t.name().as_str());
+        let columns = was.columns().map(|columns| {
+            columns
+                .iter()
+                .map(|c| self.base.column(base_schema, base_table, c))
+                .collect::<Vec<_>>()
+        });
+        let same_columns = match (&columns, trigger.columns()) {
+            (Some(base), Some(target)) => same_members(base, target),
+            (base, target) => base.as_deref() == target,
+        };
+        let constraint_table = was
+            .constraint_table()
+            .map(|r| self.base.reference(r, FINAL));
+        let redefined = was.timing() != trigger.timing()
+            || !same_members(was.events(), trigger.events())
+            || was.level() != trigger.level()
+            || self.base.reference(was.function(), FINAL) != trigger.function().qualified_name()
+            || was.arguments() != trigger.arguments()
+            || !same_columns
+            || was.when_expression() != trigger.when_expression()
+            || was.old_transition_table_name() != trigger.old_transition_table_name()
+            || was.new_transition_table_name() != trigger.new_transition_table_name()
+            || was.is_constraint_trigger() != trigger.is_constraint_trigger()
+            || was.deferrable() != trigger.deferrable()
+            || was.initially_deferred() != trigger.initially_deferred()
+            || constraint_table.as_deref()
+                != trigger.constraint_table().map(Reference::qualified_name);
+        if redefined {
+            let mut statements = vec![format!(
+                "DROP TRIGGER {} ON {table_name}",
+                quote_identifier(was.name().as_str())
+            )];
+            statements.extend(create_trigger(
+                self.target.schemas,
+                self.schema,
+                table,
+                trigger,
+            ));
+            return statements;
+        }
+        let mut statements = Vec::new();
+        if was.name() != trigger.name() {
+            statements.push(format!(
+                "ALTER TRIGGER {} ON {table_name} RENAME TO {name}",
+                quote_identifier(was.name().as_str())
+            ));
+        }
+        if was.enabled() != trigger.enabled() {
+            let verb = if trigger.enabled() {
+                "ENABLE"
+            } else {
+                "DISABLE"
+            };
+            statements.push(format!("ALTER TABLE {table_name} {verb} TRIGGER {name}"));
+        }
+        let commented = format!("{name} ON {table_name}");
+        statements.extend(comment_change(
+            "TRIGGER",
+            &commented,
+            was.comment(),
+            trigger.comment(),
+        ));
+        statements
+    }
+
+    fn policy(&self, table: &Table, was: &RlsPolicy, policy: &RlsPolicy) -> Vec<String> {
+        let table_name = self.qualified(table.name());
+        let name = quote_identifier(policy.name().as_str());
+        let cleared =
+            |before: Option<&str>, after: Option<&str>| before.is_some() && after.is_none();
+        if was.permissive() != policy.permissive()
+            || was.command() != policy.command()
+            || cleared(was.using_expression(), policy.using_expression())
+            || cleared(was.with_check_expression(), policy.with_check_expression())
+        {
+            let mut statements = vec![format!(
+                "DROP POLICY {} ON {table_name}",
+                quote_identifier(was.name().as_str())
+            )];
+            statements.extend(create_policy(self.schema, table, policy));
+            return statements;
+        }
+        let mut statements = Vec::new();
+        if was.name() != policy.name() {
+            statements.push(format!(
+                "ALTER POLICY {} ON {table_name} RENAME TO {name}",
+                quote_identifier(was.name().as_str())
+            ));
+        }
+        let mut clauses = String::new();
+        if !same_members(was.roles(), policy.roles()) {
+            let roles = if policy.roles().is_empty() {
+                "PUBLIC".to_owned()
+            } else {
+                identifier_list(policy.roles())
+            };
+            clauses.push_str(&format!(" TO {roles}"));
+        }
+        if let Some(using) = policy
+            .using_expression()
+            .filter(|_| was.using_expression() != policy.using_expression())
+        {
+            clauses.push_str(&format!(" USING ({using})"));
+        }
+        if let Some(check) = policy
+            .with_check_expression()
+            .filter(|_| was.with_check_expression() != policy.with_check_expression())
+        {
+            clauses.push_str(&format!(" WITH CHECK ({check})"));
+        }
+        if !clauses.is_empty() {
+            statements.push(format!("ALTER POLICY {name} ON {table_name}{clauses}"));
+        }
+        let commented = format!("{name} ON {table_name}");
+        statements.extend(comment_change(
+            "POLICY",
+            &commented,
+            was.comment(),
+            policy.comment(),
+        ));
+        statements
+    }
+
+    fn view(&self, was: &View, view: &View, part: Part) -> Vec<String> {
+        let name = self.qualified(view.name());
+        let columns = view.columns();
+        let kept = was.columns().len() <= columns.len()
+            && was
+                .columns()
+                .iter()
+                .zip(columns)
+                .all(|(old, column)| self.base.same_view_column(old, column));
+        let placeholders = || {
+            columns
+                .iter()
+                .map(|c| (c.name().as_str(), c.data_type().as_str().to_owned()))
+        };
+        if !kept {
+            let dropped = format!("DROP VIEW {}", self.qualified(was.name()));
+            return match part {
+                Part::Opening => vec![
+                    dropped,
+                    placeholder_view("CREATE VIEW", &name, placeholders()),
+                ],
+                Part::Closing => create_view(self.schema, view, Part::Closing),
+                Part::Whole => {
+                    let mut statements = vec![dropped];
+                    statements.extend(create_view(self.schema, view, Part::Whole));
+                    statements
+                }
+            };
+        }
+        let mut statements = Vec::new();
+        if part != Part::Closing {
+            statements.extend(self.rename("VIEW", was.name(), view.name()));
+        }
+        if part == Part::Opening {
+            statements.push(placeholder_view(
+                "CREATE OR REPLACE VIEW",
+                &name,
+                placeholders(),
+            ));
+            return statements;
+        }
+        let replaced = part == Part::Closing
+            || was.definition() != view.definition()
+            || was.check_option() != view.check_option()
+            || was.security_barrier() != view.security_barrier()
+            || was.security_invoker() != view.security_invoker()
+            || was.columns().len() != columns.len()
+            || !self
+                .base
+                .same_references(was.dependencies(), view.dependencies());
+        if replaced {
+            statements.push(view_statement("CREATE OR REPLACE VIEW", &name, view));
+        }
+        statements.extend(self.view_comments(
+            "VIEW",
+            &name,
+            (was.comment(), view.comment()),
+            was.columns(),
+            columns,
+        ));
+        statements
+    }
+
+    /// The comment changes of a view or materialized view `name` and of its
+    /// columns, matched by name.
+    fn view_comments(
+        &self,
+        object_kind: &str,
+        name: &str,
+        comments: (Option<&str>, Option<&str>),
+        before: &[ViewColumn],
+        after: &[ViewColumn],
+    ) -> Vec<String> {
+        let mut statements: Vec<String> = comment_change(object_kind, name, comments.0, comments.1)
+            .into_iter()
+            .collect();
+        for column in after {
+            let old = before
+                .iter()
+                .find(|old| old.name() == column.name())
+                .and_then(ViewColumn::comment);
+            let commented = format!("{name}.{}", quote_identifier(column.name().as_str()));
+            statements.extend(comment_change("COLUMN", &commented, old, column.comment()));
+        }
+        statements
+    }
+
+    fn materialized_view(&self, was: &MaterializedView, view: &MaterializedView) -> Vec<String> {
+        let name = self.qualified(view.name());
+        if self.base.rebuilds_materialized_view(was, view) {
+            let mut statements = vec![format!(
+                "DROP MATERIALIZED VIEW {}",
+                self.qualified(was.name())
+            )];
+            statements.extend(create_materialized_view(self.schema, view));
+            statements.extend(
+                view.indexes()
+                    .iter()
+                    .map(|index| create_index(self.schema, view.name(), index)),
+            );
+            return statements;
+        }
+        let mut statements: Vec<String> = self
+            .rename("MATERIALIZED VIEW", was.name(), view.name())
+            .into_iter()
+            .collect();
+        if was.populated() != view.populated() {
+            let data = if view.populated() {
+                ""
+            } else {
+                " WITH NO DATA"
+            };
+            statements.push(format!("REFRESH MATERIALIZED VIEW {name}{data}"));
+        }
+        statements.extend(self.view_comments(
+            "MATERIALIZED VIEW",
+            &name,
+            (was.comment(), view.comment()),
+            was.columns(),
+            view.columns(),
+        ));
+        statements
+    }
+
+    /// `schema.name(input types)` of a base routine, its types spelled as
+    /// they read at this alter.
+    fn base_signature(&self, was: &ObjectName, arguments: &[Argument]) -> String {
+        let types: Vec<String> = input_argument_types(arguments)
+            .into_iter()
+            .map(|t| self.base.data_type(t, self.at))
+            .collect();
+        format!("{}({})", self.qualified(was), types.join(", "))
+    }
+
+    /// Whether `CREATE OR REPLACE` can turn the base routine's arguments
+    /// into the target's: the same modes, names, and types, in order, and
+    /// no default removed ([`super::emit`], Alters).
+    fn replaceable(&self, before: &[Argument], after: &[Argument]) -> bool {
+        before.len() == after.len()
+            && before.iter().zip(after).all(|(old, new)| {
+                old.mode() == new.mode()
+                    && old.name() == new.name()
+                    && self.base.data_type(old.data_type().as_str(), FINAL)
+                        == new.data_type().as_str()
+                    && (old.default_expression().is_none() || new.default_expression().is_some())
+            })
+    }
+
+    fn function(&self, was: &Function, function: &Function) -> Vec<String> {
+        let replaceable = self.replaceable(was.arguments(), function.arguments())
+            && self.base.data_type(was.return_type().as_str(), FINAL)
+                == function.return_type().as_str()
+            && was.returns_set() == function.returns_set();
+        let old_signature = self.base_signature(was.name(), was.arguments());
+        if !replaceable {
+            let mut statements = vec![format!("DROP FUNCTION {old_signature}")];
+            statements.extend(create_function(self.schema, function));
+            return statements;
+        }
+        let mut statements = Vec::new();
+        if was.name() != function.name() {
+            statements.push(format!(
+                "ALTER FUNCTION {old_signature} RENAME TO {}",
+                quote_identifier(function.name().as_str())
+            ));
+        }
+        let redefined = new_defaults(was.arguments(), function.arguments())
+            || was.language() != function.language()
+            || was.volatility() != function.volatility()
+            || was.security() != function.security()
+            || !same_members(was.config_parameters(), function.config_parameters())
+            || was.strict() != function.strict()
+            || was.parallel_safety() != function.parallel_safety()
+            || was.leakproof() != function.leakproof()
+            || was.estimated_cost() != function.estimated_cost()
+            || was.estimated_rows() != function.estimated_rows()
+            || was.source_code() != function.source_code();
+        if redefined {
+            statements.push(function_statement(
+                "CREATE OR REPLACE FUNCTION",
+                self.schema,
+                function,
+            ));
+        }
+        let name = self.qualified(function.name());
+        statements.extend(comment_change(
+            "FUNCTION",
+            &signature(&name, function.arguments()),
+            was.comment(),
+            function.comment(),
+        ));
+        statements
+    }
+
+    fn procedure(&self, was: &Procedure, procedure: &Procedure) -> Vec<String> {
+        let old_signature = self.base_signature(was.name(), was.arguments());
+        if !self.replaceable(was.arguments(), procedure.arguments()) {
+            let mut statements = vec![format!("DROP PROCEDURE {old_signature}")];
+            statements.extend(create_procedure(self.schema, procedure));
+            return statements;
+        }
+        let mut statements = Vec::new();
+        if was.name() != procedure.name() {
+            statements.push(format!(
+                "ALTER PROCEDURE {old_signature} RENAME TO {}",
+                quote_identifier(procedure.name().as_str())
+            ));
+        }
+        let redefined = new_defaults(was.arguments(), procedure.arguments())
+            || was.language() != procedure.language()
+            || was.security() != procedure.security()
+            || !same_members(was.config_parameters(), procedure.config_parameters())
+            || was.source_code() != procedure.source_code();
+        if redefined {
+            statements.push(procedure_statement(
+                "CREATE OR REPLACE PROCEDURE",
+                self.schema,
+                procedure,
+            ));
+        }
+        let name = self.qualified(procedure.name());
+        statements.extend(comment_change(
+            "PROCEDURE",
+            &signature(&name, procedure.arguments()),
+            was.comment(),
+            procedure.comment(),
+        ));
+        statements
+    }
+}
+
+/// Whether a replaceable routine's argument defaults change, the one part
+/// of its arguments [`Alter::replaceable`] leaves to compare.
+fn new_defaults(before: &[Argument], after: &[Argument]) -> bool {
+    before
+        .iter()
+        .zip(after)
+        .any(|(old, new)| old.default_expression() != new.default_expression())
+}
+
+/// The base owner — table or materialized view — a member change
+/// addresses.
+trait OwnerLookup<'m, O> {
+    fn owner_of(&self, identity: &EntityIdentity) -> Option<(&'m SchemaModel, &'m O)>;
+}
+
+impl<'m> OwnerLookup<'m, Table> for Base<'m> {
+    fn owner_of(&self, identity: &EntityIdentity) -> Option<(&'m SchemaModel, &'m Table)> {
+        self.owner(identity, |schema: &'m SchemaModel| schema.tables())
+    }
+}
+
+impl<'m> OwnerLookup<'m, MaterializedView> for Base<'m> {
+    fn owner_of(
+        &self,
+        identity: &EntityIdentity,
+    ) -> Option<(&'m SchemaModel, &'m MaterializedView)> {
+        self.owner(identity, |schema: &'m SchemaModel| {
+            schema.materialized_views()
+        })
+    }
+}
+
+/// A composite's base attributes the target keeps, by name, in their base
+/// order, and the target's attributes the base lacks ([`super::emit`],
+/// Alters).
+fn kept_and_added_attributes<'c>(
+    was: &'c CompositeType,
+    composite: &'c CompositeType,
+) -> (Vec<&'c CompositeAttribute>, Vec<&'c CompositeAttribute>) {
+    let held = |attribute: &ObjectName, attributes: &[CompositeAttribute]| {
+        attributes.iter().any(|a| a.name() == attribute)
+    };
+    let kept = was
+        .attributes()
+        .iter()
+        .filter(|a| held(a.name(), composite.attributes()))
+        .collect();
+    let added = composite
+        .attributes()
+        .iter()
+        .filter(|a| !held(a.name(), was.attributes()))
+        .collect();
+    (kept, added)
+}
+
+/// Whether the target lists a composite's kept attributes in their base
+/// order and its added ones after them, the one order `ADD ATTRIBUTE` can
+/// give; otherwise the composite is rebuilt ([`super::emit`], Rebuilds).
+fn attributes_in_order(was: &CompositeType, composite: &CompositeType) -> bool {
+    let (kept, added) = kept_and_added_attributes(was, composite);
+    kept.iter()
+        .chain(&added)
+        .map(|a| a.name())
+        .eq(composite.attributes().iter().map(CompositeAttribute::name))
+}
+
+/// A domain's checks matched as a multiset ([`domain_check_changes`]).
+struct CheckChanges<'d> {
+    /// The base's checks the target lacks.
+    removed: Vec<&'d DomainCheckConstraint>,
+    /// The base's `NOT VALID` named checks the target holds alike but valid.
+    validated: Vec<&'d DomainCheckConstraint>,
+    /// The target's checks the base lacks.
+    added: Vec<&'d DomainCheckConstraint>,
+}
+
+/// How a domain's checks change, matched as a multiset ([`super::emit`],
+/// Alters).
+fn domain_check_changes<'d>(was: &'d DomainType, domain: &'d DomainType) -> CheckChanges<'d> {
+    let mut removed: Vec<&DomainCheckConstraint> = was.check_constraints().iter().collect();
+    let mut added = Vec::new();
+    for check in domain.check_constraints() {
+        match removed.iter().position(|kept| *kept == check) {
+            Some(position) => {
+                removed.remove(position);
+            }
+            None => added.push(check),
+        }
+    }
+    let mut validated = Vec::new();
+    added.retain(|check| {
+        let pending = removed.iter().position(|old| {
+            old.name().is_some()
+                && old.name() == check.name()
+                && old.expression() == check.expression()
+                && old.not_valid()
+                && !check.not_valid()
+        });
+        match pending {
+            Some(position) => {
+                validated.push(removed.remove(position));
+                false
+            }
+            None => true,
+        }
+    });
+    CheckChanges {
+        removed,
+        validated,
+        added,
+    }
+}
+
+/// The `ADD VALUE` or `RENAME VALUE` actions that turn the base labels
+/// into the target's, none when they are equal; `None` when the enum is
+/// rebuilt ([`super::emit`], Alters and Rebuilds).
+fn label_changes(base: &[String], target: &[String]) -> Option<Vec<String>> {
+    if base == target {
+        return Some(Vec::new());
+    }
+    added_labels(base, target).or_else(|| renamed_labels(base, target))
+}
+
+/// `ADD VALUE` for each label the target inserts among the base's, which
+/// it keeps in their order: after the label before it, or, first, before
+/// the first base label; `None` when the target does not keep them so
+/// ([`super::emit`], Alters).
+fn added_labels(base: &[String], target: &[String]) -> Option<Vec<String>> {
+    let mut kept = base.iter().peekable();
+    let mut statements = Vec::new();
+    for (position, label) in target.iter().enumerate() {
+        if kept.peek() == Some(&label) {
+            kept.next();
+            continue;
+        }
+        if base.contains(label) {
+            return None;
+        }
+        let neighbour = match (position.checked_sub(1), base.first()) {
+            (Some(before), _) => format!(" AFTER {}", quote_literal(&target[before])),
+            (None, Some(first)) => format!(" BEFORE {}", quote_literal(first)),
+            (None, None) => String::new(),
+        };
+        statements.push(format!("ADD VALUE {}{neighbour}", quote_literal(label)));
+    }
+    kept.peek().is_none().then_some(statements)
+}
+
+/// `RENAME VALUE` for each position whose label the target replaces with
+/// one the base does not hold; `None` when the lists differ otherwise
+/// ([`super::emit`], Alters).
+fn renamed_labels(base: &[String], target: &[String]) -> Option<Vec<String>> {
+    if base.len() != target.len() {
+        return None;
+    }
+    let mut statements = Vec::new();
+    for (old, new) in base.iter().zip(target) {
+        if old == new {
+            continue;
+        }
+        if target.contains(old) || base.contains(new) {
+            return None;
+        }
+        statements.push(format!(
+            "RENAME VALUE {} TO {}",
+            quote_literal(old),
+            quote_literal(new)
+        ));
+    }
+    Some(statements)
+}
+
+fn identity_mode(mode: IdentityGeneration) -> &'static str {
+    match mode {
+        IdentityGeneration::Always => "ALWAYS",
+        IdentityGeneration::ByDefault => "BY DEFAULT",
+    }
+}
+
+/// A foreign key's or check's `NOT VALID`; `None` for any other kind.
+fn not_valid(kind: &ConstraintKind) -> Option<bool> {
+    match kind {
+        ConstraintKind::ForeignKey { not_valid, .. } => Some(*not_valid),
+        ConstraintKind::Check(details) => Some(details.not_valid()),
+        _ => None,
+    }
+}
+
+/// `kind` validated: a foreign key's or check's `NOT VALID` cleared.
+fn validated(kind: &ConstraintKind) -> ConstraintKind {
+    let mut validated = kind.clone();
+    match &mut validated {
+        ConstraintKind::ForeignKey { not_valid, .. } => *not_valid = false,
+        ConstraintKind::Check(details) => {
+            *details = crate::model::CheckConstraintDetails::new(
+                details.expression(),
+                false,
+                details.no_inherit(),
+            )
+            .expect("a stored check expression is non-blank");
+        }
+        _ => {}
+    }
+    validated
+}
+
+/// `kind` with a foreign key's deferrability set to `new`, the one
+/// deferrability PostgreSQL 14–17 alter in place.
+fn with_deferrability(kind: &ConstraintKind, new: Deferrability) -> ConstraintKind {
+    let mut changed = kind.clone();
+    if let ConstraintKind::ForeignKey { deferrability, .. } = &mut changed {
+        *deferrability = new;
+    }
+    changed
+}
+
+/// `ALTER CONSTRAINT`'s clause, every part stated.
+fn deferrability_clause(deferrability: Deferrability) -> &'static str {
+    match deferrability {
+        Deferrability::NotDeferrable => "NOT DEFERRABLE",
+        Deferrability::Deferrable {
+            initially_deferred: false,
+        } => "DEFERRABLE INITIALLY IMMEDIATE",
+        Deferrability::Deferrable {
+            initially_deferred: true,
+        } => "DEFERRABLE INITIALLY DEFERRED",
+    }
+}
+
+/// The statements of a drop, or of its `part`, written once the changes
+/// before position `at` have run ([`super::emit`], Drops).
+pub(super) fn drop_statements(change: &Change, base: &Base, part: Part, at: usize) -> Vec<String> {
+    let identity = change.identity();
+    let named = identity.name();
+    if identity.kind() == EntityKind::Extension {
+        return base
+            .extensions
+            .iter()
+            .find(|extension| extension.name() == named)
+            .map(|extension| {
+                vec![format!(
+                    "DROP EXTENSION {}",
+                    quote_identifier(extension.name().as_str())
+                )]
+            })
+            .unwrap_or_default();
+    }
+    let Some(schema) = base.schema(identity.schema().as_str()) else {
+        return Vec::new();
+    };
+    let schema_name = schema.name().as_str();
+    let object = |object_kind: &str| {
+        vec![format!(
+            "DROP {object_kind} {}",
+            base.qualified_at(schema_name, named.as_str(), at)
+        )]
+    };
+    let held = |names: &[&ObjectName]| names.contains(&named);
+    match identity.kind() {
+        EntityKind::Schema => vec![format!(
+            "DROP SCHEMA {}",
+            quote_identifier(base.renames.schema(schema_name, at))
+        )],
+        EntityKind::Sequence => schema
+            .sequences()
+            .iter()
+            .find(|sequence| sequence.name() == named)
+            .filter(|sequence| part != Part::Opening && !owner_dropped(base, sequence))
+            .map(|_| object("SEQUENCE"))
+            .unwrap_or_default(),
+        EntityKind::Enum if held(&names(schema.enum_types())) => object("TYPE"),
+        EntityKind::Composite if held(&names(schema.composite_types())) => object("TYPE"),
+        EntityKind::Domain if held(&names(schema.domain_types())) => object("DOMAIN"),
+        EntityKind::Table if held(&names(schema.tables())) => object("TABLE"),
+        EntityKind::MaterializedView if held(&names(schema.materialized_views())) => {
+            object("MATERIALIZED VIEW")
+        }
+        EntityKind::View => schema
+            .views()
+            .iter()
+            .find(|view| view.name() == named)
+            .map(|view| match part {
+                Part::Opening => {
+                    let columns = view.columns().iter().map(|c| {
+                        (
+                            c.name().as_str(),
+                            base.data_type(c.data_type().as_str(), at),
+                        )
+                    });
+                    vec![placeholder_view(
+                        "CREATE OR REPLACE VIEW",
+                        &base.qualified_at(schema_name, named.as_str(), at),
+                        columns,
+                    )]
+                }
+                Part::Closing | Part::Whole => object("VIEW"),
+            })
+            .unwrap_or_default(),
+        EntityKind::Function => schema
+            .functions()
+            .iter()
+            .find(|function| function.name() == named && function.id() == identity.id())
+            .map(|function| {
+                drop_routine(
+                    base,
+                    "FUNCTION",
+                    schema_name,
+                    function.name(),
+                    function.arguments(),
+                    at,
+                )
+            })
+            .unwrap_or_default(),
+        EntityKind::Procedure => schema
+            .procedures()
+            .iter()
+            .find(|procedure| procedure.name() == named && procedure.id() == identity.id())
+            .map(|procedure| {
+                drop_routine(
+                    base,
+                    "PROCEDURE",
+                    schema_name,
+                    procedure.name(),
+                    procedure.arguments(),
+                    at,
+                )
+            })
+            .unwrap_or_default(),
+        EntityKind::Index => drop_index(base, identity, schema_name, at),
+        EntityKind::Column
+        | EntityKind::Constraint
+        | EntityKind::Trigger
+        | EntityKind::RlsPolicy => drop_table_member(base, identity, at).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the change set drops the column a sequence is owned by, which
+/// drops the sequence with it, whether that column's drop or its table's
+/// renders it ([`super::emit`], Drops).
+fn owner_dropped(base: &Base, sequence: &Sequence) -> bool {
+    let Some(owner) = sequence.owned_by() else {
+        return false;
+    };
+    let renamed = base.reference(owner, FINAL);
+    let Some((schema, rest)) = renamed.split_once('.') else {
+        return false;
+    };
+    let Some((table, column)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    base.dropped_columns
+        .contains(&(schema.to_owned(), table.to_owned(), column.to_owned()))
+}
+
+fn drop_routine(
+    base: &Base,
+    object_kind: &str,
+    schema: &str,
+    name: &ObjectName,
+    arguments: &[Argument],
+    at: usize,
+) -> Vec<String> {
+    let types: Vec<String> = input_argument_types(arguments)
+        .into_iter()
+        .map(|t| base.data_type(t, at))
+        .collect();
+    vec![format!(
+        "DROP {object_kind} {}({})",
+        base.qualified_at(schema, name.as_str(), at),
+        types.join(", ")
+    )]
+}
+
+/// `DROP INDEX`, unless it is a partition's clone of its parent's, which
+/// PostgreSQL drops with the parent's ([`super::emit`], Drops).
+fn drop_index(base: &Base, identity: &EntityIdentity, schema: &str, at: usize) -> Vec<String> {
+    let named = identity.name();
+    let index = match OwnerLookup::<Table>::owner_of(base, identity) {
+        Some((_, table)) => {
+            let index = table.indexes().iter().find(|i| i.name() == named);
+            if index.is_some_and(|index| cloned_index(base.schemas, table, index)) {
+                return Vec::new();
+            }
+            index
+        }
+        None => OwnerLookup::<MaterializedView>::owner_of(base, identity)
+            .and_then(|(_, view)| view.indexes().iter().find(|i| i.name() == named)),
+    };
+    index
+        .map(|index| {
+            vec![format!(
+                "DROP INDEX {}",
+                spelled(base.renames.schema(schema, at), index.name().as_str())
+            )]
+        })
+        .unwrap_or_default()
+}
+
+/// The drop of a column, constraint, trigger, or policy of a table, unless
+/// PostgreSQL removes it with what the partition takes it from, or, for a
+/// column of a table the change set drops, nothing waits on it
+/// ([`super::emit`], Drops).
+fn drop_table_member(base: &Base, identity: &EntityIdentity, at: usize) -> Option<Vec<String>> {
+    let (schema, table) = OwnerLookup::<Table>::owner_of(base, identity)?;
+    let schema_name = schema.name().as_str();
+    let table_name = base.qualified_at(schema_name, table.name().as_str(), at);
+    let named = identity.name();
+    let name = quote_identifier(named.as_str());
+    match identity.kind() {
+        EntityKind::Column => {
+            let column = table.columns().iter().find(|c| c.name() == named)?;
+            if table.partition_membership().is_some() {
+                return None;
+            }
+            let table_dropped = base.dropped_tables.contains(&(
+                identity.schema().as_str().to_owned(),
+                table.name().as_str().to_owned(),
+            ));
+            let mut element = column.data_type().as_str();
+            while let Some(stripped) = element.strip_suffix("[]") {
+                element = stripped;
+            }
+            if table_dropped && !base.dropped_types.contains(element) {
+                return None;
+            }
+            Some(vec![format!("ALTER TABLE {table_name} DROP COLUMN {name}")])
+        }
+        EntityKind::Constraint => {
+            let constraint = table.constraints().iter().find(|c| c.name() == named)?;
+            if inherited_check(base.schemas, table, constraint) {
+                return None;
+            }
+            Some(vec![format!(
+                "ALTER TABLE {table_name} DROP CONSTRAINT {name}"
+            )])
+        }
+        EntityKind::Trigger => {
+            let trigger = table.triggers().iter().find(|t| t.name() == named)?;
+            if cloned_trigger(base.schemas, table, trigger) {
+                return None;
+            }
+            Some(vec![format!("DROP TRIGGER {name} ON {table_name}")])
+        }
+        EntityKind::RlsPolicy => {
+            table.rls_policies().iter().find(|p| p.name() == named)?;
+            Some(vec![format!("DROP POLICY {name} ON {table_name}")])
+        }
+        _ => None,
+    }
+}

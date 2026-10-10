@@ -7,7 +7,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use thiserror::Error;
 
 use super::change::{Change, ChangeOp, ChangeSet, EntityIdentity};
-use super::emit::quote_identifier;
+use super::emit::{quote_identifier, reshaped_types};
 use crate::editing::{EntityKind, input_argument_types};
 use crate::model::{
     ConstraintKind, DataType, EntityId, Extension, Index, ObjectName, Reference, SchemaModel, Table,
@@ -112,13 +112,18 @@ impl DeferredClosing {
 /// entity needed when that is a column, constraint, index, function, view,
 /// or materialized view, whose alter may change what a reader sees (a
 /// column retyped, a key rebuilt, a routine replaced, a view's columns
-/// changed) and so fails while the reader stands. No drop orders against
-/// the alter of a schema, extension, table, sequence, enum, domain, or
-/// composite: there an edge would make a cycle of a schema comment, a
-/// table's row security, or an enum value changed beside a view altered to
-/// stop reading a dropped table or column. A composite whose attribute is
-/// retyped while a dropped column still uses it is left to task 14's
-/// rebuild.
+/// changed) and so fails while the reader stands; and when it is an enum,
+/// domain, or composite whose alter [`super::emit`](fn@super::emit) makes
+/// a rebuild, or a composite whose alter retypes an attribute, which
+/// PostgreSQL refuses while a column uses the type. No drop orders against
+/// any other alter of a schema, extension, table, sequence, enum, domain,
+/// or composite: there an edge would make a cycle of a schema comment, a
+/// table's row security, or an enum value added beside a view altered to
+/// stop reading a dropped table or column. A reader altered, not dropped,
+/// to stop using such a type — a column retyped away from it — draws no
+/// edge, since a reader whose alter keeps the type follows the type's: its
+/// alter can come after the type's and fail ([`super::emit`](fn@super::emit),
+/// Rebuilds).
 ///
 /// A drop or alter — the base entity of a renamed one's being its
 /// [`Change::reconciled_from`] — also precedes every other create or alter
@@ -226,7 +231,14 @@ pub fn order(
     let renames = Renames::of(changes.changes());
     let base = Side::of(base_schemas, base_extensions, &renames);
     let target = Side::of(target_schemas, target_extensions, &Renames::default());
-    let dependencies = dependencies(changes.changes(), &base, &target);
+    let reshaped_types = reshaped_types(
+        changes.changes(),
+        base_schemas,
+        base_extensions,
+        target_schemas,
+        target_extensions,
+    );
+    let dependencies = dependencies(changes.changes(), &base, &target, &reshaped_types);
     let (positions, closings) = sequence(changes.changes(), &dependencies)?;
     Ok(changes.reordered(&positions, closings))
 }
@@ -446,8 +458,15 @@ fn cyclic(left: &[usize], edges: &HashSet<(usize, usize)>) -> Vec<usize> {
 }
 
 /// Every `(before, after)` pair of change statements ([`order`], Edges and
-/// Deferral), whichever changes are deferred.
-fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependency> {
+/// Deferral), whichever changes are deferred; `reshaped_types` tells, for
+/// each change, whether it alters a type so that a column still using it
+/// makes it fail.
+fn dependencies(
+    changes: &[Change],
+    base: &Side,
+    target: &Side,
+    reshaped_types: &[bool],
+) -> Vec<Dependency> {
     let targets: Vec<Vec<usize>> = changes
         .iter()
         .map(|change| match change.op() {
@@ -479,7 +498,10 @@ fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependenc
         for &entity in entities {
             match change.op() {
                 ChangeOp::Drop => dropped[entity].push(position),
-                ChangeOp::Alter if reshapes_for_readers(base.entities[entity].address.kind) => {
+                ChangeOp::Alter
+                    if reshaped_types[position]
+                        || reshapes_for_readers(base.entities[entity].address.kind) =>
+                {
                     reshaped[entity].push(position);
                 }
                 ChangeOp::Create | ChangeOp::Alter => {}
@@ -564,7 +586,7 @@ fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependenc
 /// Whether an alter of an entity of `kind` can change what a reader of it
 /// sees — a column's type, a key rebuilt, a routine replaced, a view's
 /// columns — so that a reader still in place makes it fail ([`order`],
-/// Edges).
+/// Edges). A type's alter does so only as `reshaped_types` tells.
 fn reshapes_for_readers(kind: EntityKind) -> bool {
     matches!(
         kind,

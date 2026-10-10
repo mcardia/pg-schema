@@ -5,9 +5,9 @@
 //! drop+add ambiguity [`Warning`]s; [`order`](fn@order) sorts it topologically over
 //! the cross-reference graph of its two models, breaking a cycle with
 //! [`DeferredClosing`]s or naming it in an [`OrderingError`]; [`emit`](fn@emit)
-//! renders the ordered set as PostgreSQL 14+ DDL text, so far the creates
-//! of every entity kind. Selection filtering, the alter and drop emitters,
-//! and the rest of the warnings channel are later tasks. Both
+//! renders the ordered set as PostgreSQL 14+ DDL text, the creates, alters,
+//! and drops of every entity kind. Selection filtering and the rest of the
+//! warnings channel are later tasks. Both
 //! stages stay pure functions — no I/O (ADR-003, ADR-009).
 
 mod change;
