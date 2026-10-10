@@ -1754,13 +1754,15 @@ them is not a decision yet and does not belong here.
 
 - **Decision** — whether to schedule the dependency-currency residue that no
   change inside this repository can clear, or to leave it unscheduled.
-- **How things stand** — `scripts/check-deps-currency.sh` exits 1 with no
-  patch line. Every remaining line is a minor or major bump. The one direct
-  dependency among them is `testcontainers` 0.27.3 -> 0.28.0, which the
+- **How things stand** — `scripts/check-deps-currency.sh` exits 1. It prints
+  no patch line; each of its 82 failing lines is a minor or major bump
+  released more than 30 days ago, one line per locked copy of a crate. (a)
+  One is a direct dependency: `testcontainers` 0.27.3 -> 0.28.0, which the
   latest `testcontainers-modules` (0.15.0) holds back by requiring
   `testcontainers ^0.27.0`; both crates are dev-dependencies of `adapter-pg`
-  and `app`. The other lines are transitive and clear only when their parents
-  release. Six properties of the script add to or distort the output: (c) it
+  and `app`. (b) The other 81 are transitive and clear only when their
+  parents release. Five properties of the script add to or distort the
+  output: (c) it
   skips a dependency only when the locked version equals the latest, so the
   locked prerelease `bollard-stubs` 1.52.1-rc.29.1.3 is compared with the
   latest non-prerelease 1.41.0 and reported as a bump to a lower version;
@@ -1768,8 +1770,8 @@ them is not a decision yet and does not belong here.
   is inside the 30-day window is reported as a note even when an older
   release outside the window exists, so the gate never asks for the newest
   release outside the window; the repository adopts that release by hand
-  (`jsonschema` 0.55.1 and `syn` 3.0.6, whose latest releases are inside the
-  window and stay notes); (e) it reports any `cargo audit --deny
+  (`jsonschema` 0.55.1, whose latest release is inside the window and stays
+  a note); (e) it reports any `cargo audit --deny
   warnings` failure as "an advisory", though a yanked crate fails the same
   way; (f) its skip notes say "CI enforces this", while the repository holds
   no CI configuration (no `.github/`); (g) it writes the audit output to
@@ -1792,7 +1794,7 @@ them is not a decision yet and does not belong here.
   audit failure message, the "CI enforces this" notes and the
   `/tmp/cargo-audit-out.$$` redirect; `Cargo.lock` for the locked
   `bollard-stubs`; the crates.io index for the `testcontainers-modules`
-  dependency requirement and for the `jsonschema` and `syn` release dates;
+  dependency requirement and for the `jsonschema` release dates;
   the repository root for the absent `.github/`. The gate was run through a
   copy whose scratch path was redirected out of `/tmp`.
 
