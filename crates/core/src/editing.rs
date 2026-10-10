@@ -51,6 +51,7 @@ pub use apply::{
 pub use catalog::{EditOperation, EntityDraft, EntityKind, EntityRef, EntityRefError, SchemaDraft};
 pub use commit::{CommitError, CommitOutcome, EditOperationService, ModelSnapshot, SnapshotId};
 pub use impact::{DependencyKind, Dependent, ImpactReport, analyze, cascade};
+pub(crate) use rename::is_bare_identifier;
 pub(crate) use validation::input_argument_types;
 pub use validation::{
     Diagnostic, DiagnosticKind, FieldPath, MAX_IDENTIFIER_BYTES, Severity, ValidationReport,

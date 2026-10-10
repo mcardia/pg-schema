@@ -488,16 +488,19 @@ pub(super) fn references_sequence_default(
 /// grammar otherwise allows it unquoted after the first character:
 /// confirmed live, `format_type()` quotes a schema named `abc$def`
 /// (`"abc$def".status`) — `quote_identifier()`'s own safety check never
-/// special-cases it. It has two callers, and each writes a new name in
-/// unquoted, so this is exactly the set of names those compositions can
-/// produce correctly — still leaving unsettled *how* a name outside this
-/// set should be quoted, which is deliberately not this function's job:
+/// special-cases it. Two of its callers write a new name in unquoted, so
+/// this is exactly the set of names those compositions can produce
+/// correctly — still leaving unsettled *how* a name outside this set
+/// should be quoted, which is deliberately not this function's job:
 ///
 /// - [`Rename::retarget_data_type`] grafts a renamed schema into a
 ///   `dataType`;
 /// - [`Rename::unsupported`]'s partition-key check refuses a column
 ///   rename whose new name a `pg_get_partkeydef()` entry would print
 ///   quoted, because the entry is rewritten to the bare new name.
+///
+/// The third, `ddl`'s ordering, spells a modeled type the way
+/// `format_type()` prints it, to find that type in a `dataType`.
 ///
 /// Deliberately not [`crate::editing::validation::validate_identifier`]'s
 /// reserved-word check: that one is scoped, by its own docs, to
@@ -511,7 +514,7 @@ pub(super) fn references_sequence_default(
 /// [`crate::editing::validation`]'s list omits. Reusing that narrower
 /// list here would silently under-refuse this exact class of schema
 /// name, reproducing the corruption this gate exists to prevent.
-fn is_bare_identifier(name: &str) -> bool {
+pub(crate) fn is_bare_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;

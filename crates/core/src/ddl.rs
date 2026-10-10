@@ -2,13 +2,16 @@
 //!
 //! Pairwise comparison of every FR-002 entity type produces a typed
 //! [`ChangeSet`], with rename-vs-drop+add identity handling and its
-//! drop+add ambiguity [`Warning`]s. Selection filtering, topological
-//! ordering, emitters, and the rest of the warnings channel are later
+//! drop+add ambiguity [`Warning`]s; [`order`](fn@order) sorts it topologically over
+//! the cross-reference graph of its two models. Cycle-breaking, selection
+//! filtering, emitters, and the rest of the warnings channel are later
 //! tasks. Both stages stay pure functions — no I/O (ADR-003, ADR-009).
 
 mod change;
+mod order;
 
 pub use crate::editing::{EntityKind, EntityRefError};
 pub use change::{
     Change, ChangeOp, ChangeSet, DdlEngine, EntityIdentity, Warning, WarningKind, diff,
 };
+pub use order::{OrderingError, order};

@@ -235,9 +235,10 @@ impl ChangeSet {
         &self.changes
     }
 
-    /// Reconciliation and drop+add warnings in change order of their
-    /// subjects, then the [`WarningKind::IdentityMoved`] ones in change
-    /// order ([`diff`], Renames and Moves).
+    /// Reconciliation and drop+add warnings in [`diff`]'s change order of
+    /// their subjects, then the [`WarningKind::IdentityMoved`] ones in that
+    /// change order ([`diff`], Renames and Moves). [`super::order`](fn@super::order) keeps
+    /// them as they are.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -246,6 +247,24 @@ impl ChangeSet {
     /// set with no change has none.
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
+    }
+
+    /// The same changes and warnings, the changes taken in `positions`, a
+    /// permutation of their indexes ([`super::order`](fn@super::order)).
+    pub(super) fn reordered(self, positions: &[usize]) -> Self {
+        let mut slots: Vec<Option<Change>> = self.changes.into_iter().map(Some).collect();
+        let changes = positions
+            .iter()
+            .map(|&position| {
+                slots[position]
+                    .take()
+                    .expect("positions is a permutation, so each change is taken once")
+            })
+            .collect();
+        Self {
+            changes,
+            warnings: self.warnings,
+        }
     }
 
     fn push(&mut self, change: Change) {
@@ -415,10 +434,10 @@ fn owner(identity: &EntityIdentity) -> Owner<'_> {
 /// pairs only against its own kind: a function that becomes a procedure,
 /// a table that becomes a view or a sequence, or an enum that becomes a
 /// domain, is a Drop of the old kind plus a Create of the new, the
-/// name-key ruling applied per kind. Task 8 must order that Drop before
-/// the Create for every cross-kind change under one name, except a
-/// sequence becoming an enum or domain or the reverse, where no name
-/// space is shared and either order is harmless.
+/// name-key ruling applied per kind. [`super::order`](fn@super::order) puts that Drop
+/// before the Create wherever the two kinds share a name space; a
+/// sequence becoming an enum or domain or the reverse shares none, and
+/// either order is harmless.
 ///
 /// Partitions: a partition is a [`Table`] in its schema's `tables`
 /// (`docs/reference/model-files.md`, Table), so it pairs and is created
@@ -502,7 +521,7 @@ fn owner(identity: &EntityIdentity) -> Owner<'_> {
 /// procedures in that kind order; a dropped schema drops them kind by
 /// kind in the reverse kind order, then itself. Within one kind, items
 /// keep their model order on both sides; reversal applies to kinds, not
-/// to items. Cross-entity ordering is task 8's.
+/// to items. Cross-entity ordering is [`super::order`](fn@super::order)'s.
 ///
 /// Precondition: sibling keys are unique within their parent. Should two
 /// siblings share a key, only the last one is compared. Model validation

@@ -1,0 +1,3393 @@
+//! Dependency-safe [`order`] of a [`ChangeSet`] over the cross-reference
+//! graph of its two models (`specs/ddl-generation/tasks.md` task 8).
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use thiserror::Error;
+
+use super::change::{Change, ChangeOp, ChangeSet, EntityIdentity};
+use crate::editing::{EntityKind, input_argument_types, is_bare_identifier};
+use crate::model::{
+    ConstraintKind, DataType, EntityId, Extension, Index, ObjectName, Reference, SchemaModel, Table,
+};
+
+/// Changes whose dependencies form a cycle, so no order applies them all
+/// (C4 `OrderingError`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{} changes cannot be ordered: their dependencies form a cycle", unordered.len())]
+pub struct OrderingError {
+    unordered: Vec<EntityIdentity>,
+}
+
+impl OrderingError {
+    /// The identities of the changes left unordered — the members of every
+    /// cycle and every change that waits on one — in the change set's
+    /// order. Breaking the cycles that a deferred statement can break, and
+    /// narrowing this list to the entities of the conflict itself, are
+    /// task 9's.
+    pub fn unordered(&self) -> &[EntityIdentity] {
+        &self.unordered
+    }
+}
+
+/// Orders `changes`, the [`super::diff`] of the base and target models,
+/// so that applying them in turn never needs an object before it exists
+/// nor drops one something still uses (spec.md, Dependency-safe ordering).
+/// The result holds the same changes and the same warnings; only the
+/// order of the changes moves.
+///
+/// The models are the input because a change carries only an identity:
+/// what an entity references is read from the target model for a create
+/// or an alter and from the base model for a drop or an alter.
+///
+/// Edges. An entity needs, in the model that holds it:
+/// - its schema, and every extension: the model lists no extension's
+///   objects, yet any object may use one (a column typed `public.citext`,
+///   an index's operator class), so every extension is created before and
+///   dropped after every object of every schema;
+/// - an extension, its install schema;
+/// - a column, constraint, index, trigger, or RLS policy, its table or
+///   materialized view; a constraint, index, trigger, or policy, every
+///   column of that table, a superset of the columns its key, expression,
+///   `UPDATE OF` list, or clause names;
+/// - a foreign key, every primary key, unique constraint, and unique index
+///   of the referenced table, one of which backs the referenced columns;
+/// - a trigger, every function of its function's qualified name, and a
+///   constraint trigger its constraint table;
+/// - a column, every sequence whose `ownedBy` names it: the sequence then
+///   exists when the column's default names it, and outlives the alter or
+///   drop that removes that default, in any schema;
+/// - a partition, its parent table's columns, which need that table;
+/// - a view or materialized view, every table, view, or materialized view
+///   in its `dependencies`, and every column of each such table, a
+///   superset of the columns its query reads;
+/// - a column, a view's or materialized view's column, a domain's base
+///   type, a composite's attribute, and a function's or procedure's
+///   argument or return type, the enum, domain, composite, table, view, or
+///   materialized view its `dataType` names: the `dataType` with every
+///   trailing `[]` removed, equal to that type's schema-qualified name
+///   spelled as `format_type()` prints it (`docs/reference/model-files.md`,
+///   `dataType` convention).
+///
+/// A create or alter then follows the creates and alters of what its
+/// target entity needs, and a drop or alter precedes the drops of what its
+/// base entity needed. A drop also precedes the alters of what its base
+/// entity needed when that is a column, constraint, index, function, view,
+/// or materialized view, whose alter may change what a reader sees (a
+/// column retyped, a key rebuilt, a routine replaced, a view's columns
+/// changed) and so fails while the reader stands. No drop orders against
+/// the alter of a schema, extension, table, sequence, enum, domain, or
+/// composite: there an edge would make a cycle of a schema comment, a
+/// table's row security, or an enum value changed beside a view altered to
+/// stop reading a dropped table or column. A composite whose attribute is
+/// retyped while a dropped column still uses it is left to task 14's
+/// rebuild.
+///
+/// A drop or alter — the base entity of a renamed one's being its
+/// [`Change::reconciled_from`] — also precedes every other create or alter
+/// that takes a name its base entity held in a catalog name space:
+/// `pg_class` (tables, views, materialized views, sequences, composites,
+/// indexes, and
+/// the primary key, unique, and exclusion constraints that own an index),
+/// `pg_type` (tables, views, materialized views, composites, enums, and
+/// domains), or `pg_proc` (functions and procedures, by name and input
+/// argument types) — the kind change of `diff`'s Kind changes, an index
+/// name moving to a constraint, or a rename into a dropped name. An
+/// entity that keeps its name takes it in both models, which lists no
+/// other entity under that name, so it orders against nothing.
+///
+/// Matching: a change addresses its entity by kind, schema, table, and
+/// name ([`EntityIdentity`]); an extension by its name alone. A base
+/// entity under a renamed schema, table, or materialized view is addressed
+/// by its owner's target name, as `diff` addresses it ([`super::diff`],
+/// Renames), while its references keep their base names; a renamed schema
+/// itself keeps its base name, the name its `reconciled_from` holds. Of the entities
+/// at an address — an overload family's members share one — a change
+/// matches the one carrying its identity's [`crate::model::EntityId`], the
+/// base entity of a renamed one the one carrying its `reconciled_from`
+/// id, and the base entity of any other alter the one with its target
+/// entity's input argument types, the key `diff` paired them by.
+///
+/// Order: within those edges the diff's order stands — of the changes
+/// ready at each step, the earliest in the change set goes first — so the
+/// result is deterministic and moves only what an edge moves.
+///
+/// What no edge sees: a dependency held only in expression or body text —
+/// a column default's `nextval` of a sequence no `ownedBy` ties to that
+/// column, a view's or check's function call, a routine body — is not in
+/// the graph; those changes keep the diff's relative order, which creates
+/// a schema's routines after its relations and drops them before. A CHECK,
+/// a column default, an index expression, an RLS policy, or a view that
+/// calls a function of the model is therefore created before that
+/// function, and the function is dropped while its user still exists, so
+/// a script for such a model is not dependency-safe
+/// (`specs/ddl-generation/spec.md:39`). PostgreSQL resolves a SQL-standard
+/// (`BEGIN ATOMIC`) routine body at creation, and the model holds no
+/// dependency list for a routine to supply the missing edges
+/// (`docs/decisions.md`, `routine-text-dependencies-unordered`).
+///
+/// An owned sequence's `OWNED BY` names its column, which the sequence
+/// precedes, so it is a closing statement that follows that column, as
+/// `ALTER TABLE … ADD CONSTRAINT` is (spec.md, Dependency-safe ordering;
+/// tasks 9 and 13). Dropping a column or table already drops the sequences
+/// it owns; whether the sequence's own drop is then rendered is task 14's.
+///
+/// Errors: a cycle among these edges — mutually reading views in a
+/// hand-edited model; an alter that must both precede the drop of what it
+/// read and follow the create of what replaces it under the same name; or
+/// an alter that must follow the alter of a column, key, routine, or view
+/// its target reads while preceding the drop of a reader of that same
+/// entity, which its base read, as a view altered to read `t` in place of a
+/// dropped view that read `t.c`, beside `t.c` retyped — is an
+/// [`OrderingError`] naming every change left unordered; a partial order
+/// is never returned.
+pub fn order(
+    changes: ChangeSet,
+    base_schemas: &[SchemaModel],
+    base_extensions: &[Extension],
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> Result<ChangeSet, OrderingError> {
+    let renames = Renames::of(changes.changes());
+    let base = Side::of(base_schemas, base_extensions, &renames);
+    let target = Side::of(target_schemas, target_extensions, &Renames::default());
+    let edges = edges(changes.changes(), &base, &target);
+    match topological(changes.changes().len(), &edges) {
+        Ok(positions) => Ok(changes.reordered(&positions)),
+        Err(left) => Err(OrderingError {
+            unordered: left
+                .into_iter()
+                .map(|position| changes.changes()[position].identity().clone())
+                .collect(),
+        }),
+    }
+}
+
+/// Kahn's algorithm over `count` changes, the earliest ready change first.
+/// `Err` holds the positions no order reaches, ascending.
+fn topological(count: usize, edges: &HashSet<(usize, usize)>) -> Result<Vec<usize>, Vec<usize>> {
+    let mut successors = vec![Vec::new(); count];
+    let mut waiting = vec![0usize; count];
+    for &(before, after) in edges {
+        successors[before].push(after);
+        waiting[after] += 1;
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..count)
+        .filter(|&position| waiting[position] == 0)
+        .map(Reverse)
+        .collect();
+    let mut positions = Vec::with_capacity(count);
+    while let Some(Reverse(next)) = ready.pop() {
+        positions.push(next);
+        for &after in &successors[next] {
+            waiting[after] -= 1;
+            if waiting[after] == 0 {
+                ready.push(Reverse(after));
+            }
+        }
+    }
+    if positions.len() == count {
+        Ok(positions)
+    } else {
+        Err((0..count)
+            .filter(|&position| waiting[position] > 0)
+            .collect())
+    }
+}
+
+/// Every `(before, after)` pair of change positions ([`order`], Edges).
+fn edges(changes: &[Change], base: &Side, target: &Side) -> HashSet<(usize, usize)> {
+    let targets: Vec<Vec<usize>> = changes
+        .iter()
+        .map(|change| match change.op() {
+            ChangeOp::Drop => Vec::new(),
+            ChangeOp::Create | ChangeOp::Alter => target.at(change.identity()),
+        })
+        .collect();
+    let bases: Vec<Vec<usize>> = changes
+        .iter()
+        .zip(&targets)
+        .map(
+            |(change, matched)| match (change.op(), change.reconciled_from()) {
+                (ChangeOp::Create, _) => Vec::new(),
+                (ChangeOp::Drop, _) => base.at(change.identity()),
+                (ChangeOp::Alter, Some(renamed)) => base.at(renamed),
+                (ChangeOp::Alter, None) => base.paired(change.identity(), target, matched),
+            },
+        )
+        .collect();
+    let mut made = vec![Vec::new(); target.entities.len()];
+    for (position, entities) in targets.iter().enumerate() {
+        for &entity in entities {
+            made[entity].push(position);
+        }
+    }
+    let mut dropped = vec![Vec::new(); base.entities.len()];
+    let mut reshaped = vec![Vec::new(); base.entities.len()];
+    for (position, (change, entities)) in changes.iter().zip(&bases).enumerate() {
+        for &entity in entities {
+            match change.op() {
+                ChangeOp::Drop => dropped[entity].push(position),
+                ChangeOp::Alter if reshapes_for_readers(base.entities[entity].address.kind) => {
+                    reshaped[entity].push(position);
+                }
+                ChangeOp::Create | ChangeOp::Alter => {}
+            }
+        }
+    }
+    let mut edges = HashSet::new();
+    let mut add = |before: usize, after: usize| {
+        if before != after {
+            edges.insert((before, after));
+        }
+    };
+    for (position, entities) in targets.iter().enumerate() {
+        for &entity in entities {
+            for &needed in &target.needs[entity] {
+                for &provider in &made[needed] {
+                    add(provider, position);
+                }
+            }
+        }
+    }
+    for (position, entities) in bases.iter().enumerate() {
+        let dropping = changes[position].op() == ChangeOp::Drop;
+        for &entity in entities {
+            for &needed in &base.needs[entity] {
+                for &provider in &dropped[needed] {
+                    add(position, provider);
+                }
+                if dropping {
+                    for &provider in &reshaped[needed] {
+                        add(position, provider);
+                    }
+                }
+            }
+        }
+    }
+    let mut takers: HashMap<&CatalogName, Vec<usize>> = HashMap::new();
+    for (position, entities) in targets.iter().enumerate() {
+        for &entity in entities {
+            for catalog_name in &target.entities[entity].names {
+                takers.entry(catalog_name).or_default().push(position);
+            }
+        }
+    }
+    for (position, entities) in bases.iter().enumerate() {
+        for &entity in entities {
+            for catalog_name in &base.entities[entity].names {
+                for &taker in takers.get(catalog_name).into_iter().flatten() {
+                    add(position, taker);
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Whether an alter of an entity of `kind` can change what a reader of it
+/// sees — a column's type, a key rebuilt, a routine replaced, a view's
+/// columns — so that a reader still in place makes it fail ([`order`],
+/// Edges).
+fn reshapes_for_readers(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Column
+            | EntityKind::Constraint
+            | EntityKind::Index
+            | EntityKind::Function
+            | EntityKind::View
+            | EntityKind::MaterializedView
+    )
+}
+
+/// How a change addresses an entity: an extension by its name alone,
+/// every other kind by kind, schema, table, and name ([`order`],
+/// Matching).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Address {
+    kind: EntityKind,
+    schema: String,
+    table: Option<String>,
+    name: String,
+}
+
+impl Address {
+    fn of(identity: &EntityIdentity) -> Self {
+        let schema = match identity.kind() {
+            EntityKind::Extension => String::new(),
+            _ => identity.schema().as_str().to_owned(),
+        };
+        Self {
+            kind: identity.kind(),
+            schema,
+            table: identity
+                .parent_table()
+                .map(|table| table.as_str().to_owned()),
+            name: identity.name().as_str().to_owned(),
+        }
+    }
+}
+
+/// What one entity provides or needs, keyed by base-or-target names of
+/// its own model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lookup {
+    /// A schema, by name.
+    Schema,
+    /// A table, view, or materialized view, by `schema.name`.
+    Relation,
+    /// Every column of a table, by `schema.table`.
+    Columns,
+    /// Every primary key, unique constraint, and unique index of a table,
+    /// by `schema.table`.
+    Key,
+    /// The sequences owned by a column, by `schema.table.column`.
+    Owned,
+    /// A function, by `schema.name`.
+    Function,
+    /// A type, by its `format_type()` spelling.
+    Type,
+    /// Every extension.
+    Extension,
+}
+
+type Need = (Lookup, String);
+
+/// A catalog name space a name is unique within ([`order`], Edges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Catalog {
+    Class,
+    Type,
+    Proc,
+}
+
+/// A name within a catalog name space: the schema as the change addresses
+/// it, the name, and a routine's input argument types.
+type CatalogName = (Catalog, String, String, Vec<String>);
+
+/// One model entity as ordering sees it.
+struct Entity {
+    address: Address,
+    id: EntityId,
+    /// A routine's input argument types; empty for every other kind.
+    signature: Vec<String>,
+    names: Vec<CatalogName>,
+    provides: Vec<Need>,
+    needs: Vec<Need>,
+}
+
+impl Entity {
+    fn new(kind: EntityKind, schema: &str, table: Option<&str>, name: &str, id: &EntityId) -> Self {
+        Self {
+            address: Address {
+                kind,
+                schema: schema.to_owned(),
+                table: table.map(str::to_owned),
+                name: name.to_owned(),
+            },
+            id: id.clone(),
+            signature: Vec::new(),
+            names: Vec::new(),
+            provides: Vec::new(),
+            needs: Vec::new(),
+        }
+    }
+
+    /// Takes its own name in `catalog`, in the schema it is addressed by.
+    fn named(mut self, catalog: Catalog) -> Self {
+        let catalog_name = (
+            catalog,
+            self.address.schema.clone(),
+            self.address.name.clone(),
+            self.signature.clone(),
+        );
+        self.names.push(catalog_name);
+        self
+    }
+
+    /// A function or procedure: keyed by its input argument types, and
+    /// named in `pg_proc` with them.
+    fn routine(mut self, input_types: Vec<&str>) -> Self {
+        self.signature = input_types.into_iter().map(str::to_owned).collect();
+        self.named(Catalog::Proc)
+    }
+
+    fn provides(mut self, lookup: Lookup, key: impl Into<String>) -> Self {
+        self.provides.push((lookup, key.into()));
+        self
+    }
+
+    fn needs(mut self, lookup: Lookup, key: impl Into<String>) -> Self {
+        self.needs.push((lookup, key.into()));
+        self
+    }
+
+    fn needs_references<'r>(
+        self,
+        lookup: Lookup,
+        references: impl IntoIterator<Item = &'r Reference>,
+    ) -> Self {
+        references.into_iter().fold(self, |entity, reference| {
+            entity.needs(lookup, reference.qualified_name())
+        })
+    }
+
+    /// The type each `dataType` names, if the model holds it ([`order`],
+    /// Edges); a built-in or extension type matches no provider.
+    fn needs_types<'t>(self, data_types: impl IntoIterator<Item = &'t DataType>) -> Self {
+        data_types.into_iter().fold(self, |entity, data_type| {
+            let mut spelled = data_type.as_str();
+            while let Some(element) = spelled.strip_suffix("[]") {
+                spelled = element;
+            }
+            entity.needs(Lookup::Type, spelled)
+        })
+    }
+}
+
+/// `schema.name` as `format_type()` prints a type there: each identifier
+/// bare when `quote_identifier()` leaves it so, else double-quoted with
+/// its quotes doubled.
+fn type_spelling(schema: &str, name: &str) -> String {
+    let quoted = |identifier: &str| {
+        if is_bare_identifier(identifier) {
+            identifier.to_owned()
+        } else {
+            format!("\"{}\"", identifier.replace('"', "\"\""))
+        }
+    };
+    format!("{}.{}", quoted(schema), quoted(name))
+}
+
+/// The schema, table, and materialized view renames of a change set
+/// (reconciled alters), from base name to target name; a member of a
+/// renamed owner is addressed by the owner's target name.
+#[derive(Default)]
+struct Renames {
+    schemas: HashMap<String, String>,
+    relations: HashMap<(String, String), String>,
+}
+
+impl Renames {
+    fn of(changes: &[Change]) -> Self {
+        let mut renames = Self::default();
+        for change in changes {
+            let Some(base) = change.reconciled_from() else {
+                continue;
+            };
+            let target = change.identity().name().as_str().to_owned();
+            match change.identity().kind() {
+                EntityKind::Schema => {
+                    renames
+                        .schemas
+                        .insert(base.name().as_str().to_owned(), target);
+                }
+                EntityKind::Table | EntityKind::MaterializedView => {
+                    let key = (
+                        base.schema().as_str().to_owned(),
+                        base.name().as_str().to_owned(),
+                    );
+                    renames.relations.insert(key, target);
+                }
+                _ => {}
+            }
+        }
+        renames
+    }
+
+    fn schema<'n>(&'n self, name: &'n str) -> &'n str {
+        self.schemas.get(name).map_or(name, String::as_str)
+    }
+
+    fn relation<'n>(&'n self, schema: &str, name: &'n str) -> &'n str {
+        self.relations
+            .get(&(schema.to_owned(), name.to_owned()))
+            .map_or(name, String::as_str)
+    }
+}
+
+/// One model's entities, what each needs, and where each is addressed.
+struct Side {
+    entities: Vec<Entity>,
+    needs: Vec<Vec<usize>>,
+    addresses: HashMap<Address, Vec<usize>>,
+}
+
+impl Side {
+    fn of(schemas: &[SchemaModel], extensions: &[Extension], renames: &Renames) -> Self {
+        let mut entities = Vec::new();
+        for schema in schemas {
+            collect_schema(&mut entities, schema, renames);
+        }
+        for extension in extensions {
+            entities.push(
+                Entity::new(
+                    EntityKind::Extension,
+                    "",
+                    None,
+                    extension.name().as_str(),
+                    extension.id(),
+                )
+                .provides(Lookup::Extension, "")
+                .needs(Lookup::Schema, extension.install_schema().qualified_name()),
+            );
+        }
+        let mut providers: HashMap<&Need, Vec<usize>> = HashMap::new();
+        for (position, entity) in entities.iter().enumerate() {
+            for provided in &entity.provides {
+                providers.entry(provided).or_default().push(position);
+            }
+        }
+        let needs = entities
+            .iter()
+            .map(|entity| {
+                entity
+                    .needs
+                    .iter()
+                    .flat_map(|need| providers.get(need).into_iter().flatten().copied())
+                    .collect()
+            })
+            .collect();
+        let mut addresses: HashMap<Address, Vec<usize>> = HashMap::new();
+        for (position, entity) in entities.iter().enumerate() {
+            addresses
+                .entry(entity.address.clone())
+                .or_default()
+                .push(position);
+        }
+        Self {
+            entities,
+            needs,
+            addresses,
+        }
+    }
+
+    fn addressed(&self, identity: &EntityIdentity) -> impl Iterator<Item = usize> + '_ {
+        self.addresses
+            .get(&Address::of(identity))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// The entity `identity` addresses and identifies ([`order`],
+    /// Matching).
+    fn at(&self, identity: &EntityIdentity) -> Vec<usize> {
+        self.addressed(identity)
+            .filter(|&entity| self.entities[entity].id == *identity.id())
+            .collect()
+    }
+
+    /// The base entity a paired alter's `identity` addresses: the one with
+    /// the input argument types of a `target` entity it `matched`
+    /// ([`order`], Matching).
+    fn paired(&self, identity: &EntityIdentity, target: &Side, matched: &[usize]) -> Vec<usize> {
+        self.addressed(identity)
+            .filter(|&entity| {
+                matched.iter().any(|&other| {
+                    target.entities[other].signature == self.entities[entity].signature
+                })
+            })
+            .collect()
+    }
+}
+
+fn collect_schema(entities: &mut Vec<Entity>, schema: &SchemaModel, renames: &Renames) {
+    let base = schema.name().as_str();
+    let at = renames.schema(base);
+    entities.push(
+        Entity::new(EntityKind::Schema, base, None, base, schema.id())
+            .provides(Lookup::Schema, base),
+    );
+    let member = |kind: EntityKind, name: &ObjectName, id: &EntityId| {
+        Entity::new(kind, at, None, name.as_str(), id)
+            .needs(Lookup::Schema, base)
+            .needs(Lookup::Extension, "")
+    };
+    let qualified = |name: &ObjectName| format!("{base}.{}", name.as_str());
+    let spelled = |name: &ObjectName| type_spelling(base, name.as_str());
+    for sequence in schema.sequences() {
+        let entity =
+            member(EntityKind::Sequence, sequence.name(), sequence.id()).named(Catalog::Class);
+        entities.push(match sequence.owned_by() {
+            Some(owner) => entity.provides(Lookup::Owned, owner.qualified_name()),
+            None => entity,
+        });
+    }
+    for enum_type in schema.enum_types() {
+        entities.push(
+            member(EntityKind::Enum, enum_type.name(), enum_type.id())
+                .named(Catalog::Type)
+                .provides(Lookup::Type, spelled(enum_type.name())),
+        );
+    }
+    for domain in schema.domain_types() {
+        entities.push(
+            member(EntityKind::Domain, domain.name(), domain.id())
+                .named(Catalog::Type)
+                .provides(Lookup::Type, spelled(domain.name()))
+                .needs_types([domain.base_type()]),
+        );
+    }
+    for composite in schema.composite_types() {
+        entities.push(
+            member(EntityKind::Composite, composite.name(), composite.id())
+                .named(Catalog::Class)
+                .named(Catalog::Type)
+                .provides(Lookup::Type, spelled(composite.name()))
+                .needs_types(composite.attributes().iter().map(|a| a.data_type())),
+        );
+    }
+    for table in schema.tables() {
+        entities.push(
+            member(EntityKind::Table, table.name(), table.id())
+                .named(Catalog::Class)
+                .named(Catalog::Type)
+                .provides(Lookup::Relation, qualified(table.name()))
+                .provides(Lookup::Type, spelled(table.name()))
+                .needs_references(Lookup::Columns, table.partition_of()),
+        );
+        collect_table_members(entities, table, at, &qualified(table.name()), renames);
+    }
+    for view in schema.views() {
+        entities.push(
+            member(EntityKind::View, view.name(), view.id())
+                .named(Catalog::Class)
+                .named(Catalog::Type)
+                .provides(Lookup::Relation, qualified(view.name()))
+                .provides(Lookup::Type, spelled(view.name()))
+                .needs_references(Lookup::Relation, view.dependencies())
+                .needs_references(Lookup::Columns, view.dependencies())
+                .needs_types(view.columns().iter().map(|c| c.data_type())),
+        );
+    }
+    for materialized_view in schema.materialized_views() {
+        let name = materialized_view.name();
+        entities.push(
+            member(EntityKind::MaterializedView, name, materialized_view.id())
+                .named(Catalog::Class)
+                .named(Catalog::Type)
+                .provides(Lookup::Relation, qualified(name))
+                .provides(Lookup::Type, spelled(name))
+                .needs_references(Lookup::Relation, materialized_view.dependencies())
+                .needs_references(Lookup::Columns, materialized_view.dependencies())
+                .needs_types(materialized_view.columns().iter().map(|c| c.data_type())),
+        );
+        let owner = renames.relation(at, name.as_str());
+        for index in materialized_view.indexes() {
+            entities.push(index_entity(index, at, owner, &qualified(name)));
+        }
+    }
+    for function in schema.functions() {
+        entities.push(
+            member(EntityKind::Function, function.name(), function.id())
+                .routine(input_argument_types(function.arguments()))
+                .provides(Lookup::Function, qualified(function.name()))
+                .needs_types(function.arguments().iter().map(|a| a.data_type()))
+                .needs_types([function.return_type()]),
+        );
+    }
+    for procedure in schema.procedures() {
+        entities.push(
+            member(EntityKind::Procedure, procedure.name(), procedure.id())
+                .routine(input_argument_types(procedure.arguments()))
+                .needs_types(procedure.arguments().iter().map(|a| a.data_type())),
+        );
+    }
+}
+
+/// A table's columns, constraints, indexes, triggers, and RLS policies;
+/// `at` is the schema and the table's owner name as changes address them,
+/// `qualified` its `schema.table` in its own model.
+fn collect_table_members(
+    entities: &mut Vec<Entity>,
+    table: &Table,
+    at: &str,
+    qualified: &str,
+    renames: &Renames,
+) {
+    let owner = renames.relation(at, table.name().as_str());
+    let member = |kind: EntityKind, name: &ObjectName, id: &EntityId| {
+        Entity::new(kind, at, Some(owner), name.as_str(), id)
+            .needs(Lookup::Relation, qualified)
+            .needs(Lookup::Extension, "")
+    };
+    for column in table.columns() {
+        entities.push(
+            member(EntityKind::Column, column.name(), column.id())
+                .provides(Lookup::Columns, qualified)
+                .needs(
+                    Lookup::Owned,
+                    format!("{qualified}.{}", column.name().as_str()),
+                )
+                .needs_types([column.data_type()]),
+        );
+    }
+    for constraint in table.constraints() {
+        let entity = member(EntityKind::Constraint, constraint.name(), constraint.id())
+            .needs(Lookup::Columns, qualified);
+        entities.push(match constraint.kind() {
+            ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => entity
+                .named(Catalog::Class)
+                .provides(Lookup::Key, qualified),
+            ConstraintKind::Exclusion { .. } => entity.named(Catalog::Class),
+            ConstraintKind::ForeignKey {
+                referenced_table, ..
+            } => entity.needs(Lookup::Key, referenced_table.qualified_name()),
+            ConstraintKind::Check(_) => entity,
+        });
+    }
+    for index in table.indexes() {
+        entities.push(index_entity(index, at, owner, qualified));
+    }
+    for trigger in table.triggers() {
+        entities.push(
+            member(EntityKind::Trigger, trigger.name(), trigger.id())
+                .needs(Lookup::Columns, qualified)
+                .needs(Lookup::Function, trigger.function().qualified_name())
+                .needs_references(Lookup::Relation, trigger.constraint_table()),
+        );
+    }
+    for policy in table.rls_policies() {
+        entities.push(
+            member(EntityKind::RlsPolicy, policy.name(), policy.id())
+                .needs(Lookup::Columns, qualified),
+        );
+    }
+}
+
+/// An index of the table or materialized view `qualified`, addressed
+/// under `owner` in schema `at`.
+fn index_entity(index: &Index, at: &str, owner: &str, qualified: &str) -> Entity {
+    let entity = Entity::new(
+        EntityKind::Index,
+        at,
+        Some(owner),
+        index.name().as_str(),
+        index.id(),
+    )
+    .named(Catalog::Class)
+    .needs(Lookup::Relation, qualified)
+    .needs(Lookup::Extension, "")
+    .needs(Lookup::Columns, qualified);
+    if index.unique() {
+        entity.provides(Lookup::Key, qualified)
+    } else {
+        entity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ddl::{Change, WarningKind, diff};
+    use crate::model::{
+        AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
+        ColumnOrExpression, CompositeAttribute, CompositeType, Constraint, ConstraintKind,
+        ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction, DomainType,
+        EnumType, ExclusionElement, ExtensionVersion, Function, Index, IndexColumn, Language,
+        MatchType, MaterializedView, ObjectName, ParallelSafety, PartitionMembership,
+        PolicyCommand, Procedure, Reference, ReferentialAction, RlsPolicy, RoutineSecurity,
+        RowSecurity, Sequence, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel,
+        TriggerTiming, View, ViewColumn, Volatility,
+    };
+
+    fn id(value: &str) -> EntityId {
+        EntityId::new(value).unwrap()
+    }
+
+    fn name(value: &str) -> ObjectName {
+        ObjectName::new(value).unwrap()
+    }
+
+    fn data_type(value: &str) -> DataType {
+        DataType::new(value).unwrap()
+    }
+
+    fn reference(qualified_name: &str) -> Reference {
+        Reference::new(qualified_name, false).unwrap()
+    }
+
+    fn column(name_value: &str, type_value: &str) -> Column {
+        Column::new(
+            id(&format!("col_{name_value}")),
+            name(name_value),
+            data_type(type_value),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            None,
+        )
+    }
+
+    fn primary_key(name_value: &str, column_name: &str) -> Constraint {
+        Constraint::new(
+            id(&format!("con_{name_value}")),
+            name(name_value),
+            ConstraintKind::PrimaryKey {
+                columns: vec![column_name.to_string()],
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        )
+    }
+
+    fn foreign_key(name_value: &str, column_name: &str, referenced: &str) -> Constraint {
+        Constraint::new(
+            id(&format!("con_{name_value}")),
+            name(name_value),
+            ConstraintKind::ForeignKey {
+                columns: vec![column_name.to_string()],
+                referenced_table: reference(referenced),
+                referenced_columns: vec!["id".to_string()],
+                on_delete: DeleteAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+                match_type: MatchType::Simple,
+                deferrability: Deferrability::NotDeferrable,
+                not_valid: false,
+            },
+        )
+    }
+
+    fn index(name_value: &str, column_name: &str, unique: bool) -> Index {
+        Index::new(
+            id(&format!("idx_{name_value}")),
+            name(name_value),
+            unique,
+            AccessMethod::new("btree").unwrap(),
+            vec![IndexColumn::new(
+                ColumnOrExpression::Column(column_name.to_string()),
+                None,
+                None,
+                None,
+                None,
+            )],
+            vec![],
+            false,
+            None,
+        )
+    }
+
+    fn trigger_enabled(name_value: &str, function: &str, enabled: bool) -> Trigger {
+        Trigger::new(
+            id(&format!("trg_{name_value}")),
+            name(name_value),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            reference(function),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            enabled,
+            None,
+            None,
+        )
+    }
+
+    fn trigger(name_value: &str, function: &str, constraint_table: Option<&str>) -> Trigger {
+        Trigger::new(
+            id(&format!("trg_{name_value}")),
+            name(name_value),
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            reference(function),
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            true,
+            constraint_table.map(|table| {
+                ConstraintTriggerDetails::new(Deferrability::NotDeferrable, Some(reference(table)))
+            }),
+            None,
+        )
+    }
+
+    fn policy(name_value: &str) -> RlsPolicy {
+        RlsPolicy::new(
+            id(&format!("pol_{name_value}")),
+            name(name_value),
+            true,
+            PolicyCommand::All,
+            vec![],
+            Some("true".to_string()),
+            None,
+            None,
+        )
+    }
+
+    #[derive(Default)]
+    struct TableParts {
+        columns: Vec<Column>,
+        constraints: Vec<Constraint>,
+        indexes: Vec<Index>,
+        triggers: Vec<Trigger>,
+        policies: Vec<RlsPolicy>,
+        partition_of: Option<String>,
+    }
+
+    fn table(id_value: &str, name_value: &str, parts: TableParts) -> Table {
+        Table::new(
+            id(id_value),
+            name(name_value),
+            None,
+            false,
+            parts.columns,
+            parts.constraints,
+            parts.indexes,
+            parts.triggers,
+            RowSecurity::new(false, false),
+            parts.policies,
+            None,
+            parts
+                .partition_of
+                .map(|parent| PartitionMembership::new(reference(&parent), "DEFAULT", true)),
+        )
+    }
+
+    fn plain_table(name_value: &str, columns: &[(&str, &str)]) -> Table {
+        table(
+            &format!("tbl_{name_value}"),
+            name_value,
+            TableParts {
+                columns: columns.iter().map(|&(n, t)| column(n, t)).collect(),
+                ..TableParts::default()
+            },
+        )
+    }
+
+    fn view_columns(types: &[&str]) -> Vec<ViewColumn> {
+        types
+            .iter()
+            .enumerate()
+            .map(|(position, type_value)| {
+                ViewColumn::new(name(&format!("c{position}")), data_type(type_value), None)
+            })
+            .collect()
+    }
+
+    fn view(id_value: &str, name_value: &str, reads: &[&str], types: &[&str]) -> View {
+        View::new(
+            id(id_value),
+            name(name_value),
+            view_columns(types),
+            Definition::new(format!("SELECT /* {} */ 1", reads.join(", "))).unwrap(),
+            reads.iter().map(|qualified| reference(qualified)).collect(),
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn materialized_view(name_value: &str, reads: &[&str], types: &[&str]) -> MaterializedView {
+        indexed_materialized_view(
+            &format!("mv_{name_value}"),
+            name_value,
+            reads,
+            types,
+            vec![],
+        )
+    }
+
+    fn indexed_materialized_view(
+        id_value: &str,
+        name_value: &str,
+        reads: &[&str],
+        types: &[&str],
+        indexes: Vec<Index>,
+    ) -> MaterializedView {
+        MaterializedView::new(
+            id(id_value),
+            name(name_value),
+            view_columns(types),
+            Definition::new("SELECT 1").unwrap(),
+            reads.iter().map(|qualified| reference(qualified)).collect(),
+            true,
+            indexes,
+            None,
+        )
+    }
+
+    fn input_arguments(types: &[&str]) -> Vec<Argument> {
+        types
+            .iter()
+            .map(|type_value| Argument::new(None, data_type(type_value), ArgumentMode::In, None))
+            .collect()
+    }
+
+    fn function(id_value: &str, name_value: &str, arguments: &[&str], returns: &str) -> Function {
+        Function::new(
+            id(id_value),
+            name(name_value),
+            input_arguments(arguments),
+            data_type(returns),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Invoker,
+            vec![],
+            false,
+            ParallelSafety::Unsafe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        )
+    }
+
+    fn procedure(id_value: &str, name_value: &str, arguments: &[&str]) -> Procedure {
+        Procedure::new(
+            id(id_value),
+            name(name_value),
+            input_arguments(arguments),
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Invoker,
+            vec![],
+            SourceCode::new("SELECT 1").unwrap(),
+            None,
+        )
+    }
+
+    fn enum_type(id_value: &str, name_value: &str) -> EnumType {
+        EnumType::new(id(id_value), name(name_value), vec!["a".to_string()], None)
+    }
+
+    fn domain(id_value: &str, name_value: &str, base: &str) -> DomainType {
+        DomainType::new(
+            id(id_value),
+            name(name_value),
+            data_type(base),
+            None,
+            false,
+            None,
+            vec![],
+            None,
+        )
+    }
+
+    fn composite(id_value: &str, name_value: &str, types: &[&str]) -> CompositeType {
+        CompositeType::new(
+            id(id_value),
+            name(name_value),
+            types
+                .iter()
+                .enumerate()
+                .map(|(position, type_value)| {
+                    CompositeAttribute::new(
+                        name(&format!("a{position}")),
+                        data_type(type_value),
+                        None,
+                        None,
+                    )
+                })
+                .collect(),
+            None,
+        )
+    }
+
+    fn sequence(id_value: &str, name_value: &str, owned_by: Option<&str>) -> Sequence {
+        Sequence::new(
+            id(id_value),
+            name(name_value),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            i64::MAX,
+            1,
+            false,
+            owned_by.map(reference),
+            None,
+        )
+    }
+
+    fn extension(name_value: &str, install_schema: &str) -> Extension {
+        Extension::new(
+            id(&format!("ext_{name_value}")),
+            name(name_value),
+            ExtensionVersion::new("1.6").unwrap(),
+            true,
+            reference(install_schema),
+            None,
+        )
+    }
+
+    #[derive(Default)]
+    struct Parts {
+        sequences: Vec<Sequence>,
+        enums: Vec<EnumType>,
+        domains: Vec<DomainType>,
+        composites: Vec<CompositeType>,
+        tables: Vec<Table>,
+        views: Vec<View>,
+        materialized_views: Vec<MaterializedView>,
+        functions: Vec<Function>,
+        procedures: Vec<Procedure>,
+    }
+
+    fn schema(name_value: &str, parts: Parts) -> SchemaModel {
+        schema_with_id(&format!("sch_{name_value}"), name_value, parts)
+    }
+
+    fn schema_with_id(id_value: &str, name_value: &str, parts: Parts) -> SchemaModel {
+        SchemaModel::new(
+            id(id_value),
+            name(name_value),
+            None,
+            parts.sequences,
+            parts.enums,
+            parts.domains,
+            parts.composites,
+            parts.tables,
+            parts.views,
+            parts.materialized_views,
+            parts.functions,
+            parts.procedures,
+        )
+    }
+
+    /// `"<op> <kind> <schema>.[<table>.]<name>"`.
+    fn label(change: &Change) -> String {
+        let identity = change.identity();
+        let table = identity
+            .parent_table()
+            .map(|table| format!("{}.", table.as_str()))
+            .unwrap_or_default();
+        format!(
+            "{:?} {:?} {}.{table}{}",
+            change.op(),
+            identity.kind(),
+            identity.schema().as_str(),
+            identity.name().as_str()
+        )
+    }
+
+    fn labels(change_set: &ChangeSet) -> Vec<String> {
+        change_set.changes().iter().map(label).collect()
+    }
+
+    fn ordered(
+        base: &[SchemaModel],
+        base_extensions: &[Extension],
+        target: &[SchemaModel],
+        target_extensions: &[Extension],
+    ) -> ChangeSet {
+        order(
+            diff(base, base_extensions, target, target_extensions),
+            base,
+            base_extensions,
+            target,
+            target_extensions,
+        )
+        .expect("an acyclic pair of models orders")
+    }
+
+    fn created(target: &[SchemaModel]) -> ChangeSet {
+        ordered(&[], &[], target, &[])
+    }
+
+    fn dropped(base: &[SchemaModel]) -> ChangeSet {
+        ordered(base, &[], &[], &[])
+    }
+
+    #[track_caller]
+    fn assert_before(change_set: &ChangeSet, first: &str, then: &str) {
+        let labels = labels(change_set);
+        let position = |wanted: &str| {
+            labels
+                .iter()
+                .position(|label| label == wanted)
+                .unwrap_or_else(|| panic!("{wanted} is not in {labels:#?}"))
+        };
+        assert!(
+            position(first) < position(then),
+            "{first} must precede {then}: {labels:#?}"
+        );
+    }
+
+    fn pk_table(name_value: &str) -> Table {
+        table(
+            &format!("tbl_{name_value}"),
+            name_value,
+            TableParts {
+                columns: vec![column("id", "integer")],
+                constraints: vec![primary_key(&format!("{name_value}_pkey"), "id")],
+                ..TableParts::default()
+            },
+        )
+    }
+
+    #[test]
+    fn extensions_precede_and_outlive_every_object_that_may_use_them() {
+        let model = vec![schema(
+            "public",
+            Parts {
+                tables: vec![plain_table("notes", &[("body", "public.citext")])],
+                ..Parts::default()
+            },
+        )];
+        let extensions = vec![extension("citext", "public")];
+        let full = ordered(&[], &[], &model, &extensions);
+        assert_before(
+            &full,
+            "Create Schema public.public",
+            "Create Extension public.citext",
+        );
+        assert_before(
+            &full,
+            "Create Extension public.citext",
+            "Create Table public.notes",
+        );
+        assert_before(
+            &full,
+            "Create Extension public.citext",
+            "Create Column public.notes.body",
+        );
+        let removed = ordered(&model, &extensions, &[], &[]);
+        assert_before(
+            &removed,
+            "Drop Column public.notes.body",
+            "Drop Extension public.citext",
+        );
+        assert_before(
+            &removed,
+            "Drop Extension public.citext",
+            "Drop Schema public.public",
+        );
+        let unchanged_table = vec![schema(
+            "public",
+            Parts {
+                tables: vec![plain_table("notes", &[("id", "integer")])],
+                ..Parts::default()
+            },
+        )];
+        let extended = |columns: Vec<Column>, indexes: Vec<Index>| {
+            vec![schema(
+                "public",
+                Parts {
+                    tables: vec![table(
+                        "tbl_notes",
+                        "notes",
+                        TableParts {
+                            columns,
+                            indexes,
+                            ..TableParts::default()
+                        },
+                    )],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let with_column = extended(
+            vec![column("id", "integer"), column("body", "public.citext")],
+            vec![],
+        );
+        assert_before(
+            &ordered(&unchanged_table, &[], &with_column, &extensions),
+            "Create Extension public.citext",
+            "Create Column public.notes.body",
+        );
+        let with_index = extended(
+            vec![column("id", "integer")],
+            vec![index("notes_id", "id", false)],
+        );
+        assert_before(
+            &ordered(&unchanged_table, &[], &with_index, &extensions),
+            "Create Extension public.citext",
+            "Create Index public.notes.notes_id",
+        );
+    }
+
+    #[test]
+    fn a_relocated_extension_leaves_its_schema_before_that_schema_is_dropped() {
+        let base = vec![
+            schema("new", Parts::default()),
+            schema("old", Parts::default()),
+        ];
+        let target = vec![schema("new", Parts::default())];
+        let relocated = ordered(
+            &base,
+            &[extension("citext", "old")],
+            &target,
+            &[extension("citext", "new")],
+        );
+        assert_before(
+            &relocated,
+            "Alter Extension new.citext",
+            "Drop Schema old.old",
+        );
+    }
+
+    #[test]
+    fn a_dropped_schema_waits_for_its_members_held_back_by_their_readers() {
+        let base = vec![
+            schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", &[("c", "integer")])],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    views: vec![view("v_b", "v", &["a.t"], &["integer"])],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        let removed = dropped(&base);
+        assert_before(&removed, "Drop View b.v", "Drop Table a.t");
+        assert_before(&removed, "Drop Table a.t", "Drop Schema a.a");
+    }
+
+    fn serial_table(default: Option<&str>) -> Table {
+        let rule = default.map_or(ColumnGenerationRule::None, |sequence| {
+            ColumnGenerationRule::DefaultExpression(format!("nextval('{sequence}'::regclass)"))
+        });
+        table(
+            "tbl_t",
+            "t",
+            TableParts {
+                columns: vec![Column::new(
+                    id("col_id"),
+                    name("id"),
+                    data_type("integer"),
+                    None,
+                    true,
+                    rule,
+                    None,
+                )],
+                ..TableParts::default()
+            },
+        )
+    }
+
+    #[test]
+    fn an_owned_sequence_precedes_its_column_and_outlives_its_default() {
+        let owned = || Parts {
+            sequences: vec![sequence("seq_s", "s", Some("a.t.id"))],
+            ..Parts::default()
+        };
+        let owner = |default: Option<&str>| Parts {
+            tables: vec![serial_table(default)],
+            ..Parts::default()
+        };
+        let cross_create = vec![schema("a", owner(Some("b.s"))), schema("b", owned())];
+        assert_before(
+            &created(&cross_create),
+            "Create Sequence b.s",
+            "Create Column a.t.id",
+        );
+        let cross_drop = vec![schema("b", owned()), schema("a", owner(Some("b.s")))];
+        assert_before(
+            &dropped(&cross_drop),
+            "Drop Column a.t.id",
+            "Drop Sequence b.s",
+        );
+        let kept_base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![serial_table(Some("a.s"))],
+                ..owned()
+            },
+        )];
+        let kept_target = vec![schema("a", owner(None))];
+        assert_before(
+            &ordered(&kept_base, &[], &kept_target, &[]),
+            "Alter Column a.t.id",
+            "Drop Sequence a.s",
+        );
+    }
+
+    #[test]
+    fn a_reader_is_dropped_before_what_it_read_is_reshaped() {
+        let retyped = |type_value: &str, reader: bool| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", &[("id", "integer"), ("c", type_value)])],
+                    views: reader
+                        .then(|| view("v_v", "v", &["a.t"], &["integer"]))
+                        .into_iter()
+                        .collect(),
+                    ..Parts::default()
+                },
+            )]
+        };
+        assert_before(
+            &ordered(
+                &retyped("integer", true),
+                &[],
+                &retyped("bigint", false),
+                &[],
+            ),
+            "Drop View a.v",
+            "Alter Column a.t.c",
+        );
+        let keyed = |key_column: &str, with_fk: bool| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![
+                        table(
+                            "tbl_t",
+                            "t",
+                            TableParts {
+                                columns: vec![column("id", "integer"), column("id2", "integer")],
+                                constraints: vec![primary_key("t_pkey", key_column)],
+                                ..TableParts::default()
+                            },
+                        ),
+                        table(
+                            "tbl_u",
+                            "u",
+                            TableParts {
+                                columns: vec![column("fk", "integer")],
+                                constraints: with_fk
+                                    .then(|| foreign_key("u_fk", "fk", "a.t"))
+                                    .into_iter()
+                                    .collect(),
+                                ..TableParts::default()
+                            },
+                        ),
+                    ],
+                    ..Parts::default()
+                },
+            )]
+        };
+        assert_before(
+            &ordered(&keyed("id", true), &[], &keyed("id2", false), &[]),
+            "Drop Constraint a.u.u_fk",
+            "Alter Constraint a.t.t_pkey",
+        );
+        let indexed = |key_column: &str, with_fk: bool| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![
+                        table(
+                            "tbl_t",
+                            "t",
+                            TableParts {
+                                columns: vec![column("id", "integer"), column("id2", "integer")],
+                                indexes: vec![index("t_key", key_column, true)],
+                                ..TableParts::default()
+                            },
+                        ),
+                        table(
+                            "tbl_u",
+                            "u",
+                            TableParts {
+                                columns: vec![column("fk", "integer")],
+                                constraints: with_fk
+                                    .then(|| foreign_key("u_fk", "fk", "a.t"))
+                                    .into_iter()
+                                    .collect(),
+                                ..TableParts::default()
+                            },
+                        ),
+                    ],
+                    ..Parts::default()
+                },
+            )]
+        };
+        assert_before(
+            &ordered(&indexed("id", true), &[], &indexed("id2", false), &[]),
+            "Drop Constraint a.u.u_fk",
+            "Alter Index a.t.t_key",
+        );
+        let triggered = |returns: &str, with_trigger: bool| {
+            vec![
+                schema(
+                    "a",
+                    Parts {
+                        functions: vec![function("fn_f", "f", &[], returns)],
+                        ..Parts::default()
+                    },
+                ),
+                schema(
+                    "b",
+                    Parts {
+                        tables: vec![table(
+                            "tbl_t",
+                            "t",
+                            TableParts {
+                                columns: vec![column("id", "integer")],
+                                triggers: with_trigger
+                                    .then(|| trigger("t_trg", "a.f", None))
+                                    .into_iter()
+                                    .collect(),
+                                ..TableParts::default()
+                            },
+                        )],
+                        ..Parts::default()
+                    },
+                ),
+            ]
+        };
+        assert_before(
+            &ordered(
+                &triggered("trigger", true),
+                &[],
+                &triggered("event_trigger", false),
+                &[],
+            ),
+            "Drop Trigger b.t.t_trg",
+            "Alter Function a.f",
+        );
+        let materialized = |types: &[&str], reader: bool| {
+            vec![
+                schema(
+                    "a",
+                    Parts {
+                        materialized_views: vec![materialized_view("m", &[], types)],
+                        ..Parts::default()
+                    },
+                ),
+                schema(
+                    "b",
+                    Parts {
+                        views: reader
+                            .then(|| view("v_w", "w", &["a.m"], &["integer"]))
+                            .into_iter()
+                            .collect(),
+                        ..Parts::default()
+                    },
+                ),
+            ]
+        };
+        assert_before(
+            &ordered(
+                &materialized(&["integer"], true),
+                &[],
+                &materialized(&["bigint"], false),
+                &[],
+            ),
+            "Drop View b.w",
+            "Alter MaterializedView a.m",
+        );
+        let read_view = |types: &[&str], reader: bool| {
+            let mut views = vec![view("v_r", "r", &[], types)];
+            if reader {
+                views.push(view("v_w", "w", &["a.r"], &["integer"]));
+            }
+            vec![schema(
+                "a",
+                Parts {
+                    views,
+                    ..Parts::default()
+                },
+            )]
+        };
+        assert_before(
+            &ordered(
+                &read_view(&["integer"], true),
+                &[],
+                &read_view(&["bigint"], false),
+                &[],
+            ),
+            "Drop View a.w",
+            "Alter View a.r",
+        );
+    }
+
+    #[test]
+    fn a_drop_orders_against_no_alter_of_a_schema_table_or_type() {
+        let commented = |comment: Option<&str>, parts: Parts| {
+            vec![SchemaModel::new(
+                id("sch_a"),
+                name("a"),
+                comment.map(str::to_owned),
+                parts.sequences,
+                parts.enums,
+                parts.domains,
+                parts.composites,
+                parts.tables,
+                parts.views,
+                parts.materialized_views,
+                parts.functions,
+                parts.procedures,
+            )]
+        };
+        let reading = |reads: &[&str]| vec![view("v_v", "v", reads, &["integer"])];
+        let schema_comment = (
+            commented(
+                None,
+                Parts {
+                    tables: vec![plain_table("t", &[("id", "integer")])],
+                    views: reading(&["a.t"]),
+                    ..Parts::default()
+                },
+            ),
+            commented(
+                Some("changed"),
+                Parts {
+                    views: reading(&[]),
+                    ..Parts::default()
+                },
+            ),
+        );
+        let table_comment = |comment: Option<&str>, columns: &[(&str, &str)], types: &[&str]| {
+            commented(
+                None,
+                Parts {
+                    tables: vec![Table::new(
+                        id("tbl_t"),
+                        name("t"),
+                        comment.map(str::to_owned),
+                        false,
+                        columns.iter().map(|&(n, t)| column(n, t)).collect(),
+                        vec![],
+                        vec![],
+                        vec![],
+                        RowSecurity::new(false, false),
+                        vec![],
+                        None,
+                        None,
+                    )],
+                    views: vec![view("v_v", "v", &["a.t"], types)],
+                    ..Parts::default()
+                },
+            )
+        };
+        let table_alter = (
+            table_comment(None, &[("id", "integer"), ("c", "integer")], &["integer"]),
+            table_comment(Some("changed"), &[("id", "integer")], &["bigint"]),
+        );
+        let enum_value = |labels: &[&str], columns: &[(&str, &str)], types: &[&str]| {
+            commented(
+                None,
+                Parts {
+                    enums: vec![EnumType::new(
+                        id("enm_e"),
+                        name("e"),
+                        labels.iter().map(|&label| label.to_owned()).collect(),
+                        None,
+                    )],
+                    tables: vec![plain_table("t", columns)],
+                    views: vec![view("v_v", "v", &["a.t"], types)],
+                    ..Parts::default()
+                },
+            )
+        };
+        let enum_alter = (
+            enum_value(&["x"], &[("id", "integer"), ("c", "a.e")], &["a.e"]),
+            enum_value(&["x", "y"], &[("id", "integer")], &["a.e", "integer"]),
+        );
+        for (base, target) in [schema_comment, table_alter, enum_alter] {
+            let changes = diff(&base, &[], &target, &[]);
+            assert!(
+                changes.changes().iter().any(|c| c.op() == ChangeOp::Drop)
+                    && changes.changes().iter().any(|c| c.op() == ChangeOp::Alter),
+                "{:#?}",
+                labels(&changes)
+            );
+            order(changes, &base, &[], &target, &[])
+                .expect("an alter of a schema, table, or type orders beside a reader's drop");
+        }
+    }
+
+    #[test]
+    fn a_type_name_holding_a_double_quote_is_matched_with_it_doubled() {
+        let model = vec![
+            schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", &[("c", "b.\"x\"\"y\"")])],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    enums: vec![enum_type("enm_xy", "x\"y")],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        assert_before(
+            &created(&model),
+            "Create Enum b.x\"y",
+            "Create Column a.t.c",
+        );
+    }
+
+    #[test]
+    fn a_sequence_and_a_type_of_one_name_share_no_catalog_name() {
+        let target = vec![schema(
+            "a",
+            Parts {
+                sequences: vec![sequence("seq_x", "x", None)],
+                ..Parts::default()
+            },
+        )];
+        let enum_x = Parts {
+            enums: vec![enum_type("enm_x", "x")],
+            ..Parts::default()
+        };
+        let domain_x = Parts {
+            domains: vec![domain("dom_x", "x", "integer")],
+            ..Parts::default()
+        };
+        for base in [enum_x, domain_x] {
+            let base = vec![schema("a", base)];
+            let changed = ordered(&base, &[], &target, &[]);
+            assert_eq!(labels(&changed), labels(&diff(&base, &[], &target, &[])));
+            assert_eq!(labels(&changed)[0], "Create Sequence a.x");
+        }
+    }
+
+    #[test]
+    fn a_view_is_dropped_before_and_created_after_the_columns_it_reads() {
+        let kept = |columns: &[(&str, &str)], view_types: Option<&[&str]>| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", columns)],
+                    views: view_types
+                        .map(|types| view("v_v", "v", &["a.t"], types))
+                        .into_iter()
+                        .collect(),
+                    ..Parts::default()
+                },
+            )]
+        };
+        let wide = [("id", "integer"), ("c", "integer")];
+        let narrow = [("id", "integer")];
+        assert_before(
+            &ordered(
+                &kept(&wide, Some(&["integer"])),
+                &[],
+                &kept(&narrow, None),
+                &[],
+            ),
+            "Drop View a.v",
+            "Drop Column a.t.c",
+        );
+        assert_before(
+            &ordered(
+                &kept(&wide, Some(&["integer"])),
+                &[],
+                &kept(&narrow, Some(&["bigint"])),
+                &[],
+            ),
+            "Alter View a.v",
+            "Drop Column a.t.c",
+        );
+        let reading = vec![
+            schema(
+                "a",
+                Parts {
+                    views: vec![view("v_v", "v", &["b.t"], &["integer"])],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    tables: vec![plain_table("t", &wide)],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        assert_before(&created(&reading), "Create Column b.t.c", "Create View a.v");
+    }
+
+    #[test]
+    fn a_materialized_view_is_dropped_before_the_columns_it_reads() {
+        let kept = |columns: &[(&str, &str)], reader: bool| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", columns)],
+                    materialized_views: reader
+                        .then(|| materialized_view("m", &["a.t"], &["integer"]))
+                        .into_iter()
+                        .collect(),
+                    ..Parts::default()
+                },
+            )]
+        };
+        assert_before(
+            &ordered(
+                &kept(&[("id", "integer"), ("c", "integer")], true),
+                &[],
+                &kept(&[("id", "integer")], false),
+                &[],
+            ),
+            "Drop MaterializedView a.m",
+            "Drop Column a.t.c",
+        );
+    }
+
+    #[test]
+    fn table_members_are_dropped_before_the_columns() {
+        let with_members = |parts: TableParts| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![table("tbl_t", "t", parts)],
+                    functions: vec![function("fn_f", "f", &[], "trigger")],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let columns = || vec![column("c1", "integer"), column("c2", "integer")];
+        let check = Constraint::new(
+            id("con_t_c2_check"),
+            name("t_c2_check"),
+            ConstraintKind::Check(CheckConstraintDetails::new("(c2 > 0)", false, false).unwrap()),
+        );
+        let target = with_members(TableParts {
+            columns: vec![column("c1", "integer")],
+            ..TableParts::default()
+        });
+        let one_member_each = [
+            (
+                TableParts {
+                    columns: columns(),
+                    constraints: vec![check],
+                    ..TableParts::default()
+                },
+                "Drop Constraint a.t.t_c2_check",
+            ),
+            (
+                TableParts {
+                    columns: columns(),
+                    indexes: vec![index("t_c2", "c2", false)],
+                    ..TableParts::default()
+                },
+                "Drop Index a.t.t_c2",
+            ),
+            (
+                TableParts {
+                    columns: columns(),
+                    triggers: vec![trigger("t_trg", "a.f", None)],
+                    ..TableParts::default()
+                },
+                "Drop Trigger a.t.t_trg",
+            ),
+            (
+                TableParts {
+                    columns: columns(),
+                    policies: vec![policy("t_pol")],
+                    ..TableParts::default()
+                },
+                "Drop RlsPolicy a.t.t_pol",
+            ),
+        ];
+        for (base, member) in one_member_each {
+            let changed = ordered(&with_members(base), &[], &target, &[]);
+            assert_before(&changed, member, "Drop Column a.t.c2");
+        }
+    }
+
+    #[test]
+    fn a_foreign_key_follows_the_key_it_references() {
+        let model = vec![
+            schema(
+                "a",
+                Parts {
+                    tables: vec![table(
+                        "tbl_t",
+                        "t",
+                        TableParts {
+                            columns: vec![column("u_id", "integer"), column("w_id", "integer")],
+                            constraints: vec![
+                                foreign_key("t_u_fk", "u_id", "b.u"),
+                                foreign_key("t_w_fk", "w_id", "b.w"),
+                            ],
+                            ..TableParts::default()
+                        },
+                    )],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    tables: vec![
+                        pk_table("u"),
+                        table(
+                            "tbl_w",
+                            "w",
+                            TableParts {
+                                columns: vec![column("id", "integer")],
+                                indexes: vec![index("w_id_key", "id", true)],
+                                ..TableParts::default()
+                            },
+                        ),
+                    ],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        let full = created(&model);
+        assert_before(
+            &full,
+            "Create Constraint b.u.u_pkey",
+            "Create Constraint a.t.t_u_fk",
+        );
+        assert_before(
+            &full,
+            "Create Index b.w.w_id_key",
+            "Create Constraint a.t.t_w_fk",
+        );
+        let removed = dropped(&model);
+        assert_before(
+            &removed,
+            "Drop Constraint a.t.t_u_fk",
+            "Drop Constraint b.u.u_pkey",
+        );
+    }
+
+    #[test]
+    fn a_trigger_follows_its_function_and_its_constraint_table() {
+        let model = vec![
+            schema(
+                "a",
+                Parts {
+                    tables: vec![table(
+                        "tbl_t",
+                        "t",
+                        TableParts {
+                            columns: vec![column("id", "integer")],
+                            triggers: vec![trigger("t_audit", "a.audit", Some("b.u"))],
+                            policies: vec![policy("t_all")],
+                            ..TableParts::default()
+                        },
+                    )],
+                    functions: vec![function("fn_audit", "audit", &[], "trigger")],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    tables: vec![plain_table("u", &[("id", "integer")])],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        let full = created(&model);
+        assert_before(
+            &full,
+            "Create Function a.audit",
+            "Create Trigger a.t.t_audit",
+        );
+        assert_before(&full, "Create Table b.u", "Create Trigger a.t.t_audit");
+        let removed = dropped(&model);
+        assert_before(
+            &removed,
+            "Drop Trigger a.t.t_audit",
+            "Drop Function a.audit",
+        );
+    }
+
+    #[test]
+    fn a_partition_follows_its_parent_and_the_parent_columns() {
+        let model = vec![schema(
+            "a",
+            Parts {
+                tables: vec![
+                    table(
+                        "tbl_p1",
+                        "p1",
+                        TableParts {
+                            columns: vec![column("id", "integer")],
+                            partition_of: Some("a.p".to_string()),
+                            ..TableParts::default()
+                        },
+                    ),
+                    plain_table("p", &[("id", "integer")]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        let full = created(&model);
+        assert_before(&full, "Create Table a.p", "Create Table a.p1");
+        assert_before(&full, "Create Column a.p.id", "Create Table a.p1");
+        assert_before(&dropped(&model), "Drop Table a.p1", "Drop Table a.p");
+    }
+
+    #[test]
+    fn a_view_follows_the_relations_it_reads() {
+        let model = vec![schema(
+            "a",
+            Parts {
+                views: vec![
+                    view("v_1", "v1", &["a.v2"], &["integer"]),
+                    view("v_2", "v2", &["a.m2"], &["integer"]),
+                ],
+                materialized_views: vec![
+                    indexed_materialized_view(
+                        "mv_m1",
+                        "m1",
+                        &["a.m2"],
+                        &["integer"],
+                        vec![index("m1_idx", "c0", false)],
+                    ),
+                    materialized_view("m2", &["a.t"], &["integer"]),
+                ],
+                tables: vec![plain_table("t", &[("id", "integer")])],
+                ..Parts::default()
+            },
+        )];
+        let full = created(&model);
+        assert_before(&full, "Create View a.v2", "Create View a.v1");
+        assert_before(&full, "Create MaterializedView a.m2", "Create View a.v2");
+        assert_before(
+            &full,
+            "Create MaterializedView a.m2",
+            "Create MaterializedView a.m1",
+        );
+        assert_before(
+            &full,
+            "Create MaterializedView a.m1",
+            "Create Index a.m1.m1_idx",
+        );
+        assert_before(&dropped(&model), "Drop View a.v1", "Drop View a.v2");
+    }
+
+    #[test]
+    fn altered_entities_follow_what_they_read_without_a_cycle() {
+        let pair = |column_type: &str| {
+            vec![schema(
+                "a",
+                Parts {
+                    views: vec![
+                        view("v_1", "v1", &["a.v2"], &[column_type]),
+                        view("v_2", "v2", &[], &[column_type]),
+                    ],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let changed = ordered(&pair("integer"), &[], &pair("bigint"), &[]);
+        assert_before(&changed, "Alter View a.v2", "Alter View a.v1");
+    }
+
+    #[test]
+    fn an_overload_family_member_replaced_beside_an_altered_trigger_orders() {
+        let with = |argument: &str, enabled: bool| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![table(
+                        "tbl_t",
+                        "t",
+                        TableParts {
+                            columns: vec![column("id", "integer")],
+                            triggers: vec![trigger_enabled("t_trg", "a.f", enabled)],
+                            ..TableParts::default()
+                        },
+                    )],
+                    functions: vec![
+                        function("fn_f", "f", &[], "trigger"),
+                        function(&format!("fn_f_{argument}"), "f", &[argument], "integer"),
+                    ],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let changed = ordered(&with("integer", true), &[], &with("text", false), &[]);
+        assert_before(&changed, "Alter Trigger a.t.t_trg", "Drop Function a.f");
+        assert_before(&changed, "Create Function a.f", "Alter Trigger a.t.t_trg");
+    }
+
+    #[test]
+    fn altered_members_of_one_overload_family_order_without_a_cycle() {
+        let family = |returns: &str| {
+            vec![schema(
+                "a",
+                Parts {
+                    functions: vec![
+                        function("fn_f_integer", "f", &["integer"], returns),
+                        function("fn_f_text", "f", &["text"], returns),
+                    ],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let base = family("integer");
+        let target = family("bigint");
+        let changed = order(diff(&base, &[], &target, &[]), &base, &[], &target, &[])
+            .expect("two altered overloads share no catalog name");
+        assert_eq!(
+            labels(&changed),
+            ["Alter Function a.f", "Alter Function a.f"]
+        );
+    }
+
+    #[test]
+    fn a_type_precedes_every_object_typed_by_it() {
+        let model = vec![
+            schema(
+                "a",
+                Parts {
+                    domains: vec![
+                        domain("dom_d1", "d1", "a.d2"),
+                        domain("dom_d2", "d2", "integer"),
+                    ],
+                    composites: vec![
+                        composite("cmp_c1", "c1", &["a.c2[]"]),
+                        composite("cmp_c2", "c2", &["text"]),
+                    ],
+                    tables: vec![plain_table(
+                        "t",
+                        &[
+                            ("status", "b.\"Status\""),
+                            ("u_row", "b.u"),
+                            ("v_row", "a.v"),
+                            ("m_row", "a.m"),
+                        ],
+                    )],
+                    views: vec![view("v_v", "v", &[], &["b.e"])],
+                    materialized_views: vec![materialized_view("m", &[], &["b.e"])],
+                    functions: vec![function("fn_f", "f", &["b.e"], "b.e2")],
+                    procedures: vec![procedure("prc_p", "p", &["b.e3[]"])],
+                    ..Parts::default()
+                },
+            ),
+            schema(
+                "b",
+                Parts {
+                    enums: vec![
+                        enum_type("enm_status", "Status"),
+                        enum_type("enm_e", "e"),
+                        enum_type("enm_e2", "e2"),
+                        enum_type("enm_e3", "e3"),
+                    ],
+                    tables: vec![plain_table("u", &[("id", "integer")])],
+                    ..Parts::default()
+                },
+            ),
+        ];
+        let full = created(&model);
+        assert_before(&full, "Create Domain a.d2", "Create Domain a.d1");
+        assert_before(&full, "Create Composite a.c2", "Create Composite a.c1");
+        assert_before(&full, "Create Enum b.Status", "Create Column a.t.status");
+        assert_before(&full, "Create Table b.u", "Create Column a.t.u_row");
+        assert_before(&full, "Create View a.v", "Create Column a.t.v_row");
+        assert_before(
+            &full,
+            "Create MaterializedView a.m",
+            "Create Column a.t.m_row",
+        );
+        assert_before(&full, "Create Enum b.e", "Create View a.v");
+        assert_before(&full, "Create Enum b.e", "Create MaterializedView a.m");
+        assert_before(&full, "Create Enum b.e", "Create Function a.f");
+        assert_before(&full, "Create Enum b.e2", "Create Function a.f");
+        assert_before(&full, "Create Enum b.e3", "Create Procedure a.p");
+        assert_before(
+            &dropped(&model),
+            "Drop Column a.t.status",
+            "Drop Enum b.Status",
+        );
+    }
+
+    #[test]
+    fn a_drop_precedes_a_create_of_the_same_name_in_a_shared_catalog_name_space() {
+        let table_t = |indexes: Vec<Index>, constraints: Vec<Constraint>| {
+            table(
+                "tbl_t",
+                "t",
+                TableParts {
+                    columns: vec![column("id", "integer")],
+                    constraints,
+                    indexes,
+                    ..TableParts::default()
+                },
+            )
+        };
+        let exclusion = Constraint::new(
+            id("con_t_excl"),
+            name("t_excl"),
+            ConstraintKind::Exclusion {
+                using: AccessMethod::new("gist").unwrap(),
+                elements: vec![ExclusionElement::new(
+                    ColumnOrExpression::Column("id".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "=",
+                )],
+                predicate: None,
+                include: vec![],
+                deferrability: Deferrability::NotDeferrable,
+            },
+        );
+        let sequence_x = || Parts {
+            sequences: vec![sequence("seq_x", "x", None)],
+            ..Parts::default()
+        };
+        let enum_x = || Parts {
+            enums: vec![enum_type("enm_x", "x")],
+            ..Parts::default()
+        };
+        let cases: Vec<(Parts, Parts, &str, &str)> = vec![
+            (
+                Parts {
+                    views: vec![view("v_x", "x", &[], &["integer"])],
+                    ..Parts::default()
+                },
+                Parts {
+                    tables: vec![plain_table("x", &[])],
+                    ..Parts::default()
+                },
+                "Drop View a.x",
+                "Create Table a.x",
+            ),
+            (
+                Parts {
+                    tables: vec![plain_table("x", &[])],
+                    ..Parts::default()
+                },
+                sequence_x(),
+                "Drop Table a.x",
+                "Create Sequence a.x",
+            ),
+            (
+                Parts {
+                    tables: vec![plain_table("x", &[])],
+                    ..Parts::default()
+                },
+                enum_x(),
+                "Drop Table a.x",
+                "Create Enum a.x",
+            ),
+            (
+                Parts {
+                    views: vec![view("v_x", "x", &[], &["integer"])],
+                    ..Parts::default()
+                },
+                sequence_x(),
+                "Drop View a.x",
+                "Create Sequence a.x",
+            ),
+            (
+                Parts {
+                    views: vec![view("v_x", "x", &[], &["integer"])],
+                    ..Parts::default()
+                },
+                enum_x(),
+                "Drop View a.x",
+                "Create Enum a.x",
+            ),
+            (
+                Parts {
+                    materialized_views: vec![materialized_view("x", &[], &["integer"])],
+                    ..Parts::default()
+                },
+                sequence_x(),
+                "Drop MaterializedView a.x",
+                "Create Sequence a.x",
+            ),
+            (
+                Parts {
+                    materialized_views: vec![materialized_view("x", &[], &["integer"])],
+                    ..Parts::default()
+                },
+                enum_x(),
+                "Drop MaterializedView a.x",
+                "Create Enum a.x",
+            ),
+            (
+                Parts {
+                    composites: vec![composite("cmp_x", "x", &["text"])],
+                    ..Parts::default()
+                },
+                sequence_x(),
+                "Drop Composite a.x",
+                "Create Sequence a.x",
+            ),
+            (
+                Parts {
+                    composites: vec![composite("cmp_x", "x", &["text"])],
+                    ..Parts::default()
+                },
+                enum_x(),
+                "Drop Composite a.x",
+                "Create Enum a.x",
+            ),
+            (
+                Parts {
+                    domains: vec![domain("dom_x", "x", "integer")],
+                    ..Parts::default()
+                },
+                enum_x(),
+                "Drop Domain a.x",
+                "Create Enum a.x",
+            ),
+            (
+                Parts {
+                    tables: vec![table_t(vec![index("x", "id", false)], vec![])],
+                    ..Parts::default()
+                },
+                Parts {
+                    tables: vec![table_t(vec![], vec![])],
+                    ..sequence_x()
+                },
+                "Drop Index a.t.x",
+                "Create Sequence a.x",
+            ),
+            (
+                Parts {
+                    tables: vec![table_t(vec![index("t_pkey", "id", true)], vec![])],
+                    ..Parts::default()
+                },
+                Parts {
+                    tables: vec![table_t(vec![], vec![primary_key("t_pkey", "id")])],
+                    ..Parts::default()
+                },
+                "Drop Index a.t.t_pkey",
+                "Create Constraint a.t.t_pkey",
+            ),
+            (
+                Parts {
+                    tables: vec![table_t(vec![index("t_excl", "id", false)], vec![])],
+                    ..Parts::default()
+                },
+                Parts {
+                    tables: vec![table_t(vec![], vec![exclusion])],
+                    ..Parts::default()
+                },
+                "Drop Index a.t.t_excl",
+                "Create Constraint a.t.t_excl",
+            ),
+            (
+                Parts {
+                    procedures: vec![procedure("prc_x", "x", &["integer"])],
+                    ..Parts::default()
+                },
+                Parts {
+                    functions: vec![function("fn_x", "x", &["integer"], "integer")],
+                    ..Parts::default()
+                },
+                "Drop Procedure a.x",
+                "Create Function a.x",
+            ),
+        ];
+        for (base, target, dropped, created) in cases {
+            let changed = ordered(&[schema("a", base)], &[], &[schema("a", target)], &[]);
+            assert_before(&changed, dropped, created);
+        }
+    }
+
+    #[test]
+    fn a_renamed_entity_takes_its_new_name_after_the_drop_and_frees_the_old_one_first() {
+        let pair = |base: Parts, target: Parts| {
+            ordered(&[schema("a", base)], &[], &[schema("a", target)], &[])
+        };
+        let takes = pair(
+            Parts {
+                tables: vec![table("tbl_1", "old", TableParts::default())],
+                views: vec![view("v_x", "new", &[], &["integer"])],
+                ..Parts::default()
+            },
+            Parts {
+                tables: vec![table("tbl_1", "new", TableParts::default())],
+                ..Parts::default()
+            },
+        );
+        assert_before(&takes, "Drop View a.new", "Alter Table a.new");
+        let frees = pair(
+            Parts {
+                views: vec![view("v_1", "old", &[], &["integer"])],
+                ..Parts::default()
+            },
+            Parts {
+                tables: vec![plain_table("old", &[])],
+                views: vec![view("v_1", "new", &[], &["integer"])],
+                ..Parts::default()
+            },
+        );
+        assert_before(&frees, "Alter View a.new", "Create Table a.old");
+    }
+
+    #[test]
+    fn an_alter_releases_what_it_stops_reading_before_that_is_dropped() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[("id", "integer")])],
+                views: vec![view("v_v", "v", &["a.t"], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                views: vec![view("v_v", "v", &[], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        assert_before(
+            &ordered(&base, &[], &target, &[]),
+            "Alter View a.v",
+            "Drop Table a.t",
+        );
+    }
+
+    #[test]
+    fn a_renamed_entity_precedes_what_reads_its_new_name() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                views: vec![view("v_1", "old", &[], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                views: vec![
+                    view("v_w", "w", &["a.new"], &["integer"]),
+                    view("v_1", "new", &[], &["integer"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        assert_before(
+            &ordered(&base, &[], &target, &[]),
+            "Alter View a.new",
+            "Create View a.w",
+        );
+    }
+
+    #[test]
+    fn members_of_a_renamed_owner_are_found_under_their_base_names() {
+        let renamed_schema = ordered(
+            &[schema_with_id(
+                "sch_1",
+                "old",
+                Parts {
+                    tables: vec![plain_table("t", &[("id", "integer")])],
+                    views: vec![view("v_v", "v", &["old.t"], &["integer"])],
+                    ..Parts::default()
+                },
+            )],
+            &[],
+            &[schema_with_id("sch_1", "new", Parts::default())],
+            &[],
+        );
+        assert_before(&renamed_schema, "Drop View new.v", "Drop Table new.t");
+        let renamed_table = ordered(
+            &[schema(
+                "a",
+                Parts {
+                    tables: vec![table(
+                        "tbl_1",
+                        "old",
+                        TableParts {
+                            columns: vec![column("c1", "integer"), column("c2", "integer")],
+                            indexes: vec![index("old_c2", "c2", false)],
+                            ..TableParts::default()
+                        },
+                    )],
+                    ..Parts::default()
+                },
+            )],
+            &[],
+            &[schema(
+                "a",
+                Parts {
+                    tables: vec![table(
+                        "tbl_1",
+                        "new",
+                        TableParts {
+                            columns: vec![column("c1", "integer")],
+                            ..TableParts::default()
+                        },
+                    )],
+                    ..Parts::default()
+                },
+            )],
+            &[],
+        );
+        assert_before(
+            &renamed_table,
+            "Drop Index a.new.old_c2",
+            "Drop Column a.new.c2",
+        );
+        let renamed_materialized_view = ordered(
+            &[schema(
+                "a",
+                Parts {
+                    materialized_views: vec![indexed_materialized_view(
+                        "mv_1",
+                        "old",
+                        &[],
+                        &["integer"],
+                        vec![index("x", "c0", false)],
+                    )],
+                    ..Parts::default()
+                },
+            )],
+            &[],
+            &[schema(
+                "a",
+                Parts {
+                    sequences: vec![sequence("seq_x", "x", None)],
+                    materialized_views: vec![indexed_materialized_view(
+                        "mv_1",
+                        "new",
+                        &[],
+                        &["integer"],
+                        vec![],
+                    )],
+                    ..Parts::default()
+                },
+            )],
+            &[],
+        );
+        assert_before(
+            &renamed_materialized_view,
+            "Drop Index a.new.x",
+            "Create Sequence a.x",
+        );
+    }
+
+    #[test]
+    fn a_renamed_schema_alter_finds_its_base_entity() {
+        let base = vec![schema_with_id("sch_1", "old", Parts::default())];
+        let target = vec![schema_with_id("sch_1", "new", Parts::default())];
+        let changes = diff(&base, &[], &target, &[]);
+        let renamed = changes
+            .changes()
+            .iter()
+            .find_map(|change| match change.identity().kind() {
+                EntityKind::Schema => change.reconciled_from(),
+                _ => None,
+            })
+            .expect("the schema rename is a reconciled alter");
+        let side = Side::of(&base, &[], &Renames::of(changes.changes()));
+        let found = side.at(renamed);
+        assert_eq!(found.len(), 1, "{:?}", Address::of(renamed));
+        assert_eq!(side.entities[found[0]].address.kind, EntityKind::Schema);
+    }
+
+    #[test]
+    fn the_diff_order_stands_wherever_no_dependency_moves_a_change() {
+        let model = vec![schema(
+            "a",
+            Parts {
+                enums: vec![enum_type("enm_e", "e")],
+                tables: vec![
+                    plain_table("t1", &[("id", "integer"), ("e", "a.e")]),
+                    plain_table("t2", &[("id", "integer")]),
+                ],
+                views: vec![
+                    view("v_1", "v1", &["a.v2"], &["integer"]),
+                    view("v_2", "v2", &["a.t2"], &["integer"]),
+                    view("v_3", "v3", &["a.t1"], &["integer"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        assert_eq!(
+            labels(&created(&model)),
+            [
+                "Create Schema a.a",
+                "Create Enum a.e",
+                "Create Table a.t1",
+                "Create Column a.t1.id",
+                "Create Column a.t1.e",
+                "Create Table a.t2",
+                "Create Column a.t2.id",
+                "Create View a.v2",
+                "Create View a.v1",
+                "Create View a.v3",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dependency_cycle_is_an_error_naming_every_change_left_unordered() {
+        let model = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[])],
+                views: vec![
+                    view("v_1", "v1", &["a.v2"], &["integer"]),
+                    view("v_2", "v2", &["a.v1"], &["integer"]),
+                    view("v_3", "v3", &["a.v1"], &["integer"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        let error = order(diff(&[], &[], &model, &[]), &[], &[], &model, &[])
+            .expect_err("mutually reading views cannot be ordered");
+        let unordered: Vec<&str> = error
+            .unordered()
+            .iter()
+            .map(|identity| identity.name().as_str())
+            .collect();
+        assert_eq!(unordered, ["v1", "v2", "v3"]);
+        let rewired = |column_type: &str, views: Vec<View>| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", &[("c", column_type)])],
+                    views,
+                    ..Parts::default()
+                },
+            )]
+        };
+        let base = rewired(
+            "integer",
+            vec![
+                view("v_r", "r", &["a.t"], &["integer"]),
+                view("v_2", "v2", &["a.r"], &["integer"]),
+            ],
+        );
+        let target = rewired("bigint", vec![view("v_2", "v2", &["a.t"], &["integer"])]);
+        let error = order(diff(&base, &[], &target, &[]), &base, &[], &target, &[])
+            .expect_err("a view rewired past a dropped reader of a retyped column cycles");
+        let unordered: Vec<String> = error
+            .unordered()
+            .iter()
+            .map(|identity| format!("{:?} {}", identity.kind(), identity.name().as_str()))
+            .collect();
+        assert_eq!(unordered, ["Column c", "View v2", "View r"]);
+    }
+
+    #[test]
+    fn ordering_permutes_the_changes_and_keeps_the_warnings() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                views: vec![view("v_x", "x", &[], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                views: vec![
+                    view("v_w", "w", &["a.y"], &["integer"]),
+                    view("v_y", "y", &[], &["integer"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        let unordered = diff(&base, &[], &target, &[]);
+        let ordered = order(unordered.clone(), &base, &[], &target, &[]).unwrap();
+        assert_eq!(
+            ordered
+                .warnings()
+                .iter()
+                .map(|w| w.kind())
+                .collect::<Vec<_>>(),
+            [WarningKind::DropAddAmbiguity]
+        );
+        assert_eq!(ordered.warnings(), unordered.warnings());
+        let mut before = labels(&unordered);
+        let mut after = labels(&ordered);
+        assert_ne!(
+            before, after,
+            "the reading view must move after the read one"
+        );
+        before.sort();
+        after.sort();
+        assert_eq!(before, after);
+        assert!(
+            ordered
+                .changes()
+                .iter()
+                .all(|change| unordered.changes().contains(change))
+        );
+    }
+
+    /// A deterministic range of acyclic worlds. The generator records every
+    /// dependency it wires in, and that record — never [`order`]'s own
+    /// graph — is the oracle: each provider's create precedes its
+    /// dependent's, each dependent's drop precedes its provider's, and each
+    /// drop precedes the create that takes its name in another kind.
+    mod driven_range {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        const CASES: usize = 3000;
+        const SCHEMAS: usize = 3;
+        /// Label prefixes of the providers whose alter a reader's drop
+        /// precedes ([`order`], Edges).
+        const RESHAPED: [&str; 6] = [
+            "Column ",
+            "Constraint ",
+            "Index ",
+            "Function ",
+            "View ",
+            "MaterializedView ",
+        ];
+
+        /// SplitMix64 from a fixed seed: every case is reproducible.
+        struct Rng(u64);
+
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next() % bound as u64) as usize
+            }
+
+            fn chance(&mut self, percent: u64) -> bool {
+                self.next() % 100 < percent
+            }
+
+            fn pick(&mut self, from: &[usize]) -> Option<usize> {
+                (!from.is_empty()).then(|| from[self.below(from.len())])
+            }
+
+            fn shuffle<T>(&mut self, items: &mut [T]) {
+                for last in (1..items.len()).rev() {
+                    items.swap(last, self.below(last + 1));
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            Enum,
+            Domain,
+            Composite,
+            Table,
+            View,
+            Function,
+            Procedure,
+            Sequence,
+        }
+
+        const GENERATED: [Kind; 7] = [
+            Kind::Enum,
+            Kind::Domain,
+            Kind::Composite,
+            Kind::Table,
+            Kind::View,
+            Kind::Function,
+            Kind::Sequence,
+        ];
+        const TYPES: [Kind; 5] = [
+            Kind::Enum,
+            Kind::Domain,
+            Kind::Composite,
+            Kind::Table,
+            Kind::View,
+        ];
+
+        /// One generated entity. Every index names an earlier entity, so a
+        /// world is acyclic by construction.
+        #[derive(Debug, Clone)]
+        struct Spec {
+            kind: Kind,
+            schema: usize,
+            name: String,
+            /// Types used: a domain's base, a composite's attributes, a
+            /// table's typed columns, a view's columns, a function's
+            /// arguments; `true` for an array of the type.
+            types: Vec<(usize, bool)>,
+            returns: Option<(usize, bool)>,
+            reads: Vec<usize>,
+            primary_key: bool,
+            unique_index: Option<bool>,
+            references: Option<usize>,
+            partition_of: Option<usize>,
+            trigger_function: Option<usize>,
+            owned_by: Option<usize>,
+            /// In the target only: a table's `id` retyped, a view given one
+            /// more column, or a function with no generated return type
+            /// returning another — each an alter of a kept entity.
+            altered: bool,
+        }
+
+        impl Spec {
+            fn providers(&self) -> Vec<usize> {
+                let mut providers: Vec<usize> = self.types.iter().map(|&(used, _)| used).collect();
+                providers.extend(self.returns.map(|(used, _)| used));
+                providers.extend(&self.reads);
+                providers.extend(self.references);
+                providers.extend(self.partition_of);
+                providers.extend(self.trigger_function);
+                providers.extend(self.owned_by);
+                providers
+            }
+
+            fn qualified(&self) -> String {
+                format!("s{}.{}", self.schema, self.name)
+            }
+
+            fn spelled(&self, array: bool) -> String {
+                let name = if self.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    format!("\"{}\"", self.name)
+                } else {
+                    self.name.clone()
+                };
+                format!("s{}.{name}{}", self.schema, if array { "[]" } else { "" })
+            }
+
+            fn label(&self) -> String {
+                kind_label(self.kind, self.schema, &self.name)
+            }
+
+            fn member(&self, kind: &str, name: &str) -> String {
+                format!("{kind} s{}.{}.{name}", self.schema, self.name)
+            }
+
+            fn columns(&self) -> Vec<String> {
+                let mut columns = vec!["id".to_string()];
+                columns.extend((0..self.types.len()).map(|used| format!("c{used}")));
+                if self.references.is_some() {
+                    columns.push("fk".to_string());
+                }
+                columns
+            }
+
+            /// Every constraint, index, and trigger, as (label kind, name).
+            fn column_users(&self) -> Vec<(&'static str, String)> {
+                let mut users = Vec::new();
+                if self.primary_key {
+                    users.push(("Constraint", format!("{}_pkey", self.name)));
+                }
+                if self.references.is_some() {
+                    users.push(("Constraint", format!("{}_fk", self.name)));
+                }
+                if self.unique_index.is_some() {
+                    users.push(("Index", format!("{}_idx", self.name)));
+                }
+                if self.trigger_function.is_some() {
+                    users.push(("Trigger", format!("{}_trg", self.name)));
+                }
+                users
+            }
+        }
+
+        fn kind_label(kind: Kind, schema: usize, name: &str) -> String {
+            format!("{kind:?} s{schema}.{name}")
+        }
+
+        fn earlier(specs: &[Spec], kinds: &[Kind]) -> Vec<usize> {
+            (0..specs.len())
+                .filter(|&position| kinds.contains(&specs[position].kind))
+                .collect()
+        }
+
+        fn type_uses(
+            rng: &mut Rng,
+            specs: &[Spec],
+            kinds: &[Kind],
+            most: usize,
+        ) -> Vec<(usize, bool)> {
+            let candidates = earlier(specs, kinds);
+            (0..rng.below(most + 1))
+                .filter_map(|_| rng.pick(&candidates).map(|used| (used, rng.chance(30))))
+                .collect()
+        }
+
+        fn world(rng: &mut Rng) -> Vec<Spec> {
+            let mut specs: Vec<Spec> = Vec::new();
+            for position in 0..4 + rng.below(13) {
+                let kind = GENERATED[rng.below(GENERATED.len())];
+                let tables = earlier(&specs, &[Kind::Table]);
+                let keyed: Vec<usize> = tables
+                    .iter()
+                    .copied()
+                    .filter(|&table| specs[table].primary_key)
+                    .collect();
+                let mut spec = Spec {
+                    kind,
+                    schema: rng.below(SCHEMAS),
+                    name: format!("{}{position}", if rng.chance(25) { "E" } else { "e" }),
+                    types: Vec::new(),
+                    returns: None,
+                    reads: Vec::new(),
+                    primary_key: false,
+                    unique_index: None,
+                    references: None,
+                    partition_of: None,
+                    trigger_function: None,
+                    owned_by: None,
+                    altered: false,
+                };
+                match kind {
+                    Kind::Enum | Kind::Procedure => {}
+                    Kind::Domain => {
+                        spec.types =
+                            type_uses(rng, &specs, &[Kind::Enum, Kind::Domain, Kind::Composite], 1);
+                    }
+                    Kind::Composite => {
+                        spec.types = type_uses(
+                            rng,
+                            &specs,
+                            &[Kind::Enum, Kind::Domain, Kind::Composite, Kind::Table],
+                            2,
+                        );
+                    }
+                    Kind::Table => {
+                        spec.types = type_uses(rng, &specs, &TYPES, 2);
+                        spec.primary_key = rng.chance(60);
+                        spec.unique_index = rng.chance(40).then(|| rng.chance(50));
+                        spec.references = if rng.chance(50) {
+                            rng.pick(&keyed)
+                        } else {
+                            None
+                        };
+                        spec.partition_of = if rng.chance(25) {
+                            rng.pick(&tables)
+                        } else {
+                            None
+                        };
+                        spec.trigger_function = if rng.chance(50) {
+                            rng.pick(&earlier(&specs, &[Kind::Function]))
+                        } else {
+                            None
+                        };
+                    }
+                    Kind::View => {
+                        let relations = earlier(&specs, &[Kind::Table, Kind::View]);
+                        for _ in 0..1 + rng.below(2) {
+                            if let Some(read) = rng.pick(&relations)
+                                && !spec.reads.contains(&read)
+                            {
+                                spec.reads.push(read);
+                            }
+                        }
+                        spec.types = type_uses(rng, &specs, &TYPES, 1);
+                    }
+                    Kind::Function => {
+                        spec.types = type_uses(rng, &specs, &TYPES, 2);
+                        spec.returns = type_uses(rng, &specs, &TYPES, 1).first().copied();
+                    }
+                    Kind::Sequence => {
+                        spec.owned_by = if rng.chance(70) {
+                            rng.pick(&tables)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                specs.push(spec);
+            }
+            specs
+        }
+
+        /// A random subset holding, with each entity, everything it needs.
+        fn closed_subset(rng: &mut Rng, specs: &[Spec]) -> Vec<bool> {
+            let mut included = vec![false; specs.len()];
+            for (position, spec) in specs.iter().enumerate() {
+                included[position] =
+                    rng.chance(65) && spec.providers().iter().all(|&needed| included[needed]);
+            }
+            included
+        }
+
+        /// The kind that takes a dropped entity's name in a shared catalog
+        /// name space; a function only when its input types are none, so
+        /// the procedure shares its `pg_proc` key.
+        fn replacement(spec: &Spec) -> Option<Kind> {
+            match spec.kind {
+                Kind::Table | Kind::Sequence => Some(Kind::View),
+                Kind::View => Some(Kind::Table),
+                Kind::Enum => Some(Kind::Domain),
+                Kind::Domain => Some(Kind::Composite),
+                Kind::Composite => Some(Kind::Enum),
+                Kind::Function if spec.types.is_empty() => Some(Kind::Procedure),
+                Kind::Function | Kind::Procedure => None,
+            }
+        }
+
+        fn build(spec: &Spec, specs: &[Spec], parts: &mut Parts) {
+            let entity_id = format!("id_{}", spec.name);
+            let spelled = |&(used, array): &(usize, bool)| specs[used].spelled(array);
+            let types: Vec<String> = spec.types.iter().map(spelled).collect();
+            let types: Vec<&str> = types.iter().map(String::as_str).collect();
+            match spec.kind {
+                Kind::Enum => parts.enums.push(enum_type(&entity_id, &spec.name)),
+                Kind::Domain => parts.domains.push(domain(
+                    &entity_id,
+                    &spec.name,
+                    types.first().copied().unwrap_or("integer"),
+                )),
+                Kind::Composite => {
+                    let attributes = if types.is_empty() {
+                        vec!["text"]
+                    } else {
+                        types
+                    };
+                    parts
+                        .composites
+                        .push(composite(&entity_id, &spec.name, &attributes));
+                }
+                Kind::Table => parts
+                    .tables
+                    .push(build_table(spec, specs, &entity_id, &types)),
+                Kind::View => {
+                    let reads: Vec<String> = spec
+                        .reads
+                        .iter()
+                        .map(|&read| specs[read].qualified())
+                        .collect();
+                    let reads: Vec<&str> = reads.iter().map(String::as_str).collect();
+                    let mut columns = if types.is_empty() {
+                        vec!["integer"]
+                    } else {
+                        types
+                    };
+                    if spec.altered {
+                        columns.push("bigint");
+                    }
+                    parts
+                        .views
+                        .push(view(&entity_id, &spec.name, &reads, &columns));
+                }
+                Kind::Function => {
+                    let unspelled = if spec.altered { "bigint" } else { "integer" };
+                    let returns = spec.returns.as_ref().map_or(unspelled.to_string(), spelled);
+                    parts
+                        .functions
+                        .push(function(&entity_id, &spec.name, &types, &returns));
+                }
+                Kind::Procedure => parts
+                    .procedures
+                    .push(procedure(&entity_id, &spec.name, &[])),
+                Kind::Sequence => {
+                    let owner = spec
+                        .owned_by
+                        .map(|table| format!("{}.id", specs[table].qualified()));
+                    parts
+                        .sequences
+                        .push(sequence(&entity_id, &spec.name, owner.as_deref()));
+                }
+            }
+        }
+
+        fn build_table(spec: &Spec, specs: &[Spec], entity_id: &str, types: &[&str]) -> Table {
+            let id_type = if spec.altered { "bigint" } else { "integer" };
+            let mut columns = vec![column("id", id_type)];
+            columns.extend(
+                types
+                    .iter()
+                    .enumerate()
+                    .map(|(used, type_value)| column(&format!("c{used}"), type_value)),
+            );
+            let mut constraints = Vec::new();
+            if spec.primary_key {
+                constraints.push(primary_key(&format!("{}_pkey", spec.name), "id"));
+            }
+            if let Some(referenced) = spec.references {
+                columns.push(column("fk", "integer"));
+                constraints.push(foreign_key(
+                    &format!("{}_fk", spec.name),
+                    "fk",
+                    &specs[referenced].qualified(),
+                ));
+            }
+            table(
+                entity_id,
+                &spec.name,
+                TableParts {
+                    columns,
+                    constraints,
+                    indexes: spec
+                        .unique_index
+                        .map(|unique| index(&format!("{}_idx", spec.name), "id", unique))
+                        .into_iter()
+                        .collect(),
+                    triggers: spec
+                        .trigger_function
+                        .map(|function| {
+                            trigger(
+                                &format!("{}_trg", spec.name),
+                                &specs[function].qualified(),
+                                None,
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    partition_of: spec.partition_of.map(|parent| specs[parent].qualified()),
+                    ..TableParts::default()
+                },
+            )
+        }
+
+        /// The included entities and the replacements, every kind list in
+        /// a shuffled model order.
+        fn model(
+            rng: &mut Rng,
+            specs: &[Spec],
+            included: &[bool],
+            replaced: &[Spec],
+        ) -> Vec<SchemaModel> {
+            (0..SCHEMAS)
+                .map(|schema_position| {
+                    let mut parts = Parts::default();
+                    let members = specs
+                        .iter()
+                        .zip(included)
+                        .filter(|&(_, &kept)| kept)
+                        .map(|(spec, _)| spec)
+                        .chain(replaced);
+                    for spec in members.filter(|spec| spec.schema == schema_position) {
+                        build(spec, specs, &mut parts);
+                    }
+                    rng.shuffle(&mut parts.sequences);
+                    rng.shuffle(&mut parts.enums);
+                    rng.shuffle(&mut parts.domains);
+                    rng.shuffle(&mut parts.composites);
+                    rng.shuffle(&mut parts.tables);
+                    rng.shuffle(&mut parts.views);
+                    rng.shuffle(&mut parts.functions);
+                    rng.shuffle(&mut parts.procedures);
+                    schema(&format!("s{schema_position}"), parts)
+                })
+                .collect()
+        }
+
+        /// (provider, dependent, class), labels without the op.
+        fn obligations(specs: &[Spec]) -> Vec<(String, String, &'static str)> {
+            let mut obligations = Vec::new();
+            for spec in specs {
+                let schema_label = format!("Schema s{0}.s{0}", spec.schema);
+                obligations.push((schema_label, spec.label(), "schema"));
+                for (used, &(type_entity, _)) in spec.types.iter().enumerate() {
+                    let user = if spec.kind == Kind::Table {
+                        spec.member("Column", &format!("c{used}"))
+                    } else {
+                        spec.label()
+                    };
+                    obligations.push((specs[type_entity].label(), user, "type"));
+                }
+                if let Some((type_entity, _)) = spec.returns {
+                    obligations.push((specs[type_entity].label(), spec.label(), "type"));
+                }
+                for &read in &spec.reads {
+                    obligations.push((specs[read].label(), spec.label(), "reads"));
+                    if specs[read].kind == Kind::Table {
+                        for column in specs[read].columns() {
+                            let column = specs[read].member("Column", &column);
+                            obligations.push((column, spec.label(), "view columns"));
+                        }
+                    }
+                }
+                if let Some(table) = spec.owned_by {
+                    obligations.push((spec.label(), specs[table].member("Column", "id"), "owned"));
+                }
+                if spec.kind != Kind::Table {
+                    continue;
+                }
+                let columns = spec.columns();
+                let users = spec.column_users();
+                for column in &columns {
+                    obligations.push((spec.label(), spec.member("Column", column), "member"));
+                }
+                for (kind, user) in &users {
+                    obligations.push((spec.label(), spec.member(kind, user), "member"));
+                    for column in &columns {
+                        let column = spec.member("Column", column);
+                        obligations.push((column, spec.member(kind, user), "columns"));
+                    }
+                }
+                if let Some(referenced) = spec.references {
+                    let key = &specs[referenced];
+                    let pkey = key.member("Constraint", &format!("{}_pkey", key.name));
+                    let fk = spec.member("Constraint", &format!("{}_fk", spec.name));
+                    obligations.push((pkey, fk, "key"));
+                }
+                if let Some(parent) = spec.partition_of {
+                    obligations.push((specs[parent].label(), spec.label(), "partition"));
+                    for column in specs[parent].columns() {
+                        let column = specs[parent].member("Column", &column);
+                        obligations.push((column, spec.label(), "partition"));
+                    }
+                }
+                if let Some(function) = spec.trigger_function {
+                    let trigger = spec.member("Trigger", &format!("{}_trg", spec.name));
+                    obligations.push((specs[function].label(), trigger, "trigger"));
+                }
+            }
+            obligations
+        }
+
+        #[derive(Default)]
+        struct Tally {
+            /// Per class: obligations checked, and how many of those the
+            /// unordered diff violated.
+            classes: BTreeMap<&'static str, (usize, usize)>,
+            change_sets: usize,
+            changes: usize,
+            moved: usize,
+        }
+
+        impl Tally {
+            fn record(&mut self, class: &'static str, unordered_violated: bool) {
+                let entry = self.classes.entry(class).or_default();
+                entry.0 += 1;
+                entry.1 += usize::from(unordered_violated);
+            }
+        }
+
+        #[track_caller]
+        fn check(
+            tally: &mut Tally,
+            base: &[SchemaModel],
+            target: &[SchemaModel],
+            obligations: &[(String, String, &'static str)],
+            collisions: &[(String, String)],
+        ) {
+            let unordered = diff(base, &[], target, &[]);
+            let ordered = order(unordered.clone(), base, &[], target, &[])
+                .unwrap_or_else(|error| panic!("an acyclic world orders: {error:?}"));
+            let (raw, sorted) = (labels(&unordered), labels(&ordered));
+            let mut expected = raw.clone();
+            let mut actual = sorted.clone();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "ordering is a permutation");
+            assert_eq!(ordered.warnings(), unordered.warnings());
+            let at = |list: &[String], wanted: &str| list.iter().position(|label| label == wanted);
+            let mut verify = |first: &str, then: &str, class: &'static str| {
+                if let (Some(first_at), Some(then_at)) = (at(&sorted, first), at(&sorted, then)) {
+                    assert!(
+                        first_at < then_at,
+                        "{class}: {first} must precede {then}: {sorted:#?}"
+                    );
+                    let violated = at(&raw, first) > at(&raw, then);
+                    tally.record(class, violated);
+                }
+            };
+            for (provider, dependent, class) in obligations {
+                verify(
+                    &format!("Create {provider}"),
+                    &format!("Create {dependent}"),
+                    class,
+                );
+                verify(
+                    &format!("Drop {dependent}"),
+                    &format!("Drop {provider}"),
+                    class,
+                );
+                if RESHAPED.iter().any(|kind| provider.starts_with(kind)) {
+                    verify(
+                        &format!("Drop {dependent}"),
+                        &format!("Alter {provider}"),
+                        "provider alters",
+                    );
+                }
+            }
+            for (dropped, created) in collisions {
+                verify(
+                    &format!("Drop {dropped}"),
+                    &format!("Create {created}"),
+                    "collision",
+                );
+            }
+            tally.change_sets += 1;
+            tally.changes += sorted.len();
+            tally.moved += raw.iter().zip(&sorted).filter(|(a, b)| a != b).count();
+        }
+
+        #[test]
+        fn every_generated_dependency_and_name_collision_is_ordered() {
+            let mut rng = Rng(0x0DD1_0008);
+            let mut tally = Tally::default();
+            for _ in 0..CASES {
+                let specs = world(&mut rng);
+                let obligations = obligations(&specs);
+                let base_included = closed_subset(&mut rng, &specs);
+                let target_included = closed_subset(&mut rng, &specs);
+                let mut replaced = Vec::new();
+                let mut collisions = Vec::new();
+                for (position, spec) in specs.iter().enumerate() {
+                    if base_included[position]
+                        && !target_included[position]
+                        && rng.chance(50)
+                        && let Some(kind) = replacement(spec)
+                    {
+                        let replacing = Spec {
+                            kind,
+                            types: Vec::new(),
+                            returns: None,
+                            reads: Vec::new(),
+                            primary_key: false,
+                            unique_index: None,
+                            references: None,
+                            partition_of: None,
+                            trigger_function: None,
+                            owned_by: None,
+                            ..spec.clone()
+                        };
+                        collisions.push((spec.label(), replacing.label()));
+                        replaced.push(replacing);
+                    }
+                }
+                let altered: Vec<Spec> = specs
+                    .iter()
+                    .map(|spec| Spec {
+                        altered: rng.chance(30),
+                        ..spec.clone()
+                    })
+                    .collect();
+                let base = model(&mut rng, &specs, &base_included, &[]);
+                let target = model(&mut rng, &altered, &target_included, &replaced);
+                check(&mut tally, &[], &target, &obligations, &[]);
+                check(&mut tally, &base, &[], &obligations, &[]);
+                check(&mut tally, &base, &target, &obligations, &collisions);
+            }
+            println!(
+                "{} change sets, {} changes, {} moved; per class (checked, violated unordered): {:?}",
+                tally.change_sets, tally.changes, tally.moved, tally.classes
+            );
+            for class in [
+                "schema",
+                "member",
+                "columns",
+                "type",
+                "reads",
+                "view columns",
+                "owned",
+                "key",
+                "partition",
+                "trigger",
+                "collision",
+                "provider alters",
+            ] {
+                let (checked, _) = tally.classes.get(class).copied().unwrap_or_default();
+                assert!(checked >= 100, "{class} checked only {checked} times");
+            }
+            for class in [
+                "type",
+                "reads",
+                "view columns",
+                "owned",
+                "provider alters",
+                "key",
+                "partition",
+                "trigger",
+                "collision",
+            ] {
+                let (_, violated) = tally.classes[class];
+                assert!(
+                    violated >= 20,
+                    "{class}: the diff order violated only {violated}"
+                );
+            }
+        }
+    }
+}

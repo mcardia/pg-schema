@@ -13,6 +13,8 @@ use crate::model::{
 
 mod checks;
 
+pub(crate) use checks::is_bare_identifier;
+
 use super::validation::input_argument_types;
 
 /// Conservative column dependency check shared with deletion impact

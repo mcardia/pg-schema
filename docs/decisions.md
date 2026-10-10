@@ -1865,3 +1865,62 @@ them is not a decision yet and does not belong here.
   (`pg_get_expr(proargdefaults, 0)`) and partition keys and bounds; each cited
   criterion line read at source. The cascade validator re-read the affected
   class at the sources cited in How things stand.
+
+## `routine-text-dependencies-unordered`
+
+- **Decision** — whether to leave unscheduled the remedy for the ordering gap
+  left by dependencies the DDL ordering cannot see, which sit only in
+  expression or routine-body text. This entry decides only that deferral;
+  whether to schedule a remedy stays open as a separate decision, the
+  operator's by weight at the grade stated below.
+- **How things stand** — the ordering (`crates/core/src/ddl/order.rs`,
+  `order`) builds its graph from the model's structured references only. A
+  dependency held only in text is not an edge: a CHECK, a column default, an
+  index expression, an RLS policy, or a view that calls a function of the
+  model keeps the diff's relative order, and the diff creates a schema's
+  routines after its relations and drops them before
+  (`crates/core/src/ddl/change.rs`, `push_schema_create` and its drop
+  counterpart). Such a user is therefore created before the function it
+  calls, and the function is dropped while its user still exists, so the
+  generated script fails for such a model and
+  `specs/ddl-generation/spec.md:39` (whole-model script applies to an empty
+  database in dependency-safe order) does not hold for it. PostgreSQL
+  resolves a SQL-standard (`BEGIN ATOMIC`) routine body at creation, so
+  routine-to-routine and routine-to-relation references in such bodies are
+  missing edges too, and the model holds no dependency list for a routine
+  (`docs/reference/model-files.md`, functions and procedures) to supply
+  them. A related limit of the same graph raises the opposite failure: a
+  constraint, index, trigger, policy, or view depends on every column of the
+  table it reads, a superset of the columns it names, because view
+  dependencies are recorded at relation level only
+  (`docs/reference/model-files.md:911`). A valid diff can therefore raise an
+  `OrderingError` it does not need. The dropped view `d` that read `t` must
+  precede the retype of column `t.c` even when `d` never reads `t.c`; a view
+  `v` that read `d` and is altered to read `t` must precede the drop of `d`
+  and follow the retype of `t.c`, so the three form a false cycle. The
+  `order` doc comment states the text limit and the column superset.
+- **Why they stand that way** — no edge source exists for text: the core
+  holds no SQL parser and a pure-core parser is refused, and the model files
+  carry no routine dependency list. `specs/ddl-generation/tasks.md` task 8
+  closes on the structured references the corpus defines. The options
+  weighed: (a) routines before relations in the diff's kind order, plus
+  `SET check_function_bodies = off` in the script header, as `pg_dump`
+  does — partial, because it covers neither `BEGIN ATOMIC` bodies nor
+  functions whose signatures use the model's own types, which must follow
+  those types; (b) a routine dependency list in the model, a model-files
+  amendment that introspection and the editor would then fill; (c) accept
+  the limit and warn in the warnings channel of
+  `specs/ddl-generation/tasks.md` task 16.
+- **Recommendation** — KEEP / defer. Nothing changes; no remedy is
+  scheduled. The `order` doc comment states the limit. Whether to schedule
+  a remedy is not decided here and stays open as the operator's decision at
+  the grade stated below.
+- **Grade** — low for the deferral, because nothing changes: no code and no
+  persisted shape. Scheduling any remedy is graded major and is the
+  operator's by weight: every remedy either changes the shape of the
+  generated script or needs a dependency source the corpus lacks.
+- **Where verified** — `crates/core/src/ddl/order.rs` (`order` doc comment,
+  "What no edge sees", and `collect_schema` for the edges a routine and a
+  view carry); `crates/core/src/ddl/change.rs` for the per-schema kind order
+  of creates and drops; `specs/ddl-generation/spec.md:39`;
+  `docs/reference/model-files.md:911` for relation-level view dependencies.
