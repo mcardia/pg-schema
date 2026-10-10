@@ -499,8 +499,8 @@ pub(super) fn references_sequence_default(
 ///   rename whose new name a `pg_get_partkeydef()` entry would print
 ///   quoted, because the entry is rewritten to the bare new name.
 ///
-/// The third, `ddl`'s ordering, spells a modeled type the way
-/// `format_type()` prints it, to find that type in a `dataType`.
+/// Its other callers spell an identifier the way PostgreSQL prints it,
+/// quoting any name outside this set.
 ///
 /// Deliberately not [`crate::editing::validation::validate_identifier`]'s
 /// reserved-word check: that one is scoped, by its own docs, to

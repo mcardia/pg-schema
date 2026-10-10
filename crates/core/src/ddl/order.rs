@@ -7,7 +7,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use thiserror::Error;
 
 use super::change::{Change, ChangeOp, ChangeSet, EntityIdentity};
-use crate::editing::{EntityKind, input_argument_types, is_bare_identifier};
+use super::emit::quote_identifier;
+use crate::editing::{EntityKind, input_argument_types};
 use crate::model::{
     ConstraintKind, DataType, EntityId, Extension, Index, ObjectName, Reference, SchemaModel, Table,
 };
@@ -77,6 +78,13 @@ impl DeferredClosing {
 ///   of the referenced table, one of which backs the referenced columns;
 /// - a trigger, every function of its function's qualified name, and a
 ///   constraint trigger its constraint table;
+/// - a created column, the column before it in its table: `ADD COLUMN`
+///   appends, so the columns are added in the model's order (`attnum`,
+///   `docs/reference/model-files.md`, Table `columns`), and a column held
+///   back by a type it needs holds back the columns after it. An alter or
+///   drop of a column needs no neighbour, since neither moves a column, and
+///   such a need would make a cycle of two columns retyped across a type
+///   name that changes kind;
 /// - a column, every sequence whose `ownedBy` names it: the sequence then
 ///   exists when the column's default names it, and outlives the alter or
 ///   drop that removes that default, in any schema;
@@ -487,6 +495,9 @@ fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependenc
                 } else {
                     Part::Opening
                 };
+                if lookup == Lookup::Preceding && changes[position].op() != ChangeOp::Create {
+                    continue;
+                }
                 for &provider in &made[needed] {
                     add((provider, provided), (position, needing));
                 }
@@ -497,7 +508,7 @@ fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependenc
         let dropping = changes[position].op() == ChangeOp::Drop;
         for &entity in entities {
             for &(needed, lookup) in &base.needs[entity] {
-                if lookup == Lookup::Column && dropping {
+                if lookup == Lookup::Preceding || (lookup == Lookup::Column && dropping) {
                     continue;
                 }
                 let releasing = match lookup {
@@ -600,6 +611,10 @@ enum Lookup {
     Key,
     /// The sequences owned by a column, by `schema.table.column`.
     Owned,
+    /// A column as the predecessor of its table's next column, by
+    /// `schema.table.column`: a created column follows the change of the
+    /// column before it ([`order`], Edges).
+    Preceding,
     /// A function, by `schema.name`.
     Function,
     /// A type, by its `format_type()` spelling.
@@ -706,14 +721,7 @@ impl Entity {
 /// bare when `quote_identifier()` leaves it so, else double-quoted with
 /// its quotes doubled.
 fn type_spelling(schema: &str, name: &str) -> String {
-    let quoted = |identifier: &str| {
-        if is_bare_identifier(identifier) {
-            identifier.to_owned()
-        } else {
-            format!("\"{}\"", identifier.replace('"', "\"\""))
-        }
-    };
-    format!("{}.{}", quoted(schema), quoted(name))
+    format!("{}.{}", quote_identifier(schema), quote_identifier(name))
 }
 
 /// The schema, table, and materialized view renames of a change set
@@ -975,15 +983,19 @@ fn collect_table_members(
             .needs(Lookup::Relation, qualified)
             .needs(Lookup::Extension, "")
     };
+    let mut preceding: Option<String> = None;
     for column in table.columns() {
         let column_name = format!("{qualified}.{}", column.name().as_str());
-        entities.push(
-            member(EntityKind::Column, column.name(), column.id())
-                .provides(Lookup::Columns, qualified)
-                .provides(Lookup::Column, column_name.clone())
-                .needs(Lookup::Owned, column_name)
-                .needs_types([column.data_type()]),
-        );
+        let entity = member(EntityKind::Column, column.name(), column.id())
+            .provides(Lookup::Columns, qualified)
+            .provides(Lookup::Column, column_name.clone())
+            .provides(Lookup::Preceding, column_name.clone())
+            .needs(Lookup::Owned, column_name.clone())
+            .needs_types([column.data_type()]);
+        entities.push(match preceding.replace(column_name) {
+            Some(before) => entity.needs(Lookup::Preceding, before),
+            None => entity,
+        });
     }
     for constraint in table.constraints() {
         let entity = member(EntityKind::Constraint, constraint.name(), constraint.id())
@@ -2458,6 +2470,111 @@ mod tests {
             "Drop Column a.t.status",
             "Drop Enum b.Status",
         );
+    }
+
+    #[test]
+    fn created_columns_keep_their_table_order_behind_a_column_held_back_by_its_type() {
+        let created_columns = |change_set: &ChangeSet| -> Vec<String> {
+            labels(change_set)
+                .into_iter()
+                .filter(|label| label.starts_with("Create Column a.t."))
+                .collect()
+        };
+        let target = |columns: &[(&str, &str)]| {
+            vec![
+                schema(
+                    "a",
+                    Parts {
+                        tables: vec![plain_table("t", columns)],
+                        ..Parts::default()
+                    },
+                ),
+                schema(
+                    "b",
+                    Parts {
+                        enums: vec![enum_type("enm_e", "e")],
+                        tables: vec![plain_table("u", &[("id", "integer")])],
+                        ..Parts::default()
+                    },
+                ),
+            ]
+        };
+        let full = created(&target(&[
+            ("first", "integer"),
+            ("by_enum", "b.e"),
+            ("middle", "text"),
+            ("by_row", "b.u"),
+            ("last", "integer"),
+        ]));
+        assert_eq!(
+            created_columns(&full),
+            [
+                "Create Column a.t.first",
+                "Create Column a.t.by_enum",
+                "Create Column a.t.middle",
+                "Create Column a.t.by_row",
+                "Create Column a.t.last",
+            ]
+        );
+        assert_before(&full, "Create Enum b.e", "Create Column a.t.by_enum");
+        assert_before(&full, "Create Table b.u", "Create Column a.t.by_row");
+
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[("first", "integer")])],
+                ..Parts::default()
+            },
+        )];
+        let added = ordered(
+            &base,
+            &[],
+            &target(&[("first", "integer"), ("by_enum", "b.e"), ("last", "text")]),
+            &[],
+        );
+        assert_eq!(
+            created_columns(&added),
+            ["Create Column a.t.by_enum", "Create Column a.t.last"]
+        );
+        assert_before(&added, "Create Enum b.e", "Create Column a.t.by_enum");
+    }
+
+    #[test]
+    fn an_altered_or_dropped_column_needs_no_neighbour() {
+        let model = |columns: &[(&str, &str)], as_domain: bool| {
+            let mut types = Parts::default();
+            if as_domain {
+                types.domains = vec![domain("dom_x", "x", "integer")];
+            } else {
+                types.enums = vec![enum_type("enm_x", "x")];
+            }
+            vec![
+                schema(
+                    "a",
+                    Parts {
+                        tables: vec![plain_table("t", columns)],
+                        ..Parts::default()
+                    },
+                ),
+                schema("b", types),
+            ]
+        };
+        let swapped = ordered(
+            &model(&[("c1", "integer"), ("c2", "b.x")], false),
+            &[],
+            &model(&[("c1", "b.x"), ("c2", "integer")], true),
+            &[],
+        );
+        assert_before(&swapped, "Alter Column a.t.c2", "Drop Enum b.x");
+        assert_before(&swapped, "Create Domain b.x", "Alter Column a.t.c1");
+        let dropped_before = ordered(
+            &model(&[("c1", "b.x"), ("c2", "integer")], false),
+            &[],
+            &model(&[("c2", "b.x")], true),
+            &[],
+        );
+        assert_before(&dropped_before, "Drop Column a.t.c1", "Drop Enum b.x");
+        assert_before(&dropped_before, "Create Domain b.x", "Alter Column a.t.c2");
     }
 
     #[test]
@@ -4323,7 +4440,9 @@ mod tests {
 
         /// A cycle no deferral breaks, with a view `x9` waiting on it:
         /// either a materialized view `x2` reading `table`, whose new
-        /// column is typed by `x2`, or two views `x2` and `x3` reading each
+        /// column is typed by `x2` — the column `fk` after it, which `x2`
+        /// also reads, then joins the cycle, since a created column follows
+        /// the one before it — or two views `x2` and `x3` reading each
         /// other. Returns the labels of the cycle's members.
         fn inject_unbreakable(rng: &mut Rng, specs: &mut Vec<Spec>, table: usize) -> Vec<String> {
             let first = specs.len();
@@ -4333,7 +4452,12 @@ mod tests {
                 specs.push(reader);
                 specs[table].types.push((first, false));
                 let column = format!("c{}", specs[table].types.len() - 1);
-                vec![specs[first].label(), specs[table].member("Column", &column)]
+                let mut members =
+                    vec![specs[first].label(), specs[table].member("Column", &column)];
+                if specs[table].references.is_some() {
+                    members.push(specs[table].member("Column", "fk"));
+                }
+                members
             } else {
                 let mut one = injected(Kind::View, rng.below(SCHEMAS), "x2");
                 one.reads.extend([table, first + 1]);

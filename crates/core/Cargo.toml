@@ -33,6 +33,10 @@ thiserror = { workspace = true }
 [dev-dependencies]
 criterion = "0.8.2"
 fixtures-generator = { path = "../../fixtures/generator" }
+# The DDL emitters' golden-text tests (docs/standards/TESTING.md: `insta`
+# for DDL emitter output). 1.48.0 is the newest release outside the
+# dependency-currency window: 1.49.0 is under 30 days old.
+insta = "1.48.0"
 proptest = "1.11.0"
 # `preserve_order` only sharpens this crate's own tests: it makes
 # `serde_json::Value::as_object().keys()` report a parsed object's keys in

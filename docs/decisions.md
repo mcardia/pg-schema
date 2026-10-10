@@ -1924,3 +1924,60 @@ them is not a decision yet and does not belong here.
   view carry); `crates/core/src/ddl/change.rs` for the per-schema kind order
   of creates and drops; `specs/ddl-generation/spec.md:39`;
   `docs/reference/model-files.md:911` for relation-level view dependencies.
+
+## `generated-column-forward-reference`
+
+- **Decision** — whether `specs/ddl-generation/tasks.md` task 10 renders a
+  table created with its columns as one `CREATE TABLE` listing them, so that
+  a generated column whose expression reads a column after it applies, or
+  defers that form to task 13 and records the limit.
+- **How things stand** — the emitter (`crates/core/src/ddl/emit.rs`, `emit`)
+  renders a created table as `CREATE TABLE … ()` and each created column as
+  its own `ALTER TABLE … ADD COLUMN`, in the order `ddl::order` gives, which
+  keeps the model's column order (`attnum`,
+  `docs/reference/model-files.md`, Table `columns`). A generated column may
+  read a column after it: `CREATE TABLE d (gen numeric GENERATED ALWAYS AS
+  (later * 2) STORED, later numeric)` applies on PostgreSQL 14 and 17. As an
+  `ADD COLUMN` before `later` exists it fails with `column "later" does not
+  exist`, and so does one `ALTER TABLE` adding both with `gen` first; adding
+  `later` first applies but gives `later` the lower `attnum`. A full script
+  of such a model therefore fails on an empty database
+  (`specs/ddl-generation/spec.md:39`). A diff script that adds both columns
+  to an existing table has no form that keeps the model's order at all: no
+  statement adds a column before an existing one. The test
+  `a_generated_column_reading_a_later_column_is_added_before_it` in
+  `emit.rs` pins the current output; the `emit` doc comment states the
+  limit.
+- **Why they stand that way** — the dependency sits only in the generated
+  expression's text, which the core does not parse (a pure-core SQL parser
+  is refused), so no ordering edge sees it, and per-column `ADD COLUMN` is
+  the form the task 8 and 9 ordering contract gives every column. The
+  remedy for a table created with its columns is the inline column list: an
+  emitter and ordering change (the table's create then follows the types
+  and sequences its columns need, and its column creates render nothing),
+  touching no persisted shape and no corpus document. Task 13 needs that
+  same form regardless: a partitioned parent cannot be created without its
+  key columns (`CREATE TABLE p () PARTITION BY RANGE (k)` fails with
+  `column "k" named in partition key does not exist`, and no `ALTER` makes
+  a table partitioned), and a partition rejects `ADD COLUMN`. Building the
+  form here and again for partitions would design it twice.
+- **Recommendation** — KEEP / defer. Nothing changes in task 10 beyond the
+  pinning test and the doc comment. Task 13 renders a table created with
+  its columns as one `CREATE TABLE` listing them, which removes the
+  full-script case; the diff-script case of both columns added to an
+  existing table stays inexpressible and is a warning case of task 16. Until
+  then the round-trip family of task 17 excludes a model holding such a
+  column explicitly, citing this entry; no fixture may depend on it
+  silently.
+- **Grade** — low for the deferral, because nothing changes: no code path
+  and no persisted shape. The inline form, when task 13 takes it, is
+  estimated moderate: emitter and ordering only.
+- **Where verified** — cause: the task 10 executor reproduced the failing
+  `ADD COLUMN` and the applying `CREATE TABLE` in disposable PostgreSQL 14
+  and 17 containers, together with the single `ALTER TABLE` in each column
+  order and the resulting `attnum`; `emit.rs` (`create_table`,
+  `add_column`). Remedy: the task 10 executor reproduced the
+  partitioned-parent statement and a partition's refused `ADD COLUMN`
+  (`cannot add column to a partition`) in the same disposable containers;
+  `crates/core/src/ddl/order.rs` (`collect_table_members`, the column needs
+  a table create would take on).
