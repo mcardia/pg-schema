@@ -13,7 +13,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 4. Core diff: views, materialized views, functions, procedures, triggers
 - [x] 5. Core diff: sequences, enums, domains, composites, extensions, partitions, RLS policies
 - [x] 6. Core diff: rename-vs-drop+add identity handling + explicit warning
-- [ ] 7. Core: normalization interplay — semantically equal (server-rewritten) states yield an empty change set
+- [x] 7. Core: normalization interplay — semantically equal (server-rewritten) states yield an empty change set
 - [ ] 8. Core ordering: topological sort over the cross-reference graph
 - [ ] 9. Core ordering: cycle-breaking (deferred closing statements) + unresolvable-conflict diagnostic
 - [ ] 10. Core emitters (CREATE): schemas, tables, columns

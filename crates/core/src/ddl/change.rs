@@ -3,7 +3,8 @@
 //! row security included), columns, constraints, indexes, triggers, RLS
 //! policies, views, materialized views, functions, procedures, and
 //! extensions (`specs/ddl-generation/tasks.md` tasks 2–5), with
-//! rename-vs-drop+add identity handling (task 6).
+//! rename-vs-drop+add identity handling (task 6) and order-free list
+//! comparison (task 7).
 //!
 //! [`EntityIdentity`] is the C4 identity carriage FR-007 later reuses:
 //! C4 addressing (`schema` + `kind` + `name`, as [`ObjectName`]) plus the
@@ -31,9 +32,9 @@ use std::hash::Hash;
 
 use crate::editing::{EntityKind, EntityRef, EntityRefError, input_argument_types};
 use crate::model::{
-    Column, CompositeType, Constraint, ConstraintKind, DomainType, EntityId, EnumType, Extension,
-    Function, Index, MaterializedView, ObjectName, PartitionMembership, Partitioning, Procedure,
-    Reference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
+    Column, CompositeType, Constraint, ConstraintKind, DeleteAction, DomainType, EntityId,
+    EnumType, Extension, Function, Index, MaterializedView, ObjectName, PartitionMembership,
+    Partitioning, Procedure, Reference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
 };
 
 /// One create / alter / drop in a [`ChangeSet`] (C4 `ChangeOp`).
@@ -308,9 +309,19 @@ fn owner(identity: &EntityIdentity) -> Owner<'_> {
     }
 }
 
-/// Pairwise comparison of two already-normalized models (ADR-008
-/// `pg_get_*` forms on both sides). Full generation is `diff(empty, model)`;
-/// a diff script is `diff(introspected, model)`.
+/// Pairwise comparison of two models. Full generation is
+/// `diff(empty, model)`; a diff script is `diff(introspected, model)`.
+///
+/// Input contract for expression text: introspected and imported models
+/// hold each field exactly as the catalog read records it — the
+/// `pg_get_*` deparse for the expressions read that way, a domain
+/// default's stored `typdefault` text, and `format_type` for `dataType`
+/// (ADR-008; `docs/reference/model-files.md`, `dataType` convention), so
+/// two states the server records alike compare equal. Expression text a user
+/// edited is stored as typed and compared as stored: a spelling the server
+/// would deparse differently is an Alter. That is a documented limit, not
+/// a normalization this function performs (`docs/decisions.md`,
+/// `edited-expression-text-compared-as-stored`).
 ///
 /// Schemas pair by name, and extensions by name across the database
 /// (`pg_extension_name_index` on `extname`: an extension is
@@ -445,11 +456,30 @@ fn owner(identity: &EntityIdentity) -> Owner<'_> {
 /// PostgreSQL and are rendered as a replace or a drop plus re-add — task
 /// 14's). Definition text (check expressions, predicates, index
 /// expressions, view and materialized-view queries, routine bodies,
-/// trigger `WHEN` conditions) is compared as stored; equating
-/// server-rewritten forms is task 7's. A view's or materialized view's
-/// derived `columns`, a domain's checks, and a composite's attributes
-/// carry no identity of their own and compare whole, in order, as the
-/// owner's attribute; a view's `dependencies` compare by qualified name.
+/// trigger `WHEN` conditions) is compared as stored: the diff never
+/// parses or rewrites it (`docs/reference/model-files.md`, `dataType`
+/// convention), so its normalization is the input contract above. A
+/// view's or materialized view's derived `columns`, a domain's checks,
+/// and a composite's attributes carry no identity of their own and
+/// compare whole as the owner's attribute; a view's `dependencies`
+/// compare by qualified name.
+///
+/// Order-free lists: a list whose order PostgreSQL gives no meaning
+/// compares as a multiset — the same elements, each as many times, in any
+/// order — so a database holding it in another order than the model is
+/// still identical (spec.md, idempotence). These are a trigger's events
+/// (one `tgtype` bitmask) and `UPDATE OF` columns (the trigger fires when
+/// any of them is an `UPDATE` target; `tgattr` keeps declaration order), a
+/// view's or materialized view's `dependencies` (derived from
+/// `pg_depend`), an RLS policy's roles (`polroles` keeps the `TO` order),
+/// a domain's checks (one `pg_constraint` row each, tested in
+/// alphabetical order by name), a function's or procedure's `SET`
+/// clauses (`proconfig` holds one entry per setting), and a foreign key's
+/// `ON DELETE SET NULL`/`SET DEFAULT` column list (the columns the action
+/// sets; `confdelsetcols` keeps declaration order). Every other list
+/// compares in order: columns of a key or an index, `INCLUDE` columns,
+/// arguments, trigger arguments, partition keys, view columns, and
+/// composite attributes.
 /// An enum's labels compare as the stored ordered list: PostgreSQL can
 /// only add or rename a label in place, and choosing that form or a
 /// replace is task 14's. Every reference — a foreign key's target, a
@@ -666,14 +696,26 @@ fn drop_add_ambiguous<T>(outcomes: &[Pairing<'_, T>]) -> bool {
         .any(|outcome| matches!(outcome, Pairing::Created(_)))
 }
 
-/// Qualified names only, in order: [`Reference::external`] records
-/// whether the import selection held the target
-/// (`docs/reference/model-files.md`, References between entities), not
-/// database state.
+/// Qualified names only, as a multiset ([`same_members`]): the one
+/// reference list, a view's `dependencies`, is order-free, and
+/// [`Reference::external`] records whether the import selection held the
+/// target (`docs/reference/model-files.md`, References between entities),
+/// not database state.
 fn same_targets(base: &[Reference], target: &[Reference]) -> bool {
-    base.iter()
-        .map(Reference::qualified_name)
-        .eq(target.iter().map(Reference::qualified_name))
+    let base: Vec<&str> = base.iter().map(Reference::qualified_name).collect();
+    let target: Vec<&str> = target.iter().map(Reference::qualified_name).collect();
+    same_members(&base, &target)
+}
+
+/// Equal as multisets: the same elements, each as many times, in any
+/// order — for a list whose order PostgreSQL gives no meaning ([`diff`],
+/// Order-free lists).
+fn same_members<T: PartialEq>(base: &[T], target: &[T]) -> bool {
+    let count = |list: &[T], item: &T| list.iter().filter(|other| *other == item).count();
+    base.len() == target.len()
+        && base
+            .iter()
+            .all(|item| count(base, item) == count(target, item))
 }
 
 fn schema_identity(schema: &SchemaModel) -> EntityIdentity {
@@ -732,7 +774,9 @@ impl TableMember for Constraint {
     /// foreign key's [`Reference::external`]: that flag records whether
     /// the import selection held the referenced table
     /// (`docs/reference/model-files.md`, References between entities),
-    /// not database state, so only the qualified name is compared.
+    /// not database state, so only the qualified name is compared. A
+    /// foreign key's `ON DELETE SET NULL`/`SET DEFAULT` column list is
+    /// order-free ([`diff`], Order-free lists).
     fn attrs_differ(&self, target: &Self) -> bool {
         comparable_kind(self.kind()) != comparable_kind(target.kind())
     }
@@ -772,14 +816,19 @@ impl TableMember for Trigger {
 
     /// Every field; the trigger function and a constraint trigger's
     /// constraint table compare by qualified name only, as
-    /// [`same_targets`] does.
+    /// [`same_targets`] does. The events and the `UPDATE OF` columns are
+    /// order-free ([`diff`], Order-free lists); the arguments are not.
     fn attrs_differ(&self, target: &Self) -> bool {
+        let same_columns = match (self.columns(), target.columns()) {
+            (Some(base), Some(target)) => same_members(base, target),
+            (base, target) => base == target,
+        };
         self.timing() != target.timing()
-            || self.events() != target.events()
+            || !same_members(self.events(), target.events())
             || self.level() != target.level()
             || self.function().qualified_name() != target.function().qualified_name()
             || self.arguments() != target.arguments()
-            || self.columns() != target.columns()
+            || !same_columns
             || self.when_expression() != target.when_expression()
             || self.old_transition_table_name() != target.old_transition_table_name()
             || self.new_transition_table_name() != target.new_transition_table_name()
@@ -795,7 +844,7 @@ impl TableMember for Trigger {
 
 /// Paired by name within its table, PostgreSQL's own scope
 /// (`pg_policy_polrelid_polname_index` on `(polrelid, polname)`). `roles`
-/// compares as the stored list.
+/// is order-free ([`diff`], Order-free lists).
 impl TableMember for RlsPolicy {
     const KIND: EntityKind = EntityKind::RlsPolicy;
 
@@ -810,7 +859,7 @@ impl TableMember for RlsPolicy {
     fn attrs_differ(&self, target: &Self) -> bool {
         self.permissive() != target.permissive()
             || self.command() != target.command()
-            || self.roles() != target.roles()
+            || !same_members(self.roles(), target.roles())
             || self.using_expression() != target.using_expression()
             || self.with_check_expression() != target.with_check_expression()
             || self.comment() != target.comment()
@@ -913,7 +962,8 @@ impl SchemaMember for EnumType {
 
 /// A domain's checks carry no identity of their own
 /// (`docs/reference/model-files.md`, Domain type: a check's name may be
-/// absent), so they compare whole, in order, as the domain's attribute.
+/// absent), so they compare whole as the domain's attribute, order-free
+/// ([`diff`], Order-free lists).
 impl SchemaMember for DomainType {
     const KIND: EntityKind = EntityKind::Domain;
 
@@ -930,7 +980,7 @@ impl SchemaMember for DomainType {
             || self.collation() != target.collation()
             || self.not_null() != target.not_null()
             || self.default_expression() != target.default_expression()
-            || self.check_constraints() != target.check_constraints()
+            || !same_members(self.check_constraints(), target.check_constraints())
             || self.comment() != target.comment()
     }
 }
@@ -1110,7 +1160,8 @@ impl SchemaMember for MaterializedView {
 
 /// Keyed on name plus input argument types: an overload family's members
 /// share a name and differ only there. The whole argument list — names,
-/// modes, defaults, OUT arguments — is still compared as an attribute.
+/// modes, defaults, OUT arguments — is still compared as an attribute, in
+/// order; the `SET` clauses are order-free ([`diff`], Order-free lists).
 impl SchemaMember for Function {
     const KIND: EntityKind = EntityKind::Function;
 
@@ -1133,7 +1184,7 @@ impl SchemaMember for Function {
             || self.language() != target.language()
             || self.volatility() != target.volatility()
             || self.security() != target.security()
-            || self.config_parameters() != target.config_parameters()
+            || !same_members(self.config_parameters(), target.config_parameters())
             || self.strict() != target.strict()
             || self.parallel_safety() != target.parallel_safety()
             || self.leakproof() != target.leakproof()
@@ -1164,30 +1215,39 @@ impl SchemaMember for Procedure {
         self.arguments() != target.arguments()
             || self.language() != target.language()
             || self.security() != target.security()
-            || self.config_parameters() != target.config_parameters()
+            || !same_members(self.config_parameters(), target.config_parameters())
             || self.source_code() != target.source_code()
             || self.comment() != target.comment()
     }
 }
 
-/// `kind` with a foreign key's selection flag cleared ([`Constraint`]'s
-/// `attrs_differ`); every other field compares as stored.
+/// `kind` with a foreign key's selection flag cleared and its
+/// `ON DELETE SET NULL`/`SET DEFAULT` column list sorted, so that list
+/// compares as a multiset ([`Constraint`]'s `attrs_differ`); every other
+/// field compares as stored.
 fn comparable_kind(kind: &ConstraintKind) -> Cow<'_, ConstraintKind> {
-    match kind {
-        ConstraintKind::ForeignKey {
-            referenced_table, ..
-        } if referenced_table.external() => {
-            let mut internal = kind.clone();
-            if let ConstraintKind::ForeignKey {
-                referenced_table, ..
-            } = &mut internal
-            {
-                *referenced_table = referenced_table.with_external(false);
-            }
-            Cow::Owned(internal)
-        }
-        _ => Cow::Borrowed(kind),
+    if !matches!(kind, ConstraintKind::ForeignKey { .. }) {
+        return Cow::Borrowed(kind);
     }
+    let mut comparable = kind.clone();
+    if let ConstraintKind::ForeignKey {
+        referenced_table,
+        on_delete,
+        ..
+    } = &mut comparable
+    {
+        *referenced_table = referenced_table.with_external(false);
+        if let DeleteAction::SetNull {
+            columns: Some(columns),
+        }
+        | DeleteAction::SetDefault {
+            columns: Some(columns),
+        } = on_delete
+        {
+            columns.sort();
+        }
+    }
+    Cow::Owned(comparable)
 }
 
 fn member_identity<M: TableMember>(
@@ -4442,6 +4502,547 @@ mod tests {
         }
     }
 
+    /// A trigger on `orders` firing on `events`, `UPDATE OF columns`, and
+    /// passing `arguments`; every other field fixed.
+    fn trigger_firing(
+        id_value: &str,
+        events: &[TriggerEvent],
+        columns: &[&str],
+        arguments: &[&str],
+    ) -> Trigger {
+        Trigger::new(
+            id(id_value),
+            name("orders_audit"),
+            TriggerTiming::After,
+            events.to_vec(),
+            TriggerLevel::Row,
+            Reference::new("audit.log_change", false).unwrap(),
+            arguments.iter().map(|a| a.to_string()).collect(),
+            Some(columns.iter().map(|c| c.to_string()).collect()),
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+    }
+
+    fn view_reading(id_value: &str, dependencies: &[&str]) -> View {
+        View::new(
+            id(id_value),
+            name("v"),
+            vec![ViewColumn::new(name("id"), data_type("integer"), None)],
+            definition("SELECT 1"),
+            dependencies
+                .iter()
+                .map(|d| Reference::new(*d, false).unwrap())
+                .collect(),
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
+    fn matview_reading(id_value: &str, dependencies: &[&str]) -> MaterializedView {
+        MaterializedView::new(
+            id(id_value),
+            name("m"),
+            vec![ViewColumn::new(name("id"), data_type("integer"), None)],
+            definition("SELECT 2"),
+            dependencies
+                .iter()
+                .map(|d| Reference::new(*d, false).unwrap())
+                .collect(),
+            true,
+            vec![],
+            None,
+        )
+    }
+
+    fn function_configured(id_value: &str, config: &[&str]) -> Function {
+        Function::new(
+            id(id_value),
+            name("f"),
+            vec![],
+            data_type("integer"),
+            false,
+            Language::new("sql").unwrap(),
+            Volatility::Immutable,
+            RoutineSecurity::Definer,
+            config.iter().map(|c| c.to_string()).collect(),
+            false,
+            ParallelSafety::Unsafe,
+            false,
+            100.0,
+            0.0,
+            SourceCode::new("SELECT 3").unwrap(),
+            None,
+        )
+    }
+
+    fn procedure_configured(id_value: &str, config: &[&str]) -> Procedure {
+        Procedure::new(
+            id(id_value),
+            name("p"),
+            vec![],
+            Language::new("sql").unwrap(),
+            RoutineSecurity::Definer,
+            config.iter().map(|c| c.to_string()).collect(),
+            SourceCode::new("SELECT 4").unwrap(),
+            None,
+        )
+    }
+
+    /// One `sales` schema holding exactly the given entities.
+    fn sales_holding(
+        prefix: &str,
+        trigger: Trigger,
+        policy: RlsPolicy,
+        domain: DomainType,
+        composite_type: CompositeType,
+        routines: (Function, Procedure),
+        views: (View, MaterializedView),
+    ) -> SchemaModel {
+        let table = Table::new(
+            id(&format!("{prefix}_orders")),
+            name("orders"),
+            None,
+            false,
+            vec![column(
+                &format!("{prefix}_col"),
+                "id",
+                "integer",
+                true,
+                None,
+            )],
+            vec![],
+            vec![],
+            vec![trigger],
+            RowSecurity::new(true, false),
+            vec![policy],
+            None,
+            None,
+        );
+        SchemaModel::new(
+            id(&format!("{prefix}_sales")),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![domain],
+            vec![composite_type],
+            vec![table],
+            vec![views.0],
+            vec![views.1],
+            vec![routines.0],
+            vec![routines.1],
+        )
+    }
+
+    /// Normalization interplay (task 7): a list whose order PostgreSQL
+    /// gives no meaning compares as a multiset, so a model and a database
+    /// holding it in another order diff empty (spec.md: an identical
+    /// database yields an empty script). Trigger events (`OR`-combined,
+    /// one `tgtype` bitmask), `UPDATE OF` columns (fires when any listed
+    /// column is a target), view and materialized-view dependencies
+    /// (derived from `pg_depend`), RLS policy roles (`TO` list), domain
+    /// checks (tested in alphabetical order by name, whatever order they
+    /// were declared in), routine `SET` clauses (one setting per name), and
+    /// a foreign key's `ON DELETE SET DEFAULT` column list (the columns to
+    /// reset). Duplicates still count.
+    #[test]
+    fn set_meaning_lists_compare_in_any_order() {
+        use TriggerEvent::{Delete, Insert, Update};
+        let checks = [
+            (Some("email_shape"), "VALUE ~ '@'", false),
+            (Some("email_length"), "length(VALUE) < 320", true),
+        ];
+        let config = ["search_path=pg_catalog, pg_temp", "work_mem=64MB"];
+        let build = |prefix: &str, reversed: bool| {
+            let order = |items: &[&'static str]| -> Vec<&'static str> {
+                let mut items = items.to_vec();
+                if reversed {
+                    items.reverse();
+                }
+                items
+            };
+            let events = if reversed {
+                vec![Delete, Update, Insert]
+            } else {
+                vec![Insert, Update, Delete]
+            };
+            let mut domain_checks = checks.to_vec();
+            if reversed {
+                domain_checks.reverse();
+            }
+            let domain = DomainType::new(
+                id(&format!("{prefix}_d")),
+                name("email"),
+                data_type("text"),
+                None,
+                false,
+                None,
+                domain_checks
+                    .iter()
+                    .map(|&(n, e, v)| DomainCheckConstraint::new(n.map(name), e, v))
+                    .collect(),
+                None,
+            );
+            let policy = RlsPolicy::new(
+                id(&format!("{prefix}_pol")),
+                name("owner_only"),
+                true,
+                PolicyCommand::All,
+                order(&["app", "audit", "report"])
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect(),
+                Some("owner = current_user".to_string()),
+                None,
+                None,
+            );
+            sales_holding(
+                prefix,
+                trigger_firing(
+                    &format!("{prefix}_trg"),
+                    &events,
+                    &order(&["id", "status", "total"]),
+                    &["a", "b"],
+                ),
+                policy,
+                domain,
+                composite(
+                    &format!("{prefix}_c"),
+                    "address",
+                    &[("street", "text", None, None), ("city", "text", None, None)],
+                    None,
+                ),
+                (
+                    function_configured(&format!("{prefix}_f"), &order(&config)),
+                    procedure_configured(&format!("{prefix}_p"), &order(&config)),
+                ),
+                (
+                    view_reading(
+                        &format!("{prefix}_v"),
+                        &order(&["sales.customers", "sales.orders"]),
+                    ),
+                    matview_reading(
+                        &format!("{prefix}_m"),
+                        &order(&["sales.customers", "sales.orders"]),
+                    ),
+                ),
+            )
+        };
+        let base = build("b", false);
+        let change_set = diff(std::slice::from_ref(&base), &[], &[build("t", true)], &[]);
+        assert!(
+            change_set.is_empty() && change_set.warnings().is_empty(),
+            "{:?}",
+            summaries(&change_set)
+        );
+
+        // Multiplicity still counts: a duplicated element is a change.
+        let duplicated = |prefix: &str, roles: &'static [&'static str]| {
+            let mut facets = plain_facets();
+            facets.policies = vec![
+                PolicyFields {
+                    roles,
+                    ..POLICY_BASE
+                }
+                .build(&format!("{prefix}_pol"), "owner_only"),
+            ];
+            schema_with_types(
+                &format!("{prefix}_sales"),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![facets.build(&format!("{prefix}_orders"), "orders")],
+            )
+        };
+        assert_one_alter(
+            "roles duplicated",
+            &duplicated("b", &["app", "audit"]),
+            duplicated("t", &["app", "app", "audit"]),
+            EntityKind::RlsPolicy,
+            "owner_only",
+            "t_pol",
+            Some("orders"),
+        );
+        // A target holding every base element plus more is a change too.
+        assert_one_alter(
+            "roles extended",
+            &duplicated("b", &["app"]),
+            duplicated("t", &["app", "audit"]),
+            EntityKind::RlsPolicy,
+            "owner_only",
+            "t_pol",
+            Some("orders"),
+        );
+
+        // A foreign key's `ON DELETE SET DEFAULT (..)` column list, like its
+        // `SET NULL` twin, names the columns to reset, not a sequence.
+        let set_default = |id_value: &str, reset: &[&str]| {
+            orders_with(
+                vec![Constraint::new(
+                    id(id_value),
+                    name("orders_customer_fk"),
+                    ConstraintKind::ForeignKey {
+                        columns: vec!["customer_id".to_string(), "region_id".to_string()],
+                        referenced_table: Reference::new("crm.customers", false).unwrap(),
+                        referenced_columns: vec!["id".to_string(), "region_id".to_string()],
+                        on_delete: DeleteAction::SetDefault {
+                            columns: Some(reset.iter().map(|c| c.to_string()).collect()),
+                        },
+                        on_update: ReferentialAction::NoAction,
+                        match_type: MatchType::Simple,
+                        deferrability: Deferrability::NotDeferrable,
+                        not_valid: false,
+                    },
+                )],
+                vec![],
+            )
+        };
+        let set_default_change = diff(
+            &[set_default("fk_b", &["customer_id", "region_id"])],
+            &[],
+            &[set_default("fk_t", &["region_id", "customer_id"])],
+            &[],
+        );
+        assert!(
+            set_default_change.is_empty() && set_default_change.warnings().is_empty(),
+            "{:?}",
+            summaries(&set_default_change)
+        );
+    }
+
+    /// The boundary of [`set_meaning_lists_compare_in_any_order`]: a list
+    /// whose order PostgreSQL keeps meaningful still alters on a reorder —
+    /// trigger arguments (`TG_ARGV` positions), composite attributes
+    /// (declaration order is the row layout), and enum labels
+    /// (`enum_attribute_change_alters_only_that_enum`).
+    #[test]
+    fn ordered_lists_still_alter_on_a_reorder() {
+        let on_orders = |prefix: &str, arguments: &[&str]| {
+            schema_of(
+                &format!("{prefix}_sales"),
+                vec![table_with_triggers(
+                    &format!("{prefix}_orders"),
+                    "orders",
+                    vec![trigger_firing(
+                        &format!("{prefix}_trg"),
+                        &[TriggerEvent::Insert],
+                        &["id"],
+                        arguments,
+                    )],
+                )],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+        };
+        assert_one_alter(
+            "trigger arguments reordered",
+            &on_orders("b", &["a", "b"]),
+            on_orders("t", &["b", "a"]),
+            EntityKind::Trigger,
+            "orders_audit",
+            "t_trg",
+            Some("orders"),
+        );
+        let address = |prefix: &str, attributes: &[(&str, &str, Option<&str>, Option<&str>)]| {
+            schema_with_types(
+                &format!("{prefix}_sales"),
+                vec![],
+                vec![],
+                vec![],
+                vec![composite(
+                    &format!("{prefix}_c"),
+                    "address",
+                    attributes,
+                    None,
+                )],
+                vec![],
+            )
+        };
+        let (street, city) = (("street", "text", None, None), ("city", "text", None, None));
+        assert_one_alter(
+            "composite attributes reordered",
+            &address("b", &[street, city]),
+            address("t", &[city, street]),
+            EntityKind::Composite,
+            "address",
+            "t_c",
+            None,
+        );
+    }
+
+    /// `sales` as introspection records it from PostgreSQL 17: every
+    /// expression field holds the text the adapter's own deparse call
+    /// returns — `pg_get_constraintdef(oid, true)` with its `CHECK (..)`
+    /// unwrapped, pretty `pg_get_expr` for the column default, the
+    /// `WHEN (..)` body of `pg_get_triggerdef(oid, true)`, pretty
+    /// `pg_get_viewdef`, and non-pretty `pg_get_expr` for the policy, which
+    /// keeps its outer parentheses — except the check, which is
+    /// `amount_check`; `prefix` mints every id and `permuted` reverses
+    /// every order-free list.
+    fn deparsed_sales(prefix: &str, permuted: bool, amount_check: &str) -> SchemaModel {
+        let order = |items: &[&str]| -> Vec<String> {
+            let mut items: Vec<String> = items.iter().map(|item| item.to_string()).collect();
+            if permuted {
+                items.reverse();
+            }
+            items
+        };
+        let events = if permuted {
+            vec![TriggerEvent::Update, TriggerEvent::Insert]
+        } else {
+            vec![TriggerEvent::Insert, TriggerEvent::Update]
+        };
+        let trigger = Trigger::new(
+            id(&format!("{prefix}_trg")),
+            name("orders_audit"),
+            TriggerTiming::After,
+            events,
+            TriggerLevel::Row,
+            Reference::new("audit.log_change", false).unwrap(),
+            vec!["orders".to_string()],
+            None,
+            Some("new.amount > 0::numeric".to_string()),
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let policy = RlsPolicy::new(
+            id(&format!("{prefix}_pol")),
+            name("owner_only"),
+            true,
+            PolicyCommand::All,
+            order(&["app", "report"]),
+            Some("(owner = CURRENT_USER)".to_string()),
+            None,
+            None,
+        );
+        let orders = Table::new(
+            id(&format!("{prefix}_orders")),
+            name("orders"),
+            None,
+            false,
+            vec![
+                column(&format!("{prefix}_id"), "id", "integer", true, None),
+                column(
+                    &format!("{prefix}_amount"),
+                    "amount",
+                    "numeric",
+                    false,
+                    None,
+                ),
+                Column::new(
+                    id(&format!("{prefix}_status")),
+                    name("status"),
+                    data_type("text"),
+                    None,
+                    true,
+                    ColumnGenerationRule::DefaultExpression("'pending'::text".to_string()),
+                    None,
+                ),
+            ],
+            vec![check(
+                &format!("{prefix}_chk"),
+                "orders_amount_check",
+                amount_check,
+            )],
+            vec![],
+            vec![trigger],
+            RowSecurity::new(true, false),
+            vec![policy],
+            None,
+            None,
+        );
+        let email = DomainType::new(
+            id(&format!("{prefix}_d")),
+            name("email"),
+            data_type("text"),
+            None,
+            false,
+            None,
+            vec![DomainCheckConstraint::new(
+                Some(name("email_shape")),
+                "VALUE ~ '@'::text",
+                false,
+            )],
+            None,
+        );
+        let paid = View::new(
+            id(&format!("{prefix}_v")),
+            name("paid_orders"),
+            vec![ViewColumn::new(name("id"), data_type("integer"), None)],
+            definition(" SELECT id\n   FROM sales.orders\n  WHERE amount > 0::numeric;"),
+            order(&["sales.orders", "sales.customers"])
+                .iter()
+                .map(|dependency| Reference::new(dependency.as_str(), false).unwrap())
+                .collect(),
+            None,
+            false,
+            false,
+            None,
+        );
+        SchemaModel::new(
+            id(&format!("{prefix}_sales")),
+            name("sales"),
+            None,
+            vec![],
+            vec![],
+            vec![email],
+            vec![],
+            vec![orders],
+            vec![paid],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// Normalization interplay (task 7), the literal criterion: a model
+    /// and its re-imported copy — every expression field from the same
+    /// `pg_get_*` rendering, ids re-minted, order-free lists permuted —
+    /// diff empty (spec.md: an identical database yields an empty script).
+    /// The documented limit (`docs/decisions.md`,
+    /// `edited-expression-text-compared-as-stored`): text compares as
+    /// stored, so a user's own spelling of one expression the server
+    /// deparses differently is one Alter of its entity.
+    #[test]
+    fn server_form_states_diff_empty_and_an_edited_spelling_alters() {
+        let server_form = "amount >= 0::numeric";
+        let model = deparsed_sales("b", false, server_form);
+        let change_set = diff(
+            std::slice::from_ref(&model),
+            &[],
+            &[deparsed_sales("t", true, server_form)],
+            &[],
+        );
+        assert!(
+            change_set.is_empty() && change_set.warnings().is_empty(),
+            "{:?}",
+            summaries(&change_set)
+        );
+
+        assert_one_alter(
+            "check expression as the user typed it",
+            &model,
+            deparsed_sales("t", true, "amount >= 0"),
+            EntityKind::Constraint,
+            "orders_amount_check",
+            "t_chk",
+            Some("orders"),
+        );
+    }
+
     // Row-security flags and partition facets live on the Table shape
     // (model-files.md, Table): each is a Table Alter, so attaching or
     // detaching a partition never drops and recreates the table.
@@ -5775,9 +6376,10 @@ mod tests {
 
     /// Generated models and extension lists diffed against (a) a copy
     /// with every id re-minted, every sibling list shuffled (overload
-    /// families and extensions included), and every reference's selection
-    /// flag flipped, and (b) such a copy carrying one mutation: one kind
-    /// per compared field, or a rename of one entity of one kind (a
+    /// families and extensions included), every order-free list permuted
+    /// ([`diff`], Order-free lists), and every reference's selection flag
+    /// flipped, and (b) such a copy carrying one mutation: one kind per
+    /// compared field, an ordered list's reorder, or a rename of one entity of one kind (a
     /// routine's move to a fresh signature included) with its id kept or
     /// re-minted, or (c) the unmutated copy diffed against a base holding
     /// one extra entity (a lone Drop). The oracle is the generator itself:
@@ -5928,6 +6530,9 @@ mod tests {
             old_table: Option<u8>,
             new_table: Option<u8>,
             comment: Option<u8>,
+            /// Emits the arguments last to first; never generated, only
+            /// mutated ([`TriggerChange::ArgumentsReordered`]).
+            arguments_reversed: bool,
         }
 
         #[derive(Debug, Clone, PartialEq)]
@@ -6171,6 +6776,10 @@ mod tests {
             Level,
             Function,
             Arguments,
+            /// An ordered list's reorder: applies only to a trigger
+            /// passing arguments, and is an Alter ([`diff`], Order-free
+            /// lists names the lists that are not).
+            ArgumentsReordered,
             Columns,
             When,
             Enabled,
@@ -6346,7 +6955,7 @@ mod tests {
             Column,
         }
 
-        const MUTATIONS: [Mutation; 159] = [
+        const MUTATIONS: [Mutation; 160] = [
             Mutation::SchemaComment,
             Mutation::TableComment,
             Mutation::TableUnlogged,
@@ -6409,6 +7018,7 @@ mod tests {
             Mutation::Trigger(TriggerChange::Level),
             Mutation::Trigger(TriggerChange::Function),
             Mutation::Trigger(TriggerChange::Arguments),
+            Mutation::Trigger(TriggerChange::ArgumentsReordered),
             Mutation::Trigger(TriggerChange::Columns),
             Mutation::Trigger(TriggerChange::When),
             Mutation::Trigger(TriggerChange::Enabled),
@@ -6643,6 +7253,7 @@ mod tests {
                         old_table,
                         new_table,
                         comment,
+                        arguments_reversed: false,
                     },
                 )
         }
@@ -7055,8 +7666,14 @@ mod tests {
         /// also to its referenced table), `flag` to one boolean-like field,
         /// and `deferrability` to its deferrability — a check, which
         /// PostgreSQL forbids to defer, to its expression instead.
-        /// `external` only sets a foreign key's selection flag.
-        fn constraint_kind(spec: &ConstraintSpec, external: bool) -> ConstraintKind {
+        /// `external` only sets a foreign key's selection flag. A foreign
+        /// key's second column `c9` exists only for its order-free
+        /// `ON DELETE SET NULL` column list.
+        fn constraint_kind(
+            spec: &ConstraintSpec,
+            external: bool,
+            shuffler: &mut Shuffler,
+        ) -> ConstraintKind {
             let key = vec![format!("c{}", spec.variant)];
             let deferrability = deferrability(spec.deferrability);
             match spec.kind {
@@ -7075,17 +7692,24 @@ mod tests {
                     nulls_not_distinct: spec.flag,
                     deferrability,
                 },
-                2 => ConstraintKind::ForeignKey {
-                    columns: key,
-                    referenced_table: Reference::new(format!("s0.t{}", spec.variant), external)
-                        .unwrap(),
-                    referenced_columns: vec!["c0".to_string()],
-                    on_delete: DeleteAction::NoAction,
-                    on_update: ReferentialAction::NoAction,
-                    match_type: MatchType::Simple,
-                    deferrability,
-                    not_valid: spec.flag,
-                },
+                2 => {
+                    let columns = vec![key[0].clone(), "c9".to_string()];
+                    ConstraintKind::ForeignKey {
+                        on_delete: DeleteAction::SetNull {
+                            columns: Some(
+                                shuffler.order_free("foreign-key SET NULL columns", &columns),
+                            ),
+                        },
+                        columns,
+                        referenced_table: Reference::new(format!("s0.t{}", spec.variant), external)
+                            .unwrap(),
+                        referenced_columns: vec!["c0".to_string(), "c1".to_string()],
+                        on_update: ReferentialAction::NoAction,
+                        match_type: MatchType::Simple,
+                        deferrability,
+                        not_valid: spec.flag,
+                    }
+                }
                 3 => ConstraintKind::Check(
                     CheckConstraintDetails::new(
                         format!("c{} >= {}", spec.variant, spec.deferrability),
@@ -7156,28 +7780,69 @@ mod tests {
         }
 
         /// Permutes sibling order from a seed the deterministic runner drew;
-        /// the identity shuffler leaves every order as generated.
+        /// the identity shuffler leaves every order as generated. Order-free
+        /// lists ([`diff`], Order-free lists) draw from a second stream, so
+        /// a mutation that changes such a list's length never shifts a
+        /// sibling permutation.
         struct Shuffler {
             state: u64,
+            set_state: u64,
             moved: usize,
             discriminating: usize,
+            /// Per order-free list: (lists of two elements or more, lists
+            /// whose order the permutation changed).
+            order_free: BTreeMap<&'static str, (usize, usize)>,
+        }
+
+        /// One xorshift64 step.
+        fn next_state(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
         }
 
         impl Shuffler {
             fn identity() -> Self {
                 Self {
                     state: 0,
+                    set_state: 0,
                     moved: 0,
                     discriminating: 0,
+                    order_free: BTreeMap::new(),
                 }
             }
 
             fn seeded(seed: u64) -> Self {
                 Self {
                     state: seed | 1,
+                    set_state: seed.rotate_left(32) | 1,
                     moved: 0,
                     discriminating: 0,
+                    order_free: BTreeMap::new(),
                 }
+            }
+
+            /// `items` in a permuted order: the generator knows `list` is
+            /// order-free, so the permuted model is the same database
+            /// state and must diff empty.
+            fn order_free<T: Clone + PartialEq>(
+                &mut self,
+                list: &'static str,
+                items: &[T],
+            ) -> Vec<T> {
+                let mut permuted = items.to_vec();
+                if self.set_state == 0 || items.len() < 2 {
+                    return permuted;
+                }
+                for i in (1..permuted.len()).rev() {
+                    let j = (next_state(&mut self.set_state) % (i as u64 + 1)) as usize;
+                    permuted.swap(i, j);
+                }
+                let entry = self.order_free.entry(list).or_default();
+                entry.0 += 1;
+                entry.1 += usize::from(permuted != items);
+                permuted
             }
 
             /// The order to emit `specs`' siblings in. A permutation is
@@ -7190,10 +7855,7 @@ mod tests {
                     return order;
                 }
                 for i in (1..order.len()).rev() {
-                    self.state ^= self.state << 13;
-                    self.state ^= self.state >> 7;
-                    self.state ^= self.state << 17;
-                    let j = (self.state % (i as u64 + 1)) as usize;
+                    let j = (next_state(&mut self.state) % (i as u64 + 1)) as usize;
                     if j != i {
                         order.swap(i, j);
                         self.moved += 1;
@@ -7305,7 +7967,7 @@ mod tests {
                 .into_iter()
                 .map(|d| {
                     let (id_value, name_value) = ids.of(&format!("s{s}_d{d}"), format!("d{d}"));
-                    build_domain(&spec.domains[d], &id_value, &name_value)
+                    build_domain(&spec.domains[d], &id_value, &name_value, shuffler)
                 })
                 .collect();
             let composites = shuffler
@@ -7326,7 +7988,7 @@ mod tests {
                 .into_iter()
                 .map(|v| {
                     let (id_value, name_value) = ids.of(&format!("s{s}_v{v}"), format!("v{v}"));
-                    build_view(&spec.views[v], &id_value, &name_value, external)
+                    build_view(&spec.views[v], &id_value, &name_value, external, shuffler)
                 })
                 .collect();
             let materialized_views = shuffler
@@ -7349,7 +8011,12 @@ mod tests {
                         name(&name_value),
                         view_columns(matview.column_type, None),
                         definition(&format!("SELECT {}", matview.definition)),
-                        dependencies(matview.dependency, external),
+                        dependencies(
+                            "materialized-view dependencies",
+                            matview.dependency,
+                            external,
+                            shuffler,
+                        ),
                         matview.populated,
                         indexes,
                         comment_text(matview.comment),
@@ -7359,13 +8026,13 @@ mod tests {
             let functions = routines(spec, RoutineKind::Function, ids, s, shuffler)
                 .into_iter()
                 .map(|(routine, id_value, name_value)| {
-                    build_function(routine, &id_value, &name_value)
+                    build_function(routine, &id_value, &name_value, shuffler)
                 })
                 .collect();
             let procedures = routines(spec, RoutineKind::Procedure, ids, s, shuffler)
                 .into_iter()
                 .map(|(routine, id_value, name_value)| {
-                    build_procedure(routine, &id_value, &name_value)
+                    build_procedure(routine, &id_value, &name_value, shuffler)
                 })
                 .collect();
             let (id_value, name_value) = ids.of(&format!("s{s}"), format!("s{s}"));
@@ -7429,7 +8096,23 @@ mod tests {
             )
         }
 
-        fn build_domain(spec: &DomainSpec, id_value: &str, name_value: &str) -> DomainType {
+        fn build_domain(
+            spec: &DomainSpec,
+            id_value: &str,
+            name_value: &str,
+            shuffler: &mut Shuffler,
+        ) -> DomainType {
+            let checks: Vec<DomainCheckConstraint> = spec
+                .checks
+                .iter()
+                .map(|check| {
+                    DomainCheckConstraint::new(
+                        check.named.map(|n| name(&format!("chk{n}"))),
+                        format!("VALUE > {}", check.expression),
+                        check.not_valid,
+                    )
+                })
+                .collect();
             DomainType::new(
                 id(id_value),
                 name(name_value),
@@ -7437,16 +8120,7 @@ mod tests {
                 COLLATIONS[spec.collation].map(str::to_string),
                 spec.not_null,
                 spec.default.map(|n| n.to_string()),
-                spec.checks
-                    .iter()
-                    .map(|check| {
-                        DomainCheckConstraint::new(
-                            check.named.map(|n| name(&format!("chk{n}"))),
-                            format!("VALUE > {}", check.expression),
-                            check.not_valid,
-                        )
-                    })
-                    .collect(),
+                shuffler.order_free("domain checks", &checks),
                 comment_text(spec.comment),
             )
         }
@@ -7475,16 +8149,22 @@ mod tests {
             )
         }
 
-        fn build_policy(spec: &PolicySpec, id_value: &str, name_value: &str) -> RlsPolicy {
+        fn build_policy(
+            spec: &PolicySpec,
+            id_value: &str,
+            name_value: &str,
+            shuffler: &mut Shuffler,
+        ) -> RlsPolicy {
+            let roles: Vec<String> = ROLE_SETS[spec.roles]
+                .iter()
+                .map(|role| role.to_string())
+                .collect();
             RlsPolicy::new(
                 id(id_value),
                 name(name_value),
                 spec.permissive,
                 POLICY_COMMANDS[spec.command],
-                ROLE_SETS[spec.roles]
-                    .iter()
-                    .map(|role| role.to_string())
-                    .collect(),
+                shuffler.order_free("policy roles", &roles),
                 spec.using.map(|n| format!("c0 = {n}")),
                 spec.with_check.map(|n| format!("c0 <> {n}")),
                 comment_text(spec.comment),
@@ -7525,17 +8205,34 @@ mod tests {
             )]
         }
 
-        fn dependencies(dependency: u8, external: bool) -> Vec<Reference> {
-            vec![Reference::new(format!("s0.t{dependency}"), external).unwrap()]
+        /// Two tables named by `dependency`, so a dependency mutation
+        /// changes both and the list is long enough to permute.
+        fn dependencies(
+            list: &'static str,
+            dependency: u8,
+            external: bool,
+            shuffler: &mut Shuffler,
+        ) -> Vec<Reference> {
+            let references = [
+                Reference::new(format!("s0.t{dependency}"), external).unwrap(),
+                Reference::new(format!("s1.t{dependency}"), external).unwrap(),
+            ];
+            shuffler.order_free(list, &references)
         }
 
-        fn build_view(spec: &ViewSpec, id_value: &str, name_value: &str, external: bool) -> View {
+        fn build_view(
+            spec: &ViewSpec,
+            id_value: &str,
+            name_value: &str,
+            external: bool,
+            shuffler: &mut Shuffler,
+        ) -> View {
             View::new(
                 id(id_value),
                 name(name_value),
                 view_columns(spec.column_type, spec.column_comment),
                 definition(&format!("SELECT {}", spec.definition)),
-                dependencies(spec.dependency, external),
+                dependencies("view dependencies", spec.dependency, external, shuffler),
                 CHECK_OPTIONS[spec.check_option],
                 spec.security_barrier,
                 spec.security_invoker,
@@ -7608,7 +8305,12 @@ mod tests {
             }
         }
 
-        fn build_function(spec: &RoutineSpec, id_value: &str, name_value: &str) -> Function {
+        fn build_function(
+            spec: &RoutineSpec,
+            id_value: &str,
+            name_value: &str,
+            shuffler: &mut Shuffler,
+        ) -> Function {
             Function::new(
                 id(id_value),
                 name(name_value),
@@ -7618,7 +8320,7 @@ mod tests {
                 Language::new(LANGUAGES[spec.language]).unwrap(),
                 VOLATILITIES[spec.volatility],
                 routine_security(spec.security),
-                config_parameters(spec.config),
+                shuffler.order_free("function SET clauses", &config_parameters(spec.config)),
                 spec.strict,
                 PARALLEL_SAFETIES[spec.parallel_safety],
                 spec.leakproof,
@@ -7636,14 +8338,19 @@ mod tests {
                 .collect()
         }
 
-        fn build_procedure(spec: &RoutineSpec, id_value: &str, name_value: &str) -> Procedure {
+        fn build_procedure(
+            spec: &RoutineSpec,
+            id_value: &str,
+            name_value: &str,
+            shuffler: &mut Shuffler,
+        ) -> Procedure {
             Procedure::new(
                 id(id_value),
                 name(name_value),
                 routine_arguments(spec),
                 Language::new(LANGUAGES[spec.language]).unwrap(),
                 routine_security(spec.security),
-                config_parameters(spec.config),
+                shuffler.order_free("procedure SET clauses", &config_parameters(spec.config)),
                 SourceCode::new(format!("SELECT {}", spec.body)).unwrap(),
                 comment_text(spec.comment),
             )
@@ -7654,24 +8361,27 @@ mod tests {
             id_value: &str,
             name_value: &str,
             external: bool,
+            shuffler: &mut Shuffler,
         ) -> Trigger {
+            let columns = ["c0".to_string(), "c1".to_string()];
             Trigger::new(
                 id(id_value),
                 name(name_value),
                 TIMINGS[spec.timing],
-                EVENT_SETS[spec.events].to_vec(),
+                shuffler.order_free("trigger events", EVENT_SETS[spec.events]),
                 if spec.statement {
                     TriggerLevel::Statement
                 } else {
                     TriggerLevel::Row
                 },
                 Reference::new(format!("s0.f{}", spec.function), external).unwrap(),
-                if spec.arguments {
-                    vec!["x".to_string()]
-                } else {
-                    vec![]
+                match (spec.arguments, spec.arguments_reversed) {
+                    (false, _) => vec![],
+                    (true, false) => vec!["x".to_string(), "y".to_string()],
+                    (true, true) => vec!["y".to_string(), "x".to_string()],
                 },
-                spec.columns.then(|| vec!["c0".to_string()]),
+                spec.columns
+                    .then(|| shuffler.order_free("trigger UPDATE OF columns", &columns)),
                 spec.when.map(|n| format!("new.c0 > {n}")),
                 spec.old_table.map(|n| name(&format!("old_rows{n}"))),
                 spec.new_table.map(|n| name(&format!("new_rows{n}"))),
@@ -7727,7 +8437,7 @@ mod tests {
                     Constraint::new(
                         id(&id_value),
                         name(&name_value),
-                        constraint_kind(&spec.constraints[k], external),
+                        constraint_kind(&spec.constraints[k], external, shuffler),
                     )
                 })
                 .collect();
@@ -7746,7 +8456,13 @@ mod tests {
                 .map(|g| {
                     let (id_value, name_value) =
                         ids.of(&format!("s{s}_t{t}_g{g}"), format!("t{t}_g{g}"));
-                    build_trigger(&spec.triggers[g], &id_value, &name_value, external)
+                    build_trigger(
+                        &spec.triggers[g],
+                        &id_value,
+                        &name_value,
+                        external,
+                        shuffler,
+                    )
                 })
                 .collect();
             let policies = shuffler
@@ -7755,7 +8471,7 @@ mod tests {
                 .map(|r| {
                     let (id_value, name_value) =
                         ids.of(&format!("s{s}_t{t}_r{r}"), format!("t{t}_r{r}"));
-                    build_policy(&spec.policies[r], &id_value, &name_value)
+                    build_policy(&spec.policies[r], &id_value, &name_value, shuffler)
                 })
                 .collect();
             let (id_value, name_value) = ids.of(&format!("s{s}_t{t}"), format!("t{t}"));
@@ -8927,8 +9643,10 @@ mod tests {
                                 // Only a constraint trigger carries a
                                 // constraint table.
                                 .filter(move |(_, trigger)| {
-                                    change != TriggerChange::ConstraintTable
-                                        || trigger.constraint > 0
+                                    (change != TriggerChange::ConstraintTable
+                                        || trigger.constraint > 0)
+                                        && (change != TriggerChange::ArgumentsReordered
+                                            || trigger.arguments)
                                 })
                                 .map(move |(g, _)| (s, t, g))
                         })
@@ -8945,6 +9663,9 @@ mod tests {
                 TriggerChange::Level => trigger.statement = !trigger.statement,
                 TriggerChange::Function => trigger.function += 1,
                 TriggerChange::Arguments => trigger.arguments = !trigger.arguments,
+                TriggerChange::ArgumentsReordered => {
+                    trigger.arguments_reversed = !trigger.arguments_reversed;
+                }
                 TriggerChange::Columns => trigger.columns = !trigger.columns,
                 TriggerChange::When => trigger.when = toggled(trigger.when),
                 TriggerChange::Enabled => trigger.enabled = !trigger.enabled,
@@ -9231,6 +9952,7 @@ mod tests {
             let mut counts = Counts::default();
             let mut moved = 0usize;
             let mut discriminating = 0usize;
+            let mut order_free: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
             let mut drop_create_pairs = 0usize;
             let mut reconciled_alters = 0usize;
             let mut ambiguity_warnings = 0usize;
@@ -9256,6 +9978,11 @@ mod tests {
                     build_extensions(&extensions, Ids::plain(TARGET), &mut shuffler, true);
                 moved += shuffler.moved;
                 discriminating += shuffler.discriminating;
+                for (list, (permuted, reordered)) in &shuffler.order_free {
+                    let entry = order_free.entry(*list).or_insert((0, 0));
+                    entry.0 += permuted;
+                    entry.1 += reordered;
+                }
                 let change_set = diff(&base, &base_extensions, &reminted, &reminted_extensions);
                 assert!(
                     change_set.is_empty() && change_set.warnings().is_empty(),
@@ -9329,6 +10056,7 @@ mod tests {
             eprintln!(
                 "cases {CASES}, {counts:?}, sibling swaps {moved}, \
                  discriminating permutations {discriminating}, \
+                 order-free lists (permuted, reordered) {order_free:?}, \
                  signature drop+create pairs {drop_create_pairs}, \
                  renames kept {kept_renames} re-minted {reminted_renames}, \
                  reconciled alters {reconciled_alters}, \
@@ -9347,6 +10075,23 @@ mod tests {
                 "the range must reconcile, warn, and cascade"
             );
             assert!(moved > CASES / 2, "the target side must reorder siblings");
+            for list in [
+                "trigger events",
+                "trigger UPDATE OF columns",
+                "view dependencies",
+                "materialized-view dependencies",
+                "policy roles",
+                "domain checks",
+                "function SET clauses",
+                "procedure SET clauses",
+                "foreign-key SET NULL columns",
+            ] {
+                let reordered = order_free.get(list).map_or(0, |&(_, reordered)| reordered);
+                assert!(
+                    reordered > CASES / 10,
+                    "the target side must reorder {list}: {order_free:?}"
+                );
+            }
             assert!(
                 discriminating > CASES / 2,
                 "position pairing must be refuted by unequal siblings: {discriminating}"

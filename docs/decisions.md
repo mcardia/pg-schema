@@ -1795,3 +1795,73 @@ them is not a decision yet and does not belong here.
   dependency requirement and for the `jsonschema` and `syn` release dates;
   the repository root for the absent `.github/`. The gate was run through a
   copy whose scratch path was redirected out of `/tmp`.
+
+## `edited-expression-text-compared-as-stored`
+
+- **Decision** — whether to leave unscheduled the remedy for the gap left by
+  the DDL diff comparing user-edited expression text as stored. This entry
+  decides only that deferral; whether to schedule a remedy stays open as a
+  separate decision, the operator's by weight at the grade stated below.
+- **How things stand** — the diff (`crates/core/src/ddl/change.rs`, `diff`)
+  compares every expression field as text and never parses or rewrites it.
+  Introspected and imported models hold those fields in PostgreSQL's deparsed
+  `pg_get_*` form (ADR-008; `docs/reference/model-files.md`, `dataType`
+  convention), so two states the server renders alike diff empty, and lists
+  whose order PostgreSQL gives no meaning compare as multisets. An expression
+  the user edits is stored as typed (`crates/core/src/editing/apply.rs`,
+  "Expressions are not parsed"), and no component renders it in server form.
+  The affected class is every field recorded in a server-deparsed form once
+  the user has edited it: CHECK and domain check expressions, column defaults
+  and generated expressions, a domain's default expression (`typdefault`,
+  `crates/adapter-pg/src/introspection/domain_types.rs:23-27` and `:109`),
+  index expressions and predicates, RLS `USING` and `WITH CHECK` clauses,
+  trigger `WHEN` conditions, view and materialized-view queries, routine
+  argument defaults, SQL-standard routine bodies
+  (`pg_get_function_sqlbody`, `routines.rs:121-126`), partition keys and
+  partition bounds, and every `dataType` field — a column's, a domain's base
+  type, a composite attribute's, a routine argument's or return type, a
+  sequence's (`docs/reference/model-files.md:96-104` for the first four and
+  `:585` for the sequence; `format_type` at
+  `crates/adapter-pg/src/introspection/sequences.rs:71`).
+  `DataType::new` accepts any non-blank text
+  (`crates/core/src/model/data_type.rs:31-38`) and the type picker is an
+  editable combo box writing its edit text (`crates/ui/qml/TypePicker.qml:29`
+  and `:58`), so `int` or `varchar(20)` is stored as typed. Such a field
+  written `amount >= 0` diffs against the database's `amount >= 0::numeric`,
+  and `int` against `integer`, as one Alter of its entity. The criteria
+  it touches are `specs/ddl-generation/spec.md:43-44` (idempotence and
+  round-trip), `docs/prd.md:347` (edit round-trip),
+  `docs/adr/adr-009-diff-ddl-engine-own.md:59` and `:66` (normalization of
+  server-rewritten expressions as an engine concern, via ADR-008),
+  `specs/model-editing/spec.md:49` (edit round-trip) and
+  `specs/live-sync/spec.md:46` (no drift right after a sync).
+- **Why they stand that way** — the core holds no SQL parser, and a pure-core
+  parser is refused; ADR-008 places normalization in introspection, which
+  only the database side passes through. `specs/ddl-generation/tasks.md`
+  task 7 closes on its literal scope, semantically equal server-rewritten
+  states, pinned by
+  `server_form_states_diff_empty_and_an_edited_spelling_alters`. The options
+  weighed: narrowing the criteria above to server-form text; live-sync merging
+  the server forms back into the model after a sync, consistent with its
+  re-introspection and its history reset (ADR-011); a server round-trip
+  renderer, rejected because it writes user SQL to the database; and a
+  parser, refused.
+- **Recommendation** — KEEP. Nothing changes; no remedy is scheduled. The
+  `diff` doc comment states the input contract and this limit. Whether to
+  schedule a remedy is not decided here and stays open as the operator's
+  decision at the grade stated below.
+- **Grade** — low for the deferral, because nothing changes: no code and no
+  persisted shape. Scheduling any remedy is graded major and is the
+  operator's by weight: every remedy either narrows accepted criteria of the
+  PRD, an ADR and three specs, or adds a mechanism across live-sync or the
+  edit path.
+- **Where verified** — `od-gate` panel, adversarial lenses and a judge,
+  for the cause and the deferral; the remedies were weighed, not driven.
+  `crates/core/src/ddl/change.rs` (`diff` and its test
+  `server_form_states_diff_empty_and_an_edited_spelling_alters`);
+  `crates/core/src/editing/apply.rs:60` and `:75-80`;
+  `docs/reference/model-files.md:119-127`; `routines.rs` and `tables.rs` under
+  `crates/adapter-pg/src/introspection/` for argument defaults
+  (`pg_get_expr(proargdefaults, 0)`) and partition keys and bounds; each cited
+  criterion line read at source. The cascade validator re-read the affected
+  class at the sources cited in How things stand.
