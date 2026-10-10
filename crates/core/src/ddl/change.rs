@@ -1,6 +1,8 @@
-//! Change-set types and pairwise [`diff`] of schemas, tables, columns,
-//! constraints, indexes, triggers, views, materialized views, functions,
-//! and procedures (`specs/ddl-generation/tasks.md` tasks 2–4).
+//! Change-set types and pairwise [`diff`] of every FR-002 entity type:
+//! schemas, sequences, enums, domains, composites, tables (partitions and
+//! row security included), columns, constraints, indexes, triggers, RLS
+//! policies, views, materialized views, functions, procedures, and
+//! extensions (`specs/ddl-generation/tasks.md` tasks 2–5).
 //!
 //! [`EntityIdentity`] is the C4 identity carriage FR-007 later reuses:
 //! C4 addressing (`schema` + `kind` + `name`, as [`ObjectName`]) plus the
@@ -23,8 +25,9 @@ use std::hash::Hash;
 
 use crate::editing::{EntityKind, EntityRef, EntityRefError, input_argument_types};
 use crate::model::{
-    Column, Constraint, ConstraintKind, EntityId, Extension, Function, Index, MaterializedView,
-    ObjectName, Procedure, Reference, SchemaModel, Table, Trigger, View,
+    Column, CompositeType, Constraint, ConstraintKind, DomainType, EntityId, EnumType, Extension,
+    Function, Index, MaterializedView, ObjectName, PartitionMembership, Partitioning, Procedure,
+    Reference, RlsPolicy, SchemaModel, Sequence, Table, Trigger, View,
 };
 
 /// One create / alter / drop in a [`ChangeSet`] (C4 `ChangeOp`).
@@ -163,12 +166,15 @@ impl ChangeSet {
 /// `pg_get_*` forms on both sides). Full generation is `diff(empty, model)`;
 /// a diff script is `diff(introspected, model)`.
 ///
-/// Schemas pair by name; tables, views, and materialized views by name
-/// within the paired schema; functions and procedures by name plus input
-/// argument types within the paired schema; columns, constraints,
-/// indexes, and triggers by name within the paired table, and a
-/// materialized view's indexes by name within the paired materialized
-/// view. [`EntityId`] never takes part in pairing or in attribute
+/// Schemas pair by name, and extensions by name across the database
+/// (`pg_extension_name_index` on `extname`: an extension is
+/// database-scoped, `docs/reference/model-files.md`, Extension);
+/// sequences, enums, domains, composites, tables, views, and materialized
+/// views by name within the paired schema; functions and procedures by
+/// name plus input argument types within the paired schema; columns,
+/// constraints, indexes, triggers, and RLS policies by name within the
+/// paired table, and a materialized view's indexes by name within the
+/// paired materialized view. [`EntityId`] never takes part in pairing or in attribute
 /// comparison. A renamed entity is therefore a Drop plus a Create —
 /// pairing it by [`EntityId`] is task 6's. An Alter carries the target's
 /// identity, a Drop the base's; for an overloaded routine, the id is what
@@ -185,14 +191,35 @@ impl ChangeSet {
 /// an OUT argument, an argument name or default, or IN to INOUT over the
 /// same type is an Alter of the one member.
 ///
-/// Kind changes: functions and procedures share that one `pg_proc` key,
-/// and tables, views, and materialized views share `pg_class`'s
-/// `(relname, relnamespace)` key (`pg_class_relname_nsp_index`), so no two
-/// of those kinds coexist under one key. Each kind still pairs only
-/// against its own kind: a function that becomes a procedure, or a table
-/// that becomes a view, is a Drop of the old kind plus a Create of the
-/// new, the name-key ruling applied per kind. Ordering the Drop before
-/// the Create is task 8's.
+/// Kind changes: functions and procedures share that one `pg_proc` key.
+/// Each schema also holds two overlapping name spaces: `pg_class`'s
+/// `(relname, relnamespace)` (`pg_class_relname_nsp_index`) holds tables
+/// (partitioned included), views, materialized views, sequences,
+/// composites, and indexes; `pg_type`'s `(typname, typnamespace)`
+/// (`pg_type_typname_nsp_index`) holds the row types of tables, views,
+/// materialized views, and composites, plus enums and domains. A sequence
+/// has no `pg_type` row on PostgreSQL 14+ (`reltype = 0`). So a sequence
+/// collides with a table, view, materialized view, or composite but not
+/// with an enum or domain, and a table, view, materialized view, or
+/// composite collides with every one of those kinds. Each kind still
+/// pairs only against its own kind: a function that becomes a procedure,
+/// a table that becomes a view or a sequence, or an enum that becomes a
+/// domain, is a Drop of the old kind plus a Create of the new, the
+/// name-key ruling applied per kind. Task 8 must order that Drop before
+/// the Create for every cross-kind change under one name, except a
+/// sequence becoming an enum or domain or the reverse, where no name
+/// space is shared and either order is harmless.
+///
+/// Partitions: a partition is a [`Table`] in its schema's `tables`
+/// (`docs/reference/model-files.md`, Table), so it pairs and is created
+/// or dropped as a table, with [`EntityKind::Table`] in its identity; the
+/// diff never emits [`EntityKind::Partition`], the editing vocabulary's
+/// parent-table address for a partition draft. Its partitioning
+/// declaration (strategy, key) and membership (parent, bound, default)
+/// are table attributes, as are the row-security flags: attaching,
+/// detaching, or re-bounding a partition is an Alter of that table, not
+/// a kind change that would drop its data, and a partition whose parent
+/// lies in another schema stays addressable.
 ///
 /// Triggers pair within their table. PostgreSQL also accepts triggers on
 /// views (`pg_trigger_tgrelid_tgname_index` keys any relation), but the
@@ -221,21 +248,32 @@ impl ChangeSet {
 /// expressions, view and materialized-view queries, routine bodies,
 /// trigger `WHEN` conditions) is compared as stored; equating
 /// server-rewritten forms is task 7's. A view's or materialized view's
-/// derived `columns` carry no identity of their own and compare whole as
-/// its attribute; its `dependencies` compare by qualified name. Every
-/// reference — a foreign key's target, a view's dependency, a trigger's
-/// function or constraint table — ignores [`Reference::external`], which
-/// records the import selection, not database state. Sequences, enums,
-/// domains, composites, partitions, RLS policies, row-security flags, and
-/// extensions are ignored here (task 5).
+/// derived `columns`, a domain's checks, and a composite's attributes
+/// carry no identity of their own and compare whole, in order, as the
+/// owner's attribute; a view's `dependencies` compare by qualified name.
+/// An enum's labels compare as the stored ordered list: PostgreSQL can
+/// only add or rename a label in place, and choosing that form or a
+/// replace is task 14's. Every reference — a foreign key's target, a
+/// view's dependency, a trigger's function or constraint table, a
+/// sequence's `owned_by`, a partition's parent, an extension's install
+/// schema — ignores [`Reference::external`], which records the import
+/// selection, not database state.
+///
+/// An extension's identity addresses its install schema
+/// ([`EntityIdentity`]); a moved extension's Alter carries the target's.
+/// Extension changes follow every schema's changes in the set.
 ///
 /// A created entity emits a [`ChangeOp::Create`] for itself, then one for
-/// each member: a table's columns, constraints, indexes, and triggers, a
-/// materialized view's indexes. A dropped entity emits the reverse — an
-/// explicit [`ChangeOp::Drop`] for each member, then the entity. A
-/// created schema creates its tables, views, materialized views,
-/// functions, and procedures in that order; a dropped schema drops them
-/// in the reverse order, then itself. Cross-entity ordering is task 8's.
+/// each member: a table's columns, constraints, indexes, triggers, and
+/// RLS policies, a materialized view's indexes. A dropped entity emits an
+/// explicit [`ChangeOp::Drop`] for each member, member kinds in the
+/// reverse of that kind order (RLS policies first, columns last), then
+/// the entity. A created schema creates its sequences, enums, domains,
+/// composites, tables, views, materialized views, functions, and
+/// procedures in that kind order; a dropped schema drops them kind by
+/// kind in the reverse kind order, then itself. Within one kind, items
+/// keep their model order on both sides; reversal applies to kinds, not
+/// to items. Cross-entity ordering is task 8's.
 ///
 /// Precondition: sibling keys are unique within their parent. Should two
 /// siblings share a key, only the last one is compared. Model validation
@@ -243,9 +281,9 @@ impl ChangeSet {
 /// side; a loaded project file passes no semantic gate.
 pub fn diff(
     base_schemas: &[SchemaModel],
-    _base_extensions: &[Extension],
+    base_extensions: &[Extension],
     target_schemas: &[SchemaModel],
-    _target_extensions: &[Extension],
+    target_extensions: &[Extension],
 ) -> ChangeSet {
     let mut changes = Vec::new();
     for pairing in pairings(base_schemas, target_schemas, SchemaModel::name) {
@@ -255,7 +293,42 @@ pub fn diff(
             Pairing::Dropped(base) => push_schema_drop(&mut changes, base),
         }
     }
+    for pairing in pairings(base_extensions, target_extensions, Extension::name) {
+        let (extension, op) = match pairing {
+            Pairing::Created(target) => (target, ChangeOp::Create),
+            Pairing::Matched(base, target) if extension_attrs_differ(base, target) => {
+                (target, ChangeOp::Alter)
+            }
+            Pairing::Matched(..) => continue,
+            Pairing::Dropped(base) => (base, ChangeOp::Drop),
+        };
+        changes.push(Change::new(extension_identity(extension), op));
+    }
     ChangeSet::new(changes)
+}
+
+/// Addressed by its install schema ([`EntityIdentity`]), the one
+/// [`Reference`] that names a schema itself (`docs/reference/model-files.md`,
+/// Extension).
+fn extension_identity(extension: &Extension) -> EntityIdentity {
+    let install_schema = ObjectName::new(extension.install_schema().qualified_name())
+        .expect("a Reference's qualified name is non-blank, so it is a valid ObjectName");
+    EntityIdentity::new(
+        extension.id().clone(),
+        install_schema,
+        extension.name().clone(),
+        EntityKind::Extension,
+    )
+    .expect("EntityKind::Extension is database-scoped, so EntityIdentity::new accepts it")
+}
+
+/// Every field; the install schema compares by qualified name only, as
+/// [`same_targets`] does.
+fn extension_attrs_differ(base: &Extension, target: &Extension) -> bool {
+    base.version() != target.version()
+        || base.relocatable() != target.relocatable()
+        || base.install_schema().qualified_name() != target.install_schema().qualified_name()
+        || base.comment() != target.comment()
 }
 
 /// One outcome of pairing a base sibling list with a target one.
@@ -310,7 +383,7 @@ fn schema_identity(schema: &SchemaModel) -> EntityIdentity {
 }
 
 /// A member of a table or materialized view — column, constraint, index,
-/// or trigger — as the diff pairs and compares it: by name within its
+/// trigger, or RLS policy — as the diff pairs and compares it: by name within its
 /// owning relation, never by [`EntityId`]. The owner is the identity's
 /// `parent_table`; a materialized view's index takes the materialized
 /// view there, as [`crate::editing::EntityDraft::Index`] does.
@@ -422,15 +495,39 @@ impl TableMember for Trigger {
     }
 }
 
+/// Paired by name within its table, PostgreSQL's own scope
+/// (`pg_policy_polrelid_polname_index` on `(polrelid, polname)`). `roles`
+/// compares as the stored list.
+impl TableMember for RlsPolicy {
+    const KIND: EntityKind = EntityKind::RlsPolicy;
+
+    fn id(&self) -> &EntityId {
+        RlsPolicy::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        RlsPolicy::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.permissive() != target.permissive()
+            || self.command() != target.command()
+            || self.roles() != target.roles()
+            || self.using_expression() != target.using_expression()
+            || self.with_check_expression() != target.with_check_expression()
+            || self.comment() != target.comment()
+    }
+}
+
 /// The key a schema-scoped entity pairs on within its schema: its name
 /// and, for a function or procedure, its input argument types — empty
 /// for every other kind.
 type PairingKey<'a> = (&'a ObjectName, Vec<&'a str>);
 
-/// A schema-scoped entity — table, view, materialized view, function, or
-/// procedure — as the diff pairs and compares it within its paired
-/// schema. Each kind pairs only against its own kind ([`diff`]: a kind
-/// change is a Drop plus a Create).
+/// A schema-scoped entity — sequence, enum, domain, composite, table,
+/// view, materialized view, function, or procedure — as the diff pairs
+/// and compares it within its paired schema. Each kind pairs only against
+/// its own kind ([`diff`]: a kind change is a Drop plus a Create).
 trait SchemaMember {
     /// Never table-scoped and never [`EntityKind::Schema`].
     const KIND: EntityKind;
@@ -447,8 +544,9 @@ trait SchemaMember {
     /// nested members belong to [`SchemaMember::diff_members`].
     fn attrs_differ(&self, target: &Self) -> bool;
 
-    /// Pushes `op` (Create or Drop) for every nested member, in create
-    /// order for a Create and in reverse for a Drop.
+    /// Pushes `op` (Create or Drop) for every nested member, member kinds
+    /// in create order for a Create and in the reverse kind order for a
+    /// Drop; items within one kind keep their model order either way.
     fn push_members(&self, _changes: &mut Vec<Change>, _schema_name: &ObjectName, _op: ChangeOp) {}
 
     /// Diffs the nested members of a paired entity.
@@ -461,6 +559,107 @@ trait SchemaMember {
     }
 }
 
+/// A standalone sequence (`docs/reference/model-files.md`, Sequence).
+/// A sequence shares `pg_class`'s `(relname, relnamespace)` name space
+/// with tables, views, materialized views, and composites, but has no
+/// `pg_type` row on PostgreSQL 14+ ([`diff`], kind changes); it pairs
+/// only within its own kind. `owned_by` compares by qualified name only, as
+/// [`same_targets`] does.
+impl SchemaMember for Sequence {
+    const KIND: EntityKind = EntityKind::Sequence;
+
+    fn id(&self) -> &EntityId {
+        Sequence::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        Sequence::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.data_type() != target.data_type()
+            || self.unlogged() != target.unlogged()
+            || self.start_value() != target.start_value()
+            || self.increment_by() != target.increment_by()
+            || self.min_value() != target.min_value()
+            || self.max_value() != target.max_value()
+            || self.cache_size() != target.cache_size()
+            || self.cycle() != target.cycle()
+            || self.owned_by().map(Reference::qualified_name)
+                != target.owned_by().map(Reference::qualified_name)
+            || self.comment() != target.comment()
+    }
+}
+
+/// Enums and domains live in `pg_type`'s `(typname, typnamespace)` name
+/// space (`pg_type_typname_nsp_index`), which also holds the row types of
+/// tables, views, materialized views, and composites ([`diff`], kind
+/// changes); like every kind, they pair only within their own kind.
+/// The labels compare as the stored ordered list (`enumsortorder`): a
+/// reorder, an added label, and a renamed label are each an Alter.
+impl SchemaMember for EnumType {
+    const KIND: EntityKind = EntityKind::Enum;
+
+    fn id(&self) -> &EntityId {
+        EnumType::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        EnumType::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.values() != target.values() || self.comment() != target.comment()
+    }
+}
+
+/// A domain's checks carry no identity of their own
+/// (`docs/reference/model-files.md`, Domain type: a check's name may be
+/// absent), so they compare whole, in order, as the domain's attribute.
+impl SchemaMember for DomainType {
+    const KIND: EntityKind = EntityKind::Domain;
+
+    fn id(&self) -> &EntityId {
+        DomainType::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        DomainType::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.base_type() != target.base_type()
+            || self.collation() != target.collation()
+            || self.not_null() != target.not_null()
+            || self.default_expression() != target.default_expression()
+            || self.check_constraints() != target.check_constraints()
+            || self.comment() != target.comment()
+    }
+}
+
+/// A composite's attributes carry no identity of their own, so they
+/// compare whole, in declaration order, as the composite's attribute.
+impl SchemaMember for CompositeType {
+    const KIND: EntityKind = EntityKind::Composite;
+
+    fn id(&self) -> &EntityId {
+        CompositeType::id(self)
+    }
+
+    fn name(&self) -> &ObjectName {
+        CompositeType::name(self)
+    }
+
+    fn attrs_differ(&self, target: &Self) -> bool {
+        self.attributes() != target.attributes() || self.comment() != target.comment()
+    }
+}
+
+/// Row security and the partition facets are the table's own attributes
+/// (`docs/reference/model-files.md`, Table): a partition is a [`Table`],
+/// so attaching, detaching, or re-bounding one is an Alter of that table,
+/// never a Drop plus a Create of its data. The partition parent compares
+/// by qualified name only, as [`same_targets`] does.
 impl SchemaMember for Table {
     const KIND: EntityKind = EntityKind::Table;
 
@@ -473,13 +672,29 @@ impl SchemaMember for Table {
     }
 
     fn attrs_differ(&self, target: &Self) -> bool {
-        self.comment() != target.comment() || self.unlogged() != target.unlogged()
+        let (partitioning, target_partitioning) = (self.partitioning(), target.partitioning());
+        let (membership, target_membership) =
+            (self.partition_membership(), target.partition_membership());
+        self.comment() != target.comment()
+            || self.unlogged() != target.unlogged()
+            || self.row_security().enabled() != target.row_security().enabled()
+            || self.row_security().forced() != target.row_security().forced()
+            || partitioning.map(Partitioning::strategy)
+                != target_partitioning.map(Partitioning::strategy)
+            || partitioning.map(Partitioning::key) != target_partitioning.map(Partitioning::key)
+            || membership.map(|facet| facet.parent().qualified_name())
+                != target_membership.map(|facet| facet.parent().qualified_name())
+            || membership.map(PartitionMembership::bound)
+                != target_membership.map(PartitionMembership::bound)
+            || membership.map(PartitionMembership::is_default)
+                != target_membership.map(PartitionMembership::is_default)
     }
 
-    /// Columns, constraints, indexes, then triggers.
+    /// Columns, constraints, indexes, triggers, then RLS policies.
     fn push_members(&self, changes: &mut Vec<Change>, schema_name: &ObjectName, op: ChangeOp) {
         let parent = self.name();
         if op == ChangeOp::Drop {
+            push_table_members(changes, schema_name, parent, self.rls_policies(), op);
             push_table_members(changes, schema_name, parent, self.triggers(), op);
             push_table_members(changes, schema_name, parent, self.indexes(), op);
             push_table_members(changes, schema_name, parent, self.constraints(), op);
@@ -489,6 +704,7 @@ impl SchemaMember for Table {
             push_table_members(changes, schema_name, parent, self.constraints(), op);
             push_table_members(changes, schema_name, parent, self.indexes(), op);
             push_table_members(changes, schema_name, parent, self.triggers(), op);
+            push_table_members(changes, schema_name, parent, self.rls_policies(), op);
         }
     }
 
@@ -526,6 +742,13 @@ impl SchemaMember for Table {
             parent,
             base.triggers(),
             target.triggers(),
+        );
+        diff_table_members(
+            changes,
+            schema_name,
+            parent,
+            base.rls_policies(),
+            target.rls_policies(),
         );
     }
 }
@@ -710,11 +933,16 @@ fn schema_attrs_differ(base: &SchemaModel, target: &SchemaModel) -> bool {
     base.comment() != target.comment()
 }
 
-/// The schema, then its tables, views, materialized views, functions,
-/// and procedures, each followed by its own members.
+/// The schema, then its sequences, enums, domains, composites, tables,
+/// views, materialized views, functions, and procedures, each followed by
+/// its own members.
 fn push_schema_create(changes: &mut Vec<Change>, schema: &SchemaModel) {
     changes.push(Change::new(schema_identity(schema), ChangeOp::Create));
     let name = schema.name();
+    push_all_created(changes, name, schema.sequences());
+    push_all_created(changes, name, schema.enum_types());
+    push_all_created(changes, name, schema.domain_types());
+    push_all_created(changes, name, schema.composite_types());
     push_all_created(changes, name, schema.tables());
     push_all_created(changes, name, schema.views());
     push_all_created(changes, name, schema.materialized_views());
@@ -722,7 +950,8 @@ fn push_schema_create(changes: &mut Vec<Change>, schema: &SchemaModel) {
     push_all_created(changes, name, schema.procedures());
 }
 
-/// The reverse of [`push_schema_create`].
+/// [`push_schema_create`]'s kinds in reverse kind order, each kind's
+/// items in model order, then the schema.
 fn push_schema_drop(changes: &mut Vec<Change>, schema: &SchemaModel) {
     let name = schema.name();
     push_all_dropped(changes, name, schema.procedures());
@@ -730,6 +959,10 @@ fn push_schema_drop(changes: &mut Vec<Change>, schema: &SchemaModel) {
     push_all_dropped(changes, name, schema.materialized_views());
     push_all_dropped(changes, name, schema.views());
     push_all_dropped(changes, name, schema.tables());
+    push_all_dropped(changes, name, schema.composite_types());
+    push_all_dropped(changes, name, schema.domain_types());
+    push_all_dropped(changes, name, schema.enum_types());
+    push_all_dropped(changes, name, schema.sequences());
     changes.push(Change::new(schema_identity(schema), ChangeOp::Drop));
 }
 
@@ -738,6 +971,15 @@ fn diff_matching_schema(changes: &mut Vec<Change>, base: &SchemaModel, target: &
         changes.push(Change::new(schema_identity(target), ChangeOp::Alter));
     }
     let name = target.name();
+    diff_schema_members(changes, name, base.sequences(), target.sequences());
+    diff_schema_members(changes, name, base.enum_types(), target.enum_types());
+    diff_schema_members(changes, name, base.domain_types(), target.domain_types());
+    diff_schema_members(
+        changes,
+        name,
+        base.composite_types(),
+        target.composite_types(),
+    );
     diff_schema_members(changes, name, base.tables(), target.tables());
     diff_schema_members(changes, name, base.views(), target.views());
     diff_schema_members(
@@ -874,11 +1116,13 @@ mod tests {
     use super::*;
     use crate::model::{
         AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, Column, ColumnGenerationRule,
-        ColumnOrExpression, Constraint, ConstraintKind, ConstraintTriggerDetails, DataType,
-        Deferrability, Definition, DeleteAction, Function, Index, IndexColumn, Language, MatchType,
-        MaterializedView, ParallelSafety, Procedure, Reference, ReferentialAction, RoutineSecurity,
-        RowSecurity, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View,
-        ViewColumn, Volatility,
+        ColumnOrExpression, CompositeAttribute, CompositeType, Constraint, ConstraintKind,
+        ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction,
+        DomainCheckConstraint, DomainType, EnumType, ExtensionVersion, Function, Index,
+        IndexColumn, Language, MatchType, MaterializedView, ParallelSafety, PartitionMembership,
+        PartitionStrategy, Partitioning, PolicyCommand, Procedure, Reference, ReferentialAction,
+        RlsPolicy, RoutineSecurity, RowSecurity, Sequence, SourceCode, Table, Trigger,
+        TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
     };
 
     fn id(value: &str) -> EntityId {
@@ -3125,10 +3369,1164 @@ mod tests {
         );
     }
 
-    /// Generated models diffed against (a) a copy with every id re-minted,
-    /// every sibling list shuffled (overload families included), and
-    /// every reference's selection flag flipped, and (b) such a copy
-    /// carrying one mutation. The oracle is the generator itself: it knows
+    /// A standalone sequence's compared fields, varied one at a time from
+    /// [`SEQUENCE_BASE`] by struct update.
+    #[derive(Clone)]
+    struct SequenceFields {
+        data_type: &'static str,
+        unlogged: bool,
+        start: i64,
+        increment: i64,
+        min: i64,
+        max: i64,
+        cache: i64,
+        cycle: bool,
+        owned_by: Option<(&'static str, bool)>,
+        comment: Option<&'static str>,
+    }
+
+    const SEQUENCE_BASE: SequenceFields = SequenceFields {
+        data_type: "bigint",
+        unlogged: false,
+        start: 1,
+        increment: 1,
+        min: 1,
+        max: i64::MAX,
+        cache: 1,
+        cycle: false,
+        owned_by: Some(("sales.orders.id", false)),
+        comment: None,
+    };
+
+    impl SequenceFields {
+        fn build(&self, id_value: &str, name_value: &str) -> Sequence {
+            Sequence::new(
+                id(id_value),
+                name(name_value),
+                data_type(self.data_type),
+                self.unlogged,
+                self.start,
+                self.increment,
+                self.min,
+                self.max,
+                self.cache,
+                self.cycle,
+                self.owned_by
+                    .map(|(target, external)| Reference::new(target, external).unwrap()),
+                self.comment.map(str::to_string),
+            )
+        }
+    }
+
+    #[derive(Clone)]
+    struct DomainFields {
+        base_type: &'static str,
+        collation: Option<&'static str>,
+        not_null: bool,
+        default: Option<&'static str>,
+        checks: &'static [(Option<&'static str>, &'static str, bool)],
+        comment: Option<&'static str>,
+    }
+
+    const DOMAIN_BASE: DomainFields = DomainFields {
+        base_type: "text",
+        collation: None,
+        not_null: false,
+        default: None,
+        checks: &[(Some("email_shape"), "VALUE ~ '@'", false)],
+        comment: None,
+    };
+
+    impl DomainFields {
+        fn build(&self, id_value: &str, name_value: &str) -> DomainType {
+            DomainType::new(
+                id(id_value),
+                name(name_value),
+                data_type(self.base_type),
+                self.collation.map(str::to_string),
+                self.not_null,
+                self.default.map(str::to_string),
+                self.checks
+                    .iter()
+                    .map(|&(check_name, expression, not_valid)| {
+                        DomainCheckConstraint::new(check_name.map(name), expression, not_valid)
+                    })
+                    .collect(),
+                self.comment.map(str::to_string),
+            )
+        }
+    }
+
+    #[derive(Clone)]
+    struct PolicyFields {
+        permissive: bool,
+        command: PolicyCommand,
+        roles: &'static [&'static str],
+        using: Option<&'static str>,
+        with_check: Option<&'static str>,
+        comment: Option<&'static str>,
+    }
+
+    const POLICY_BASE: PolicyFields = PolicyFields {
+        permissive: true,
+        command: PolicyCommand::All,
+        roles: &["app"],
+        using: Some("owner = current_user"),
+        with_check: None,
+        comment: None,
+    };
+
+    impl PolicyFields {
+        fn build(&self, id_value: &str, name_value: &str) -> RlsPolicy {
+            RlsPolicy::new(
+                id(id_value),
+                name(name_value),
+                self.permissive,
+                self.command,
+                self.roles.iter().map(|role| role.to_string()).collect(),
+                self.using.map(str::to_string),
+                self.with_check.map(str::to_string),
+                self.comment.map(str::to_string),
+            )
+        }
+    }
+
+    /// A table's row-security flags and partition facets; every other
+    /// table field is fixed.
+    #[derive(Clone)]
+    struct TableFacets {
+        row_security: (bool, bool),
+        partitioning: Option<(PartitionStrategy, &'static [&'static str])>,
+        membership: Option<(&'static str, bool, &'static str, bool)>,
+        policies: Vec<RlsPolicy>,
+    }
+
+    fn plain_facets() -> TableFacets {
+        TableFacets {
+            row_security: (false, false),
+            partitioning: None,
+            membership: None,
+            policies: vec![],
+        }
+    }
+
+    impl TableFacets {
+        fn build(&self, id_value: &str, name_value: &str) -> Table {
+            Table::new(
+                id(id_value),
+                name(name_value),
+                None,
+                false,
+                vec![column(
+                    &format!("{id_value}_col"),
+                    "id",
+                    "integer",
+                    true,
+                    None,
+                )],
+                vec![],
+                vec![],
+                vec![],
+                RowSecurity::new(self.row_security.0, self.row_security.1),
+                self.policies.clone(),
+                self.partitioning.map(|(strategy, key)| {
+                    Partitioning::new(strategy, key.iter().map(|k| k.to_string()).collect())
+                }),
+                self.membership
+                    .map(|(parent, external, bound, is_default)| {
+                        PartitionMembership::new(
+                            Reference::new(parent, external).unwrap(),
+                            bound,
+                            is_default,
+                        )
+                    }),
+            )
+        }
+    }
+
+    #[derive(Clone)]
+    struct ExtensionFields {
+        version: &'static str,
+        relocatable: bool,
+        install_schema: (&'static str, bool),
+        comment: Option<&'static str>,
+    }
+
+    const EXTENSION_BASE: ExtensionFields = ExtensionFields {
+        version: "1.6",
+        relocatable: true,
+        install_schema: ("public", false),
+        comment: None,
+    };
+
+    impl ExtensionFields {
+        fn build(&self, id_value: &str, name_value: &str) -> Extension {
+            Extension::new(
+                id(id_value),
+                name(name_value),
+                ExtensionVersion::new(self.version).unwrap(),
+                self.relocatable,
+                Reference::new(self.install_schema.0, self.install_schema.1).unwrap(),
+                self.comment.map(str::to_string),
+            )
+        }
+    }
+
+    fn enum_type(id_value: &str, name_value: &str, labels: &[&str]) -> EnumType {
+        EnumType::new(
+            id(id_value),
+            name(name_value),
+            labels.iter().map(|label| label.to_string()).collect(),
+            None,
+        )
+    }
+
+    /// `attributes` as (name, type, collation, comment).
+    fn composite(
+        id_value: &str,
+        name_value: &str,
+        attributes: &[(&str, &str, Option<&str>, Option<&str>)],
+        comment: Option<&str>,
+    ) -> CompositeType {
+        CompositeType::new(
+            id(id_value),
+            name(name_value),
+            attributes
+                .iter()
+                .map(|&(attribute, type_value, collation, attribute_comment)| {
+                    CompositeAttribute::new(
+                        name(attribute),
+                        data_type(type_value),
+                        collation.map(str::to_string),
+                        attribute_comment.map(str::to_string),
+                    )
+                })
+                .collect(),
+            comment.map(str::to_string),
+        )
+    }
+
+    fn schema_with_types(
+        id_value: &str,
+        sequences: Vec<Sequence>,
+        enum_types: Vec<EnumType>,
+        domain_types: Vec<DomainType>,
+        composite_types: Vec<CompositeType>,
+        tables: Vec<Table>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(id_value),
+            name("sales"),
+            None,
+            sequences,
+            enum_types,
+            domain_types,
+            composite_types,
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// `sales` holding one of each task-5 schema-scoped kind and a table
+    /// with one RLS policy; `prefix` mints every id, `external` sets every
+    /// reference's selection flag.
+    fn sales_with_task_5_kinds(prefix: &str, external: bool) -> SchemaModel {
+        let mut facets = plain_facets();
+        facets.row_security = (true, false);
+        facets.policies = vec![POLICY_BASE.build(&format!("{prefix}_pol"), "pol")];
+        facets.membership = Some(("sales.parent", external, "DEFAULT", true));
+        schema_with_types(
+            &format!("{prefix}_sales"),
+            vec![
+                SequenceFields {
+                    owned_by: Some(("sales.orders.id", external)),
+                    ..SEQUENCE_BASE
+                }
+                .build(&format!("{prefix}_q"), "q"),
+            ],
+            vec![enum_type(&format!("{prefix}_e"), "e", &["a", "b"])],
+            vec![DOMAIN_BASE.build(&format!("{prefix}_d"), "d")],
+            vec![composite(
+                &format!("{prefix}_c"),
+                "c",
+                &[("street", "text", None, None)],
+                None,
+            )],
+            vec![facets.build(&format!("{prefix}_orders"), "orders")],
+        )
+    }
+
+    fn citext(prefix: &str, external: bool) -> Extension {
+        ExtensionFields {
+            install_schema: ("public", external),
+            ..EXTENSION_BASE
+        }
+        .build(&format!("{prefix}_citext"), "citext")
+    }
+
+    #[test]
+    fn created_schema_creates_task_5_kinds_before_its_tables() {
+        let change_set = diff(&[], &[], &[sales_with_task_5_kinds("x", false)], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::Schema, ChangeOp::Create, "sales".to_string()),
+                (EntityKind::Sequence, ChangeOp::Create, "q".to_string()),
+                (EntityKind::Enum, ChangeOp::Create, "e".to_string()),
+                (EntityKind::Domain, ChangeOp::Create, "d".to_string()),
+                (EntityKind::Composite, ChangeOp::Create, "c".to_string()),
+                (EntityKind::Table, ChangeOp::Create, "orders".to_string()),
+                (EntityKind::Column, ChangeOp::Create, "id".to_string()),
+                (EntityKind::RlsPolicy, ChangeOp::Create, "pol".to_string()),
+            ]
+        );
+        assert_eq!(
+            parent_of(&change_set, EntityKind::RlsPolicy),
+            vec![Some("orders".to_string())]
+        );
+        for kind in [
+            EntityKind::Sequence,
+            EntityKind::Enum,
+            EntityKind::Domain,
+            EntityKind::Composite,
+        ] {
+            assert_eq!(parent_of(&change_set, kind), vec![None]);
+        }
+    }
+
+    #[test]
+    fn dropped_schema_drops_task_5_kinds_in_reverse() {
+        let change_set = diff(&[sales_with_task_5_kinds("x", false)], &[], &[], &[]);
+        assert_eq!(
+            summaries(&change_set),
+            vec![
+                (EntityKind::RlsPolicy, ChangeOp::Drop, "pol".to_string()),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "orders".to_string()),
+                (EntityKind::Composite, ChangeOp::Drop, "c".to_string()),
+                (EntityKind::Domain, ChangeOp::Drop, "d".to_string()),
+                (EntityKind::Enum, ChangeOp::Drop, "e".to_string()),
+                (EntityKind::Sequence, ChangeOp::Drop, "q".to_string()),
+                (EntityKind::Schema, ChangeOp::Drop, "sales".to_string()),
+            ]
+        );
+    }
+
+    // Re-minted ids and flipped selection flags (sequence `owned_by`,
+    // partition parent, extension install schema) diff empty.
+    #[test]
+    fn reminted_task_5_ids_and_flipped_selection_flags_diff_empty() {
+        let change_set = diff(
+            &[sales_with_task_5_kinds("base", false)],
+            &[citext("base", false)],
+            &[sales_with_task_5_kinds("target", true)],
+            &[citext("target", true)],
+        );
+        assert!(change_set.is_empty(), "{change_set:?}");
+    }
+
+    #[test]
+    fn extensions_are_created_altered_and_dropped_by_name() {
+        let created = diff(&[], &[], &[], &[citext("t", false)]);
+        assert_eq!(created.changes().len(), 1);
+        let change = &created.changes()[0];
+        assert_eq!(change.op(), ChangeOp::Create);
+        assert_eq!(change.identity().kind(), EntityKind::Extension);
+        assert_eq!(change.identity().name().as_str(), "citext");
+        assert_eq!(
+            change.identity().schema().as_str(),
+            "public",
+            "an extension addresses its install schema"
+        );
+        assert!(change.identity().parent_table().is_none());
+
+        let dropped = diff(&[], &[citext("b", false)], &[], &[]);
+        assert_eq!(dropped.changes().len(), 1);
+        assert_eq!(dropped.changes()[0].op(), ChangeOp::Drop);
+        assert_eq!(dropped.changes()[0].identity().id().as_str(), "b_citext");
+
+        let moved = ExtensionFields {
+            install_schema: ("ext", false),
+            ..EXTENSION_BASE
+        }
+        .build("t_citext", "citext");
+        let altered = diff(&[], &[citext("b", false)], &[], &[moved]);
+        assert_eq!(altered.changes().len(), 1);
+        let identity = altered.changes()[0].identity();
+        assert_eq!(altered.changes()[0].op(), ChangeOp::Alter);
+        assert_eq!(
+            identity.id().as_str(),
+            "t_citext",
+            "an Alter carries the target"
+        );
+        assert_eq!(identity.schema().as_str(), "ext");
+    }
+
+    /// The one change `diff([], base, [], [target])` yields, as
+    /// (op, name, id, schema).
+    fn only_extension_change(
+        base: Extension,
+        target: Extension,
+    ) -> (ChangeOp, String, String, String) {
+        let change_set = diff(&[], &[base], &[], &[target]);
+        assert_eq!(change_set.changes().len(), 1, "{change_set:?}");
+        let change = &change_set.changes()[0];
+        let identity = change.identity();
+        assert_eq!(identity.kind(), EntityKind::Extension);
+        (
+            change.op(),
+            identity.name().as_str().to_string(),
+            identity.id().as_str().to_string(),
+            identity.schema().as_str().to_string(),
+        )
+    }
+
+    #[test]
+    fn extension_attribute_change_alters_only_that_extension() {
+        let base = || EXTENSION_BASE.build("b_x", "x");
+        for (field, changed, schema_name) in [
+            (
+                "version",
+                ExtensionFields {
+                    version: "1.7",
+                    ..EXTENSION_BASE
+                },
+                "public",
+            ),
+            (
+                "relocatable",
+                ExtensionFields {
+                    relocatable: false,
+                    ..EXTENSION_BASE
+                },
+                "public",
+            ),
+            (
+                "install_schema",
+                ExtensionFields {
+                    install_schema: ("ext", false),
+                    ..EXTENSION_BASE
+                },
+                "ext",
+            ),
+            (
+                "comment",
+                ExtensionFields {
+                    comment: Some("case-insensitive text"),
+                    ..EXTENSION_BASE
+                },
+                "public",
+            ),
+        ] {
+            assert_eq!(
+                only_extension_change(base(), changed.build("t_x", "x")),
+                (
+                    ChangeOp::Alter,
+                    "x".to_string(),
+                    "t_x".to_string(),
+                    schema_name.to_string()
+                ),
+                "extension {field}"
+            );
+        }
+    }
+
+    /// Asserts that `changed`, built with every field of `base` but one,
+    /// yields exactly one Alter of `kind` named `name_value` carrying
+    /// `target_id` and `parent`.
+    fn assert_one_alter(
+        field: &str,
+        base: &SchemaModel,
+        changed: SchemaModel,
+        kind: EntityKind,
+        name_value: &str,
+        target_id: &str,
+        parent: Option<&str>,
+    ) {
+        assert_eq!(
+            only_change(base, changed),
+            (
+                kind,
+                ChangeOp::Alter,
+                name_value.to_string(),
+                target_id.to_string(),
+                parent.map(str::to_string)
+            ),
+            "{kind:?} {field}"
+        );
+    }
+
+    #[test]
+    fn sequence_attribute_change_alters_only_that_sequence() {
+        let one = |fields: SequenceFields, id_value: &str| {
+            schema_with_types(
+                "sch_sales",
+                vec![fields.build(id_value, "q")],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+        };
+        let base = one(SEQUENCE_BASE, "b_q");
+        for (field, changed) in [
+            (
+                "data_type",
+                SequenceFields {
+                    data_type: "integer",
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "unlogged",
+                SequenceFields {
+                    unlogged: true,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "start_value",
+                SequenceFields {
+                    start: 100,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "increment_by",
+                SequenceFields {
+                    increment: 5,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "min_value",
+                SequenceFields {
+                    min: 0,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "max_value",
+                SequenceFields {
+                    max: 999,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "cache_size",
+                SequenceFields {
+                    cache: 20,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "cycle",
+                SequenceFields {
+                    cycle: true,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "owned_by",
+                SequenceFields {
+                    owned_by: Some(("sales.orders.code", false)),
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "owned_by presence",
+                SequenceFields {
+                    owned_by: None,
+                    ..SEQUENCE_BASE
+                },
+            ),
+            (
+                "comment",
+                SequenceFields {
+                    comment: Some("invoice numbers"),
+                    ..SEQUENCE_BASE
+                },
+            ),
+        ] {
+            assert_one_alter(
+                field,
+                &base,
+                one(changed, "t_q"),
+                EntityKind::Sequence,
+                "q",
+                "t_q",
+                None,
+            );
+        }
+        // `owned_by` compares by qualified name, never by its selection flag.
+        let flipped = SequenceFields {
+            owned_by: Some(("sales.orders.id", true)),
+            ..SEQUENCE_BASE
+        };
+        assert!(
+            diff(
+                std::slice::from_ref(&base),
+                &[],
+                &[one(flipped, "t_q")],
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    // Enum labels are ordered (`enumsortorder`): a reorder, an added
+    // label, and a renamed label are each an Alter of the enum, compared
+    // on the list as stored.
+    #[test]
+    fn enum_attribute_change_alters_only_that_enum() {
+        let one =
+            |e: EnumType| schema_with_types("sch_sales", vec![], vec![e], vec![], vec![], vec![]);
+        let base = one(enum_type("b_e", "status", &["new", "paid", "shipped"]));
+        assert!(
+            diff(
+                std::slice::from_ref(&base),
+                &[],
+                &[one(enum_type("t_e", "status", &["new", "paid", "shipped"]))],
+                &[]
+            )
+            .is_empty()
+        );
+        for (field, labels) in [
+            ("values reordered", &["paid", "new", "shipped"][..]),
+            ("value added", &["new", "paid", "shipped", "returned"][..]),
+            ("value renamed", &["new", "settled", "shipped"][..]),
+        ] {
+            assert_one_alter(
+                field,
+                &base,
+                one(enum_type("t_e", "status", labels)),
+                EntityKind::Enum,
+                "status",
+                "t_e",
+                None,
+            );
+        }
+        let commented = EnumType::new(
+            id("t_e"),
+            name("status"),
+            vec!["new".to_string(), "paid".to_string(), "shipped".to_string()],
+            Some("order lifecycle".to_string()),
+        );
+        assert_one_alter(
+            "comment",
+            &base,
+            one(commented),
+            EntityKind::Enum,
+            "status",
+            "t_e",
+            None,
+        );
+    }
+
+    #[test]
+    fn domain_attribute_change_alters_only_that_domain() {
+        let one = |fields: DomainFields, id_value: &str| {
+            schema_with_types(
+                "sch_sales",
+                vec![],
+                vec![],
+                vec![fields.build(id_value, "email")],
+                vec![],
+                vec![],
+            )
+        };
+        let base = one(DOMAIN_BASE, "b_d");
+        for (field, changed) in [
+            (
+                "base_type",
+                DomainFields {
+                    base_type: "varchar(320)",
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "collation",
+                DomainFields {
+                    collation: Some("C"),
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "not_null",
+                DomainFields {
+                    not_null: true,
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "default_expression",
+                DomainFields {
+                    default: Some("'nobody@example.com'"),
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "check name",
+                DomainFields {
+                    checks: &[(None, "VALUE ~ '@'", false)],
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "check expression",
+                DomainFields {
+                    checks: &[(Some("email_shape"), "VALUE ~ '@.'", false)],
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "check not_valid",
+                DomainFields {
+                    checks: &[(Some("email_shape"), "VALUE ~ '@'", true)],
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "check added",
+                DomainFields {
+                    checks: &[
+                        (Some("email_shape"), "VALUE ~ '@'", false),
+                        (None, "length(VALUE) < 320", false),
+                    ],
+                    ..DOMAIN_BASE
+                },
+            ),
+            (
+                "comment",
+                DomainFields {
+                    comment: Some("an e-mail address"),
+                    ..DOMAIN_BASE
+                },
+            ),
+        ] {
+            assert_one_alter(
+                field,
+                &base,
+                one(changed, "t_d"),
+                EntityKind::Domain,
+                "email",
+                "t_d",
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn composite_attribute_change_alters_only_that_composite() {
+        let one = |c: CompositeType| {
+            schema_with_types("sch_sales", vec![], vec![], vec![], vec![c], vec![])
+        };
+        let street = ("street", "text", None, None);
+        let base = one(composite("b_c", "address", &[street], None));
+        for (field, attributes, comment) in [
+            ("attribute name", vec![("road", "text", None, None)], None),
+            (
+                "attribute type",
+                vec![("street", "varchar", None, None)],
+                None,
+            ),
+            (
+                "attribute collation",
+                vec![("street", "text", Some("C"), None)],
+                None,
+            ),
+            (
+                "attribute comment",
+                vec![("street", "text", None, Some("line one"))],
+                None,
+            ),
+            (
+                "attribute added",
+                vec![street, ("city", "text", None, None)],
+                None,
+            ),
+            ("comment", vec![street], Some("postal address")),
+        ] {
+            assert_one_alter(
+                field,
+                &base,
+                one(composite("t_c", "address", &attributes, comment)),
+                EntityKind::Composite,
+                "address",
+                "t_c",
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn rls_policy_attribute_change_alters_only_that_policy() {
+        let orders = |policy: RlsPolicy| {
+            let mut facets = plain_facets();
+            facets.policies = vec![policy];
+            schema_with_types(
+                "sch_sales",
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![facets.build("tbl_orders", "orders")],
+            )
+        };
+        let base = orders(POLICY_BASE.build("b_pol", "owner_only"));
+        for (field, changed) in [
+            (
+                "permissive",
+                PolicyFields {
+                    permissive: false,
+                    ..POLICY_BASE
+                },
+            ),
+            (
+                "command",
+                PolicyFields {
+                    command: PolicyCommand::Select,
+                    ..POLICY_BASE
+                },
+            ),
+            (
+                "roles",
+                PolicyFields {
+                    roles: &["app", "audit"],
+                    ..POLICY_BASE
+                },
+            ),
+            (
+                "using_expression",
+                PolicyFields {
+                    using: Some("owner = session_user"),
+                    ..POLICY_BASE
+                },
+            ),
+            (
+                "with_check_expression",
+                PolicyFields {
+                    with_check: Some("owner = current_user"),
+                    ..POLICY_BASE
+                },
+            ),
+            (
+                "comment",
+                PolicyFields {
+                    comment: Some("tenants see their own rows"),
+                    ..POLICY_BASE
+                },
+            ),
+        ] {
+            assert_one_alter(
+                field,
+                &base,
+                orders(changed.build("t_pol", "owner_only")),
+                EntityKind::RlsPolicy,
+                "owner_only",
+                "t_pol",
+                Some("orders"),
+            );
+        }
+    }
+
+    // Row-security flags and partition facets live on the Table shape
+    // (model-files.md, Table): each is a Table Alter, so attaching or
+    // detaching a partition never drops and recreates the table.
+    #[test]
+    fn table_row_security_and_partition_change_alters_only_the_table() {
+        let one = |facets: TableFacets, id_value: &str| {
+            schema_with_types(
+                "sch_sales",
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![facets.build(id_value, "orders")],
+            )
+        };
+        let mut partitioned = plain_facets();
+        partitioned.partitioning = Some((PartitionStrategy::Range, &["order_date"]));
+        let mut member = plain_facets();
+        member.membership = Some(("sales.all_orders", false, "FOR VALUES IN (1)", false));
+        let with = |facets: &TableFacets, edit: &dyn Fn(&mut TableFacets)| {
+            let mut changed = facets.clone();
+            edit(&mut changed);
+            changed
+        };
+        for (field, base, changed) in [
+            (
+                "row_security enabled",
+                plain_facets(),
+                with(&plain_facets(), &|f| f.row_security.0 = true),
+            ),
+            (
+                "row_security forced",
+                plain_facets(),
+                with(&plain_facets(), &|f| f.row_security.1 = true),
+            ),
+            ("partitioning presence", plain_facets(), partitioned.clone()),
+            (
+                "partition strategy",
+                partitioned.clone(),
+                with(&partitioned, &|f| {
+                    f.partitioning = Some((PartitionStrategy::List, &["order_date"]));
+                }),
+            ),
+            (
+                "partition key",
+                partitioned.clone(),
+                with(&partitioned, &|f| {
+                    f.partitioning = Some((PartitionStrategy::Range, &["region", "order_date"]));
+                }),
+            ),
+            ("membership presence", plain_facets(), member.clone()),
+            (
+                "membership parent",
+                member.clone(),
+                with(&member, &|f| {
+                    f.membership = Some(("sales.old_orders", false, "FOR VALUES IN (1)", false));
+                }),
+            ),
+            (
+                "membership bound",
+                member.clone(),
+                with(&member, &|f| {
+                    f.membership = Some(("sales.all_orders", false, "FOR VALUES IN (2)", false));
+                }),
+            ),
+            (
+                "membership default",
+                member.clone(),
+                with(&member, &|f| {
+                    f.membership = Some(("sales.all_orders", false, "FOR VALUES IN (1)", true));
+                }),
+            ),
+        ] {
+            assert_one_alter(
+                field,
+                &one(base, "b_orders"),
+                one(changed, "t_orders"),
+                EntityKind::Table,
+                "orders",
+                "t_orders",
+                None,
+            );
+        }
+        // The partition parent compares by qualified name, never by its
+        // selection flag.
+        let flipped = with(&member, &|f| {
+            f.membership = Some(("sales.all_orders", true, "FOR VALUES IN (1)", false));
+        });
+        assert!(
+            diff(
+                &[one(member.clone(), "b_orders")],
+                &[],
+                &[one(flipped, "t_orders")],
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    // PostgreSQL accepts a partition whose parent lies in another schema;
+    // the parent is a qualified reference, so moving it to a third schema
+    // is one Alter of the partition, and a re-minted copy diffs empty.
+    #[test]
+    fn partition_with_a_parent_in_another_schema_alters_on_a_parent_move() {
+        let partition = |parent: &'static str, external: bool, id_value: &str| {
+            let mut facets = plain_facets();
+            facets.membership = Some((parent, external, "FOR VALUES IN (2024)", false));
+            schema_with_types(
+                &format!("{id_value}_sales"),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![facets.build(id_value, "orders_2024")],
+            )
+        };
+        let base = partition("archive.orders", false, "b_p");
+        assert!(
+            diff(
+                std::slice::from_ref(&base),
+                &[],
+                &[partition("archive.orders", true, "t_p")],
+                &[]
+            )
+            .is_empty()
+        );
+        assert_one_alter(
+            "parent schema",
+            &base,
+            partition("history.orders", false, "t_p"),
+            EntityKind::Table,
+            "orders_2024",
+            "t_p",
+            None,
+        );
+    }
+
+    // An enum and a domain collide in `pg_type`'s (typname, typnamespace)
+    // name space, and a table and a sequence in `pg_class`'s (relname,
+    // relnamespace); each kind still pairs only within itself, so a kind
+    // change under one name is a Drop of the old kind plus a Create of the
+    // new.
+    #[test]
+    fn type_or_sequence_changing_kind_is_drop_and_create() {
+        let as_enum = schema_with_types(
+            "sch_sales",
+            vec![],
+            vec![enum_type("e_status", "status", &["new"])],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let as_domain = schema_with_types(
+            "sch_sales",
+            vec![],
+            vec![],
+            vec![DOMAIN_BASE.build("d_status", "status")],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            summaries(&diff(&[as_enum], &[], &[as_domain], &[])),
+            vec![
+                (EntityKind::Enum, ChangeOp::Drop, "status".to_string()),
+                (EntityKind::Domain, ChangeOp::Create, "status".to_string()),
+            ]
+        );
+        let as_table = schema_with_types(
+            "sch_sales",
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![plain_facets().build("tbl_counter", "counter")],
+        );
+        let as_sequence = schema_with_types(
+            "sch_sales",
+            vec![SEQUENCE_BASE.build("seq_counter", "counter")],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            summaries(&diff(&[as_table], &[], &[as_sequence], &[])),
+            vec![
+                (
+                    EntityKind::Sequence,
+                    ChangeOp::Create,
+                    "counter".to_string()
+                ),
+                (EntityKind::Column, ChangeOp::Drop, "id".to_string()),
+                (EntityKind::Table, ChangeOp::Drop, "counter".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn permuted_task_5_kinds_pair_by_key_not_position() {
+        let build = |names: [&'static str; 3]| -> (SchemaModel, Vec<Extension>) {
+            let policies = names
+                .iter()
+                .map(|&n| {
+                    PolicyFields {
+                        using: Some(n),
+                        ..POLICY_BASE
+                    }
+                    .build(&format!("pol_{n}"), n)
+                })
+                .collect();
+            let mut facets = plain_facets();
+            facets.policies = policies;
+            let schema = schema_with_types(
+                "sch_sales",
+                names
+                    .iter()
+                    .map(|n| {
+                        SequenceFields {
+                            start: i64::from(n.as_bytes()[0]),
+                            ..SEQUENCE_BASE
+                        }
+                        .build(&format!("seq_{n}"), &format!("q{n}"))
+                    })
+                    .collect(),
+                names
+                    .iter()
+                    .map(|&n| enum_type(&format!("enm_{n}"), &format!("e{n}"), &[n]))
+                    .collect(),
+                names
+                    .iter()
+                    .map(|&n| {
+                        DomainFields {
+                            default: Some(n),
+                            ..DOMAIN_BASE
+                        }
+                        .build(&format!("dom_{n}"), &format!("d{n}"))
+                    })
+                    .collect(),
+                names
+                    .iter()
+                    .map(|n| {
+                        composite(
+                            &format!("cmp_{n}"),
+                            &format!("c{n}"),
+                            &[(*n, "text", None, None)],
+                            None,
+                        )
+                    })
+                    .collect(),
+                vec![facets.build("tbl_orders", "orders")],
+            );
+            let extensions = names
+                .iter()
+                .map(|&n| {
+                    ExtensionFields {
+                        version: n,
+                        ..EXTENSION_BASE
+                    }
+                    .build(&format!("ext_{n}"), &format!("x{n}"))
+                })
+                .collect();
+            (schema, extensions)
+        };
+        let (base, base_extensions) = build(PERMUTATION_BASE);
+        let (target, target_extensions) = build(PERMUTATION_TARGET);
+        assert_eq!(
+            summaries(&diff(
+                &[base],
+                &base_extensions,
+                &[target],
+                &target_extensions
+            )),
+            vec![
+                (EntityKind::Sequence, ChangeOp::Create, "qd".to_string()),
+                (EntityKind::Sequence, ChangeOp::Drop, "qb".to_string()),
+                (EntityKind::Enum, ChangeOp::Create, "ed".to_string()),
+                (EntityKind::Enum, ChangeOp::Drop, "eb".to_string()),
+                (EntityKind::Domain, ChangeOp::Create, "dd".to_string()),
+                (EntityKind::Domain, ChangeOp::Drop, "db".to_string()),
+                (EntityKind::Composite, ChangeOp::Create, "cd".to_string()),
+                (EntityKind::Composite, ChangeOp::Drop, "cb".to_string()),
+                (EntityKind::RlsPolicy, ChangeOp::Create, "d".to_string()),
+                (EntityKind::RlsPolicy, ChangeOp::Drop, "b".to_string()),
+                (EntityKind::Extension, ChangeOp::Create, "xd".to_string()),
+                (EntityKind::Extension, ChangeOp::Drop, "xb".to_string()),
+            ]
+        );
+    }
+
+    /// Generated models and extension lists diffed against (a) a copy
+    /// with every id re-minted, every sibling list shuffled (overload
+    /// families and extensions included), and every reference's selection
+    /// flag flipped, and (b) such a copy carrying one mutation, one kind
+    /// per compared field. The oracle is the generator itself: it knows
     /// by construction that (a) has equal keys and attributes, and which
     /// entity (b) changed and whether the change kept its key (one Alter)
     /// or moved a routine to a fresh signature (a Create plus a Drop), so
@@ -3207,6 +4605,22 @@ mod tests {
         const METHODS: [&str; 3] = ["btree", "hash", "gist"];
         const COLUMN_SHAPES: usize = 4;
         const ORDERS: usize = 3;
+        const PARTITION_STRATEGIES: [PartitionStrategy; 3] = [
+            PartitionStrategy::Range,
+            PartitionStrategy::List,
+            PartitionStrategy::Hash,
+        ];
+        const POLICY_COMMANDS: [PolicyCommand; 5] = [
+            PolicyCommand::All,
+            PolicyCommand::Select,
+            PolicyCommand::Insert,
+            PolicyCommand::Update,
+            PolicyCommand::Delete,
+        ];
+        const ROLE_SETS: [&[&str]; 3] = [&[], &["app"], &["app", "audit"]];
+        const SEQUENCE_TYPES: [&str; 3] = ["smallint", "integer", "bigint"];
+        /// An enum holds `1..=ENUM_LABELS_MAX` labels when generated.
+        const ENUM_LABELS_MAX: usize = 3;
 
         #[derive(Debug, Clone, PartialEq)]
         struct ColumnSpec {
@@ -3259,6 +4673,18 @@ mod tests {
         }
 
         #[derive(Debug, Clone, PartialEq)]
+        struct PolicySpec {
+            permissive: bool,
+            command: usize,
+            roles: usize,
+            using: Option<u8>,
+            with_check: Option<u8>,
+            comment: Option<u8>,
+        }
+
+        /// `partitioning` is (strategy, key column); `membership` is
+        /// (parent table, bound, default).
+        #[derive(Debug, Clone, PartialEq)]
         struct TableSpec {
             comment: Option<u8>,
             unlogged: bool,
@@ -3266,6 +4692,75 @@ mod tests {
             constraints: Vec<ConstraintSpec>,
             indexes: Vec<IndexSpec>,
             triggers: Vec<TriggerSpec>,
+            row_security_enabled: bool,
+            row_security_forced: bool,
+            partitioning: Option<(usize, u8)>,
+            membership: Option<(u8, u8, bool)>,
+            policies: Vec<PolicySpec>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct SequenceSpec {
+            data_type: usize,
+            unlogged: bool,
+            start: u8,
+            increment: u8,
+            min: u8,
+            max: u8,
+            cache: u8,
+            cycle: bool,
+            owned_by: Option<u8>,
+            comment: Option<u8>,
+        }
+
+        /// `labels` labels; the first carries `renamed` in its text, and
+        /// `reversed` emits them last to first.
+        #[derive(Debug, Clone, PartialEq)]
+        struct EnumSpec {
+            labels: usize,
+            reversed: bool,
+            renamed: u8,
+            comment: Option<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct DomainCheckSpec {
+            named: Option<u8>,
+            expression: u8,
+            not_valid: bool,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct DomainSpec {
+            base_type: usize,
+            collation: usize,
+            not_null: bool,
+            default: Option<u8>,
+            checks: Vec<DomainCheckSpec>,
+            comment: Option<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct AttributeSpec {
+            name: u8,
+            data_type: usize,
+            collation: usize,
+            comment: Option<u8>,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct CompositeSpec {
+            attributes: Vec<AttributeSpec>,
+            comment: Option<u8>,
+        }
+
+        /// Database-scoped: `install_schema` names schema `s{n}`.
+        #[derive(Debug, Clone, PartialEq)]
+        struct ExtensionSpec {
+            version: u8,
+            relocatable: bool,
+            install_schema: u8,
+            comment: Option<u8>,
         }
 
         #[derive(Debug, Clone, PartialEq)]
@@ -3320,6 +4815,10 @@ mod tests {
         #[derive(Debug, Clone, PartialEq)]
         struct SchemaSpec {
             comment: Option<u8>,
+            sequences: Vec<SequenceSpec>,
+            enums: Vec<EnumSpec>,
+            domains: Vec<DomainSpec>,
+            composites: Vec<CompositeSpec>,
             tables: Vec<TableSpec>,
             views: Vec<ViewSpec>,
             materialized_views: Vec<MatviewSpec>,
@@ -3424,6 +4923,91 @@ mod tests {
             Comment,
         }
 
+        /// Task 5's table fields. The `Partition*` and `Membership*`
+        /// field changes apply only to a table carrying that facet;
+        /// `Partitioning` and `Membership` toggle the facet's presence.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum TableChange {
+            RowSecurityEnabled,
+            RowSecurityForced,
+            Partitioning,
+            PartitionStrategy,
+            PartitionKey,
+            Membership,
+            MembershipParent,
+            MembershipBound,
+            MembershipDefault,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum PolicyChange {
+            Permissive,
+            Command,
+            Roles,
+            Using,
+            WithCheck,
+            Comment,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SequenceChange {
+            DataType,
+            Unlogged,
+            Start,
+            Increment,
+            Min,
+            Max,
+            Cache,
+            Cycle,
+            OwnedBy,
+            Comment,
+        }
+
+        /// `LabelsReordered` applies only to an enum of two labels or
+        /// more.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum EnumChange {
+            LabelAdded,
+            LabelsReordered,
+            LabelRenamed,
+            Comment,
+        }
+
+        /// The `Check*` field changes apply only to a domain holding a
+        /// check.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum DomainChange {
+            BaseType,
+            Collation,
+            NotNull,
+            Default,
+            CheckAdded,
+            CheckName,
+            CheckExpression,
+            CheckNotValid,
+            Comment,
+        }
+
+        /// The `Attribute*` field changes apply only to a composite
+        /// holding an attribute.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum CompositeChange {
+            AttributeAdded,
+            AttributeName,
+            AttributeType,
+            AttributeCollation,
+            AttributeComment,
+            Comment,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum ExtensionChange {
+            Version,
+            Relocatable,
+            InstallSchema,
+            Comment,
+        }
+
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Mutation {
             SchemaComment,
@@ -3449,9 +5033,16 @@ mod tests {
             Matview(MatviewChange),
             Routine(RoutineKind, RoutineChange),
             Trigger(TriggerChange),
+            Table(TableChange),
+            Policy(PolicyChange),
+            Sequence(SequenceChange),
+            Enum(EnumChange),
+            Domain(DomainChange),
+            Composite(CompositeChange),
+            Extension(ExtensionChange),
         }
 
-        const MUTATIONS: [Mutation; 70] = [
+        const MUTATIONS: [Mutation; 118] = [
             Mutation::SchemaComment,
             Mutation::TableComment,
             Mutation::TableUnlogged,
@@ -3522,6 +5113,54 @@ mod tests {
             Mutation::Trigger(TriggerChange::OldTransitionTable),
             Mutation::Trigger(TriggerChange::NewTransitionTable),
             Mutation::Trigger(TriggerChange::Comment),
+            Mutation::Table(TableChange::RowSecurityEnabled),
+            Mutation::Table(TableChange::RowSecurityForced),
+            Mutation::Table(TableChange::Partitioning),
+            Mutation::Table(TableChange::PartitionStrategy),
+            Mutation::Table(TableChange::PartitionKey),
+            Mutation::Table(TableChange::Membership),
+            Mutation::Table(TableChange::MembershipParent),
+            Mutation::Table(TableChange::MembershipBound),
+            Mutation::Table(TableChange::MembershipDefault),
+            Mutation::Policy(PolicyChange::Permissive),
+            Mutation::Policy(PolicyChange::Command),
+            Mutation::Policy(PolicyChange::Roles),
+            Mutation::Policy(PolicyChange::Using),
+            Mutation::Policy(PolicyChange::WithCheck),
+            Mutation::Policy(PolicyChange::Comment),
+            Mutation::Sequence(SequenceChange::DataType),
+            Mutation::Sequence(SequenceChange::Unlogged),
+            Mutation::Sequence(SequenceChange::Start),
+            Mutation::Sequence(SequenceChange::Increment),
+            Mutation::Sequence(SequenceChange::Min),
+            Mutation::Sequence(SequenceChange::Max),
+            Mutation::Sequence(SequenceChange::Cache),
+            Mutation::Sequence(SequenceChange::Cycle),
+            Mutation::Sequence(SequenceChange::OwnedBy),
+            Mutation::Sequence(SequenceChange::Comment),
+            Mutation::Enum(EnumChange::LabelAdded),
+            Mutation::Enum(EnumChange::LabelsReordered),
+            Mutation::Enum(EnumChange::LabelRenamed),
+            Mutation::Enum(EnumChange::Comment),
+            Mutation::Domain(DomainChange::BaseType),
+            Mutation::Domain(DomainChange::Collation),
+            Mutation::Domain(DomainChange::NotNull),
+            Mutation::Domain(DomainChange::Default),
+            Mutation::Domain(DomainChange::CheckAdded),
+            Mutation::Domain(DomainChange::CheckName),
+            Mutation::Domain(DomainChange::CheckExpression),
+            Mutation::Domain(DomainChange::CheckNotValid),
+            Mutation::Domain(DomainChange::Comment),
+            Mutation::Composite(CompositeChange::AttributeAdded),
+            Mutation::Composite(CompositeChange::AttributeName),
+            Mutation::Composite(CompositeChange::AttributeType),
+            Mutation::Composite(CompositeChange::AttributeCollation),
+            Mutation::Composite(CompositeChange::AttributeComment),
+            Mutation::Composite(CompositeChange::Comment),
+            Mutation::Extension(ExtensionChange::Version),
+            Mutation::Extension(ExtensionChange::Relocatable),
+            Mutation::Extension(ExtensionChange::InstallSchema),
+            Mutation::Extension(ExtensionChange::Comment),
         ];
 
         fn column_spec() -> impl Strategy<Value = ColumnSpec> {
@@ -3639,6 +5278,27 @@ mod tests {
                 )
         }
 
+        fn policy_spec() -> impl Strategy<Value = PolicySpec> {
+            (
+                any::<bool>(),
+                0..POLICY_COMMANDS.len(),
+                0..ROLE_SETS.len(),
+                proptest::option::of(0u8..3),
+                proptest::option::of(0u8..3),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(
+                    |(permissive, command, roles, using, with_check, comment)| PolicySpec {
+                        permissive,
+                        command,
+                        roles,
+                        using,
+                        with_check,
+                        comment,
+                    },
+                )
+        }
+
         fn table_spec() -> impl Strategy<Value = TableSpec> {
             (
                 proptest::option::of(0u8..3),
@@ -3647,17 +5307,156 @@ mod tests {
                 proptest::collection::vec(constraint_spec(), 0..4),
                 proptest::collection::vec(index_spec(), 0..4),
                 proptest::collection::vec(trigger_spec(), 0..3),
+                any::<bool>(),
+                any::<bool>(),
+                proptest::option::of((0..PARTITION_STRATEGIES.len(), 0u8..3)),
+                proptest::option::of((0u8..3, 0u8..3, any::<bool>())),
+                proptest::collection::vec(policy_spec(), 0..3),
             )
                 .prop_map(
-                    |(comment, unlogged, columns, constraints, indexes, triggers)| TableSpec {
+                    |(
                         comment,
                         unlogged,
                         columns,
                         constraints,
                         indexes,
                         triggers,
+                        row_security_enabled,
+                        row_security_forced,
+                        partitioning,
+                        membership,
+                        policies,
+                    )| TableSpec {
+                        comment,
+                        unlogged,
+                        columns,
+                        constraints,
+                        indexes,
+                        triggers,
+                        row_security_enabled,
+                        row_security_forced,
+                        partitioning,
+                        membership,
+                        policies,
                     },
                 )
+        }
+
+        fn sequence_spec() -> impl Strategy<Value = SequenceSpec> {
+            (
+                0..SEQUENCE_TYPES.len(),
+                any::<bool>(),
+                0u8..3,
+                0u8..3,
+                0u8..3,
+                0u8..3,
+                0u8..3,
+                any::<bool>(),
+                proptest::option::of(0u8..3),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(
+                    |(
+                        data_type,
+                        unlogged,
+                        start,
+                        increment,
+                        min,
+                        max,
+                        cache,
+                        cycle,
+                        owned_by,
+                        comment,
+                    )| SequenceSpec {
+                        data_type,
+                        unlogged,
+                        start,
+                        increment,
+                        min,
+                        max,
+                        cache,
+                        cycle,
+                        owned_by,
+                        comment,
+                    },
+                )
+        }
+
+        fn enum_spec() -> impl Strategy<Value = EnumSpec> {
+            (
+                1..=ENUM_LABELS_MAX,
+                any::<bool>(),
+                0u8..3,
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(|(labels, reversed, renamed, comment)| EnumSpec {
+                    labels,
+                    reversed,
+                    renamed,
+                    comment,
+                })
+        }
+
+        fn domain_spec() -> impl Strategy<Value = DomainSpec> {
+            let check = (proptest::option::of(0u8..3), 0u8..3, any::<bool>()).prop_map(
+                |(named, expression, not_valid)| DomainCheckSpec {
+                    named,
+                    expression,
+                    not_valid,
+                },
+            );
+            (
+                0..DATA_TYPES.len(),
+                0..COLLATIONS.len(),
+                any::<bool>(),
+                proptest::option::of(0u8..3),
+                proptest::collection::vec(check, 0..3),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(
+                    |(base_type, collation, not_null, default, checks, comment)| DomainSpec {
+                        base_type,
+                        collation,
+                        not_null,
+                        default,
+                        checks,
+                        comment,
+                    },
+                )
+        }
+
+        fn composite_spec() -> impl Strategy<Value = CompositeSpec> {
+            let attribute = (
+                0u8..3,
+                0..DATA_TYPES.len(),
+                0..COLLATIONS.len(),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(|(name, data_type, collation, comment)| AttributeSpec {
+                    name,
+                    data_type,
+                    collation,
+                    comment,
+                });
+            (
+                proptest::collection::vec(attribute, 0..4),
+                proptest::option::of(0u8..3),
+            )
+                .prop_map(|(attributes, comment)| CompositeSpec {
+                    attributes,
+                    comment,
+                })
+        }
+
+        fn extension_spec() -> impl Strategy<Value = ExtensionSpec> {
+            (0u8..3, any::<bool>(), 0u8..3, proptest::option::of(0u8..3)).prop_map(
+                |(version, relocatable, install_schema, comment)| ExtensionSpec {
+                    version,
+                    relocatable,
+                    install_schema,
+                    comment,
+                },
+            )
         }
 
         fn view_spec() -> impl Strategy<Value = ViewSpec> {
@@ -3797,6 +5596,10 @@ mod tests {
         fn schema_spec() -> impl Strategy<Value = SchemaSpec> {
             (
                 proptest::option::of(0u8..3),
+                proptest::collection::vec(sequence_spec(), 0..3),
+                proptest::collection::vec(enum_spec(), 0..3),
+                proptest::collection::vec(domain_spec(), 0..3),
+                proptest::collection::vec(composite_spec(), 0..3),
                 proptest::collection::vec(table_spec(), 0..4),
                 proptest::collection::vec(view_spec(), 0..3),
                 proptest::collection::vec(matview_spec(), 0..3),
@@ -3804,9 +5607,24 @@ mod tests {
                 families(),
             )
                 .prop_map(
-                    |(comment, tables, views, materialized_views, functions, procedures)| {
+                    |(
+                        comment,
+                        sequences,
+                        enums,
+                        domains,
+                        composites,
+                        tables,
+                        views,
+                        materialized_views,
+                        functions,
+                        procedures,
+                    )| {
                         SchemaSpec {
                             comment,
+                            sequences,
+                            enums,
+                            domains,
+                            composites,
                             tables,
                             views,
                             materialized_views,
@@ -3817,9 +5635,12 @@ mod tests {
                 )
         }
 
-        fn world() -> impl Strategy<Value = (Vec<SchemaSpec>, usize, Pick, u64)> {
+        type World = (Vec<SchemaSpec>, Vec<ExtensionSpec>, usize, Pick, u64);
+
+        fn world() -> impl Strategy<Value = World> {
             (
                 proptest::collection::vec(schema_spec(), 0..4),
+                proptest::collection::vec(extension_spec(), 0..4),
                 0..MUTATIONS.len(),
                 any::<Pick>(),
                 any::<u64>(),
@@ -4044,6 +5865,51 @@ mod tests {
             shuffler: &mut Shuffler,
             external: bool,
         ) -> SchemaModel {
+            let sequences = shuffler
+                .order(&spec.sequences)
+                .into_iter()
+                .map(|q| {
+                    build_sequence(
+                        &spec.sequences[q],
+                        &format!("{prefix}_s{s}_q{q}"),
+                        &format!("q{q}"),
+                        external,
+                    )
+                })
+                .collect();
+            let enums = shuffler
+                .order(&spec.enums)
+                .into_iter()
+                .map(|e| {
+                    build_enum(
+                        &spec.enums[e],
+                        &format!("{prefix}_s{s}_en{e}"),
+                        &format!("en{e}"),
+                    )
+                })
+                .collect();
+            let domains = shuffler
+                .order(&spec.domains)
+                .into_iter()
+                .map(|d| {
+                    build_domain(
+                        &spec.domains[d],
+                        &format!("{prefix}_s{s}_d{d}"),
+                        &format!("d{d}"),
+                    )
+                })
+                .collect();
+            let composites = shuffler
+                .order(&spec.composites)
+                .into_iter()
+                .map(|c| {
+                    build_composite(
+                        &spec.composites[c],
+                        &format!("{prefix}_s{s}_ct{c}"),
+                        &format!("ct{c}"),
+                    )
+                })
+                .collect();
             let tables = shuffler
                 .order(&spec.tables)
                 .into_iter()
@@ -4105,16 +5971,147 @@ mod tests {
                 id(&format!("{prefix}_s{s}")),
                 name(&format!("s{s}")),
                 comment_text(spec.comment),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
+                sequences,
+                enums,
+                domains,
+                composites,
                 tables,
                 views,
                 materialized_views,
                 functions,
                 procedures,
             )
+        }
+
+        fn build_sequence(
+            spec: &SequenceSpec,
+            id_value: &str,
+            name_value: &str,
+            external: bool,
+        ) -> Sequence {
+            Sequence::new(
+                id(id_value),
+                name(name_value),
+                data_type(SEQUENCE_TYPES[spec.data_type]),
+                spec.unlogged,
+                1 + i64::from(spec.start),
+                1 + i64::from(spec.increment),
+                i64::from(spec.min),
+                1000 + i64::from(spec.max),
+                1 + i64::from(spec.cache),
+                spec.cycle,
+                spec.owned_by
+                    .map(|n| Reference::new(format!("s0.t{n}.c0"), external).unwrap()),
+                comment_text(spec.comment),
+            )
+        }
+
+        fn build_enum(spec: &EnumSpec, id_value: &str, name_value: &str) -> EnumType {
+            let mut labels: Vec<String> = (0..spec.labels)
+                .map(|i| {
+                    if i == 0 {
+                        format!("l0_{}", spec.renamed)
+                    } else {
+                        format!("l{i}")
+                    }
+                })
+                .collect();
+            if spec.reversed {
+                labels.reverse();
+            }
+            EnumType::new(
+                id(id_value),
+                name(name_value),
+                labels,
+                comment_text(spec.comment),
+            )
+        }
+
+        fn build_domain(spec: &DomainSpec, id_value: &str, name_value: &str) -> DomainType {
+            DomainType::new(
+                id(id_value),
+                name(name_value),
+                data_type(DATA_TYPES[spec.base_type]),
+                COLLATIONS[spec.collation].map(str::to_string),
+                spec.not_null,
+                spec.default.map(|n| n.to_string()),
+                spec.checks
+                    .iter()
+                    .map(|check| {
+                        DomainCheckConstraint::new(
+                            check.named.map(|n| name(&format!("chk{n}"))),
+                            format!("VALUE > {}", check.expression),
+                            check.not_valid,
+                        )
+                    })
+                    .collect(),
+                comment_text(spec.comment),
+            )
+        }
+
+        fn build_composite(
+            spec: &CompositeSpec,
+            id_value: &str,
+            name_value: &str,
+        ) -> CompositeType {
+            CompositeType::new(
+                id(id_value),
+                name(name_value),
+                spec.attributes
+                    .iter()
+                    .enumerate()
+                    .map(|(a, attribute)| {
+                        CompositeAttribute::new(
+                            name(&format!("a{a}_{}", attribute.name)),
+                            data_type(DATA_TYPES[attribute.data_type]),
+                            COLLATIONS[attribute.collation].map(str::to_string),
+                            comment_text(attribute.comment),
+                        )
+                    })
+                    .collect(),
+                comment_text(spec.comment),
+            )
+        }
+
+        fn build_policy(spec: &PolicySpec, id_value: &str, name_value: &str) -> RlsPolicy {
+            RlsPolicy::new(
+                id(id_value),
+                name(name_value),
+                spec.permissive,
+                POLICY_COMMANDS[spec.command],
+                ROLE_SETS[spec.roles]
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect(),
+                spec.using.map(|n| format!("c0 = {n}")),
+                spec.with_check.map(|n| format!("c0 <> {n}")),
+                comment_text(spec.comment),
+            )
+        }
+
+        /// Database-scoped, so ids and names carry no schema; `external`
+        /// sets every install schema's selection flag.
+        fn build_extensions(
+            specs: &[ExtensionSpec],
+            prefix: &str,
+            shuffler: &mut Shuffler,
+            external: bool,
+        ) -> Vec<Extension> {
+            shuffler
+                .order(specs)
+                .into_iter()
+                .map(|x| {
+                    let spec = &specs[x];
+                    Extension::new(
+                        id(&format!("{prefix}_x{x}")),
+                        name(&format!("x{x}")),
+                        ExtensionVersion::new(format!("1.{}", spec.version)).unwrap(),
+                        spec.relocatable,
+                        Reference::new(format!("s{}", spec.install_schema), external).unwrap(),
+                        comment_text(spec.comment),
+                    )
+                })
+                .collect()
         }
 
         fn view_columns(column_type: usize, comment: Option<u8>) -> Vec<ViewColumn> {
@@ -4352,6 +6349,17 @@ mod tests {
                     )
                 })
                 .collect();
+            let policies = shuffler
+                .order(&spec.policies)
+                .into_iter()
+                .map(|r| {
+                    build_policy(
+                        &spec.policies[r],
+                        &format!("{prefix}_s{s}_t{t}_r{r}"),
+                        &format!("t{t}_r{r}"),
+                    )
+                })
+                .collect();
             Table::new(
                 id(&format!("{prefix}_s{s}_t{t}")),
                 name(&format!("t{t}")),
@@ -4361,10 +6369,18 @@ mod tests {
                 constraints,
                 indexes,
                 triggers,
-                RowSecurity::new(false, false),
-                vec![],
-                None,
-                None,
+                RowSecurity::new(spec.row_security_enabled, spec.row_security_forced),
+                policies,
+                spec.partitioning.map(|(strategy, key)| {
+                    Partitioning::new(PARTITION_STRATEGIES[strategy], vec![format!("c{key}")])
+                }),
+                spec.membership.map(|(parent, bound, is_default)| {
+                    PartitionMembership::new(
+                        Reference::new(format!("s0.t{parent}"), external).unwrap(),
+                        format!("FOR VALUES IN ({bound})"),
+                        is_default,
+                    )
+                }),
             )
         }
 
@@ -4377,17 +6393,338 @@ mod tests {
         /// level holds no entity.
         fn mutate(
             specs: &mut [SchemaSpec],
+            extensions: &mut [ExtensionSpec],
             mutation: Mutation,
             pick: &Pick,
         ) -> Option<Vec<(ChangeOp, Expected)>> {
-            match mutation {
-                Mutation::View(change) => mutate_view(specs, change, pick),
-                Mutation::Matview(change) => mutate_matview(specs, change, pick),
-                Mutation::Routine(kind, change) => mutate_routine(specs, kind, change, pick),
-                Mutation::Trigger(change) => mutate_trigger(specs, change, pick),
-                _ => mutate_table_level(specs, mutation, pick, TARGET)
-                    .map(|expected| vec![(ChangeOp::Alter, expected)]),
+            let alter = match mutation {
+                Mutation::View(change) => return mutate_view(specs, change, pick),
+                Mutation::Matview(change) => return mutate_matview(specs, change, pick),
+                Mutation::Routine(kind, change) => {
+                    return mutate_routine(specs, kind, change, pick);
+                }
+                Mutation::Trigger(change) => return mutate_trigger(specs, change, pick),
+                Mutation::Table(change) => mutate_table_facet(specs, change, pick),
+                Mutation::Policy(change) => mutate_policy(specs, change, pick),
+                Mutation::Sequence(change) => mutate_sequence(specs, change, pick),
+                Mutation::Enum(change) => mutate_enum(specs, change, pick),
+                Mutation::Domain(change) => mutate_domain(specs, change, pick),
+                Mutation::Composite(change) => mutate_composite(specs, change, pick),
+                Mutation::Extension(change) => mutate_extension(extensions, change, pick),
+                _ => mutate_table_level(specs, mutation, pick, TARGET),
+            };
+            alter.map(|expected| vec![(ChangeOp::Alter, expected)])
+        }
+
+        /// Every `(schema, member)` path of a schema-scoped list `list`
+        /// selects whose member passes `applies`.
+        fn schema_paths<T>(
+            specs: &[SchemaSpec],
+            list: fn(&SchemaSpec) -> &[T],
+            applies: impl Fn(&T) -> bool,
+        ) -> Vec<(usize, usize)> {
+            specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| {
+                    list(schema)
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, member)| applies(member))
+                        .map(move |(i, _)| (s, i))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        /// The schema-scoped Alter the oracle expects for member `name_value`
+        /// of schema `s`, whose id path is `s{s}_{name_value}`.
+        fn schema_scoped(kind: EntityKind, s: usize, name_value: String) -> Expected {
+            let path = format!("s{s}_{name_value}");
+            expected(kind, s, None, name_value, TARGET, &path)
+        }
+
+        fn mutate_table_facet(
+            specs: &mut [SchemaSpec],
+            change: TableChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let applies = |table: &TableSpec| match change {
+                TableChange::PartitionStrategy | TableChange::PartitionKey => {
+                    table.partitioning.is_some()
+                }
+                TableChange::MembershipParent
+                | TableChange::MembershipBound
+                | TableChange::MembershipDefault => table.membership.is_some(),
+                _ => true,
+            };
+            let paths = schema_paths(specs, |schema| &schema.tables, applies);
+            if paths.is_empty() {
+                return None;
             }
+            let (s, t) = paths[pick.index(paths.len())];
+            let table = &mut specs[s].tables[t];
+            match change {
+                TableChange::RowSecurityEnabled => {
+                    table.row_security_enabled = !table.row_security_enabled;
+                }
+                TableChange::RowSecurityForced => {
+                    table.row_security_forced = !table.row_security_forced;
+                }
+                TableChange::Partitioning => {
+                    table.partitioning = match table.partitioning {
+                        None => Some((0, 0)),
+                        Some(_) => None,
+                    };
+                }
+                TableChange::Membership => {
+                    table.membership = match table.membership {
+                        None => Some((0, 0, false)),
+                        Some(_) => None,
+                    };
+                }
+                _ => {
+                    if let Some((strategy, key)) = &mut table.partitioning {
+                        match change {
+                            TableChange::PartitionStrategy => {
+                                *strategy = (*strategy + 1) % PARTITION_STRATEGIES.len();
+                            }
+                            TableChange::PartitionKey => *key += 1,
+                            _ => {}
+                        }
+                    }
+                    if let Some((parent, bound, is_default)) = &mut table.membership {
+                        match change {
+                            TableChange::MembershipParent => *parent += 1,
+                            TableChange::MembershipBound => *bound += 1,
+                            TableChange::MembershipDefault => *is_default = !*is_default,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some(expected(
+                EntityKind::Table,
+                s,
+                None,
+                format!("t{t}"),
+                TARGET,
+                &format!("s{s}_t{t}"),
+            ))
+        }
+
+        fn mutate_policy(
+            specs: &mut [SchemaSpec],
+            change: PolicyChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let paths: Vec<(usize, usize, usize)> = specs
+                .iter()
+                .enumerate()
+                .flat_map(|(s, schema)| {
+                    schema
+                        .tables
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(t, table)| {
+                            (0..table.policies.len()).map(move |r| (s, t, r))
+                        })
+                })
+                .collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, t, r) = paths[pick.index(paths.len())];
+            let policy = &mut specs[s].tables[t].policies[r];
+            match change {
+                PolicyChange::Permissive => policy.permissive = !policy.permissive,
+                PolicyChange::Command => {
+                    policy.command = (policy.command + 1) % POLICY_COMMANDS.len();
+                }
+                PolicyChange::Roles => policy.roles = (policy.roles + 1) % ROLE_SETS.len(),
+                PolicyChange::Using => policy.using = toggled(policy.using),
+                PolicyChange::WithCheck => policy.with_check = toggled(policy.with_check),
+                PolicyChange::Comment => policy.comment = toggled(policy.comment),
+            }
+            Some(expected(
+                EntityKind::RlsPolicy,
+                s,
+                Some(format!("t{t}")),
+                format!("t{t}_r{r}"),
+                TARGET,
+                &format!("s{s}_t{t}_r{r}"),
+            ))
+        }
+
+        fn mutate_sequence(
+            specs: &mut [SchemaSpec],
+            change: SequenceChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let paths = schema_paths(specs, |schema| &schema.sequences, |_| true);
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, q) = paths[pick.index(paths.len())];
+            let sequence = &mut specs[s].sequences[q];
+            match change {
+                SequenceChange::DataType => {
+                    sequence.data_type = (sequence.data_type + 1) % SEQUENCE_TYPES.len();
+                }
+                SequenceChange::Unlogged => sequence.unlogged = !sequence.unlogged,
+                SequenceChange::Start => sequence.start += 1,
+                SequenceChange::Increment => sequence.increment += 1,
+                SequenceChange::Min => sequence.min += 1,
+                SequenceChange::Max => sequence.max += 1,
+                SequenceChange::Cache => sequence.cache += 1,
+                SequenceChange::Cycle => sequence.cycle = !sequence.cycle,
+                SequenceChange::OwnedBy => sequence.owned_by = toggled(sequence.owned_by),
+                SequenceChange::Comment => sequence.comment = toggled(sequence.comment),
+            }
+            Some(schema_scoped(EntityKind::Sequence, s, format!("q{q}")))
+        }
+
+        fn mutate_enum(
+            specs: &mut [SchemaSpec],
+            change: EnumChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let paths = schema_paths(
+                specs,
+                |schema| &schema.enums,
+                |spec| change != EnumChange::LabelsReordered || spec.labels > 1,
+            );
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, e) = paths[pick.index(paths.len())];
+            let enum_spec = &mut specs[s].enums[e];
+            match change {
+                EnumChange::LabelAdded => enum_spec.labels += 1,
+                EnumChange::LabelsReordered => enum_spec.reversed = !enum_spec.reversed,
+                EnumChange::LabelRenamed => enum_spec.renamed += 1,
+                EnumChange::Comment => enum_spec.comment = toggled(enum_spec.comment),
+            }
+            Some(schema_scoped(EntityKind::Enum, s, format!("en{e}")))
+        }
+
+        fn mutate_domain(
+            specs: &mut [SchemaSpec],
+            change: DomainChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let needs_check = matches!(
+                change,
+                DomainChange::CheckName
+                    | DomainChange::CheckExpression
+                    | DomainChange::CheckNotValid
+            );
+            let paths = schema_paths(
+                specs,
+                |schema| &schema.domains,
+                |spec| !needs_check || !spec.checks.is_empty(),
+            );
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, d) = paths[pick.index(paths.len())];
+            let domain = &mut specs[s].domains[d];
+            match change {
+                DomainChange::BaseType => {
+                    domain.base_type = (domain.base_type + 1) % DATA_TYPES.len();
+                }
+                DomainChange::Collation => {
+                    domain.collation = (domain.collation + 1) % COLLATIONS.len();
+                }
+                DomainChange::NotNull => domain.not_null = !domain.not_null,
+                DomainChange::Default => domain.default = toggled(domain.default),
+                DomainChange::CheckAdded => domain.checks.push(DomainCheckSpec {
+                    named: None,
+                    expression: 0,
+                    not_valid: false,
+                }),
+                DomainChange::Comment => domain.comment = toggled(domain.comment),
+                _ => {
+                    let last = domain.checks.len() - 1;
+                    let check = &mut domain.checks[last];
+                    match change {
+                        DomainChange::CheckName => check.named = toggled(check.named),
+                        DomainChange::CheckExpression => check.expression += 1,
+                        _ => check.not_valid = !check.not_valid,
+                    }
+                }
+            }
+            Some(schema_scoped(EntityKind::Domain, s, format!("d{d}")))
+        }
+
+        fn mutate_composite(
+            specs: &mut [SchemaSpec],
+            change: CompositeChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            let needs_attribute = !matches!(
+                change,
+                CompositeChange::AttributeAdded | CompositeChange::Comment
+            );
+            let paths = schema_paths(
+                specs,
+                |schema| &schema.composites,
+                |spec| !needs_attribute || !spec.attributes.is_empty(),
+            );
+            if paths.is_empty() {
+                return None;
+            }
+            let (s, c) = paths[pick.index(paths.len())];
+            let composite = &mut specs[s].composites[c];
+            match change {
+                CompositeChange::AttributeAdded => composite.attributes.push(AttributeSpec {
+                    name: 0,
+                    data_type: 0,
+                    collation: 0,
+                    comment: None,
+                }),
+                CompositeChange::Comment => composite.comment = toggled(composite.comment),
+                _ => {
+                    let attribute = &mut composite.attributes[0];
+                    match change {
+                        CompositeChange::AttributeName => attribute.name += 1,
+                        CompositeChange::AttributeType => {
+                            attribute.data_type = (attribute.data_type + 1) % DATA_TYPES.len();
+                        }
+                        CompositeChange::AttributeCollation => {
+                            attribute.collation = (attribute.collation + 1) % COLLATIONS.len();
+                        }
+                        _ => attribute.comment = toggled(attribute.comment),
+                    }
+                }
+            }
+            Some(schema_scoped(EntityKind::Composite, s, format!("ct{c}")))
+        }
+
+        /// An extension's identity addresses its target install schema.
+        fn mutate_extension(
+            extensions: &mut [ExtensionSpec],
+            change: ExtensionChange,
+            pick: &Pick,
+        ) -> Option<Expected> {
+            if extensions.is_empty() {
+                return None;
+            }
+            let x = pick.index(extensions.len());
+            let extension = &mut extensions[x];
+            match change {
+                ExtensionChange::Version => extension.version += 1,
+                ExtensionChange::Relocatable => extension.relocatable = !extension.relocatable,
+                ExtensionChange::InstallSchema => extension.install_schema += 1,
+                ExtensionChange::Comment => extension.comment = toggled(extension.comment),
+            }
+            Some((
+                EntityKind::Extension,
+                format!("s{}", extension.install_schema),
+                None,
+                format!("x{x}"),
+                format!("{TARGET}_x{x}"),
+            ))
         }
 
         fn expected(
@@ -4834,21 +7171,45 @@ mod tests {
             functions: usize,
             procedures: usize,
             overload_families: usize,
+            sequences: usize,
+            enums: usize,
+            domains: usize,
+            composites: usize,
+            policies: usize,
+            partitioned: usize,
+            partitions: usize,
+            row_security: usize,
+            extensions: usize,
         }
 
         impl Counts {
             fn add(&mut self, specs: &[SchemaSpec], models: &[SchemaModel]) {
                 for schema in models {
                     self.entities += 1;
+                    self.sequences += schema.sequences().len();
+                    self.enums += schema.enum_types().len();
+                    self.domains += schema.domain_types().len();
+                    self.composites += schema.composite_types().len();
+                    self.entities += schema.sequences().len()
+                        + schema.enum_types().len()
+                        + schema.domain_types().len()
+                        + schema.composite_types().len();
                     for table in schema.tables() {
                         self.entities += 1
                             + table.columns().len()
                             + table.constraints().len()
                             + table.indexes().len()
-                            + table.triggers().len();
+                            + table.triggers().len()
+                            + table.rls_policies().len();
                         self.constraints += table.constraints().len();
                         self.indexes += table.indexes().len();
                         self.triggers += table.triggers().len();
+                        self.policies += table.rls_policies().len();
+                        self.partitioned += usize::from(table.partitioning().is_some());
+                        self.partitions += usize::from(table.partition_membership().is_some());
+                        let row_security = table.row_security();
+                        self.row_security +=
+                            usize::from(row_security.enabled() || row_security.forced());
                     }
                     let matview_indexes: usize = schema
                         .materialized_views()
@@ -4887,32 +7248,43 @@ mod tests {
             let mut discriminating = 0usize;
             let mut drop_create_pairs = 0usize;
             for _ in 0..CASES {
-                let (specs, mutation_index, pick, seed) =
+                let (specs, extensions, mutation_index, pick, seed) =
                     strategy.new_tree(&mut runner).unwrap().current();
-                let base = build(&specs, BASE, &mut Shuffler::identity(), false);
+                let mut identity = Shuffler::identity();
+                let base = build(&specs, BASE, &mut identity, false);
+                let base_extensions = build_extensions(&extensions, BASE, &mut identity, false);
                 counts.add(&specs, &base);
+                counts.extensions += base_extensions.len();
 
                 let mut shuffler = Shuffler::seeded(seed);
                 let reminted = build(&specs, TARGET, &mut shuffler, true);
+                let reminted_extensions =
+                    build_extensions(&extensions, TARGET, &mut shuffler, true);
                 moved += shuffler.moved;
                 discriminating += shuffler.discriminating;
-                let change_set = diff(&base, &[], &reminted, &[]);
+                let change_set = diff(&base, &base_extensions, &reminted, &reminted_extensions);
                 assert!(
                     change_set.is_empty(),
-                    "re-minted ids must diff empty: {specs:?} -> {change_set:?}"
+                    "re-minted ids must diff empty: {specs:?} {extensions:?} -> {change_set:?}"
                 );
 
                 let mut mutated_specs = specs.clone();
+                let mut mutated_extensions = extensions.clone();
                 let mutation = MUTATIONS[mutation_index];
-                let Some(expected) = mutate(&mut mutated_specs, mutation, &pick) else {
+                let Some(expected) =
+                    mutate(&mut mutated_specs, &mut mutated_extensions, mutation, &pick)
+                else {
                     continue;
                 };
                 applied[mutation_index] += 1;
                 if expected.len() == 2 {
                     drop_create_pairs += 1;
                 }
-                let mutated = build(&mutated_specs, TARGET, &mut Shuffler::seeded(seed), true);
-                let change_set = diff(&base, &[], &mutated, &[]);
+                let mut shuffler = Shuffler::seeded(seed);
+                let mutated = build(&mutated_specs, TARGET, &mut shuffler, true);
+                let mutated_extensions =
+                    build_extensions(&mutated_extensions, TARGET, &mut shuffler, true);
+                let change_set = diff(&base, &base_extensions, &mutated, &mutated_extensions);
                 assert_eq!(
                     change_set
                         .changes()
@@ -4920,7 +7292,7 @@ mod tests {
                         .map(|change| (change.op(), observed(change)))
                         .collect::<Vec<_>>(),
                     expected,
-                    "{mutation:?} on {specs:?}"
+                    "{mutation:?} on {specs:?} {extensions:?}"
                 );
             }
             eprintln!(
@@ -4945,6 +7317,15 @@ mod tests {
                 ("functions", counts.functions),
                 ("procedures", counts.procedures),
                 ("overload families", counts.overload_families),
+                ("sequences", counts.sequences),
+                ("enums", counts.enums),
+                ("domains", counts.domains),
+                ("composites", counts.composites),
+                ("RLS policies", counts.policies),
+                ("partitioned tables", counts.partitioned),
+                ("partitions", counts.partitions),
+                ("row-security tables", counts.row_security),
+                ("extensions", counts.extensions),
             ] {
                 assert!(count > CASES / 2, "the range must hold {kind}: {count}");
             }

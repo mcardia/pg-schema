@@ -1,11 +1,9 @@
 //! `ddl` — the ADR-009 in-house diff/DDL engine in the pure domain core.
 //!
-//! Pairwise comparison of schemas, tables, columns, constraints, indexes,
-//! triggers, views, materialized views, functions, and procedures
-//! produces a typed [`ChangeSet`]. Remaining entity families,
-//! rename-vs-drop+add identity
-//! handling, selection filtering, topological ordering, emitters, and the
-//! warnings channel are later tasks. Both stages stay pure functions —
+//! Pairwise comparison of every FR-002 entity type produces a typed
+//! [`ChangeSet`]. Rename-vs-drop+add identity handling, selection
+//! filtering, topological ordering, emitters, and the warnings channel
+//! are later tasks. Both stages stay pure functions —
 //! no I/O (ADR-003, ADR-009).
 
 mod change;
