@@ -6,8 +6,8 @@
 //! the cross-reference graph of its two models, breaking a cycle with
 //! [`DeferredClosing`]s or naming it in an [`OrderingError`]; [`emit`](fn@emit)
 //! renders the ordered set as PostgreSQL 14+ DDL text, so far the creates
-//! of schemas, tables, and columns. Selection filtering, the other
-//! emitters, and the rest of the warnings channel are later tasks. Both
+//! of every entity kind. Selection filtering, the alter and drop emitters,
+//! and the rest of the warnings channel are later tasks. Both
 //! stages stay pure functions — no I/O (ADR-003, ADR-009).
 
 mod change;

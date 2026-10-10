@@ -1,67 +1,116 @@
 //! PostgreSQL 14+ DDL text for an ordered [`ChangeSet`]
-//! (`specs/ddl-generation/tasks.md` tasks 10 to 12: the CREATE forms of
-//! schemas, tables, columns, constraints, indexes, views, materialized
-//! views, functions, procedures, and triggers).
+//! (`specs/ddl-generation/tasks.md` tasks 10 to 13: the CREATE forms of
+//! every entity kind).
 
 use super::change::{Change, ChangeOp, ChangeSet};
 use crate::editing::{EntityKind, input_argument_types, is_bare_identifier};
 use crate::model::{
     Argument, ArgumentMode, CheckOption, Column, ColumnGenerationRule, ColumnOrExpression,
-    Constraint, ConstraintKind, Deferrability, Function, IdentityGeneration, Index, Language,
-    MatchType, MaterializedView, NullsOrder, ObjectName, ParallelSafety, Procedure, Reference,
-    ReferentialAction, RoutineSecurity, SchemaModel, SortOrder, SourceCode, Table, Trigger,
-    TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
+    CompositeType, Constraint, ConstraintKind, Deferrability, DomainType, EnumType, Extension,
+    Function, IdentityGeneration, Index, Language, MatchType, MaterializedView, NullsOrder,
+    ObjectName, ParallelSafety, PartitionStrategy, PolicyCommand, Procedure, Reference,
+    ReferentialAction, RlsPolicy, RoutineSecurity, SchemaModel, Sequence, SortOrder, SourceCode,
+    Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View, ViewColumn, Volatility,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The script of `changes`, the [`super::order`](fn@super::order)ed
-/// change set from some base to `target_schemas`: each change's
-/// statements in change order, each statement ended by `;` and a newline.
-/// An empty change set is an empty script.
+/// change set from some base to `target_schemas` and `target_extensions`:
+/// each change's statements in change order, each statement ended by `;`
+/// and a newline. An empty change set is an empty script.
 ///
-/// A change carries only an identity, so what it creates is read from
-/// `target_schemas`, matched by name: a schema by its name; a table, view,
-/// or materialized view within that schema; a column, constraint, or
-/// trigger within that table; an index within the table or materialized
-/// view holding it. A function or procedure is matched by its name and the
-/// identity's id, since the overloads of one name share it. Precondition,
-/// as for [`super::order`](fn@super::order): every change is one the diff
-/// of these models produced; a change whose entity the target does not
-/// hold emits nothing.
+/// A change carries only an identity, so what it creates is read from the
+/// target model, matched by name: an extension among `target_extensions`;
+/// a schema by its name; a table, view, materialized view, sequence, enum,
+/// domain, or composite within that schema; a column, constraint, trigger,
+/// or RLS policy within that table; an index within the table or
+/// materialized view holding it. A function or procedure is matched by its
+/// name and the identity's id, since the overloads of one name share it.
+/// Precondition, as for [`super::order`](fn@super::order): every change is
+/// one the diff of these models produced; a change whose entity the target
+/// does not hold emits nothing.
 ///
-/// Rendered so far: the [`ChangeOp::Create`] of a schema, a table, a
-/// column, a constraint, an index, a view, a materialized view, a
-/// function, a procedure, and a trigger, and the two statements of a
-/// deferred view create ([`ChangeSet::deferred_closings`]). Every other
-/// change emits nothing yet: the other kinds' creates and a sequence's
-/// closing are task 13's, the alter and drop forms and their closings
-/// task 14's, and the warnings for what a statement cannot express task
-/// 16's.
+/// Rendered so far: the [`ChangeOp::Create`] of every kind, and the two
+/// statements of a deferred view or sequence create
+/// ([`ChangeSet::deferred_closings`]). The alter and drop forms and their
+/// closings are task 14's, and the warnings for what a statement cannot
+/// express task 16's.
 ///
 /// A deferred change's opening is emitted at its own position, and its
 /// closing right after the change at [`super::DeferredClosing::after`],
 /// closings after one change in the order the change set lists them.
 ///
 /// One change, its own statements, so that the order of the change set is
-/// the order of the script; every column is its own change, ordered after
-/// its table, the types and sequences it needs, and a created column after
-/// the column before it, so that the columns keep the model's order:
+/// the order of the script. A table the change set creates is created with
+/// its columns, so the create of each of its columns emits nothing; a
+/// column added to a table that exists is its own `ADD COLUMN`, ordered
+/// after the column before it, so that the columns keep the model's order:
+/// - an extension: `CREATE EXTENSION IF NOT EXISTS name WITH SCHEMA` its
+///   install schema `VERSION` its version, then its comment. `IF NOT
+///   EXISTS`, as `pg_dump` writes it and as a schema is created; `VERSION`,
+///   which `pg_dump` leaves out, because the model records the version and
+///   the script would otherwise install the server's default one. The
+///   order between extensions is not modeled: a dependent that sorts
+///   before what it requires (`bool_plperl`, `hstore_plperl`, or
+///   `jsonb_plperl` before `plperl`) fails on an empty database;
 /// - a schema: `CREATE SCHEMA IF NOT EXISTS`, then its comment. `IF NOT
 ///   EXISTS` because a fresh PostgreSQL 14–17 database already holds
 ///   `public`, so a full-generation script of a model holding `public`
 ///   still applies to an empty database; a diff script creates only a
 ///   schema its base lacks, where the clause changes nothing;
-/// - a table: `CREATE [UNLOGGED] TABLE … ()`, then its comment, `ENABLE ROW
-///   LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` for each flag set
-///   (they are independent, [`crate::model::RowSecurity`]). Its
-///   partitioning facets are task 13's (partitions);
-/// - a column: `ALTER TABLE … ADD COLUMN` with its `dataType` verbatim
-///   (`format_type()`'s spelling, `docs/reference/model-files.md`), its
-///   collation, `NOT NULL`, and its generation rule, then its comment;
+/// - a sequence: `CREATE [UNLOGGED] SEQUENCE name AS type` with every
+///   option, `START WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CACHE`,
+///   and `CYCLE` or `NO CYCLE`, as an identity column states them, then its
+///   comment, then `ALTER SEQUENCE … OWNED BY` its owning column, as
+///   `pg_dump` writes it. `CREATE UNLOGGED SEQUENCE` is PostgreSQL 15+
+///   syntax, emitted whenever the sequence is unlogged; PostgreSQL 14
+///   rejects it. Deferred, its opening is the create and the
+///   comment and its closing the `OWNED BY`
+///   ([`super::order`](fn@super::order), Deferral). The owning column is
+///   spelled by the schema, table, and column of the target model whose
+///   names, joined by dots, are the reference's qualified name, and
+///   otherwise by that name split at its first and its last dot.
+///   PostgreSQL rejects `OWNED BY` a column of a table in another schema
+///   than the sequence's (`sequence must be in same schema as table it is
+///   linked to`), and saying so is task 16's;
+/// - an enum: `CREATE TYPE name AS ENUM (…)`, each label a literal, in the
+///   model's order, then its comment;
+/// - a domain: `CREATE DOMAIN name AS` its base type, `COLLATE`, `DEFAULT
+///   (expression)`, parenthesized as a column's default is (Generation
+///   rules), `NOT NULL`, and each valid check as `[CONSTRAINT name] CHECK
+///   (expression)`, then each check not yet valid as `ALTER DOMAIN … ADD
+///   [CONSTRAINT name] CHECK (expression) NOT VALID`, since PostgreSQL
+///   14–17 reject `NOT VALID` in `CREATE DOMAIN`, then its comment;
+/// - a composite: `CREATE TYPE name AS (…)`, each attribute its name, type,
+///   and collation, then its comment and its attributes' comments;
+/// - a table: `CREATE [UNLOGGED] TABLE name (…)` listing every column of
+///   it, or, for a partition, `CREATE [UNLOGGED] TABLE name PARTITION OF`
+///   its parent, the column options it holds beyond the parent's
+///   (Partitions), and its bound as stored (`FOR VALUES …` or `DEFAULT`); then,
+///   for a partitioned table, `PARTITION BY RANGE`, `LIST`, or `HASH` and
+///   its key entries as stored, `pg_get_partkeydef`'s pieces. The key and
+///   the bound are not checked: an empty key (`PARTITION BY RANGE ()`), a
+///   blank entry, or an entry naming a column the table lacks, as a column
+///   or inside an expression, fails at the server, and reporting it is
+///   task 16's (`docs/decisions.md`, `partitionkey-empty-residue` and
+///   `partition-key-expression-entry-on-column-delete`); then, for a
+///   partition, each default it drops (Partitions); then its
+///   comment, its columns' comments, and `ENABLE ROW LEVEL SECURITY` and
+///   `FORCE ROW LEVEL SECURITY` for each flag set (they are independent,
+///   [`crate::model::RowSecurity`]). The parent is spelled as a foreign
+///   key's referenced table is (Constraints); what a partition takes from
+///   it is not stated again (Partitions);
+/// - a column added to a table that exists: `ALTER TABLE … ADD COLUMN`,
+///   then its comment. A column, listed or added, is its name, its
+///   `dataType` verbatim (`format_type()`'s spelling,
+///   `docs/reference/model-files.md`), its collation, `NOT NULL`, and its
+///   generation rule;
 /// - a constraint: `ALTER TABLE … ADD CONSTRAINT name` with its definition,
 ///   ordered after every column of its table and, for a foreign key, after
-///   every key of the table it references;
-/// - an index: `CREATE [UNIQUE] INDEX name ON relation USING method (…)`;
+///   every key of the table it references, unless it is a partition's
+///   inherited check (Partitions);
+/// - an index: `CREATE [UNIQUE] INDEX name ON relation USING method (…)`,
+///   unless it is a partition's clone of its parent's (Partitions);
 /// - a view: `CREATE VIEW name [WITH (…)] AS` its query, then its comment
 ///   and its columns' comments;
 /// - a materialized view: `CREATE MATERIALIZED VIEW name AS` its query
@@ -70,7 +119,74 @@ use std::collections::BTreeMap;
 /// - a function or procedure: `CREATE FUNCTION` or `CREATE PROCEDURE` with
 ///   its arguments, attributes, settings, and body, then its comment;
 /// - a trigger: `CREATE [CONSTRAINT] TRIGGER`, then `ALTER TABLE … DISABLE
-///   TRIGGER` when it is disabled, then its comment.
+///   TRIGGER` when it is disabled, then its comment, unless it is a
+///   partition's clone of its parent's (Partitions);
+/// - an RLS policy, as `pg_dump` writes it: `CREATE POLICY name ON table`,
+///   then `AS RESTRICTIVE` for a restrictive one, `FOR` its command unless
+///   it is `ALL`, `TO` its roles unless it has none (`PUBLIC`), `USING
+///   (…)` and `WITH CHECK (…)` where set, each clause as stored, then its
+///   comment.
+///
+/// Partitions: PostgreSQL gives a partition what its parent holds, when
+/// either is created and when the parent gains it later, so what a
+/// partition takes from its parent emits nothing, since stating it again
+/// fails or doubles it. The model holds a partition's inherited checks and
+/// index clones because introspection keeps them: it drops a constraint
+/// row only where `conparentid` is set, which an inherited check's is not
+/// (`conislocal` false, `coninhcount` 1), and an index whatever its
+/// `pg_inherits` parent. That contradicts `docs/reference/model-files.md`,
+/// under which a partition's arrays hold only its own; under that shape the
+/// index rule below would leave out an index the partition declares on its
+/// own alike one of its parent's. Introspection is not this module's to
+/// change; the mismatch and its remedy are recorded in `docs/decisions.md`,
+/// `partition-inherited-items-introspected`. What a partition takes:
+/// - its columns: PostgreSQL rejects `ADD COLUMN` on a partition, and a
+///   column added to a partitioned table reaches its partitions through
+///   the parent's `ADD COLUMN`. A column added to a partition that exists
+///   emits nothing, its comment included: no order edge puts a partition's
+///   column after its parent's `ADD COLUMN`, and `COMMENT ON COLUMN` on a
+///   column not yet added fails (`column … does not exist`);
+/// - a check named as a check of its parent, which the partition inherits
+///   under that name; adding it after the parent's fails (`constraint …
+///   already exists`);
+/// - an index defined as an index of its parent, its uniqueness, method,
+///   key elements, `INCLUDE`, `NULLS NOT DISTINCT`, and predicate alike:
+///   PostgreSQL clones each parent index onto each partition, or attaches
+///   one the partition already holds, under a name it generates. Of the
+///   partition's indexes defined alike, the first in the model's order, as
+///   many as the parent holds, emit nothing; created after the parent's,
+///   one fails when its name is the generated one (`relation … already
+///   exists`) and is a second index otherwise. The name is not matched,
+///   being generated, so a clone under another name than the generated
+///   one, attached or renamed, is created under the generated name, not
+///   its own (`docs/decisions.md`, `partition-inherited-items-introspected`,
+///   names task 16's warning and task 17's exclusion);
+/// - a trigger named as a `FOR EACH ROW` trigger of its parent: PostgreSQL
+///   clones every row trigger under the parent trigger's name, so a
+///   partition holds no other trigger of that name, and creating it again
+///   fails (`trigger … already exists`). PostgreSQL 15+ reads such a clone
+///   back as a trigger of the partition.
+///
+/// The parent is the target model's table whose schema and table names,
+/// joined by a dot, are the partition's reference, in whichever schema it
+/// sits; each match is against that immediate parent, which holds what it
+/// takes from its own; with no such table, nothing is matched, so the
+/// partition's inherited checks, index clones, and row-trigger clones are
+/// stated again and fail (`constraint … already exists`, `relation …
+/// already exists`); saying so is task 16's warning, and task 17's
+/// exclusion (`docs/decisions.md`, `partition-inherited-items-introspected`).
+/// What a partition's columns hold of their own on top of the parent's
+/// column of the same name is stated: `PARTITION OF parent (column NOT NULL DEFAULT
+/// (…), …)` lists each column with `NOT NULL` where the parent's column is
+/// nullable and `DEFAULT (…)` where its default differs from the parent's,
+/// since `PARTITION OF` copies the parent's `NOT NULL` and defaults; and a
+/// column holding no default where the parent's column holds one is
+/// `ALTER TABLE … ALTER COLUMN … DROP DEFAULT` after the create. A
+/// partition column that is nullable where the parent's is `NOT NULL` is
+/// a state PostgreSQL refuses, and is not stated. A cloned trigger's own
+/// comment and disabled state are lost: they would have to follow the
+/// parent's trigger, an edge [`super::order`](fn@super::order) does not
+/// draw. Saying so is task 16's.
 ///
 /// Views: the query is the stored definition, `pg_get_viewdef` text that
 /// ends in `;`, written on the line after `AS` with that `;` and any
@@ -147,7 +263,10 @@ use std::collections::BTreeMap;
 /// PostgreSQL 14–17 reject it (`not yet implemented`); introspection never
 /// records it, and saying so is task 16's warnings channel. `ADD
 /// CONSTRAINT` is the one form that keeps `NOT VALID`: written inline in
-/// `CREATE TABLE`, PostgreSQL validates the constraint at once. The
+/// `CREATE TABLE`, PostgreSQL validates the constraint at once. PostgreSQL
+/// 14–17 reject a `NOT VALID` foreign key on a partitioned table (`cannot
+/// add NOT VALID foreign key on partitioned table`), and saying so is task
+/// 16's. The
 /// referenced table is the target model's table whose schema and table
 /// names, joined by a dot, are the reference's qualified name, so that a
 /// name holding a dot is quoted whole; a table the model does not hold is
@@ -191,15 +310,33 @@ use std::collections::BTreeMap;
 /// `dataType` convention), so the script assumes no `search_path`; a
 /// collation is stored by name alone and resolves through the session's.
 ///
-/// What the column form cannot carry: a generated column whose expression
-/// reads a column after it in the table's order, which a `CREATE TABLE`
-/// listing every column accepts, fails as an `ADD COLUMN` before that
-/// column exists. The dependency sits only in expression text, and no
-/// order of `ADD COLUMN`s fixes it without changing the column order the
-/// model records. The limit is recorded and deferred
+/// What the `ADD COLUMN` form cannot carry: a generated column whose
+/// expression reads a column after it in the table's order, which a
+/// `CREATE TABLE` listing every column accepts, fails as an `ADD COLUMN`
+/// before that column exists, so a diff script adding both to a table
+/// that exists fails. The dependency sits only in expression text, and no
+/// statement adds a column before an existing one. The limit is recorded
 /// (`docs/decisions.md`, `generated-column-forward-reference`).
-pub fn emit(changes: &ChangeSet, target_schemas: &[SchemaModel]) -> String {
+pub fn emit(
+    changes: &ChangeSet,
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> String {
     let all = changes.changes();
+    let target = Target {
+        schemas: target_schemas,
+        extensions: target_extensions,
+        created_tables: all
+            .iter()
+            .filter(|change| {
+                change.op() == ChangeOp::Create && change.identity().kind() == EntityKind::Table
+            })
+            .map(|change| {
+                let identity = change.identity();
+                (identity.schema().as_str(), identity.name().as_str())
+            })
+            .collect(),
+    };
     let mut deferred = vec![false; all.len()];
     let mut closings_after = vec![Vec::new(); all.len()];
     for closing in changes.deferred_closings() {
@@ -219,18 +356,27 @@ pub fn emit(changes: &ChangeSet, target_schemas: &[SchemaModel]) -> String {
         } else {
             Part::Whole
         };
-        push(statements(change, target_schemas, part));
+        push(statements(change, &target, part));
         for &closed in &closings_after[position] {
-            push(statements(&all[closed], target_schemas, Part::Closing));
+            push(statements(&all[closed], &target, Part::Closing));
         }
     }
     script
 }
 
+/// The target model a change's statements are read from ([`emit`]).
+struct Target<'m> {
+    schemas: &'m [SchemaModel],
+    extensions: &'m [Extension],
+    /// The schema and name of each table the change set creates, whose
+    /// `CREATE TABLE` lists its columns.
+    created_tables: HashSet<(&'m str, &'m str)>,
+}
+
 /// Which statements of a change to render ([`emit`]): all of them, or the
-/// opening or the closing of a deferred one. Only a view's create reads
-/// it: [`super::order`](fn@super::order) defers views and sequences
-/// alone, and a sequence's create is task 13's.
+/// opening or the closing of a deferred one. Only a view's and a
+/// sequence's create read it: [`super::order`](fn@super::order) defers
+/// views and sequences alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     Whole,
@@ -240,11 +386,21 @@ enum Part {
 
 /// The statements of one change, or of its `part`, without their
 /// terminators ([`emit`]).
-fn statements(change: &Change, target_schemas: &[SchemaModel], part: Part) -> Vec<String> {
+fn statements(change: &Change, target: &Target, part: Part) -> Vec<String> {
     let identity = change.identity();
     if change.op() != ChangeOp::Create {
         return Vec::new();
     }
+    let named = identity.name();
+    if identity.kind() == EntityKind::Extension {
+        return target
+            .extensions
+            .iter()
+            .find(|extension| extension.name() == named)
+            .map(create_extension)
+            .unwrap_or_default();
+    }
+    let target_schemas = target.schemas;
     let Some(schema) = target_schemas
         .iter()
         .find(|schema| schema.name() == identity.schema())
@@ -252,8 +408,39 @@ fn statements(change: &Change, target_schemas: &[SchemaModel], part: Part) -> Ve
         return Vec::new();
     };
     let table = |name| schema.tables().iter().find(|table| table.name() == name);
-    let named = identity.name();
     match identity.kind() {
+        EntityKind::Sequence => schema
+            .sequences()
+            .iter()
+            .find(|sequence| sequence.name() == named)
+            .map(|sequence| create_sequence(target_schemas, schema, sequence, part))
+            .unwrap_or_default(),
+        EntityKind::Enum => schema
+            .enum_types()
+            .iter()
+            .find(|enum_type| enum_type.name() == named)
+            .map(|enum_type| create_enum(schema, enum_type))
+            .unwrap_or_default(),
+        EntityKind::Domain => schema
+            .domain_types()
+            .iter()
+            .find(|domain| domain.name() == named)
+            .map(|domain| create_domain(schema, domain))
+            .unwrap_or_default(),
+        EntityKind::Composite => schema
+            .composite_types()
+            .iter()
+            .find(|composite| composite.name() == named)
+            .map(|composite| create_composite(schema, composite))
+            .unwrap_or_default(),
+        EntityKind::RlsPolicy => identity
+            .parent_table()
+            .and_then(table)
+            .and_then(|table| {
+                let policy = table.rls_policies().iter().find(|p| p.name() == named)?;
+                Some(create_policy(schema, table, policy))
+            })
+            .unwrap_or_default(),
         EntityKind::View => schema
             .views()
             .iter()
@@ -283,17 +470,26 @@ fn statements(change: &Change, target_schemas: &[SchemaModel], part: Part) -> Ve
             .and_then(table)
             .and_then(|table| {
                 let trigger = table.triggers().iter().find(|t| t.name() == named)?;
+                if cloned_trigger(target_schemas, table, trigger) {
+                    return None;
+                }
                 Some(create_trigger(target_schemas, schema, table, trigger))
             })
             .unwrap_or_default(),
         EntityKind::Schema => create_schema(schema),
         EntityKind::Table => table(identity.name())
-            .map(|table| create_table(schema, table))
+            .map(|table| create_table(target_schemas, schema, table))
             .unwrap_or_default(),
         EntityKind::Column => identity
             .parent_table()
             .and_then(table)
             .and_then(|table| {
+                let created = (schema.name().as_str(), table.name().as_str());
+                if table.partition_membership().is_some()
+                    || target.created_tables.contains(&created)
+                {
+                    return None;
+                }
                 let column = table
                     .columns()
                     .iter()
@@ -309,6 +505,9 @@ fn statements(change: &Change, target_schemas: &[SchemaModel], part: Part) -> Ve
                     .constraints()
                     .iter()
                     .find(|c| c.name() == identity.name())?;
+                if inherited_check(target_schemas, table, constraint) {
+                    return None;
+                }
                 Some(vec![add_constraint(
                     target_schemas,
                     schema,
@@ -328,6 +527,9 @@ fn statements(change: &Change, target_schemas: &[SchemaModel], part: Part) -> Ve
                         .map(MaterializedView::indexes)
                 })?;
                 let index = indexes.iter().find(|i| i.name() == identity.name())?;
+                if table(owner).is_some_and(|table| cloned_index(target_schemas, table, index)) {
+                    return None;
+                }
                 Some(vec![create_index(schema, owner, index)])
             })
             .unwrap_or_default(),
@@ -342,11 +544,62 @@ fn create_schema(schema: &SchemaModel) -> Vec<String> {
     statements
 }
 
-fn create_table(schema: &SchemaModel, table: &Table) -> Vec<String> {
+/// The table with its columns, or as a partition of its parent, then its
+/// comments and row security ([`emit`]).
+fn create_table(
+    target_schemas: &[SchemaModel],
+    schema: &SchemaModel,
+    table: &Table,
+) -> Vec<String> {
     let name = qualified(schema, table.name());
     let persistence = if table.unlogged() { "UNLOGGED " } else { "" };
-    let mut statements = vec![format!("CREATE {persistence}TABLE {name} ()")];
+    let mut dropped_defaults = Vec::new();
+    let mut statement = match table.partition_membership() {
+        Some(membership) => {
+            let (options, dropped) = partition_column_options(target_schemas, table);
+            dropped_defaults = dropped
+                .into_iter()
+                .map(|column| {
+                    format!(
+                        "ALTER TABLE {name} ALTER COLUMN {} DROP DEFAULT",
+                        quote_identifier(column)
+                    )
+                })
+                .collect();
+            let options = if options.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", options.join(", "))
+            };
+            format!(
+                "CREATE {persistence}TABLE {name} PARTITION OF {}{options} {}",
+                referenced_relation(target_schemas, membership.parent()),
+                membership.bound()
+            )
+        }
+        None => {
+            let columns: Vec<String> = table.columns().iter().map(column_definition).collect();
+            format!("CREATE {persistence}TABLE {name} ({})", columns.join(", "))
+        }
+    };
+    if let Some(partitioning) = table.partitioning() {
+        let strategy = match partitioning.strategy() {
+            PartitionStrategy::Range => "RANGE",
+            PartitionStrategy::List => "LIST",
+            PartitionStrategy::Hash => "HASH",
+        };
+        statement.push_str(&format!(
+            " PARTITION BY {strategy} ({})",
+            partitioning.key().join(", ")
+        ));
+    }
+    let mut statements = vec![statement];
+    statements.extend(dropped_defaults);
     statements.extend(comment_on("TABLE", &name, table.comment()));
+    statements.extend(table.columns().iter().filter_map(|column| {
+        let commented = format!("{name}.{}", quote_identifier(column.name().as_str()));
+        comment_on("COLUMN", &commented, column.comment())
+    }));
     let row_security = table.row_security();
     if row_security.enabled() {
         statements.push(format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
@@ -359,8 +612,23 @@ fn create_table(schema: &SchemaModel, table: &Table) -> Vec<String> {
 
 fn add_column(schema: &SchemaModel, table: &Table, column: &Column) -> Vec<String> {
     let table_name = qualified(schema, table.name());
-    let column_name = quote_identifier(column.name().as_str());
-    let mut definition = format!("{column_name} {}", column.data_type().as_str());
+    let mut statements = vec![format!(
+        "ALTER TABLE {table_name} ADD COLUMN {}",
+        column_definition(column)
+    )];
+    let commented = format!("{table_name}.{}", quote_identifier(column.name().as_str()));
+    statements.extend(comment_on("COLUMN", &commented, column.comment()));
+    statements
+}
+
+/// A column as `CREATE TABLE` lists it and `ADD COLUMN` adds it: its name,
+/// type, collation, `NOT NULL`, and generation rule ([`emit`]).
+fn column_definition(column: &Column) -> String {
+    let mut definition = format!(
+        "{} {}",
+        quote_identifier(column.name().as_str()),
+        column.data_type().as_str()
+    );
     if let Some(collation) = column.collation() {
         definition.push_str(&format!(" COLLATE {}", quote_identifier(collation)));
     }
@@ -368,10 +636,335 @@ fn add_column(schema: &SchemaModel, table: &Table, column: &Column) -> Vec<Strin
         definition.push_str(" NOT NULL");
     }
     definition.push_str(&generation(column));
-    let mut statements = vec![format!("ALTER TABLE {table_name} ADD COLUMN {definition}")];
-    let commented = format!("{table_name}.{column_name}");
-    statements.extend(comment_on("COLUMN", &commented, column.comment()));
+    definition
+}
+
+/// `START WITH … INCREMENT BY … MINVALUE … MAXVALUE … CACHE …` and `CYCLE`
+/// or `NO CYCLE`, a sequence's options as a sequence and an identity
+/// column state them ([`emit`]).
+fn sequence_options(
+    start: i64,
+    increment: i64,
+    bounds: (i64, i64),
+    cache: i64,
+    cycle: bool,
+) -> String {
+    let cycle = if cycle { "CYCLE" } else { "NO CYCLE" };
+    format!(
+        "START WITH {start} INCREMENT BY {increment} MINVALUE {} MAXVALUE {} CACHE {cache} {cycle}",
+        bounds.0, bounds.1
+    )
+}
+
+/// The sequence, or the `part` of a deferred one: its create and comment
+/// open it, its `OWNED BY` closes it ([`emit`]).
+fn create_sequence(
+    target_schemas: &[SchemaModel],
+    schema: &SchemaModel,
+    sequence: &Sequence,
+    part: Part,
+) -> Vec<String> {
+    let name = qualified(schema, sequence.name());
+    let mut statements = Vec::new();
+    if part != Part::Closing {
+        let persistence = if sequence.unlogged() { "UNLOGGED " } else { "" };
+        statements.push(format!(
+            "CREATE {persistence}SEQUENCE {name} AS {} {}",
+            sequence.data_type().as_str(),
+            sequence_options(
+                sequence.start_value(),
+                sequence.increment_by(),
+                (sequence.min_value(), sequence.max_value()),
+                sequence.cache_size(),
+                sequence.cycle(),
+            )
+        ));
+        statements.extend(comment_on("SEQUENCE", &name, sequence.comment()));
+    }
+    if part != Part::Opening
+        && let Some(owner) = sequence.owned_by()
+    {
+        statements.push(format!(
+            "ALTER SEQUENCE {name} OWNED BY {}",
+            owning_column(target_schemas, owner)
+        ));
+    }
     statements
+}
+
+/// The column a sequence's `ownedBy` names, spelled `schema.table.column`:
+/// the schema, table, and column of the target model whose names, joined
+/// by dots, are the reference's qualified name; otherwise the name split
+/// at its first and its last dot ([`emit`]).
+fn owning_column(target_schemas: &[SchemaModel], reference: &Reference) -> String {
+    let qualified_name = reference.qualified_name();
+    let modeled = target_schemas.iter().find_map(|schema| {
+        let in_schema = qualified_name
+            .strip_prefix(schema.name().as_str())?
+            .strip_prefix('.')?;
+        schema.tables().iter().find_map(|table| {
+            let column_name = in_schema
+                .strip_prefix(table.name().as_str())?
+                .strip_prefix('.')?;
+            let held = table
+                .columns()
+                .iter()
+                .any(|column| column.name().as_str() == column_name);
+            held.then(|| {
+                format!(
+                    "{}.{}",
+                    qualified(schema, table.name()),
+                    quote_identifier(column_name)
+                )
+            })
+        })
+    });
+    modeled.unwrap_or_else(|| {
+        let parts = match qualified_name.split_once('.') {
+            Some((schema, rest)) => match rest.rsplit_once('.') {
+                Some((table, column)) => vec![schema, table, column],
+                None => vec![schema, rest],
+            },
+            None => vec![qualified_name],
+        };
+        parts
+            .into_iter()
+            .map(quote_identifier)
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+}
+
+fn create_enum(schema: &SchemaModel, enum_type: &EnumType) -> Vec<String> {
+    let name = qualified(schema, enum_type.name());
+    let labels: Vec<String> = enum_type
+        .values()
+        .iter()
+        .map(|label| quote_literal(label))
+        .collect();
+    let mut statements = vec![format!(
+        "CREATE TYPE {name} AS ENUM ({})",
+        labels.join(", ")
+    )];
+    statements.extend(comment_on("TYPE", &name, enum_type.comment()));
+    statements
+}
+
+/// The domain with its valid checks, then each check not yet valid, then
+/// its comment ([`emit`]).
+fn create_domain(schema: &SchemaModel, domain: &DomainType) -> Vec<String> {
+    let name = qualified(schema, domain.name());
+    let mut statement = format!("CREATE DOMAIN {name} AS {}", domain.base_type().as_str());
+    if let Some(collation) = domain.collation() {
+        statement.push_str(&format!(" COLLATE {}", quote_identifier(collation)));
+    }
+    if let Some(default) = domain.default_expression() {
+        statement.push_str(&format!(" DEFAULT ({default})"));
+    }
+    if domain.not_null() {
+        statement.push_str(" NOT NULL");
+    }
+    let check = |check: &crate::model::DomainCheckConstraint| {
+        let constraint = check
+            .name()
+            .map(|name| format!("CONSTRAINT {} ", quote_identifier(name.as_str())))
+            .unwrap_or_default();
+        format!("{constraint}CHECK ({})", check.expression())
+    };
+    let (pending, valid): (Vec<_>, Vec<_>) = domain
+        .check_constraints()
+        .iter()
+        .partition(|constraint| constraint.not_valid());
+    for constraint in valid {
+        statement.push_str(&format!(" {}", check(constraint)));
+    }
+    let mut statements = vec![statement];
+    for constraint in pending {
+        statements.push(format!(
+            "ALTER DOMAIN {name} ADD {} NOT VALID",
+            check(constraint)
+        ));
+    }
+    statements.extend(comment_on("DOMAIN", &name, domain.comment()));
+    statements
+}
+
+/// The composite with its attributes, then its comment and theirs.
+fn create_composite(schema: &SchemaModel, composite: &CompositeType) -> Vec<String> {
+    let name = qualified(schema, composite.name());
+    let attributes: Vec<String> = composite
+        .attributes()
+        .iter()
+        .map(|attribute| {
+            let mut spelled = format!(
+                "{} {}",
+                quote_identifier(attribute.name().as_str()),
+                attribute.data_type().as_str()
+            );
+            if let Some(collation) = attribute.collation() {
+                spelled.push_str(&format!(" COLLATE {}", quote_identifier(collation)));
+            }
+            spelled
+        })
+        .collect();
+    let mut statements = vec![format!("CREATE TYPE {name} AS ({})", attributes.join(", "))];
+    statements.extend(comment_on("TYPE", &name, composite.comment()));
+    statements.extend(composite.attributes().iter().filter_map(|attribute| {
+        let commented = format!("{name}.{}", quote_identifier(attribute.name().as_str()));
+        comment_on("COLUMN", &commented, attribute.comment())
+    }));
+    statements
+}
+
+fn create_extension(extension: &Extension) -> Vec<String> {
+    let name = quote_identifier(extension.name().as_str());
+    let mut statements = vec![format!(
+        "CREATE EXTENSION IF NOT EXISTS {name} WITH SCHEMA {} VERSION {}",
+        quote_identifier(extension.install_schema().qualified_name()),
+        quote_literal(extension.version().as_str())
+    )];
+    statements.extend(comment_on("EXTENSION", &name, extension.comment()));
+    statements
+}
+
+/// The policy as `pg_dump` writes it, then its comment ([`emit`]).
+fn create_policy(schema: &SchemaModel, table: &Table, policy: &RlsPolicy) -> Vec<String> {
+    let table_name = qualified(schema, table.name());
+    let name = quote_identifier(policy.name().as_str());
+    let mut statement = format!("CREATE POLICY {name} ON {table_name}");
+    if !policy.permissive() {
+        statement.push_str(" AS RESTRICTIVE");
+    }
+    statement.push_str(match policy.command() {
+        PolicyCommand::All => "",
+        PolicyCommand::Select => " FOR SELECT",
+        PolicyCommand::Insert => " FOR INSERT",
+        PolicyCommand::Update => " FOR UPDATE",
+        PolicyCommand::Delete => " FOR DELETE",
+    });
+    if !policy.roles().is_empty() {
+        statement.push_str(&format!(" TO {}", identifier_list(policy.roles())));
+    }
+    if let Some(using) = policy.using_expression() {
+        statement.push_str(&format!(" USING ({using})"));
+    }
+    if let Some(check) = policy.with_check_expression() {
+        statement.push_str(&format!(" WITH CHECK ({check})"));
+    }
+    let mut statements = vec![statement];
+    let commented = format!("{name} ON {table_name}");
+    statements.extend(comment_on("POLICY", &commented, policy.comment()));
+    statements
+}
+
+/// The target model's table `table` is a partition of, in whichever schema
+/// it sits: the one whose schema and table names, joined by a dot, are the
+/// parent reference's qualified name ([`emit`], Partitions).
+fn partition_parent<'m>(target_schemas: &'m [SchemaModel], table: &Table) -> Option<&'m Table> {
+    let parent = table.partition_of()?;
+    target_schemas.iter().find_map(|schema| {
+        let name = parent
+            .qualified_name()
+            .strip_prefix(schema.name().as_str())?
+            .strip_prefix('.')?;
+        schema.tables().iter().find(|t| t.name().as_str() == name)
+    })
+}
+
+/// What a partition's columns hold beyond what `PARTITION OF` copies from
+/// the parent's column of the same name: each column's `NOT NULL` where
+/// the parent's column is nullable and its `DEFAULT (…)` where it differs
+/// from the parent's, as the create lists them; and the names of the
+/// columns that hold no default where the parent's column holds one,
+/// which only `ALTER COLUMN … DROP DEFAULT` states ([`emit`], Partitions).
+fn partition_column_options<'t>(
+    target_schemas: &[SchemaModel],
+    table: &'t Table,
+) -> (Vec<String>, Vec<&'t str>) {
+    let mut options = Vec::new();
+    let mut dropped = Vec::new();
+    let Some(parent) = partition_parent(target_schemas, table) else {
+        return (options, dropped);
+    };
+    let default_of = |column: &Column| match column.generation_rule() {
+        ColumnGenerationRule::DefaultExpression(expression) => Some(expression.clone()),
+        _ => None,
+    };
+    for column in table.columns() {
+        let Some(inherited) = parent.columns().iter().find(|c| c.name() == column.name()) else {
+            continue;
+        };
+        let mut option = String::new();
+        if column.not_null() && !inherited.not_null() {
+            option.push_str(" NOT NULL");
+        }
+        match (default_of(column), default_of(inherited)) {
+            (Some(own), parents) if parents.as_ref() != Some(&own) => {
+                option.push_str(&format!(" DEFAULT ({own})"));
+            }
+            (None, Some(_)) if matches!(column.generation_rule(), ColumnGenerationRule::None) => {
+                dropped.push(column.name().as_str());
+            }
+            _ => {}
+        }
+        if !option.is_empty() {
+            options.push(format!(
+                "{}{option}",
+                quote_identifier(column.name().as_str())
+            ));
+        }
+    }
+    (options, dropped)
+}
+
+/// Whether `trigger` of `table` is the clone PostgreSQL makes of a `FOR
+/// EACH ROW` trigger of the same name of the partition's parent ([`emit`],
+/// Partitions).
+fn cloned_trigger(target_schemas: &[SchemaModel], table: &Table, trigger: &Trigger) -> bool {
+    partition_parent(target_schemas, table).is_some_and(|parent| {
+        parent
+            .triggers()
+            .iter()
+            .any(|t| t.name() == trigger.name() && t.level() == TriggerLevel::Row)
+    })
+}
+
+/// Whether `constraint` of `table` is the check the partition inherits
+/// from a check of the same name of its parent, which a partition holds
+/// no other constraint of that name beside ([`emit`], Partitions).
+fn inherited_check(target_schemas: &[SchemaModel], table: &Table, constraint: &Constraint) -> bool {
+    partition_parent(target_schemas, table).is_some_and(|parent| {
+        parent
+            .constraints()
+            .iter()
+            .any(|c| c.name() == constraint.name() && matches!(c.kind(), ConstraintKind::Check(_)))
+    })
+}
+
+/// Whether `index` of `table` is one of the clones PostgreSQL makes of the
+/// partition's parent's indexes: among the partition's indexes defined as
+/// it is, in the model's order, one of the first as many as the parent
+/// holds ([`emit`], Partitions).
+fn cloned_index(target_schemas: &[SchemaModel], table: &Table, index: &Index) -> bool {
+    let Some(parent) = partition_parent(target_schemas, table) else {
+        return false;
+    };
+    let alike = |other: &&Index| {
+        other.unique() == index.unique()
+            && other.method() == index.method()
+            && other.columns() == index.columns()
+            && other.include() == index.include()
+            && other.nulls_not_distinct() == index.nulls_not_distinct()
+            && other.predicate() == index.predicate()
+    };
+    let clones = parent.indexes().iter().filter(alike).count();
+    let before = table
+        .indexes()
+        .iter()
+        .take_while(|other| other.name() != index.name())
+        .filter(alike)
+        .count();
+    before < clones
 }
 
 /// The column's generation clause with its leading space, or nothing
@@ -389,19 +982,14 @@ fn generation(column: &Column) -> String {
                 IdentityGeneration::ByDefault => "BY DEFAULT",
             };
             let options = if sequence.data_type() == column.data_type() {
-                let cycle = if sequence.cycle() {
-                    "CYCLE"
-                } else {
-                    "NO CYCLE"
-                };
-                format!(
-                    " (START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {} CACHE {} {cycle})",
+                let options = sequence_options(
                     sequence.start_value(),
                     sequence.increment_by(),
-                    sequence.min_value(),
-                    sequence.max_value(),
+                    (sequence.min_value(), sequence.max_value()),
                     sequence.cache_size(),
-                )
+                    sequence.cycle(),
+                );
+                format!(" ({options})")
             } else {
                 String::new()
             };
@@ -1173,13 +1761,15 @@ mod tests {
     use crate::ddl::{EntityIdentity, diff, order};
     use crate::model::{
         AccessMethod, Argument, ArgumentMode, CheckConstraintDetails, CheckOption, Column,
-        ColumnGenerationRule, ColumnOrExpression, Constraint, ConstraintKind,
-        ConstraintTriggerDetails, DataType, Deferrability, Definition, DeleteAction, EntityId,
-        ExclusionElement, Function, IdentityGeneration, IdentitySequence, Index, IndexColumn,
+        ColumnGenerationRule, ColumnOrExpression, CompositeAttribute, CompositeType, Constraint,
+        ConstraintKind, ConstraintTriggerDetails, DataType, Deferrability, Definition,
+        DeleteAction, DomainCheckConstraint, DomainType, EntityId, EnumType, ExclusionElement,
+        ExtensionVersion, Function, IdentityGeneration, IdentitySequence, Index, IndexColumn,
         Language, MatchType, MaterializedView, NullsOrder, ObjectName, OperatorClass,
-        ParallelSafety, Procedure, Reference, ReferentialAction, RoutineSecurity, RowSecurity,
-        Sequence, SortOrder, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming,
-        View, ViewColumn, Volatility,
+        ParallelSafety, PartitionMembership, PartitionStrategy, Partitioning, PolicyCommand,
+        Procedure, Reference, ReferentialAction, RlsPolicy, RoutineSecurity, RowSecurity, Sequence,
+        SortOrder, SourceCode, Table, Trigger, TriggerEvent, TriggerLevel, TriggerTiming, View,
+        ViewColumn, Volatility,
     };
 
     fn id(value: &str) -> EntityId {
@@ -1542,12 +2132,1041 @@ mod tests {
     /// The script of the ordered change set from `base` to `target`.
     fn script_between(base: &[SchemaModel], target: &[SchemaModel]) -> String {
         let ordered = order(diff(base, &[], target, &[]), base, &[], target, &[]).unwrap();
-        emit(&ordered, target)
+        emit(&ordered, target, &[])
     }
 
     /// The full-generation script of `target`.
     fn script(target: &[SchemaModel]) -> String {
         script_between(&[], target)
+    }
+
+    /// The full-generation script of `target` and its extensions.
+    fn script_with(target: &[SchemaModel], extensions: &[Extension]) -> String {
+        let ordered = order(
+            diff(&[], &[], target, extensions),
+            &[],
+            &[],
+            target,
+            extensions,
+        );
+        emit(&ordered.unwrap(), target, extensions)
+    }
+
+    /// A schema holding the given sequences, types, and tables.
+    fn typed_schema(
+        schema_name: &str,
+        sequences: Vec<Sequence>,
+        enum_types: Vec<EnumType>,
+        domain_types: Vec<DomainType>,
+        composite_types: Vec<CompositeType>,
+        tables: Vec<Table>,
+    ) -> SchemaModel {
+        SchemaModel::new(
+            id(&format!("sch_{schema_name}")),
+            name(schema_name),
+            None,
+            sequences,
+            enum_types,
+            domain_types,
+            composite_types,
+            tables,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    /// A `bigint` sequence with PostgreSQL's default options.
+    fn standalone_sequence(
+        sequence_name: &str,
+        owned_by: Option<&str>,
+        comment: Option<&str>,
+    ) -> Sequence {
+        Sequence::new(
+            id(&format!("seq_{sequence_name}")),
+            name(sequence_name),
+            data_type("bigint"),
+            false,
+            1,
+            1,
+            1,
+            i64::MAX,
+            1,
+            false,
+            owned_by.map(reference),
+            comment.map(str::to_owned),
+        )
+    }
+
+    /// A table's columns, triggers, policies, partitioning facets, and
+    /// comment, none of the rest.
+    struct Facets {
+        columns: Vec<Column>,
+        triggers: Vec<Trigger>,
+        policies: Vec<RlsPolicy>,
+        partitioning: Option<Partitioning>,
+        membership: Option<PartitionMembership>,
+        comment: Option<&'static str>,
+    }
+
+    impl Facets {
+        fn of(columns: Vec<Column>) -> Self {
+            Self {
+                columns,
+                triggers: vec![],
+                policies: vec![],
+                partitioning: None,
+                membership: None,
+                comment: None,
+            }
+        }
+    }
+
+    fn faceted_table(table_name: &str, facets: Facets) -> Table {
+        Table::new(
+            id(&format!("tbl_{table_name}")),
+            name(table_name),
+            facets.comment.map(str::to_owned),
+            false,
+            facets.columns,
+            vec![],
+            vec![],
+            facets.triggers,
+            RowSecurity::new(false, false),
+            facets.policies,
+            facets.partitioning,
+            facets.membership,
+        )
+    }
+
+    fn commented_column(column_name: &str, type_name: &str, comment: &str) -> Column {
+        Column::new(
+            id(&format!("col_{column_name}")),
+            name(column_name),
+            data_type(type_name),
+            None,
+            false,
+            ColumnGenerationRule::None,
+            Some(comment.to_owned()),
+        )
+    }
+
+    #[test]
+    fn a_created_table_lists_its_columns_then_comments_them() {
+        let columns = vec![
+            column("id", "integer"),
+            Column::new(
+                id("col_code"),
+                name("code"),
+                data_type("character varying(20)"),
+                Some("C".to_owned()),
+                true,
+                ColumnGenerationRule::DefaultExpression("'x'::character varying".to_owned()),
+                Some("Natural key".to_owned()),
+            ),
+            commented_column("Label", "text", "it's shown"),
+            Column::new(
+                id("col_label"),
+                name("label"),
+                data_type("text"),
+                Some("ucs_basic".to_owned()),
+                false,
+                ColumnGenerationRule::None,
+                None,
+            ),
+            column("tags", "public.\"Tag\"[]"),
+            column("at", "timestamp(3) with time zone"),
+        ];
+        let item = secured_table(
+            "item",
+            Some("Items"),
+            true,
+            RowSecurity::new(true, true),
+            columns,
+        );
+        insta::assert_snapshot!(script(&[schema("app", None, vec![item])]), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE UNLOGGED TABLE app.item (id integer, code character varying(20) COLLATE "C" NOT NULL DEFAULT ('x'::character varying), "Label" text, label text COLLATE ucs_basic, tags public."Tag"[], at timestamp(3) with time zone);
+        COMMENT ON TABLE app.item IS 'Items';
+        COMMENT ON COLUMN app.item.code IS 'Natural key';
+        COMMENT ON COLUMN app.item."Label" IS 'it''s shown';
+        ALTER TABLE app.item ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE app.item FORCE ROW LEVEL SECURITY;
+        "#);
+    }
+
+    #[test]
+    fn columns_added_to_an_existing_table_state_their_definition_then_comment() {
+        let base = [schema(
+            "app",
+            None,
+            vec![table("item", vec![column("id", "integer")])],
+        )];
+        let added = vec![
+            column("id", "integer"),
+            Column::new(
+                id("col_code"),
+                name("code"),
+                data_type("text"),
+                Some("C".to_owned()),
+                true,
+                ColumnGenerationRule::DefaultExpression("''::text".to_owned()),
+                Some("Natural key".to_owned()),
+            ),
+            ruled_column(
+                "n",
+                "integer",
+                ColumnGenerationRule::Identity(
+                    IdentityGeneration::ByDefault,
+                    sequence("integer", 1, 1, (1, 2_147_483_647)),
+                ),
+            ),
+        ];
+        // The table's comment changes too: an altered table lists nothing.
+        let item = secured_table(
+            "item",
+            Some("now commented"),
+            false,
+            RowSecurity::new(false, false),
+            added,
+        );
+        let target = [schema("app", None, vec![item])];
+        let changes = diff(&base, &[], &target, &[]);
+        assert!(changes.changes().iter().any(|change| {
+            change.op() == ChangeOp::Alter && change.identity().kind() == EntityKind::Table
+        }));
+        insta::assert_snapshot!(script_between(&base, &target), @r#"
+        ALTER TABLE app.item ADD COLUMN code text COLLATE "C" NOT NULL DEFAULT (''::text);
+        COMMENT ON COLUMN app.item.code IS 'Natural key';
+        ALTER TABLE app.item ADD COLUMN n integer GENERATED BY DEFAULT AS IDENTITY (START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 CACHE 1 NO CYCLE);
+        "#);
+    }
+
+    #[test]
+    fn a_generated_column_reading_a_later_column_is_listed_with_it() {
+        let columns = vec![
+            column("id", "integer"),
+            ruled_column(
+                "gross",
+                "numeric",
+                ColumnGenerationRule::GeneratedExpression("net * 1.2".to_owned()),
+            ),
+            column("net", "numeric"),
+        ];
+        let schemas = [schema("app", None, vec![table("item", columns)])];
+        insta::assert_snapshot!(script(&schemas), @r"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.item (id integer, gross numeric GENERATED ALWAYS AS (net * 1.2) STORED, net numeric);
+        ");
+    }
+
+    /// Pins a recorded limit, not a wanted script: the `ADD COLUMN` of
+    /// `gross` reads `net` before `net` exists, so PostgreSQL 14–17 reject
+    /// it, and no statement adds a column before an existing one
+    /// (`docs/decisions.md`, `generated-column-forward-reference`).
+    #[test]
+    fn a_generated_column_reading_a_later_column_added_beside_it_is_added_first() {
+        let base = [schema(
+            "app",
+            None,
+            vec![table("item", vec![column("id", "integer")])],
+        )];
+        let columns = vec![
+            column("id", "integer"),
+            ruled_column(
+                "gross",
+                "numeric",
+                ColumnGenerationRule::GeneratedExpression("net * 1.2".to_owned()),
+            ),
+            column("net", "numeric"),
+        ];
+        let target = [schema("app", None, vec![table("item", columns)])];
+        insta::assert_snapshot!(script_between(&base, &target), @r"
+        ALTER TABLE app.item ADD COLUMN gross numeric GENERATED ALWAYS AS (net * 1.2) STORED;
+        ALTER TABLE app.item ADD COLUMN net numeric;
+        ");
+    }
+
+    #[test]
+    fn a_sequence_states_every_option_then_its_comment_and_its_owner() {
+        let dotted = || schema("s.x", None, vec![table("t", vec![column("c", "bigint")])]);
+        let base = [
+            schema(
+                "app",
+                None,
+                vec![
+                    table("item", vec![column("id", "bigint")]),
+                    table("x.y", vec![column("id", "bigint")]),
+                ],
+            ),
+            dotted(),
+        ];
+        let counter = Sequence::new(
+            id("seq_counter"),
+            name("counter"),
+            data_type("integer"),
+            false,
+            5,
+            2,
+            1,
+            100,
+            3,
+            false,
+            None,
+            Some("Ticks".to_owned()),
+        );
+        let countdown = Sequence::new(
+            id("seq_countdown"),
+            name("Count Down"),
+            data_type("smallint"),
+            true,
+            -1,
+            -1,
+            -32_768,
+            -1,
+            10,
+            true,
+            None,
+            None,
+        );
+        let target = [
+            typed_schema(
+                "app",
+                vec![
+                    counter,
+                    countdown,
+                    standalone_sequence("item_id_seq", Some("app.item.id"), Some("Ids")),
+                    standalone_sequence("dotted_seq", Some("app.x.y.id"), None),
+                    // `schema_seq` and `far_seq` pin the spelling only:
+                    // PostgreSQL rejects `OWNED BY` a column in another
+                    // schema ([`emit`], the sequence bullet).
+                    standalone_sequence("schema_seq", Some("s.x.t.c"), None),
+                    standalone_sequence("far_seq", Some("ext.some.table.col"), None),
+                ],
+                vec![],
+                vec![],
+                vec![],
+                vec![
+                    table("item", vec![column("id", "bigint")]),
+                    table("x.y", vec![column("id", "bigint")]),
+                ],
+            ),
+            dotted(),
+        ];
+        insta::assert_snapshot!(script_between(&base, &target), @r#"
+        CREATE SEQUENCE app.counter AS integer START WITH 5 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 CACHE 3 NO CYCLE;
+        COMMENT ON SEQUENCE app.counter IS 'Ticks';
+        CREATE UNLOGGED SEQUENCE app."Count Down" AS smallint START WITH -1 INCREMENT BY -1 MINVALUE -32768 MAXVALUE -1 CACHE 10 CYCLE;
+        CREATE SEQUENCE app.item_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+        COMMENT ON SEQUENCE app.item_id_seq IS 'Ids';
+        ALTER SEQUENCE app.item_id_seq OWNED BY app.item.id;
+        CREATE SEQUENCE app.dotted_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+        ALTER SEQUENCE app.dotted_seq OWNED BY app."x.y".id;
+        CREATE SEQUENCE app.schema_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+        ALTER SEQUENCE app.schema_seq OWNED BY "s.x".t.c;
+        CREATE SEQUENCE app.far_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+        ALTER SEQUENCE app.far_seq OWNED BY ext."some.table".col;
+        "#);
+    }
+
+    #[test]
+    fn a_sequence_created_with_its_owning_column_is_owned_once_the_column_exists() {
+        let item = table(
+            "item",
+            vec![ruled_column(
+                "id",
+                "bigint",
+                ColumnGenerationRule::DefaultExpression(
+                    "nextval('app.item_id_seq'::regclass)".to_owned(),
+                ),
+            )],
+        );
+        let schemas = [typed_schema(
+            "app",
+            vec![standalone_sequence(
+                "item_id_seq",
+                Some("app.item.id"),
+                Some("Ids"),
+            )],
+            vec![],
+            vec![],
+            vec![],
+            vec![item],
+        )];
+        let ordered = order(diff(&[], &[], &schemas, &[]), &[], &[], &schemas, &[]).unwrap();
+        assert_eq!(ordered.deferred_closings().len(), 1);
+        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @r"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE SEQUENCE app.item_id_seq AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+        COMMENT ON SEQUENCE app.item_id_seq IS 'Ids';
+        CREATE TABLE app.item (id bigint DEFAULT (nextval('app.item_id_seq'::regclass)));
+        ALTER SEQUENCE app.item_id_seq OWNED BY app.item.id;
+        ");
+    }
+
+    #[test]
+    fn an_enum_is_created_with_its_labels_in_order_then_commented() {
+        let enums = vec![
+            EnumType::new(
+                id("enm_mood"),
+                name("mood"),
+                strings(&["sad", "it's", "", r"C:\x"]),
+                Some("Feelings".to_owned()),
+            ),
+            EnumType::new(id("enm_empty"), name("Empty"), vec![], None),
+        ];
+        let schemas = [typed_schema("app", vec![], enums, vec![], vec![], vec![])];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TYPE app.mood AS ENUM ('sad', 'it''s', '', E'C:\\x');
+        COMMENT ON TYPE app.mood IS 'Feelings';
+        CREATE TYPE app."Empty" AS ENUM ();
+        "#);
+    }
+
+    #[test]
+    fn a_domain_states_its_base_collation_default_not_null_and_checks() {
+        let check = |check_name: Option<&str>, expression: &str, not_valid: bool| {
+            DomainCheckConstraint::new(check_name.map(name), expression, not_valid)
+        };
+        let domains = vec![
+            DomainType::new(
+                id("dom_positive"),
+                name("positive"),
+                data_type("numeric(12,2)"),
+                None,
+                false,
+                None,
+                vec![check(Some("positive_check"), "VALUE > (0)::numeric", false)],
+                Some("Money".to_owned()),
+            ),
+            DomainType::new(
+                id("dom_code"),
+                name("Code"),
+                data_type("text"),
+                Some("C".to_owned()),
+                true,
+                Some("'x'::text".to_owned()),
+                vec![
+                    check(Some("c_len"), "length(VALUE) < 9", false),
+                    check(None, "VALUE <> ''::text", false),
+                    check(Some("Late"), "VALUE <> 'y'::text", true),
+                    check(None, "VALUE <> 'z'::text", true),
+                ],
+                Some("Codes".to_owned()),
+            ),
+            DomainType::new(
+                id("dom_plain"),
+                name("plain"),
+                data_type("integer[]"),
+                None,
+                false,
+                None,
+                vec![],
+                None,
+            ),
+        ];
+        let schemas = [typed_schema("app", vec![], vec![], domains, vec![], vec![])];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE DOMAIN app.positive AS numeric(12,2) CONSTRAINT positive_check CHECK (VALUE > (0)::numeric);
+        COMMENT ON DOMAIN app.positive IS 'Money';
+        CREATE DOMAIN app."Code" AS text COLLATE "C" DEFAULT ('x'::text) NOT NULL CONSTRAINT c_len CHECK (length(VALUE) < 9) CHECK (VALUE <> ''::text);
+        ALTER DOMAIN app."Code" ADD CONSTRAINT "Late" CHECK (VALUE <> 'y'::text) NOT VALID;
+        ALTER DOMAIN app."Code" ADD CHECK (VALUE <> 'z'::text) NOT VALID;
+        COMMENT ON DOMAIN app."Code" IS 'Codes';
+        CREATE DOMAIN app.plain AS integer[];
+        "#);
+    }
+
+    #[test]
+    fn a_composite_lists_its_attributes_then_comments_them() {
+        let composites = vec![
+            CompositeType::new(
+                id("cmp_address"),
+                name("address"),
+                vec![
+                    CompositeAttribute::new(name("street"), data_type("text"), None, None),
+                    CompositeAttribute::new(
+                        name("Zip"),
+                        data_type("character varying(10)"),
+                        Some("C".to_owned()),
+                        Some("Postal code".to_owned()),
+                    ),
+                    CompositeAttribute::new(name("tags"), data_type("text[]"), None, None),
+                ],
+                Some("Postal address".to_owned()),
+            ),
+            CompositeType::new(id("cmp_nothing"), name("nothing"), vec![], None),
+        ];
+        let schemas = [typed_schema(
+            "app",
+            vec![],
+            vec![],
+            vec![],
+            composites,
+            vec![],
+        )];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TYPE app.address AS (street text, "Zip" character varying(10) COLLATE "C", tags text[]);
+        COMMENT ON TYPE app.address IS 'Postal address';
+        COMMENT ON COLUMN app.address."Zip" IS 'Postal code';
+        CREATE TYPE app.nothing AS ();
+        "#);
+    }
+
+    #[test]
+    fn an_extension_is_created_if_not_exists_with_its_schema_and_version_then_commented() {
+        let extension = |extension_name: &str, version: &str, schema_name: &str, comment| {
+            Extension::new(
+                id(&format!("ext_{extension_name}")),
+                name(extension_name),
+                ExtensionVersion::new(version).unwrap(),
+                true,
+                reference(schema_name),
+                comment,
+            )
+        };
+        let extensions = [
+            extension("citext", "1.6", "public", Some("it's text".to_owned())),
+            extension("uuid-ossp", "1.1 beta", "My Ext", None),
+        ];
+        let schemas = [schema("My Ext", None, vec![table("t", vec![])])];
+        insta::assert_snapshot!(script_with(&schemas, &extensions), @r#"
+        CREATE SCHEMA IF NOT EXISTS "My Ext";
+        CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA public VERSION '1.6';
+        COMMENT ON EXTENSION citext IS 'it''s text';
+        CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "My Ext" VERSION '1.1 beta';
+        CREATE TABLE "My Ext".t ();
+        "#);
+    }
+
+    #[test]
+    fn a_policy_states_only_what_differs_from_the_defaults() {
+        let policy = |policy_name: &str,
+                      permissive: bool,
+                      command: PolicyCommand,
+                      roles: &[&str],
+                      clauses: (Option<&str>, Option<&str>),
+                      comment: Option<&str>| {
+            RlsPolicy::new(
+                id(&format!("pol_{policy_name}")),
+                name(policy_name),
+                permissive,
+                command,
+                strings(roles),
+                clauses.0.map(str::to_owned),
+                clauses.1.map(str::to_owned),
+                comment.map(str::to_owned),
+            )
+        };
+        let mut facets = Facets::of(vec![column("id", "integer")]);
+        facets.policies = vec![
+            policy(
+                "read_all",
+                true,
+                PolicyCommand::Select,
+                &[],
+                (Some("true"), None),
+                Some("Everyone reads"),
+            ),
+            policy(
+                "Guard",
+                false,
+                PolicyCommand::Update,
+                &["app_user", "Mixed R"],
+                (Some("(id > 0)"), Some("(id < 9)")),
+                None,
+            ),
+            policy(
+                "ins",
+                true,
+                PolicyCommand::Insert,
+                &["writer"],
+                (None, Some("(id > 0)")),
+                None,
+            ),
+            policy(
+                "everything",
+                true,
+                PolicyCommand::All,
+                &[],
+                (None, None),
+                None,
+            ),
+            policy(
+                "del",
+                false,
+                PolicyCommand::Delete,
+                &["select"],
+                (Some("false"), None),
+                None,
+            ),
+        ];
+        let schemas = [schema("app", None, vec![faceted_table("doc", facets)])];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.doc (id integer);
+        CREATE POLICY read_all ON app.doc FOR SELECT USING (true);
+        COMMENT ON POLICY read_all ON app.doc IS 'Everyone reads';
+        CREATE POLICY "Guard" ON app.doc AS RESTRICTIVE FOR UPDATE TO app_user, "Mixed R" USING ((id > 0)) WITH CHECK ((id < 9));
+        CREATE POLICY ins ON app.doc FOR INSERT TO writer WITH CHECK ((id > 0));
+        CREATE POLICY everything ON app.doc;
+        CREATE POLICY del ON app.doc AS RESTRICTIVE FOR DELETE TO "select" USING (false);
+        "#);
+    }
+
+    fn order_columns() -> Vec<Column> {
+        vec![
+            Column::new(
+                id("col_order_id"),
+                name("order_id"),
+                data_type("bigint"),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            ),
+            Column::new(
+                id("col_order_date"),
+                name("order_date"),
+                data_type("date"),
+                None,
+                true,
+                ColumnGenerationRule::None,
+                None,
+            ),
+        ]
+    }
+
+    fn member_of(parent: &str, bound: &str) -> Option<PartitionMembership> {
+        Some(PartitionMembership::new(
+            reference(parent),
+            bound,
+            bound == "DEFAULT",
+        ))
+    }
+
+    #[test]
+    fn a_partitioned_table_lists_its_key_and_a_partition_is_created_of_its_parent() {
+        let audit = trigger(
+            "audit",
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Row,
+            "audit.log_change",
+        );
+        let statement = trigger(
+            "stmt",
+            TriggerTiming::After,
+            vec![TriggerEvent::Insert],
+            TriggerLevel::Statement,
+            "audit.log_change",
+        );
+        let mut parent = Facets::of(order_columns());
+        parent.partitioning = Some(Partitioning::new(
+            PartitionStrategy::Range,
+            strings(&["order_date"]),
+        ));
+        parent.triggers = vec![audit.clone(), statement.clone()];
+        let mut year = Facets::of(vec![
+            column("order_id", "bigint"),
+            commented_column("order_date", "date", "Booked on"),
+        ]);
+        year.membership = member_of(
+            "app.orders",
+            "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+        );
+        year.partitioning = Some(Partitioning::new(
+            PartitionStrategy::List,
+            strings(&["order_id"]),
+        ));
+        year.triggers = vec![audit.clone(), statement];
+        year.comment = Some("Year 2024");
+        let mut fallback = Facets::of(order_columns());
+        fallback.membership = member_of("app.orders", "DEFAULT");
+        let mut hashed = Facets::of(vec![column("id", "integer"), column("code", "text")]);
+        hashed.partitioning = Some(Partitioning::new(
+            PartitionStrategy::Hash,
+            strings(&["id", "lower(code)"]),
+        ));
+        // In another schema than its parent, holding the clone of its
+        // parent's row trigger.
+        let mut old = Facets::of(order_columns());
+        old.triggers = vec![audit];
+        old.membership = member_of(
+            "app.orders",
+            "FOR VALUES FROM ('2000-01-01') TO ('2024-01-01')",
+        );
+        let schemas = [
+            schema(
+                "app",
+                None,
+                vec![
+                    faceted_table("orders", parent),
+                    faceted_table("orders_2024", year),
+                    faceted_table("orders_default", fallback),
+                    faceted_table("h", hashed),
+                ],
+            ),
+            schema("Arch", None, vec![faceted_table("orders_old", old)]),
+        ];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.orders (order_id bigint NOT NULL, order_date date NOT NULL) PARTITION BY RANGE (order_date);
+        CREATE TRIGGER audit AFTER INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION audit.log_change();
+        CREATE TRIGGER stmt AFTER INSERT ON app.orders FOR EACH STATEMENT EXECUTE FUNCTION audit.log_change();
+        CREATE TABLE app.orders_2024 PARTITION OF app.orders FOR VALUES FROM ('2024-01-01') TO ('2025-01-01') PARTITION BY LIST (order_id);
+        COMMENT ON TABLE app.orders_2024 IS 'Year 2024';
+        COMMENT ON COLUMN app.orders_2024.order_date IS 'Booked on';
+        CREATE TRIGGER stmt AFTER INSERT ON app.orders_2024 FOR EACH STATEMENT EXECUTE FUNCTION audit.log_change();
+        CREATE TABLE app.orders_default PARTITION OF app.orders DEFAULT;
+        CREATE TABLE app.h (id integer, code text) PARTITION BY HASH (id, lower(code));
+        CREATE SCHEMA IF NOT EXISTS "Arch";
+        CREATE TABLE "Arch".orders_old PARTITION OF app.orders FOR VALUES FROM ('2000-01-01') TO ('2024-01-01');
+        "#);
+    }
+
+    #[test]
+    fn a_column_added_to_a_partitioned_table_is_added_to_it_alone() {
+        let models = |noted: bool, partitions: &[(&str, &str)]| {
+            let with_note = |mut columns: Vec<Column>| {
+                if noted {
+                    columns.push(column("note", "text"));
+                }
+                columns
+            };
+            let mut parent = Facets::of(with_note(order_columns()));
+            parent.partitioning = Some(Partitioning::new(
+                PartitionStrategy::Range,
+                strings(&["order_date"]),
+            ));
+            let mut tables = vec![faceted_table("orders", parent)];
+            for (partition, bound) in partitions {
+                let mut facets = Facets::of(with_note(order_columns()));
+                facets.membership = member_of("app.orders", bound);
+                tables.push(faceted_table(partition, facets));
+            }
+            [schema("app", None, tables)]
+        };
+        let year_2024 = (
+            "orders_2024",
+            "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+        );
+        let year_2025 = (
+            "orders_2025",
+            "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        );
+        let base = models(false, &[year_2024]);
+        let target = models(true, &[year_2024, year_2025]);
+        insta::assert_snapshot!(script_between(&base, &target), @r"
+        ALTER TABLE app.orders ADD COLUMN note text;
+        CREATE TABLE app.orders_2025 PARTITION OF app.orders FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+        ");
+    }
+
+    #[test]
+    fn a_check_and_indexes_a_partition_takes_from_its_parent_are_not_stated_again() {
+        let ranged = |table_name: &str,
+                      constraints: Vec<Constraint>,
+                      indexes: Vec<Index>,
+                      membership: Option<PartitionMembership>| {
+            Table::new(
+                id(&format!("tbl_{table_name}")),
+                name(table_name),
+                None,
+                false,
+                order_columns(),
+                constraints,
+                indexes,
+                vec![],
+                RowSecurity::new(false, false),
+                vec![],
+                membership
+                    .is_none()
+                    .then(|| Partitioning::new(PartitionStrategy::Range, strings(&["order_date"]))),
+                membership,
+            )
+        };
+        let positive = || constraint("positive", check("(order_id > 0)", false, false));
+        let by_id = |index_name: &str| index(index_name, false, "btree", vec![on("order_id")]);
+        let unique = ConstraintKind::Unique {
+            columns: strings(&["order_id", "order_date"]),
+            include: vec![],
+            nulls_not_distinct: false,
+            deferrability: Deferrability::NotDeferrable,
+        };
+        let parent = ranged(
+            "orders",
+            vec![positive(), constraint("keyed", unique)],
+            vec![by_id("orders_order_id_idx"), by_id("orders_order_id_idx1")],
+            None,
+        );
+        // An index unlike the parent's in one part of its definition.
+        let unlike = |index_name: &str,
+                      unique: bool,
+                      access_method: &str,
+                      key: &str,
+                      include: &[&str],
+                      nulls_not_distinct: bool,
+                      predicate: Option<&str>| {
+            Index::new(
+                id(&format!("idx_{index_name}")),
+                name(index_name),
+                unique,
+                method(access_method),
+                vec![on(key)],
+                strings(include),
+                nulls_not_distinct,
+                predicate.map(str::to_owned),
+            )
+        };
+        // The parent's check under its name; a check named as the parent's
+        // unique key, whose clone PostgreSQL names otherwise; an index
+        // unlike the parent's in each part of its definition, ahead of the
+        // two clones of the parent's alike indexes (one renamed); and a
+        // third index alike.
+        let partition = ranged(
+            "orders_2024",
+            vec![
+                positive(),
+                constraint("keyed", check("(order_id < 9)", false, false)),
+            ],
+            vec![
+                unlike("uniquely", true, "btree", "order_id", &[], false, None),
+                unlike("hashed", false, "hash", "order_id", &[], false, None),
+                unlike("by_date", false, "btree", "order_date", &[], false, None),
+                unlike(
+                    "covering",
+                    false,
+                    "btree",
+                    "order_id",
+                    &["order_date"],
+                    false,
+                    None,
+                ),
+                unlike("nulls_alike", false, "btree", "order_id", &[], true, None),
+                unlike(
+                    "partial",
+                    false,
+                    "btree",
+                    "order_id",
+                    &[],
+                    false,
+                    Some("order_id > 0"),
+                ),
+                by_id("orders_2024_order_id_idx"),
+                by_id("renamed"),
+                by_id("orders_2024_order_id_idx2"),
+            ],
+            member_of(
+                "app.orders",
+                "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+            ),
+        );
+        insta::assert_snapshot!(script(&[schema("app", None, vec![parent, partition])]), @r"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.orders (order_id bigint NOT NULL, order_date date NOT NULL) PARTITION BY RANGE (order_date);
+        ALTER TABLE app.orders ADD CONSTRAINT positive CHECK ((order_id > 0));
+        ALTER TABLE app.orders ADD CONSTRAINT keyed UNIQUE (order_id, order_date);
+        CREATE INDEX orders_order_id_idx ON app.orders USING btree (order_id);
+        CREATE INDEX orders_order_id_idx1 ON app.orders USING btree (order_id);
+        CREATE TABLE app.orders_2024 PARTITION OF app.orders FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+        ALTER TABLE app.orders_2024 ADD CONSTRAINT keyed CHECK ((order_id < 9));
+        CREATE UNIQUE INDEX uniquely ON app.orders_2024 USING btree (order_id);
+        CREATE INDEX hashed ON app.orders_2024 USING hash (order_id);
+        CREATE INDEX by_date ON app.orders_2024 USING btree (order_date);
+        CREATE INDEX covering ON app.orders_2024 USING btree (order_id) INCLUDE (order_date);
+        CREATE INDEX nulls_alike ON app.orders_2024 USING btree (order_id) NULLS NOT DISTINCT;
+        CREATE INDEX partial ON app.orders_2024 USING btree (order_id) WHERE order_id > 0;
+        CREATE INDEX orders_2024_order_id_idx2 ON app.orders_2024 USING btree (order_id);
+        ");
+    }
+
+    #[test]
+    fn an_empty_partition_key_is_emitted_as_stored() {
+        let mut keyless = Facets::of(order_columns());
+        keyless.partitioning = Some(Partitioning::new(PartitionStrategy::Range, vec![]));
+        insta::assert_snapshot!(script(&[schema("app", None, vec![faceted_table("orders", keyless)])]), @r"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.orders (order_id bigint NOT NULL, order_date date NOT NULL) PARTITION BY RANGE ();
+        ");
+    }
+
+    #[test]
+    fn a_partition_states_the_not_null_and_defaults_its_columns_hold_beyond_its_parents() {
+        let shaped = |column_name: &str, not_null: bool, default: Option<&str>| {
+            Column::new(
+                id(&format!("col_{column_name}")),
+                name(column_name),
+                data_type("integer"),
+                None,
+                not_null,
+                default.map_or(ColumnGenerationRule::None, |expression| {
+                    ColumnGenerationRule::DefaultExpression(expression.to_owned())
+                }),
+                None,
+            )
+        };
+        let generated = || {
+            ruled_column(
+                "g",
+                "integer",
+                ColumnGenerationRule::GeneratedExpression("id * 2".to_owned()),
+            )
+        };
+        let mut parent = Facets::of(vec![
+            shaped("id", true, None),
+            shaped("a", false, Some("1")),
+            shaped("b", false, None),
+            shaped("c", true, None),
+            shaped("Mixed", false, Some("1")),
+            shaped("k", false, Some("1")),
+            generated(),
+        ]);
+        parent.partitioning = Some(Partitioning::new(
+            PartitionStrategy::Range,
+            strings(&["id"]),
+        ));
+        // Alike the parent's: `id`, `c`, `k`, `g`; its own beyond them: a
+        // default for `a`, NOT NULL and a default for `b`, no default for
+        // `Mixed`; and `own`, which the parent does not hold.
+        let mut low = Facets::of(vec![
+            shaped("id", true, None),
+            shaped("a", false, Some("7")),
+            shaped("b", true, Some("3")),
+            shaped("c", true, None),
+            shaped("Mixed", false, None),
+            shaped("k", false, Some("1")),
+            generated(),
+            shaped("own", true, Some("5")),
+        ]);
+        low.membership = member_of("app.p", "FOR VALUES FROM (0) TO (10)");
+        low.partitioning = Some(Partitioning::new(PartitionStrategy::List, strings(&["id"])));
+        // A partition of a table the model does not hold.
+        let mut far = Facets::of(vec![shaped("id", true, Some("2"))]);
+        far.membership = member_of("ext.p", "DEFAULT");
+        let schemas = [schema(
+            "app",
+            None,
+            vec![
+                faceted_table("p", parent),
+                faceted_table("low", low),
+                faceted_table("far", far),
+            ],
+        )];
+        insta::assert_snapshot!(script(&schemas), @r#"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.p (id integer NOT NULL, a integer DEFAULT (1), b integer, c integer NOT NULL, "Mixed" integer DEFAULT (1), k integer DEFAULT (1), g integer GENERATED ALWAYS AS (id * 2) STORED) PARTITION BY RANGE (id);
+        CREATE TABLE app.low PARTITION OF app.p (a DEFAULT (7), b NOT NULL DEFAULT (3)) FOR VALUES FROM (0) TO (10) PARTITION BY LIST (id);
+        ALTER TABLE app.low ALTER COLUMN "Mixed" DROP DEFAULT;
+        CREATE TABLE app.far PARTITION OF ext.p DEFAULT;
+        "#);
+    }
+
+    #[test]
+    fn a_grandchild_partition_is_matched_against_its_immediate_parent() {
+        let row_trigger = |trigger_name: &str| {
+            trigger(
+                trigger_name,
+                TriggerTiming::After,
+                vec![TriggerEvent::Insert],
+                TriggerLevel::Row,
+                "audit.log_change",
+            )
+        };
+        let tier = |table_name: &str,
+                    checks: &[(&str, &str)],
+                    indexes: &[(&str, &str)],
+                    triggers: &[&str],
+                    partitioning: Option<Partitioning>,
+                    membership: Option<PartitionMembership>| {
+            Table::new(
+                id(&format!("tbl_{table_name}")),
+                name(table_name),
+                None,
+                false,
+                order_columns(),
+                checks
+                    .iter()
+                    .map(|(check_name, expression)| {
+                        constraint(check_name, check(expression, false, false))
+                    })
+                    .collect(),
+                indexes
+                    .iter()
+                    .map(|(index_name, key)| index(index_name, false, "btree", vec![on(key)]))
+                    .collect(),
+                triggers.iter().map(|t| row_trigger(t)).collect(),
+                RowSecurity::new(false, false),
+                vec![],
+                partitioning,
+                membership,
+            )
+        };
+        // The root holds `positive`, an index on `order_id`, and `audit`;
+        // the middle partition holds their clones and, of its own, `small`,
+        // an index on `order_date`, and `mid_audit`; the leaf holds the
+        // clones of all six, which its immediate parent, the middle, holds.
+        let root = tier(
+            "orders",
+            &[("positive", "(order_id > 0)")],
+            &[("orders_order_id_idx", "order_id")],
+            &["audit"],
+            Some(Partitioning::new(
+                PartitionStrategy::Range,
+                strings(&["order_date"]),
+            )),
+            None,
+        );
+        let middle = tier(
+            "orders_2024",
+            &[
+                ("positive", "(order_id > 0)"),
+                ("small", "(order_id < 100)"),
+            ],
+            &[
+                ("orders_2024_order_id_idx", "order_id"),
+                ("orders_2024_order_date_idx", "order_date"),
+            ],
+            &["audit", "mid_audit"],
+            Some(Partitioning::new(
+                PartitionStrategy::List,
+                strings(&["order_id"]),
+            )),
+            member_of(
+                "app.orders",
+                "FOR VALUES FROM ('2024-01-01') TO ('2025-01-01')",
+            ),
+        );
+        let leaf = tier(
+            "orders_2024_low",
+            &[
+                ("positive", "(order_id > 0)"),
+                ("small", "(order_id < 100)"),
+            ],
+            &[
+                ("orders_2024_low_order_id_idx", "order_id"),
+                ("orders_2024_low_order_date_idx", "order_date"),
+            ],
+            &["audit", "mid_audit"],
+            None,
+            member_of("app.orders_2024", "FOR VALUES IN (1, 2)"),
+        );
+        insta::assert_snapshot!(script(&[schema("app", None, vec![root, middle, leaf])]), @r"
+        CREATE SCHEMA IF NOT EXISTS app;
+        CREATE TABLE app.orders (order_id bigint NOT NULL, order_date date NOT NULL) PARTITION BY RANGE (order_date);
+        ALTER TABLE app.orders ADD CONSTRAINT positive CHECK ((order_id > 0));
+        CREATE INDEX orders_order_id_idx ON app.orders USING btree (order_id);
+        CREATE TRIGGER audit AFTER INSERT ON app.orders FOR EACH ROW EXECUTE FUNCTION audit.log_change();
+        CREATE TABLE app.orders_2024 PARTITION OF app.orders FOR VALUES FROM ('2024-01-01') TO ('2025-01-01') PARTITION BY LIST (order_id);
+        ALTER TABLE app.orders_2024 ADD CONSTRAINT small CHECK ((order_id < 100));
+        CREATE INDEX orders_2024_order_date_idx ON app.orders_2024 USING btree (order_date);
+        CREATE TRIGGER mid_audit AFTER INSERT ON app.orders_2024 FOR EACH ROW EXECUTE FUNCTION audit.log_change();
+        CREATE TABLE app.orders_2024_low PARTITION OF app.orders_2024 FOR VALUES IN (1, 2);
+        ");
     }
 
     #[test]
@@ -1611,44 +3230,6 @@ mod tests {
     }
 
     #[test]
-    fn columns_are_added_in_model_order_with_type_collation_not_null_and_comment() {
-        let columns = vec![
-            column("id", "integer"),
-            Column::new(
-                id("col_code"),
-                name("code"),
-                data_type("character varying(20)"),
-                Some("C".to_owned()),
-                true,
-                ColumnGenerationRule::None,
-                Some("Natural key".to_owned()),
-            ),
-            Column::new(
-                id("col_label"),
-                name("label"),
-                data_type("text"),
-                Some("ucs_basic".to_owned()),
-                false,
-                ColumnGenerationRule::None,
-                None,
-            ),
-            column("tags", "public.\"Tag\"[]"),
-            column("at", "timestamp(3) with time zone"),
-        ];
-        let schemas = [schema("app", None, vec![table("item", columns)])];
-        insta::assert_snapshot!(script(&schemas), @r#"
-        CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
-        ALTER TABLE app.item ADD COLUMN code character varying(20) COLLATE "C" NOT NULL;
-        COMMENT ON COLUMN app.item.code IS 'Natural key';
-        ALTER TABLE app.item ADD COLUMN label text COLLATE ucs_basic;
-        ALTER TABLE app.item ADD COLUMN tags public."Tag"[];
-        ALTER TABLE app.item ADD COLUMN at timestamp(3) with time zone;
-        "#);
-    }
-
-    #[test]
     fn a_default_is_parenthesized_and_a_generated_column_stored() {
         let columns = vec![
             ruled_column(
@@ -1669,39 +3250,9 @@ mod tests {
             ),
         ];
         let schemas = [schema("app", None, vec![table("item", columns)])];
-        insta::assert_snapshot!(script(&schemas), @r"
+        insta::assert_snapshot!(script(&schemas), @"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN flag boolean DEFAULT (true AND false);
-        ALTER TABLE app.item ADD COLUMN created timestamp with time zone DEFAULT (now());
-        ALTER TABLE app.item ADD COLUMN price numeric(12,2);
-        ALTER TABLE app.item ADD COLUMN gross numeric(14,2) GENERATED ALWAYS AS (price * 1.2) STORED;
-        ");
-    }
-
-    /// Pins a recorded limit, not a wanted script: the `ADD COLUMN` of
-    /// `gross` reads `net` before `net` exists, so PostgreSQL 14–17 reject
-    /// it (`docs/decisions.md`, `generated-column-forward-reference`).
-    /// The round-trip family of `specs/ddl-generation/tasks.md` task 17
-    /// excludes such a model explicitly, citing that entry.
-    #[test]
-    fn a_generated_column_reading_a_later_column_is_added_before_it() {
-        let columns = vec![
-            column("id", "integer"),
-            ruled_column(
-                "gross",
-                "numeric",
-                ColumnGenerationRule::GeneratedExpression("net * 1.2".to_owned()),
-            ),
-            column("net", "numeric"),
-        ];
-        let schemas = [schema("app", None, vec![table("item", columns)])];
-        insta::assert_snapshot!(script(&schemas), @r"
-        CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
-        ALTER TABLE app.item ADD COLUMN gross numeric GENERATED ALWAYS AS (net * 1.2) STORED;
-        ALTER TABLE app.item ADD COLUMN net numeric;
+        CREATE TABLE app.item (flag boolean DEFAULT (true AND false), created timestamp with time zone DEFAULT (now()), price numeric(12,2), gross numeric(14,2) GENERATED ALWAYS AS (price * 1.2) STORED);
         ");
     }
 
@@ -1725,11 +3276,9 @@ mod tests {
             ),
         ];
         let schemas = [schema("app", None, vec![table("item", columns)])];
-        insta::assert_snapshot!(script(&schemas), @r"
+        insta::assert_snapshot!(script(&schemas), @"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 CACHE 1 NO CYCLE);
-        ALTER TABLE app.item ADD COLUMN countdown bigint GENERATED BY DEFAULT AS IDENTITY (START WITH -5 INCREMENT BY -1 MINVALUE -9223372036854775808 MAXVALUE -1 CACHE 20 CYCLE);
+        CREATE TABLE app.item (id integer GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 CACHE 1 NO CYCLE), countdown bigint GENERATED BY DEFAULT AS IDENTITY (START WITH -5 INCREMENT BY -1 MINVALUE -9223372036854775808 MAXVALUE -1 CACHE 20 CYCLE));
         ");
     }
 
@@ -1744,10 +3293,9 @@ mod tests {
             ),
         )];
         let schemas = [schema("app", None, vec![table("item", columns)])];
-        insta::assert_snapshot!(script(&schemas), @r"
+        insta::assert_snapshot!(script(&schemas), @"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer GENERATED ALWAYS AS IDENTITY;
+        CREATE TABLE app.item (id integer GENERATED ALWAYS AS IDENTITY);
         ");
     }
 
@@ -1764,13 +3312,7 @@ mod tests {
         let schemas = [schema("Ord ers", None, vec![table("user", columns)])];
         insta::assert_snapshot!(script(&schemas), @r#"
         CREATE SCHEMA IF NOT EXISTS "Ord ers";
-        CREATE TABLE "Ord ers"."user" ();
-        ALTER TABLE "Ord ers"."user" ADD COLUMN "select" integer;
-        ALTER TABLE "Ord ers"."user" ADD COLUMN "Mixed" integer;
-        ALTER TABLE "Ord ers"."user" ADD COLUMN "a""b" integer;
-        ALTER TABLE "Ord ers"."user" ADD COLUMN "cost$" integer;
-        ALTER TABLE "Ord ers"."user" ADD COLUMN _ok1 integer;
-        ALTER TABLE "Ord ers"."user" ADD COLUMN "1st" integer;
+        CREATE TABLE "Ord ers"."user" ("select" integer, "Mixed" integer, "a""b" integer, "cost$" integer, _ok1 integer, "1st" integer);
         "#);
     }
 
@@ -1879,16 +3421,11 @@ mod tests {
         );
         insta::assert_snapshot!(script(&[schema("app", None, vec![item, order])]), @r#"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
-        ALTER TABLE app.item ADD COLUMN code text;
-        ALTER TABLE app.item ADD COLUMN note text;
+        CREATE TABLE app.item (id integer, code text, note text);
         ALTER TABLE app.item ADD CONSTRAINT item_pkey PRIMARY KEY (id);
         ALTER TABLE app.item ADD CONSTRAINT item_code_key UNIQUE NULLS NOT DISTINCT (code) INCLUDE (note) DEFERRABLE;
         ALTER TABLE app.item ADD CONSTRAINT item_pair_key UNIQUE (code, note) DEFERRABLE INITIALLY DEFERRED;
-        CREATE TABLE app."Order" ();
-        ALTER TABLE app."Order" ADD COLUMN "Key" integer;
-        ALTER TABLE app."Order" ADD COLUMN "select" text;
+        CREATE TABLE app."Order" ("Key" integer, "select" text);
         ALTER TABLE app."Order" ADD CONSTRAINT "Order_pkey" PRIMARY KEY ("Key") INCLUDE ("select") DEFERRABLE INITIALLY DEFERRED;
         "#);
     }
@@ -2098,10 +3635,9 @@ mod tests {
             ],
             vec![],
         );
-        insta::assert_snapshot!(script(&[schema("app", None, vec![item])]), @r"
+        insta::assert_snapshot!(script(&[schema("app", None, vec![item])]), @"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN qty integer;
+        CREATE TABLE app.item (qty integer);
         ALTER TABLE app.item ADD CONSTRAINT qty_positive CHECK (qty > 0);
         ALTER TABLE app.item ADD CONSTRAINT qty_local CHECK (qty < 100) NO INHERIT;
         ALTER TABLE app.item ADD CONSTRAINT qty_later CHECK ((qty <> 13)) NOT VALID;
@@ -2450,9 +3986,7 @@ mod tests {
         let schemas = [holding("app", vec![item], views, vec![], vec![], vec![])];
         insta::assert_snapshot!(script(&schemas), @r#"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
-        ALTER TABLE app.item ADD COLUMN label text;
+        CREATE TABLE app.item (id integer, label text);
         CREATE VIEW app."Item List" AS
          SELECT item.id,
             item.label AS "Label"
@@ -2507,13 +4041,10 @@ mod tests {
         )];
         let ordered = order(diff(&[], &[], &schemas, &[]), &[], &[], &schemas, &[]).unwrap();
         assert_eq!(ordered.deferred_closings().len(), 1);
-        insta::assert_snapshot!(emit(&ordered, &schemas), @r#"
+        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @r#"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
-        ALTER TABLE app.item ADD COLUMN price numeric(12,2);
         CREATE VIEW app."Item View" AS SELECT NULL::integer AS id, NULL::numeric(12,2) AS "Price";
-        ALTER TABLE app.item ADD COLUMN "Snapshot" app."Item View";
+        CREATE TABLE app.item (id integer, price numeric(12,2), "Snapshot" app."Item View");
         CREATE OR REPLACE VIEW app."Item View" WITH (security_barrier=true) AS
          SELECT item.id,
             item.price AS "Price"
@@ -2545,9 +4076,8 @@ mod tests {
         )];
         insta::assert_snapshot!(script(&schemas), @r#"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
         CREATE VIEW app.v AS SELECT;
-        ALTER TABLE app.item ADD COLUMN "Snapshot" app.v;
+        CREATE TABLE app.item ("Snapshot" app.v);
         CREATE OR REPLACE VIEW app.v AS
          SELECT
            FROM app.item;
@@ -2589,21 +4119,18 @@ mod tests {
         assert_eq!(closings.len(), 2);
         assert_eq!(closings[0].after(), closings[1].after());
         assert!(closings[0].change() < closings[1].change());
-        insta::assert_snapshot!(emit(&ordered, &schemas), @r#"
+        insta::assert_snapshot!(emit(&ordered, &schemas, &[]), @"
         CREATE SCHEMA IF NOT EXISTS app;
-        CREATE TABLE app.item ();
-        ALTER TABLE app.item ADD COLUMN id integer;
         CREATE VIEW app.a AS SELECT NULL::integer AS id;
-        ALTER TABLE app.item ADD COLUMN first app.a;
         CREATE VIEW app.b AS SELECT NULL::integer AS id;
-        ALTER TABLE app.item ADD COLUMN second app.b;
+        CREATE TABLE app.item (id integer, first app.a, second app.b);
         CREATE OR REPLACE VIEW app.a AS
          SELECT item.id
            FROM app.item;
         CREATE OR REPLACE VIEW app.b AS
          SELECT item.id
            FROM app.item;
-        "#);
+        ");
     }
 
     #[test]
@@ -3425,7 +4952,18 @@ mod tests {
             table_member("trg_absent", "item", "absent", EntityKind::Trigger),
             table_member("trg_lost", "absent", "absent", EntityKind::Trigger),
         ]);
-        assert_eq!(emit(&routines_and_relations, &target), "");
+        assert_eq!(emit(&routines_and_relations, &target, &[]), "");
+        let types_and_policies = ChangeSet::new(vec![
+            member("seq_absent", "absent", EntityKind::Sequence),
+            member("seq_v", "v", EntityKind::Sequence),
+            member("enm_absent", "absent", EntityKind::Enum),
+            member("dom_absent", "absent", EntityKind::Domain),
+            member("cmp_absent", "absent", EntityKind::Composite),
+            member("ext_absent", "absent", EntityKind::Extension),
+            table_member("pol_absent", "item", "absent", EntityKind::RlsPolicy),
+            table_member("pol_lost", "absent", "absent", EntityKind::RlsPolicy),
+        ]);
+        assert_eq!(emit(&types_and_policies, &target, &[]), "");
         let changes = ChangeSet::new(vec![
             missing(EntityIdentity::for_schema(id("sch_other"), name("other"))),
             missing(
@@ -3497,7 +5035,7 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        assert_eq!(emit(&changes, &target), "");
+        assert_eq!(emit(&changes, &target, &[]), "");
     }
 
     /// Deterministic worlds of schemas, tables, and columns whose every
@@ -3844,6 +5382,71 @@ mod tests {
             ("audit.log_change", "audit.log_change"),
             ("Ext.Some Fn", "\"Ext\".\"Some Fn\""),
             ("x.y.z", "x.\"y.z\""),
+        ];
+
+        /// (stored enum label, its literal).
+        const LABELS: [(&str, &str); 4] = [
+            ("a", "'a'"),
+            ("it's", "'it''s'"),
+            ("", "''"),
+            (r"C:\d", r"E'C:\\d'"),
+        ];
+        const DOMAIN_BASES: [&str; 3] = ["integer", "text", "numeric(12,2)[]"];
+        const DOMAIN_DEFAULTS: [Option<&str>; 3] = [None, Some("0"), Some("'a'::text")];
+        const DOMAIN_CHECKS: [&str; 3] = ["VALUE > 0", "(VALUE <> '')", "length(VALUE) < 9"];
+        /// (stored domain check name, its `CONSTRAINT` clause).
+        const CHECK_NAMES: [Option<(&str, &str)>; 3] = [
+            None,
+            Some(("c1", "CONSTRAINT c1 ")),
+            Some(("Big C", "CONSTRAINT \"Big C\" ")),
+        ];
+        /// (stored policy name, spelling), drawn distinct within a table.
+        const POLICY_NAMES: [(&str, &str); 3] = [
+            ("pol", "pol"),
+            ("Read All", "\"Read All\""),
+            ("all", "\"all\""),
+        ];
+        const COMMANDS: [(PolicyCommand, &str); 5] = [
+            (PolicyCommand::All, ""),
+            (PolicyCommand::Select, " FOR SELECT"),
+            (PolicyCommand::Insert, " FOR INSERT"),
+            (PolicyCommand::Update, " FOR UPDATE"),
+            (PolicyCommand::Delete, " FOR DELETE"),
+        ];
+        /// (stored role, spelling).
+        const ROLES: [(&str, &str); 3] = [
+            ("app", "app"),
+            ("Mixed R", "\"Mixed R\""),
+            ("user", "\"user\""),
+        ];
+        const POLICY_CLAUSES: [Option<&str>; 3] = [None, Some("true"), Some("(a > 0)")];
+        /// (stored extension name, spelling), drawn distinct in a world.
+        const EXTENSIONS: [(&str, &str); 3] = [
+            ("citext", "citext"),
+            ("uuid-ossp", "\"uuid-ossp\""),
+            ("btree_gist", "btree_gist"),
+        ];
+        /// (stored version, its literal).
+        const VERSIONS: [(&str, &str); 2] = [("1.6", "'1.6'"), ("it's 2", "'it''s 2'")];
+        /// (stored install schema, spelling) of schemas no world holds.
+        const EXTERNAL_SCHEMAS: [(&str, &str); 2] =
+            [("public", "public"), ("Ext Home", "\"Ext Home\"")];
+        const STRATEGIES: [(PartitionStrategy, &str); 3] = [
+            (PartitionStrategy::Range, "RANGE"),
+            (PartitionStrategy::List, "LIST"),
+            (PartitionStrategy::Hash, "HASH"),
+        ];
+        /// (stored partition key, its spelling inside the parentheses).
+        const PARTITION_KEYS: [(&[&str], &str); 3] = [
+            (&["a"], "a"),
+            (&["a", "lower(b)"], "a, lower(b)"),
+            (&["\"Mixed\""], "\"Mixed\""),
+        ];
+        const BOUNDS: [&str; 4] = [
+            "FOR VALUES FROM (1) TO (10)",
+            "FOR VALUES IN (1, 2)",
+            "DEFAULT",
+            "FOR VALUES WITH (modulus 2, remainder 0)",
         ];
 
         struct Rng(TestRng);
@@ -4236,21 +5839,50 @@ mod tests {
             in_base: bool,
         }
 
+        /// A table: its create lists its columns, so a column's own
+        /// statements, its `ADD COLUMN`, are emitted only into a table the
+        /// base holds; a partition's columns never emit.
         struct GeneratedTable {
             table: Generated<Table>,
             columns: Vec<Generated<Column>>,
             constraints: Vec<Generated<Constraint>>,
             indexes: Vec<Generated<Index>>,
             triggers: Vec<Generated<Trigger>>,
+            policies: Vec<Generated<RlsPolicy>>,
+        }
+
+        /// A sequence: `statements` open it, and `closing`, its `OWNED
+        /// BY`, follows them when the base holds the owning column, else
+        /// right after that column's change, at `owner` (table, column).
+        struct GeneratedSequence {
+            sequence: Generated<Sequence>,
+            owner: Option<(usize, usize)>,
+            closing: Vec<String>,
         }
 
         struct GeneratedSchema {
             schema: Generated<SchemaModel>,
+            sequences: Vec<GeneratedSequence>,
+            enums: Vec<Generated<EnumType>>,
+            domains: Vec<Generated<DomainType>>,
+            composites: Vec<Generated<CompositeType>>,
             tables: Vec<GeneratedTable>,
             views: Vec<Generated<View>>,
             materialized_views: Vec<Generated<MaterializedView>>,
             functions: Vec<Generated<Function>>,
             procedures: Vec<Generated<Procedure>>,
+        }
+
+        /// A partitioned table later tables of its schema may be
+        /// partitions of: its stored qualified name, its spelling, and the
+        /// names of its `FOR EACH ROW` triggers, which PostgreSQL clones
+        /// onto each partition, and its columns, against which a
+        /// partition's own `NOT NULL` and defaults are stated.
+        struct PartitionParent {
+            qualified_name: String,
+            spelled: String,
+            row_triggers: Vec<String>,
+            columns: Vec<Column>,
         }
 
         #[derive(Default)]
@@ -4283,6 +5915,21 @@ mod tests {
             triggers: usize,
             constraint_triggers: usize,
             modeled_trigger_functions: usize,
+            listed_columns: usize,
+            sequences: usize,
+            owned_sequences: usize,
+            deferred_owners: usize,
+            enums: usize,
+            domains: usize,
+            pending_checks: usize,
+            composites: usize,
+            policies: usize,
+            extensions: usize,
+            partitioned: usize,
+            partitions: usize,
+            cloned_triggers: usize,
+            partition_column_options: usize,
+            dropped_defaults: usize,
         }
 
         fn comment(rng: &mut Rng) -> Option<(&'static str, &'static str)> {
@@ -4845,10 +6492,69 @@ mod tests {
             }
         }
 
+        /// The RLS policies of the table `table`.
+        fn generate_policies(
+            rng: &mut Rng,
+            table: &str,
+            counts: &mut Counts,
+        ) -> Vec<Generated<RlsPolicy>> {
+            let count = rng.below(3);
+            rng.subset(&POLICY_NAMES, count)
+                .into_iter()
+                .map(|(stored, spelled)| {
+                    let permissive = rng.chance(60);
+                    let (command, command_spelled) = rng.pick(&COMMANDS);
+                    let roles = rng.draw(&ROLES, 0, 3);
+                    let using = rng.pick(&POLICY_CLAUSES);
+                    let check = rng.pick(&POLICY_CLAUSES);
+                    let comment = comment(rng);
+                    let mut statement = format!("CREATE POLICY {spelled} ON {table}");
+                    if !permissive {
+                        statement.push_str(" AS RESTRICTIVE");
+                    }
+                    statement.push_str(command_spelled);
+                    if !roles.is_empty() {
+                        statement.push_str(&format!(" TO {}", spelled_list(&roles)));
+                    }
+                    if let Some(using) = using {
+                        statement.push_str(&format!(" USING ({using})"));
+                    }
+                    if let Some(check) = check {
+                        statement.push_str(&format!(" WITH CHECK ({check})"));
+                    }
+                    let mut statements = vec![format!("{statement};\n")];
+                    comment_statement(
+                        &format!("POLICY {spelled} ON {table}"),
+                        comment,
+                        &mut statements,
+                    );
+                    counts.policies += 1;
+                    Generated {
+                        entity: RlsPolicy::new(
+                            id(&format!("pol_{table}_{stored}")),
+                            name(stored),
+                            permissive,
+                            command,
+                            stored_list(&roles),
+                            using.map(str::to_owned),
+                            check.map(str::to_owned),
+                            comment.map(|(stored, _)| stored.to_owned()),
+                        ),
+                        statements,
+                        in_base: rng.chance(30),
+                    }
+                })
+                .collect()
+        }
+
         /// A table of `schema`, its constraints and indexes named from
         /// `pool`; a table given a primary key joins `keys`, the tables
         /// later foreign keys may reference. Its triggers fire functions
-        /// of `functions` or ones the model does not hold.
+        /// of `functions` or ones the model does not hold. With `parent`,
+        /// it is a partition of it, its triggers named as the parent's row
+        /// triggers clones of them, which emit nothing; partitioned with
+        /// `partitioning`, its key clause.
+        #[allow(clippy::too_many_arguments)]
         fn generate_table(
             rng: &mut Rng,
             index: usize,
@@ -4856,6 +6562,8 @@ mod tests {
             pool: &mut Vec<Named>,
             keys: &mut Vec<KeyTarget>,
             functions: &[(String, String)],
+            parent: Option<&PartitionParent>,
+            partitioning: Option<(Partitioning, String)>,
             counts: &mut Counts,
         ) -> GeneratedTable {
             let (stored, spelled) = NAMES[index];
@@ -4866,7 +6574,7 @@ mod tests {
             let comment = comment(rng);
             let column_count = rng.below(5);
             let column_names = rng.names(column_count);
-            let columns: Vec<Generated<Column>> = column_names
+            let mut columns: Vec<Generated<Column>> = column_names
                 .iter()
                 .enumerate()
                 .map(|(position, &column)| {
@@ -4877,8 +6585,9 @@ mod tests {
             let (constraints, primary_key) =
                 generate_constraints(rng, &qualified, &column_names, pool, keys, counts);
             let indexes = generate_indexes(rng, &qualified, &column_names, pool, counts);
-            let triggers =
+            let mut triggers =
                 generate_triggers(rng, &qualified, &column_names, functions, keys, counts);
+            let policies = generate_policies(rng, &qualified, counts);
             if !primary_key.is_empty() {
                 keys.push(KeyTarget {
                     qualified_name: format!("{}.{stored}", schema.0),
@@ -4886,6 +6595,29 @@ mod tests {
                     key: primary_key,
                 });
             }
+            let bound = rng.pick(&BOUNDS);
+            let membership = parent.map(|parent| {
+                PartitionMembership::new(
+                    Reference::new(parent.qualified_name.clone(), rng.chance(50)).unwrap(),
+                    bound,
+                    bound == "DEFAULT",
+                )
+            });
+            if let Some(parent) = parent {
+                counts.partitions += 1;
+                for trigger in &mut triggers {
+                    let name = trigger.entity.name().as_str();
+                    if parent.row_triggers.iter().any(|row| row == name) {
+                        counts.cloned_triggers += 1;
+                        trigger.statements.clear();
+                    }
+                }
+            }
+            let partition_by = partitioning
+                .as_ref()
+                .map(|(_, clause)| clause.clone())
+                .unwrap_or_default();
+            counts.partitioned += usize::from(partitioning.is_some());
             let table = Table::new(
                 id(&format!("tbl_{qualified}")),
                 name(stored),
@@ -4896,13 +6628,89 @@ mod tests {
                 indexes.iter().map(|i| i.entity.clone()).collect(),
                 triggers.iter().map(|t| t.entity.clone()).collect(),
                 RowSecurity::new(enabled, forced),
-                vec![],
-                None,
-                None,
+                policies.iter().map(|p| p.entity.clone()).collect(),
+                partitioning.map(|(partitioning, _)| partitioning),
+                membership,
             );
             let persistence = if unlogged { "UNLOGGED " } else { "" };
-            let mut statements = vec![format!("CREATE {persistence}TABLE {qualified} ();\n")];
+            // A column's own statements are its `ADD COLUMN` and its
+            // comment; the create lists the definition the first spells.
+            let added = format!("ALTER TABLE {qualified} ADD COLUMN ");
+            let definitions: Vec<&str> = columns
+                .iter()
+                .map(|column| {
+                    let statement = &column.statements[0];
+                    statement
+                        .strip_prefix(&added)
+                        .unwrap()
+                        .strip_suffix(";\n")
+                        .unwrap()
+                })
+                .collect();
+            // A partition lists what its columns hold beyond the parent's
+            // column of the same name, and drops a default it lacks.
+            let mut options: Vec<String> = Vec::new();
+            let mut dropped: Vec<String> = Vec::new();
+            for (column, named) in columns.iter().zip(&column_names) {
+                let Some(inherited) = parent.and_then(|parent| {
+                    parent.columns.iter().find(|c| c.name().as_str() == named.0)
+                }) else {
+                    continue;
+                };
+                let own = &column.entity;
+                let mut option = String::new();
+                if own.not_null() && !inherited.not_null() {
+                    option.push_str(" NOT NULL");
+                }
+                match (own.generation_rule(), inherited.generation_rule()) {
+                    (ColumnGenerationRule::DefaultExpression(own), inherited)
+                        if *inherited != ColumnGenerationRule::DefaultExpression(own.clone()) =>
+                    {
+                        option.push_str(&format!(" DEFAULT ({own})"));
+                    }
+                    (ColumnGenerationRule::None, ColumnGenerationRule::DefaultExpression(_)) => {
+                        counts.dropped_defaults += 1;
+                        dropped.push(format!(
+                            "ALTER TABLE {qualified} ALTER COLUMN {} DROP DEFAULT;\n",
+                            named.1
+                        ));
+                    }
+                    _ => {}
+                }
+                if !option.is_empty() {
+                    counts.partition_column_options += 1;
+                    options.push(format!("{}{option}", named.1));
+                }
+            }
+            let options = if options.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", options.join(", "))
+            };
+            let create = match parent {
+                Some(parent) => format!(
+                    "CREATE {persistence}TABLE {qualified} PARTITION OF {}{options} {bound}",
+                    parent.spelled
+                ),
+                None => {
+                    counts.listed_columns += columns.len();
+                    format!(
+                        "CREATE {persistence}TABLE {qualified} ({})",
+                        definitions.join(", ")
+                    )
+                }
+            };
+            let mut statements = vec![format!("{create}{partition_by};\n")];
+            statements.extend(dropped);
             comment_statement(&format!("TABLE {qualified}"), comment, &mut statements);
+            for column in &columns {
+                statements.extend(column.statements[1..].iter().cloned());
+            }
+            if parent.is_some() {
+                for column in &mut columns {
+                    column.statements.clear();
+                }
+            }
             if enabled {
                 statements.push(format!(
                     "ALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;\n"
@@ -4923,49 +6731,398 @@ mod tests {
                 constraints,
                 indexes,
                 triggers,
+                policies,
             }
         }
 
-        fn generate(rng: &mut Rng, counts: &mut Counts) -> Vec<GeneratedSchema> {
+        /// A sequence of `schema`, named `sequence_name`, owned by one of
+        /// `owners` (table, column, the column's stored qualified name and
+        /// spelling) or by none.
+        fn generate_sequence(
+            rng: &mut Rng,
+            schema: Named,
+            sequence_name: Named,
+            owners: &[(usize, usize, String, String)],
+            counts: &mut Counts,
+        ) -> GeneratedSequence {
+            let qualified = format!("{}.{}", schema.1, sequence_name.1);
+            let (data_type_name, max) = rng.pick(&IDENTITY_TYPES);
+            let unlogged = rng.chance(20);
+            let start = 1 + rng.below(100) as i64;
+            let increment = 1 + rng.below(5) as i64;
+            let cache = 1 + rng.below(20) as i64;
+            let cycle = rng.chance(30);
+            let comment = comment(rng);
+            let owner = (!owners.is_empty() && rng.chance(60))
+                .then(|| owners[rng.below(owners.len())].clone());
+            let persistence = if unlogged { "UNLOGGED " } else { "" };
+            let mut statements = vec![format!(
+                "CREATE {persistence}SEQUENCE {qualified} AS {data_type_name} START WITH {start} INCREMENT BY {increment} MINVALUE 1 MAXVALUE {max} CACHE {cache} {};\n",
+                if cycle { "CYCLE" } else { "NO CYCLE" }
+            )];
+            comment_statement(&format!("SEQUENCE {qualified}"), comment, &mut statements);
+            let closing = owner
+                .iter()
+                .map(|(_, _, _, spelled)| {
+                    format!("ALTER SEQUENCE {qualified} OWNED BY {spelled};\n")
+                })
+                .collect();
+            counts.sequences += 1;
+            counts.owned_sequences += usize::from(owner.is_some());
+            GeneratedSequence {
+                sequence: Generated {
+                    entity: Sequence::new(
+                        id(&format!("seq_{qualified}")),
+                        name(sequence_name.0),
+                        data_type(data_type_name),
+                        unlogged,
+                        start,
+                        increment,
+                        1,
+                        max,
+                        cache,
+                        cycle,
+                        owner
+                            .as_ref()
+                            .map(|(_, _, stored, _)| Reference::new(stored, false).unwrap()),
+                        comment.map(|(stored, _)| stored.to_owned()),
+                    ),
+                    statements,
+                    in_base: rng.chance(40),
+                },
+                owner: owner.map(|(table, column, _, _)| (table, column)),
+                closing,
+            }
+        }
+
+        fn generate_enum(
+            rng: &mut Rng,
+            schema: Named,
+            enum_name: Named,
+            counts: &mut Counts,
+        ) -> Generated<EnumType> {
+            let qualified = format!("{}.{}", schema.1, enum_name.1);
+            let labels = rng.draw(&LABELS, 0, LABELS.len() + 1);
+            let comment = comment(rng);
+            let literals: Vec<&str> = labels.iter().map(|(_, literal)| *literal).collect();
+            let mut statements = vec![format!(
+                "CREATE TYPE {qualified} AS ENUM ({});\n",
+                literals.join(", ")
+            )];
+            comment_statement(&format!("TYPE {qualified}"), comment, &mut statements);
+            counts.enums += 1;
+            Generated {
+                entity: EnumType::new(
+                    id(&format!("enm_{qualified}")),
+                    name(enum_name.0),
+                    stored_list(&labels),
+                    comment.map(|(stored, _)| stored.to_owned()),
+                ),
+                statements,
+                in_base: rng.chance(40),
+            }
+        }
+
+        fn generate_domain(
+            rng: &mut Rng,
+            schema: Named,
+            domain_name: Named,
+            counts: &mut Counts,
+        ) -> Generated<DomainType> {
+            let qualified = format!("{}.{}", schema.1, domain_name.1);
+            let base = rng.pick(&DOMAIN_BASES);
+            let collation = rng.pick(&COLLATIONS);
+            let default = rng.pick(&DOMAIN_DEFAULTS);
+            let not_null = rng.chance(40);
+            let comment = comment(rng);
+            let mut create = format!("CREATE DOMAIN {qualified} AS {base}");
+            create.push_str(collation.map_or("", |(_, clause)| clause));
+            if let Some(default) = default {
+                create.push_str(&format!(" DEFAULT ({default})"));
+            }
+            if not_null {
+                create.push_str(" NOT NULL");
+            }
+            let mut pending = Vec::new();
+            let checks: Vec<DomainCheckConstraint> = (0..rng.below(4))
+                .map(|_| {
+                    let expression = rng.pick(&DOMAIN_CHECKS);
+                    let check_name = rng.pick(&CHECK_NAMES);
+                    let not_valid = rng.chance(30);
+                    let clause = format!(
+                        "{}CHECK ({expression})",
+                        check_name.map_or("", |(_, clause)| clause)
+                    );
+                    if not_valid {
+                        counts.pending_checks += 1;
+                        pending.push(format!(
+                            "ALTER DOMAIN {qualified} ADD {clause} NOT VALID;\n"
+                        ));
+                    } else {
+                        create.push_str(&format!(" {clause}"));
+                    }
+                    DomainCheckConstraint::new(
+                        check_name.map(|(stored, _)| name(stored)),
+                        expression,
+                        not_valid,
+                    )
+                })
+                .collect();
+            let mut statements = vec![format!("{create};\n")];
+            statements.extend(pending);
+            comment_statement(&format!("DOMAIN {qualified}"), comment, &mut statements);
+            counts.domains += 1;
+            Generated {
+                entity: DomainType::new(
+                    id(&format!("dom_{qualified}")),
+                    name(domain_name.0),
+                    data_type(base),
+                    collation.map(|(stored, _)| stored.to_owned()),
+                    not_null,
+                    default.map(str::to_owned),
+                    checks,
+                    comment.map(|(stored, _)| stored.to_owned()),
+                ),
+                statements,
+                in_base: rng.chance(40),
+            }
+        }
+
+        fn generate_composite(
+            rng: &mut Rng,
+            schema: Named,
+            composite_name: Named,
+            counts: &mut Counts,
+        ) -> Generated<CompositeType> {
+            let qualified = format!("{}.{}", schema.1, composite_name.1);
+            let comment = comment(rng);
+            let mut comments = Vec::new();
+            let count = rng.below(4);
+            let attributes: Vec<(CompositeAttribute, String)> = rng
+                .names(count)
+                .into_iter()
+                .map(|attribute| {
+                    let (stored, spelled) = NAMES[attribute];
+                    let type_name = rng.pick(&TYPES);
+                    let collation = rng.pick(&COLLATIONS);
+                    let attribute_comment = rng.pick(&COMMENTS);
+                    comment_statement(
+                        &format!("COLUMN {qualified}.{spelled}"),
+                        attribute_comment,
+                        &mut comments,
+                    );
+                    let spelling = format!(
+                        "{spelled} {type_name}{}",
+                        collation.map_or("", |(_, clause)| clause)
+                    );
+                    let attribute = CompositeAttribute::new(
+                        name(stored),
+                        data_type(type_name),
+                        collation.map(|(stored, _)| stored.to_owned()),
+                        attribute_comment.map(|(stored, _)| stored.to_owned()),
+                    );
+                    (attribute, spelling)
+                })
+                .collect();
+            let spellings: Vec<&str> = attributes.iter().map(|(_, s)| s.as_str()).collect();
+            let mut statements = vec![format!(
+                "CREATE TYPE {qualified} AS ({});\n",
+                spellings.join(", ")
+            )];
+            comment_statement(&format!("TYPE {qualified}"), comment, &mut statements);
+            statements.extend(comments);
+            counts.composites += 1;
+            Generated {
+                entity: CompositeType::new(
+                    id(&format!("cmp_{qualified}")),
+                    name(composite_name.0),
+                    attributes.into_iter().map(|(a, _)| a).collect(),
+                    comment.map(|(stored, _)| stored.to_owned()),
+                ),
+                statements,
+                in_base: rng.chance(40),
+            }
+        }
+
+        /// The extensions of a world whose schemas are `schemas`, each
+        /// installed into one of them or into a schema no world holds.
+        fn generate_extensions(
+            rng: &mut Rng,
+            schemas: &[Named],
+            counts: &mut Counts,
+        ) -> Vec<Generated<Extension>> {
+            let count = rng.below(3);
+            rng.subset(&EXTENSIONS, count)
+                .into_iter()
+                .map(|(stored, spelled)| {
+                    let home = if rng.chance(50) {
+                        rng.pick(schemas)
+                    } else {
+                        rng.pick(&EXTERNAL_SCHEMAS)
+                    };
+                    let (version, literal) = rng.pick(&VERSIONS);
+                    let comment = comment(rng);
+                    let mut statements = vec![format!(
+                        "CREATE EXTENSION IF NOT EXISTS {spelled} WITH SCHEMA {} VERSION {literal};\n",
+                        home.1
+                    )];
+                    comment_statement(&format!("EXTENSION {spelled}"), comment, &mut statements);
+                    counts.extensions += 1;
+                    Generated {
+                        entity: Extension::new(
+                            id(&format!("ext_{stored}")),
+                            name(stored),
+                            ExtensionVersion::new(version).unwrap(),
+                            rng.chance(50),
+                            Reference::new(home.0, false).unwrap(),
+                            comment.map(|(stored, _)| stored.to_owned()),
+                        ),
+                        statements,
+                        in_base: rng.chance(40),
+                    }
+                })
+                .collect()
+        }
+
+        /// The partitioning a table is given, or none: its strategy and
+        /// key, and the `PARTITION BY` clause they take.
+        fn generate_partitioning(rng: &mut Rng, percent: u64) -> Option<(Partitioning, String)> {
+            rng.chance(percent).then(|| {
+                let (strategy, strategy_spelled) = rng.pick(&STRATEGIES);
+                let (key, key_spelled) = rng.pick(&PARTITION_KEYS);
+                let key: Vec<&str> = key.to_vec();
+                (
+                    Partitioning::new(strategy, strings(&key)),
+                    format!(" PARTITION BY {strategy_spelled} ({key_spelled})"),
+                )
+            })
+        }
+
+        /// A generated world: its schemas and its extensions.
+        struct World {
+            schemas: Vec<GeneratedSchema>,
+            extensions: Vec<Generated<Extension>>,
+        }
+
+        fn generate(rng: &mut Rng, counts: &mut Counts) -> World {
             let schema_count = 1 + rng.below(3);
             let mut keys = Vec::new();
             // The functions of the schemas generated so far, (stored
             // qualified name, spelling), which later triggers may fire.
             let mut functions: Vec<(String, String)> = Vec::new();
-            rng.names(schema_count)
-                .into_iter()
-                .map(|index| {
+            let schema_indexes = rng.names(schema_count);
+            let schemas = schema_indexes
+                .iter()
+                .map(|&index| {
                     let (stored, spelled) = NAMES[index];
                     let comment = comment(rng);
                     let table_count = rng.below(4);
                     let view_count = rng.below(3);
                     let materialized_count = rng.below(2);
-                    // Tables, views, and materialized views share pg_class.
-                    let relations = rng.names(table_count + view_count + materialized_count);
+                    // (sequences, enums, domains, composites), at most one
+                    // of each.
+                    let kinds = [rng.below(2), rng.below(2), rng.below(2), rng.below(2)];
+                    // Tables, views, materialized views, sequences, and
+                    // composites share pg_class; tables, views,
+                    // materialized views, enums, domains, and composites
+                    // share pg_type: every name is drawn distinct.
+                    let relations = rng.names(
+                        table_count + view_count + materialized_count + kinds.iter().sum::<usize>(),
+                    );
                     let mut pool = rng.subset(&MEMBER_NAMES, MEMBER_NAMES.len());
-                    let tables: Vec<GeneratedTable> = relations[..table_count]
-                        .iter()
-                        .map(|&table| {
-                            generate_table(
-                                rng,
-                                table,
-                                NAMES[index],
-                                &mut pool,
-                                &mut keys,
-                                &functions,
-                                counts,
-                            )
-                        })
-                        .collect();
+                    let mut parent: Option<PartitionParent> = None;
+                    let mut tables: Vec<GeneratedTable> = Vec::new();
+                    for (position, &table) in relations[..table_count].iter().enumerate() {
+                        let partition_of = parent.as_ref().filter(|_| rng.chance(60));
+                        let partitioning =
+                            generate_partitioning(rng, if position == 0 { 50 } else { 15 });
+                        let generated = generate_table(
+                            rng,
+                            table,
+                            NAMES[index],
+                            &mut pool,
+                            &mut keys,
+                            &functions,
+                            partition_of,
+                            partitioning,
+                            counts,
+                        );
+                        if position == 0 && generated.table.entity.partitioning().is_some() {
+                            parent = Some(PartitionParent {
+                                qualified_name: format!("{stored}.{}", NAMES[table].0),
+                                spelled: format!("{spelled}.{}", NAMES[table].1),
+                                row_triggers: generated
+                                    .triggers
+                                    .iter()
+                                    .filter(|t| t.entity.level() == TriggerLevel::Row)
+                                    .map(|t| t.entity.name().as_str().to_owned())
+                                    .collect(),
+                                columns: generated.table.entity.columns().to_vec(),
+                            });
+                        }
+                        tables.push(generated);
+                    }
                     let views: Vec<Generated<View>> = relations
                         [table_count..table_count + view_count]
                         .iter()
                         .map(|&view| generate_view(rng, NAMES[index], NAMES[view]))
                         .collect();
-                    let materialized_views: Vec<Generated<MaterializedView>> = relations
-                        [table_count + view_count..]
+                    let mut typed = relations[table_count + view_count..].iter().copied();
+                    let materialized_views: Vec<Generated<MaterializedView>> = typed
+                        .by_ref()
+                        .take(materialized_count)
+                        .map(|view| generate_materialized_view(rng, NAMES[index], NAMES[view]))
+                        .collect();
+                    let owners: Vec<(usize, usize, String, String)> = tables
                         .iter()
-                        .map(|&view| generate_materialized_view(rng, NAMES[index], NAMES[view]))
+                        .enumerate()
+                        .flat_map(|(table_at, table)| {
+                            let table_name = &table.table.entity;
+                            let (_, table_spelled) = NAMES
+                                .into_iter()
+                                .find(|(named, _)| *named == table_name.name().as_str())
+                                .unwrap();
+                            table_name.columns().iter().enumerate().map(
+                                move |(column_at, column)| {
+                                    let (_, column_spelled) = NAMES
+                                        .into_iter()
+                                        .find(|(named, _)| *named == column.name().as_str())
+                                        .unwrap();
+                                    (
+                                        table_at,
+                                        column_at,
+                                        format!(
+                                            "{stored}.{}.{}",
+                                            table_name.name().as_str(),
+                                            column.name().as_str()
+                                        ),
+                                        format!("{spelled}.{table_spelled}.{column_spelled}"),
+                                    )
+                                },
+                            )
+                        })
+                        .collect();
+                    let sequences: Vec<GeneratedSequence> = typed
+                        .by_ref()
+                        .take(kinds[0])
+                        .map(|sequence| {
+                            generate_sequence(rng, NAMES[index], NAMES[sequence], &owners, counts)
+                        })
+                        .collect();
+                    let enums: Vec<Generated<EnumType>> = typed
+                        .by_ref()
+                        .take(kinds[1])
+                        .map(|enum_name| generate_enum(rng, NAMES[index], NAMES[enum_name], counts))
+                        .collect();
+                    let domains: Vec<Generated<DomainType>> = typed
+                        .by_ref()
+                        .take(kinds[2])
+                        .map(|domain| generate_domain(rng, NAMES[index], NAMES[domain], counts))
+                        .collect();
+                    let composites: Vec<Generated<CompositeType>> = typed
+                        .map(|composite| {
+                            generate_composite(rng, NAMES[index], NAMES[composite], counts)
+                        })
                         .collect();
                     counts.views += views.len();
                     counts.materialized_views += materialized_views.len();
@@ -5006,10 +7163,13 @@ mod tests {
                         id(&format!("sch_{index}")),
                         name(stored),
                         comment.map(|(stored, _)| stored.to_owned()),
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
+                        sequences
+                            .iter()
+                            .map(|s| s.sequence.entity.clone())
+                            .collect(),
+                        enums.iter().map(|e| e.entity.clone()).collect(),
+                        domains.iter().map(|d| d.entity.clone()).collect(),
+                        composites.iter().map(|c| c.entity.clone()).collect(),
                         tables.iter().map(|t| t.table.entity.clone()).collect(),
                         views.iter().map(|v| v.entity.clone()).collect(),
                         materialized_views
@@ -5027,6 +7187,10 @@ mod tests {
                             statements,
                             in_base: rng.chance(50),
                         },
+                        sequences,
+                        enums,
+                        domains,
+                        composites,
                         tables,
                         views,
                         materialized_views,
@@ -5034,7 +7198,13 @@ mod tests {
                         procedures,
                     }
                 })
-                .collect()
+                .collect();
+            let schema_names: Vec<Named> = schema_indexes.iter().map(|&i| NAMES[i]).collect();
+            let extensions = generate_extensions(rng, &schema_names, counts);
+            World {
+                schemas,
+                extensions,
+            }
         }
 
         /// The members the base model holds.
@@ -5046,13 +7216,15 @@ mod tests {
                 .collect()
         }
 
-        /// The base model: every schema, table, column, constraint,
-        /// index, trigger, view, materialized view, function, and
-        /// procedure it holds, each only inside a held owner; a held table
-        /// keeps the target's attributes, so it differs only by the
+        /// The base model: every schema, sequence, enum, domain,
+        /// composite, table, column, constraint, index, trigger, policy,
+        /// view, materialized view, function, and procedure it holds, each
+        /// only inside a held owner, and the extensions it holds; a held
+        /// table keeps the target's attributes, so it differs only by the
         /// members it lacks.
-        fn base_model(world: &[GeneratedSchema]) -> Vec<SchemaModel> {
-            world
+        fn base_model(world: &World) -> (Vec<SchemaModel>, Vec<Extension>) {
+            let schemas = world
+                .schemas
                 .iter()
                 .filter(|schema| schema.schema.in_base)
                 .map(|schema| {
@@ -5073,20 +7245,29 @@ mod tests {
                                 held(&table.indexes),
                                 held(&table.triggers),
                                 t.row_security(),
-                                vec![],
-                                None,
-                                None,
+                                held(&table.policies),
+                                t.partitioning().cloned(),
+                                t.partition_membership().cloned(),
                             )
+                        })
+                        .collect();
+                    let sequences: Vec<Generated<Sequence>> = schema
+                        .sequences
+                        .iter()
+                        .map(|s| Generated {
+                            entity: s.sequence.entity.clone(),
+                            statements: vec![],
+                            in_base: s.sequence.in_base,
                         })
                         .collect();
                     SchemaModel::new(
                         target.id().clone(),
                         target.name().clone(),
                         target.comment().map(str::to_owned),
-                        vec![],
-                        vec![],
-                        vec![],
-                        vec![],
+                        held(&sequences),
+                        held(&schema.enums),
+                        held(&schema.domains),
+                        held(&schema.composites),
                         tables,
                         held(&schema.views),
                         held(&schema.materialized_views),
@@ -5094,53 +7275,186 @@ mod tests {
                         held(&schema.procedures),
                     )
                 })
-                .collect()
+                .collect();
+            (schemas, held(&world.extensions))
+        }
+
+        /// Appends `statements` to `script` unless the base `held` them.
+        fn take(script: &mut String, counts: &mut Counts, statements: &[String], held: bool) {
+            if !held {
+                counts.statements += statements.len();
+                script.extend(statements.iter().cloned());
+            }
         }
 
         /// The generator's script: every entity's statements in model
         /// order, an owner's before its members'; with `from_base`, only
-        /// those of the entities [`base_model`] lacks.
-        fn expected(world: &[GeneratedSchema], from_base: bool, counts: &mut Counts) -> String {
-            let mut script = String::new();
-            let mut take = |statements: &[String], held: bool| {
-                if !held {
-                    counts.statements += statements.len();
-                    script.extend(statements.iter().cloned());
-                }
-            };
-            for schema in world {
+        /// those of the entities [`base_model`] lacks. A sequence's `OWNED
+        /// BY` follows its create when the base holds the owning column,
+        /// and otherwise the change of that column, which a sequence it
+        /// owns cannot precede. When an extension is created, every
+        /// object of every schema waits for it, and it waits for its
+        /// schema: every schema's statements come first, then the
+        /// extensions', then the members'.
+        fn expected(world: &World, from_base: bool, counts: &mut Counts) -> String {
+            let mut heads = String::new();
+            let mut bodies = Vec::new();
+            for schema in &world.schemas {
+                let mut head = String::new();
+                let mut body = String::new();
                 let schema_held = from_base && schema.schema.in_base;
-                take(&schema.schema.statements, schema_held);
-                for table in &schema.tables {
+                take(&mut head, counts, &schema.schema.statements, schema_held);
+                let column_held = |table: usize, column: usize| {
+                    let table = &schema.tables[table];
+                    schema_held && table.table.in_base && table.columns[column].in_base
+                };
+                for sequence in &schema.sequences {
+                    let held = schema_held && sequence.sequence.in_base;
+                    take(&mut body, counts, &sequence.sequence.statements, held);
+                    if let Some((table, column)) = sequence.owner
+                        && column_held(table, column)
+                    {
+                        take(&mut body, counts, &sequence.closing, held);
+                    }
+                }
+                for enum_type in &schema.enums {
+                    take(
+                        &mut body,
+                        counts,
+                        &enum_type.statements,
+                        schema_held && enum_type.in_base,
+                    );
+                }
+                for domain in &schema.domains {
+                    take(
+                        &mut body,
+                        counts,
+                        &domain.statements,
+                        schema_held && domain.in_base,
+                    );
+                }
+                for composite in &schema.composites {
+                    take(
+                        &mut body,
+                        counts,
+                        &composite.statements,
+                        schema_held && composite.in_base,
+                    );
+                }
+                for (table_at, table) in schema.tables.iter().enumerate() {
                     let table_held = schema_held && table.table.in_base;
-                    take(&table.table.statements, table_held);
-                    for column in &table.columns {
-                        take(&column.statements, table_held && column.in_base);
+                    take(&mut body, counts, &table.table.statements, table_held);
+                    for (column_at, column) in table.columns.iter().enumerate() {
+                        // Added only to a table the base holds; a created
+                        // table lists it.
+                        let added = table_held && !column.in_base;
+                        take(&mut body, counts, &column.statements, !added);
+                        for sequence in &schema.sequences {
+                            let held = schema_held && sequence.sequence.in_base;
+                            if sequence.owner == Some((table_at, column_at))
+                                && !column_held(table_at, column_at)
+                                && !held
+                            {
+                                counts.deferred_owners += 1;
+                                take(&mut body, counts, &sequence.closing, false);
+                            }
+                        }
                     }
                     for constraint in &table.constraints {
-                        take(&constraint.statements, table_held && constraint.in_base);
+                        take(
+                            &mut body,
+                            counts,
+                            &constraint.statements,
+                            table_held && constraint.in_base,
+                        );
                     }
                     for index in &table.indexes {
-                        take(&index.statements, table_held && index.in_base);
+                        take(
+                            &mut body,
+                            counts,
+                            &index.statements,
+                            table_held && index.in_base,
+                        );
                     }
                     for trigger in &table.triggers {
-                        take(&trigger.statements, table_held && trigger.in_base);
+                        take(
+                            &mut body,
+                            counts,
+                            &trigger.statements,
+                            table_held && trigger.in_base,
+                        );
+                    }
+                    for policy in &table.policies {
+                        take(
+                            &mut body,
+                            counts,
+                            &policy.statements,
+                            table_held && policy.in_base,
+                        );
                     }
                 }
                 for view in &schema.views {
-                    take(&view.statements, schema_held && view.in_base);
+                    take(
+                        &mut body,
+                        counts,
+                        &view.statements,
+                        schema_held && view.in_base,
+                    );
                 }
                 for view in &schema.materialized_views {
-                    take(&view.statements, schema_held && view.in_base);
+                    take(
+                        &mut body,
+                        counts,
+                        &view.statements,
+                        schema_held && view.in_base,
+                    );
                 }
                 for function in &schema.functions {
-                    take(&function.statements, schema_held && function.in_base);
+                    take(
+                        &mut body,
+                        counts,
+                        &function.statements,
+                        schema_held && function.in_base,
+                    );
                 }
                 for procedure in &schema.procedures {
-                    take(&procedure.statements, schema_held && procedure.in_base);
+                    take(
+                        &mut body,
+                        counts,
+                        &procedure.statements,
+                        schema_held && procedure.in_base,
+                    );
                 }
+                heads.push_str(&head);
+                bodies.push((head, body));
             }
-            script
+            let mut extensions = String::new();
+            for extension in &world.extensions {
+                let held = from_base && extension.in_base;
+                take(&mut extensions, counts, &extension.statements, held);
+            }
+            if extensions.is_empty() {
+                bodies
+                    .into_iter()
+                    .map(|(head, body)| head + &body)
+                    .collect()
+            } else {
+                let members: String = bodies.into_iter().map(|(_, body)| body).collect();
+                heads + &extensions + &members
+            }
+        }
+
+        /// The script of the ordered change set from `base` to `target`,
+        /// extensions included.
+        fn script_of(
+            base: &[SchemaModel],
+            base_extensions: &[Extension],
+            target: &[SchemaModel],
+            target_extensions: &[Extension],
+        ) -> String {
+            let changes = diff(base, base_extensions, target, target_extensions);
+            let ordered = order(changes, base, base_extensions, target, target_extensions);
+            emit(&ordered.unwrap(), target, target_extensions)
         }
 
         #[test]
@@ -5149,9 +7463,14 @@ mod tests {
             let mut counts = Counts::default();
             for _ in 0..CASES {
                 let world = generate(&mut rng, &mut counts);
-                let target: Vec<SchemaModel> =
-                    world.iter().map(|s| s.schema.entity.clone()).collect();
-                for schema in &world {
+                let target: Vec<SchemaModel> = world
+                    .schemas
+                    .iter()
+                    .map(|s| s.schema.entity.clone())
+                    .collect();
+                let target_extensions: Vec<Extension> =
+                    world.extensions.iter().map(|e| e.entity.clone()).collect();
+                for schema in &world.schemas {
                     counts.schemas += 1;
                     counts.in_base += usize::from(schema.schema.in_base);
                     for table in &schema.tables {
@@ -5160,10 +7479,13 @@ mod tests {
                     }
                 }
                 let full = expected(&world, false, &mut counts);
-                assert_eq!(script(&target), full);
-                let base = base_model(&world);
+                assert_eq!(script_of(&[], &[], &target, &target_extensions), full);
+                let (base, base_extensions) = base_model(&world);
                 let partial = expected(&world, true, &mut counts);
-                assert_eq!(script_between(&base, &target), partial);
+                assert_eq!(
+                    script_of(&base, &base_extensions, &target, &target_extensions),
+                    partial
+                );
             }
             println!(
                 "cases {CASES}: {} views, {} materialized views, {} functions ({} overloads, \
@@ -5205,8 +7527,45 @@ mod tests {
                 counts.elements,
                 counts.statements,
             );
+            println!(
+                "cases {CASES}: {} columns listed by a table create; {} sequences ({} owned, \
+                 {} owned past their column), {} enums, {} domains ({} checks not yet valid), \
+                 {} composites, {} policies, {} extensions, {} partitioned tables, {} partitions, \
+                 {} cloned triggers left out, {} partition columns listed with their own \
+                 options, {} partition defaults dropped",
+                counts.listed_columns,
+                counts.sequences,
+                counts.owned_sequences,
+                counts.deferred_owners,
+                counts.enums,
+                counts.domains,
+                counts.pending_checks,
+                counts.composites,
+                counts.policies,
+                counts.extensions,
+                counts.partitioned,
+                counts.partitions,
+                counts.cloned_triggers,
+                counts.partition_column_options,
+                counts.dropped_defaults,
+            );
             assert!(counts.identities_with_options > 0 && counts.identities_without_options > 0);
             for count in [
+                counts.listed_columns,
+                counts.sequences,
+                counts.owned_sequences,
+                counts.deferred_owners,
+                counts.enums,
+                counts.domains,
+                counts.pending_checks,
+                counts.composites,
+                counts.policies,
+                counts.extensions,
+                counts.partitioned,
+                counts.partitions,
+                counts.cloned_triggers,
+                counts.partition_column_options,
+                counts.dropped_defaults,
                 counts.primary_keys,
                 counts.uniques,
                 counts.modeled_references,

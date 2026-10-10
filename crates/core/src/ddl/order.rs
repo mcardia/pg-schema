@@ -88,6 +88,12 @@ impl DeferredClosing {
 /// - a column, every sequence whose `ownedBy` names it: the sequence then
 ///   exists when the column's default names it, and outlives the alter or
 ///   drop that removes that default, in any schema;
+/// - a created table, the types and owned sequences its columns need: its
+///   `CREATE TABLE` lists its columns ([`super::emit`](fn@super::emit)).
+///   An alter or drop of a table takes on none of them, since neither
+///   lists a column, and on the base side such a need would make a cycle
+///   of a table renamed into the name of a dropped type that a dropped
+///   column of it used;
 /// - a partition, its parent table's columns, which need that table;
 /// - a view or materialized view, every table, view, or materialized view
 ///   in its `dependencies`, and every column of each such table, a
@@ -483,8 +489,13 @@ fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependenc
     let mut dependencies = Vec::new();
     let mut add = |before: Statement, after: Statement| dependencies.push((before, after));
     for (position, entities) in targets.iter().enumerate() {
+        let creating = changes[position].op() == ChangeOp::Create;
         for &entity in entities {
-            for &(needed, lookup) in &target.needs[entity] {
+            let create_needs = creating.then_some(&target.create_needs[entity]);
+            for &(needed, lookup) in target.needs[entity]
+                .iter()
+                .chain(create_needs.into_iter().flatten())
+            {
                 let provided = if lookup == Lookup::Relation {
                     Part::Closing
                 } else {
@@ -646,6 +657,9 @@ struct Entity {
     names: Vec<CatalogName>,
     provides: Vec<Need>,
     needs: Vec<Need>,
+    /// What its create needs besides `needs`: a table's columns' needs,
+    /// since the create lists its columns ([`order`], Edges).
+    create_needs: Vec<Need>,
 }
 
 impl Entity {
@@ -662,6 +676,7 @@ impl Entity {
             names: Vec::new(),
             provides: Vec::new(),
             needs: Vec::new(),
+            create_needs: Vec::new(),
         }
     }
 
@@ -714,6 +729,19 @@ impl Entity {
             }
             entity.needs(Lookup::Type, spelled)
         })
+    }
+
+    /// Takes on, for its create alone, the types and owned sequences that
+    /// `listed` need: the entities its create lists, a table's columns
+    /// ([`order`], Edges).
+    fn creates_with(mut self, listed: &[Entity]) -> Self {
+        let needs = listed.iter().flat_map(|entity| &entity.needs);
+        self.create_needs.extend(
+            needs
+                .filter(|(lookup, _)| matches!(lookup, Lookup::Type | Lookup::Owned))
+                .cloned(),
+        );
+        self
     }
 }
 
@@ -776,6 +804,8 @@ impl Renames {
 struct Side {
     entities: Vec<Entity>,
     needs: Vec<Vec<(usize, Lookup)>>,
+    /// [`Entity::create_needs`], resolved as `needs` are.
+    create_needs: Vec<Vec<(usize, Lookup)>>,
     addresses: HashMap<Address, Vec<usize>>,
 }
 
@@ -804,18 +834,22 @@ impl Side {
                 providers.entry(provided).or_default().push(position);
             }
         }
+        let resolve = |needs: &[Need]| -> Vec<(usize, Lookup)> {
+            needs
+                .iter()
+                .flat_map(|need| {
+                    let providers = providers.get(need).into_iter().flatten();
+                    providers.map(move |&provider| (provider, need.0))
+                })
+                .collect()
+        };
         let needs = entities
             .iter()
-            .map(|entity| {
-                entity
-                    .needs
-                    .iter()
-                    .flat_map(|need| {
-                        let providers = providers.get(need).into_iter().flatten();
-                        providers.map(move |&provider| (provider, need.0))
-                    })
-                    .collect()
-            })
+            .map(|entity| resolve(&entity.needs))
+            .collect();
+        let create_needs = entities
+            .iter()
+            .map(|entity| resolve(&entity.create_needs))
             .collect();
         let mut addresses: HashMap<Address, Vec<usize>> = HashMap::new();
         for (position, entity) in entities.iter().enumerate() {
@@ -827,6 +861,7 @@ impl Side {
         Self {
             entities,
             needs,
+            create_needs,
             addresses,
         }
     }
@@ -910,15 +945,19 @@ fn collect_schema(entities: &mut Vec<Entity>, schema: &SchemaModel, renames: &Re
         );
     }
     for table in schema.tables() {
+        let mut members = Vec::new();
+        collect_table_members(&mut members, table, at, &qualified(table.name()), renames);
+        let columns = &members[..table.columns().len()];
         entities.push(
             member(EntityKind::Table, table.name(), table.id())
                 .named(Catalog::Class)
                 .named(Catalog::Type)
                 .provides(Lookup::Relation, qualified(table.name()))
                 .provides(Lookup::Type, spelled(table.name()))
-                .needs_references(Lookup::Columns, table.partition_of()),
+                .needs_references(Lookup::Columns, table.partition_of())
+                .creates_with(columns),
         );
-        collect_table_members(entities, table, at, &qualified(table.name()), renames);
+        entities.append(&mut members);
     }
     for view in schema.views() {
         entities.push(
@@ -2540,6 +2579,106 @@ mod tests {
     }
 
     #[test]
+    fn a_created_table_follows_the_types_and_sequences_its_columns_need() {
+        let model = |columns: &[(&str, &str)], other: Parts| {
+            vec![
+                schema(
+                    "a",
+                    Parts {
+                        tables: vec![plain_table("t", columns)],
+                        ..Parts::default()
+                    },
+                ),
+                schema("b", other),
+            ]
+        };
+        let typed = created(&model(
+            &[("status", "b.mood")],
+            Parts {
+                enums: vec![enum_type("enm_mood", "mood")],
+                ..Parts::default()
+            },
+        ));
+        assert_before(&typed, "Create Enum b.mood", "Create Table a.t");
+        assert_before(&typed, "Create Table a.t", "Create Column a.t.status");
+        let owned = created(&model(
+            &[("n", "bigint")],
+            Parts {
+                sequences: vec![sequence("seq_n", "n_seq", Some("a.t.n"))],
+                ..Parts::default()
+            },
+        ));
+        assert_before(&owned, "Create Sequence b.n_seq", "Create Table a.t");
+    }
+
+    /// A table alter takes on none of its columns' needs: here such a
+    /// need on the base side would make the rename wait for the drop of
+    /// the type it frees the name of, and that drop wait for the rename.
+    #[test]
+    fn an_altered_table_takes_on_no_need_of_its_columns() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                enums: vec![enum_type("enm_foo", "foo")],
+                tables: vec![table(
+                    "tbl_bar",
+                    "bar",
+                    TableParts {
+                        columns: vec![column("c", "a.foo")],
+                        ..TableParts::default()
+                    },
+                )],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                tables: vec![table("tbl_bar", "foo", TableParts::default())],
+                ..Parts::default()
+            },
+        )];
+        let renamed = ordered(&base, &[], &target, &[]);
+        assert_before(&renamed, "Drop Enum a.foo", "Alter Table a.foo");
+        assert_before(&renamed, "Drop Column a.foo.c", "Drop Enum a.foo");
+        // On the target side such a need would make the rename wait for
+        // the enum that takes the name it frees, and that enum wait for
+        // the rename.
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![table(
+                    "tbl_t",
+                    "e",
+                    TableParts {
+                        columns: vec![column("c", "integer")],
+                        ..TableParts::default()
+                    },
+                )],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                enums: vec![enum_type("enm_e", "e")],
+                tables: vec![table(
+                    "tbl_t",
+                    "t2",
+                    TableParts {
+                        columns: vec![column("c", "a.e")],
+                        ..TableParts::default()
+                    },
+                )],
+                ..Parts::default()
+            },
+        )];
+        let freed = ordered(&base, &[], &target, &[]);
+        assert_before(&freed, "Alter Table a.t2", "Create Enum a.e");
+        assert_before(&freed, "Create Enum a.e", "Alter Column a.t2.c");
+    }
+
+    #[test]
     fn an_altered_or_dropped_column_needs_no_neighbour() {
         let model = |columns: &[(&str, &str)], as_domain: bool| {
             let mut types = Parts::default();
@@ -3037,7 +3176,12 @@ mod tests {
             &[],
         )
         .expect_err("a materialized view has no closing statement to defer");
-        assert_eq!(named(&error), ["Column cx", "MaterializedView m"]);
+        // `m` reads every column of `t`, and the create of `t` lists `cx`,
+        // typed by `m`, so `t` and each of its columns are in the cycle.
+        assert_eq!(
+            named(&error),
+            ["Table t", "Column id", "Column cx", "MaterializedView m"]
+        );
         // The drop direction is the same false cycle of the column superset
         // (docs/decisions.md, `routine-text-dependencies-unordered`): `m`
         // never reads `cx`, so PostgreSQL drops `cx` and then `m`, but the
@@ -4440,10 +4584,11 @@ mod tests {
 
         /// A cycle no deferral breaks, with a view `x9` waiting on it:
         /// either a materialized view `x2` reading `table`, whose new
-        /// column is typed by `x2` — the column `fk` after it, which `x2`
-        /// also reads, then joins the cycle, since a created column follows
-        /// the one before it — or two views `x2` and `x3` reading each
-        /// other. Returns the labels of the cycle's members.
+        /// column is typed by `x2` — `x2` reads every column of `table`,
+        /// each of which follows `table`, whose create lists the column
+        /// typed by `x2` and so follows `x2`: `table` and all its columns
+        /// join the cycle — or two views `x2` and `x3` reading each other.
+        /// Returns the labels of the cycle's members.
         fn inject_unbreakable(rng: &mut Rng, specs: &mut Vec<Spec>, table: usize) -> Vec<String> {
             let first = specs.len();
             let members = if rng.chance(50) {
@@ -4451,11 +4596,9 @@ mod tests {
                 reader.reads.push(table);
                 specs.push(reader);
                 specs[table].types.push((first, false));
-                let column = format!("c{}", specs[table].types.len() - 1);
-                let mut members =
-                    vec![specs[first].label(), specs[table].member("Column", &column)];
-                if specs[table].references.is_some() {
-                    members.push(specs[table].member("Column", "fk"));
+                let mut members = vec![specs[first].label(), specs[table].label()];
+                for column in specs[table].columns() {
+                    members.push(specs[table].member("Column", &column));
                 }
                 members
             } else {

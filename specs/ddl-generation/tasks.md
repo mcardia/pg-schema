@@ -19,7 +19,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 10. Core emitters (CREATE): schemas, tables, columns
 - [x] 11. Core emitters (CREATE): constraints, indexes
 - [x] 12. Core emitters (CREATE): views, materialized views, functions, procedures, triggers
-- [ ] 13. Core emitters (CREATE): sequences, enums, domains, composites, extensions, partitions, RLS policies
+- [x] 13. Core emitters (CREATE): sequences, enums, domains, composites, extensions, partitions, RLS policies
 - [ ] 14. Core emitters: ALTER/DROP forms for diff scripts
 - [ ] 15. Core: selection filtering + assumed-to-exist notices + empty-selection handling
 - [ ] 16. Core: warnings channel — structured warnings, non-expressible states, saved-file comment-header format

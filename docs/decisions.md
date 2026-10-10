@@ -1932,22 +1932,21 @@ them is not a decision yet and does not belong here.
   a generated column whose expression reads a column after it applies, or
   defers that form to task 13 and records the limit.
 - **How things stand** — the emitter (`crates/core/src/ddl/emit.rs`, `emit`)
-  renders a created table as `CREATE TABLE … ()` and each created column as
-  its own `ALTER TABLE … ADD COLUMN`, in the order `ddl::order` gives, which
-  keeps the model's column order (`attnum`,
-  `docs/reference/model-files.md`, Table `columns`). A generated column may
-  read a column after it: `CREATE TABLE d (gen numeric GENERATED ALWAYS AS
-  (later * 2) STORED, later numeric)` applies on PostgreSQL 14 and 17. As an
-  `ADD COLUMN` before `later` exists it fails with `column "later" does not
-  exist`, and so does one `ALTER TABLE` adding both with `gen` first; adding
-  `later` first applies but gives `later` the lower `attnum`. A full script
-  of such a model therefore fails on an empty database
-  (`specs/ddl-generation/spec.md:39`). A diff script that adds both columns
-  to an existing table has no form that keeps the model's order at all: no
-  statement adds a column before an existing one. The test
-  `a_generated_column_reading_a_later_column_is_added_before_it` in
-  `emit.rs` pins the current output; the `emit` doc comment states the
-  limit.
+  renders a table the change set creates as one `CREATE TABLE` listing its
+  columns (task 13), and a column added to a table that exists as its own
+  `ALTER TABLE … ADD COLUMN`, in the order `ddl::order` gives, which keeps
+  the model's column order (`attnum`, `docs/reference/model-files.md`,
+  Table `columns`). A generated column may read a column after it:
+  `CREATE TABLE d (gen numeric GENERATED ALWAYS AS (later * 2) STORED,
+  later numeric)` applies on PostgreSQL 14 and 17, so a full script of such
+  a model applies. As an `ADD COLUMN` before `later` exists it fails with
+  `column "later" does not exist`, and so does one `ALTER TABLE` adding both
+  with `gen` first; adding `later` first applies but gives `later` the
+  lower `attnum`. A diff script that adds both columns to an existing table
+  therefore has no form that keeps the model's order at all: no statement
+  adds a column before an existing one. The test
+  `a_generated_column_reading_a_later_column_added_beside_it_is_added_first`
+  in `emit.rs` pins that output; the `emit` doc comment states the limit.
 - **Why they stand that way** — the dependency sits only in the generated
   expression's text, which the core does not parse (a pure-core SQL parser
   is refused), so no ordering edge sees it, and per-column `ADD COLUMN` is
@@ -1963,15 +1962,15 @@ them is not a decision yet and does not belong here.
   form here and again for partitions would design it twice.
 - **Recommendation** — KEEP / defer. Nothing changes in task 10 beyond the
   pinning test and the doc comment. Task 13 renders a table created with
-  its columns as one `CREATE TABLE` listing them, which removes the
-  full-script case; the diff-script case of both columns added to an
-  existing table stays inexpressible and is a warning case of task 16. Until
-  then the round-trip family of task 17 excludes a model holding such a
-  column explicitly, citing this entry; no fixture may depend on it
-  silently.
+  its columns as one `CREATE TABLE` listing them, so a full script of such
+  a model applies and the round-trip family of task 17 need not exclude
+  it. The diff-script case stays inexpressible: a generated column and a
+  later column it reads, both added to a table that exists. It is a
+  warning case of task 16, and task 17 excludes it explicitly, citing this
+  entry; no fixture may depend on it silently.
 - **Grade** — low for the deferral, because nothing changes: no code path
-  and no persisted shape. The inline form, when task 13 takes it, is
-  estimated moderate: emitter and ordering only.
+  and no persisted shape. The inline form task 13 takes is moderate:
+  emitter and ordering only.
 - **Where verified** — cause: the task 10 executor reproduced the failing
   `ADD COLUMN` and the applying `CREATE TABLE` in disposable PostgreSQL 14
   and 17 containers, together with the single `ALTER TABLE` in each column
@@ -2027,3 +2026,63 @@ them is not a decision yet and does not belong here.
   placeholders). Remedy: `docs/reference/model-files.md:909` and `:948` for
   the column shape lacking a collation; `crates/adapter-pg/src/introspection/views.rs`
   for the view column read the field would extend.
+
+## `partition-inherited-items-introspected`
+
+- **Decision** — whether `specs/ddl-generation/tasks.md` task 13 changes how
+  a partition's inherited checks and index clones reach the model, so that
+  the model matches `docs/reference/model-files.md`, or keeps the shape the
+  introspection gives and records the mismatch.
+- **How things stand** — `docs/reference/model-files.md:253-269` says a
+  partition's `constraints` and `indexes` hold only its own items
+  (`conislocal = true`, or an index with no `pg_inherits` parent).
+  Introspection keeps more: it drops a constraint row only where
+  `conparentid` is set (`constraints_and_indexes.rs:1333`), which an
+  inherited CHECK's is not (`conislocal` false, `coninhcount` 1), and its
+  index query (`INDEXES_QUERY_*`, `:392-435`) has no `pg_inherits` filter,
+  so a partition's index clones are kept. The emitter
+  (`crates/core/src/ddl/emit.rs`, `emit`, Partitions) follows the shape
+  introspection gives: `inherited_check` emits nothing for a partition's
+  check named as a check of its parent, and `cloned_index` emits nothing
+  for as many of a partition's indexes defined alike a parent index as the
+  parent holds. Under the shape `model-files.md` describes, the index rule
+  would leave out an index the partition declares on its own alike one of
+  its parent's. Under the shape introspection gives, a partition index
+  clone whose name is not the one PostgreSQL generates (an index the
+  partition held before `ATTACH PARTITION`, attached under its own name,
+  or a clone renamed by `ALTER INDEX … RENAME`) is skipped by
+  `cloned_index`, PostgreSQL re-creates it under the generated name, and
+  re-introspection reads a Drop plus a Create. That case is task 16's
+  warning (a partition index alike a parent index, under a name other than
+  the generated one, is created under the generated name) and task 17's
+  explicit exclusion (no round-trip fixture holds such an index), citing
+  this entry. A partition whose parent the target model does not hold is
+  matched against nothing, so its inherited checks, index clones, and
+  row-trigger clones are stated again and fail (`constraint … already
+  exists`, `relation … already exists`); that case is likewise task 16's
+  warning and task 17's exclusion.
+- **Why they stand that way** — the introspection filter was written
+  against the constraint rows that carry `conparentid` (UNIQUE, PRIMARY
+  KEY, FOREIGN KEY clones), and a CHECK never sets it; the index clones
+  were never filtered. Both are introspection's, not the emitter's. The
+  options: (a) an introspection filter on `conislocal` and on a
+  `pg_inherits` index parent, which changes what a resave persists for
+  every model with partitions; (b) a `model-files.md` amendment stating the
+  shape introspection gives.
+- **Recommendation** — KEEP / defer. Nothing changes beyond the emitter's
+  two skips and the `emit` doc comment, which cites this entry. Choosing
+  (a) or (b) is the operator's.
+- **Grade** — low for the deferral, because nothing changes: no persisted
+  shape and no introspection code. Either remedy is estimated at least
+  moderate and possibly major, since (a) changes what a resave persists and
+  (b) amends a persisted-shape reference, and is left to the operator.
+- **Where verified** — cause: the task 13 executor read
+  `crates/adapter-pg/src/introspection/constraints_and_indexes.rs:1333`
+  and the index queries at `:392-435` (`INDEXES_QUERY_V15_PLUS` and
+  `INDEXES_QUERY_V14`), and read back on disposable PostgreSQL 14 and 17
+  containers a partition's inherited check (`conislocal = f`,
+  `coninhcount = 1`) and its parent's index clones attached under
+  generated names; the cascade's stage-2 validation re-read both sources
+  and `docs/reference/model-files.md:253-269`. Remedy: the same
+  sources, and `emit.rs` (`inherited_check`, `cloned_index`) for the
+  emitter's dependence on the shape.
