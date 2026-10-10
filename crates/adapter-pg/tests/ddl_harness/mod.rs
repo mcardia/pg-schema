@@ -1,12 +1,33 @@
 //! Shared harness of the ADR-009 test families (`specs/ddl-generation/
 //! tasks.md` tasks 17 and 18): disposable PostgreSQL 14–17 containers, the
 //! import of a database into a model through the real FR-002 pipeline, the
-//! full generation of a model's script through the pure `ddl` engine, and
-//! the model equality the families assert.
+//! full and diff generations of a script through the pure `ddl` engine, the
+//! fixtures and the states the families exclude from them, the
+//! fail-on-warning gate, the server's statement log, and the model equality
+//! the round-trip family asserts.
 //!
 //! A test file takes it with `mod ddl_harness;`. Cargo builds no test
 //! target from a subdirectory of `tests/`, so this module is compiled only
-//! into the files that name it.
+//! into the files that name it, and its own tests run in each of them.
+//!
+//! ## Exclusions and the fail-on-warning gate
+//!
+//! Both families apply a script that creates a fixture's whole model, so
+//! both exclude the same states. A state whose warning names it is excluded
+//! by [`verdict`], which fails a family on the warning ([`unexcluded`]); a
+//! state no warning names is removed from the source database before the
+//! import (`EXCLUSIONS`, each citing its `docs/decisions.md` entry), and
+//! each family proves every removal still needed by keeping it once.
+//!
+//! ## The statement log
+//!
+//! Every container runs with `log_statement = 'mod'`: the server itself
+//! logs each statement it classifies as a write — DDL, `INSERT`, `UPDATE`,
+//! `DELETE`, `TRUNCATE`, `COPY FROM`, in either protocol — and no read.
+//! `Server::writes_during` returns the writes logged while a closure runs,
+//! between two marker statements ([`logged_statements`]). A function called
+//! from a `SELECT` is logged as a read whatever it does: the server
+//! classifies the statement, not the functions it calls.
 //!
 //! ## Model equality
 //!
@@ -46,10 +67,149 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pg_schema_core::ddl::{Warning, WarningKind};
 use pg_schema_core::layout::LayoutSnapshot;
 use pg_schema_core::model::{Extension, SchemaModel};
 use pg_schema_core::project::{MANIFEST_FILE_NAME, ProjectWriteInput, write_project};
 use serde_json::Value;
+
+/// Whether a family holds for a model whose script that creates it from an
+/// empty state (a full script, or a diff from an empty database's model)
+/// carries a warning of some kind: the state each kind names either still
+/// applies and re-imports equal, or breaks the family and must be excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The family holds; the reason says why.
+    Holds(&'static str),
+    /// The state breaks the family; the reason cites what names it.
+    Excludes(&'static str),
+}
+
+/// The [`Verdict`] for a warning of `kind` in a script that creates the
+/// model from an empty state (a full script, or a diff from an empty
+/// database's model) applied to PostgreSQL `major`. The match is exhaustive, so a new warning kind must
+/// be classified here before the families compile.
+pub fn verdict(kind: WarningKind, major: u32) -> Verdict {
+    use Verdict::{Excludes, Holds};
+    use WarningKind::*;
+    match kind {
+        RequiresPostgres15 if major >= 15 => {
+            Holds("the PostgreSQL 15 form applies on the 15+ major the source was read from")
+        }
+        RequiresPostgres15 => {
+            Excludes("RequiresPostgres15: PostgreSQL 14 rejects the form (version gate)")
+        }
+        ResolvedThroughSearchPath => Holds(
+            "the scratch database resolves a bare name through the default search_path the \
+             source was introspected under; the apply and the equality check it",
+        ),
+        ExtensionOrderUnmodeled => {
+            Holds("the extensions of a fixture require none of one another; the apply checks it")
+        }
+        AssumedToExist
+        | DropAddAmbiguity
+        | IdentityReconciled
+        | IdentityMoved
+        | Rebuild
+        | ColumnRetyped
+        | ColumnRetypedUnderView
+        | NotNullOnExistingRows
+        | SequenceBoundsAgainstCurrentValue
+        | EnumValueAdded
+        | TypeInUse
+        | PartitionNotNullDropped
+        | ColumnOrderDiffers => Excludes(
+            "a caveat of a script that changes existing state, which a script that creates the \
+             model from an empty state (a full script, or a diff from an empty database's model) \
+             never raises",
+        ),
+        GeneratedColumnBeforeAddedColumn => Excludes(
+            "GeneratedColumnBeforeAddedColumn: docs/decisions.md \
+             generated-column-forward-reference",
+        ),
+        PartitioningChanged => {
+            Excludes("PartitioningChanged: docs/decisions.md partitioning-change-not-rebuilt")
+        }
+        DeferredViewCollation => {
+            Excludes("DeferredViewCollation: docs/decisions.md deferred-view-column-collation")
+        }
+        PartitionParentOutsideModel | PartitionIndexRenamed => Excludes(
+            "PartitionParentOutsideModel / PartitionIndexRenamed: docs/decisions.md \
+             partition-inherited-items-introspected",
+        ),
+        MatchPartial
+        | NotValidForeignKeyOnPartitionedTable
+        | OwnedByAcrossSchemas
+        | RoutineWithoutLibrary
+        | ProcedureTableArgumentDropped
+        | TriggerColumnsWithoutUpdate
+        | InsteadOfTriggerOnTable
+        | SqlBodySpelling
+        | TextEndsInLineComment
+        | InvalidRoutineCost
+        | PartitionKeyInvalid => Excludes("the warning names a statement PostgreSQL refuses"),
+        IdentityOptionsUnstated | IdentityPersistenceUnstated | ClonedTriggerStateLost => {
+            Excludes("the warning names model state the script does not state")
+        }
+    }
+}
+
+/// The families' fail-on-warning gate: each warning of `warnings` whose
+/// state breaks a family on PostgreSQL `major` ([`verdict`]), as its kind,
+/// its subject, and the reason it cites. A warning whose state holds is
+/// left out.
+pub fn unexcluded(warnings: &[Warning], major: u32) -> Vec<String> {
+    warnings
+        .iter()
+        .filter_map(|warning| match verdict(warning.kind(), major) {
+            Verdict::Holds(_) => None,
+            Verdict::Excludes(reason) => Some(format!(
+                "{:?} on {}.{}: {reason}",
+                warning.kind(),
+                warning.subject().schema().as_str(),
+                warning.subject().name().as_str()
+            )),
+        })
+        .collect()
+}
+
+/// The statements a server log records after the line that logs the
+/// statement `begin` and before the line that logs `end`, each as the line
+/// that logs it: `statement: <text>` for the simple query protocol,
+/// `execute <name>: <text>` for the extended one. A statement's
+/// continuation lines and every other message are left out. Panics when
+/// either marker is not logged, `end` after `begin`.
+pub fn logged_statements(log: &str, begin: &str, end: &str) -> Vec<String> {
+    let lines: Vec<&str> = log.lines().collect();
+    let logs = |line: &str, statement: &str| {
+        statement_text(line).is_some_and(|text| text.contains(statement))
+    };
+    let first = lines
+        .iter()
+        .position(|line| logs(line, begin))
+        .unwrap_or_else(|| panic!("the server log holds no begin marker {begin:?}"));
+    let last = lines[first..]
+        .iter()
+        .position(|line| logs(line, end))
+        .map(|offset| first + offset)
+        .unwrap_or_else(|| panic!("the server log holds no end marker {end:?} after {begin:?}"));
+    lines[first + 1..last]
+        .iter()
+        .filter(|line| statement_text(line).is_some())
+        .map(|line| line.to_string())
+        .collect()
+}
+
+/// The statement text of a line that logs a statement, `None` for any
+/// other line.
+fn statement_text(line: &str) -> Option<&str> {
+    let (_, message) = line.split_once("LOG:  ")?;
+    if let Some(text) = message.strip_prefix("statement: ") {
+        return Some(text);
+    }
+    let (name, text) = message.strip_prefix("execute ")?.split_once(": ")?;
+    (!name.contains(' ')).then_some(text)
+}
 
 /// The entity arrays of a per-schema model file (model-files.md,
 /// Per-schema model file).
@@ -491,6 +651,251 @@ mod tests {
         }
     }
 
+    mod verdicts {
+        use pg_schema_core::ddl::WarningKind::{self, *};
+        use pg_schema_core::ddl::{EntityIdentity, EntityKind, Warning};
+        use pg_schema_core::model::{EntityId, ObjectName};
+
+        use super::super::{Verdict, unexcluded, verdict};
+
+        fn warning(kind: WarningKind, schema: &str, name: &str) -> Warning {
+            let subject = EntityIdentity::new(
+                EntityId::new(format!("id_{name}")).unwrap(),
+                ObjectName::new(schema).unwrap(),
+                ObjectName::new(name).unwrap(),
+                EntityKind::Table,
+            )
+            .unwrap();
+            Warning::new(kind, subject)
+        }
+
+        #[test]
+        fn the_gate_reports_an_excluding_warning_with_its_reason_and_subject() {
+            let warnings = [
+                warning(ResolvedThroughSearchPath, "app", "kept"),
+                warning(PartitioningChanged, "app", "orders"),
+                warning(RequiresPostgres15, "app", "seq_like"),
+            ];
+            let Verdict::Excludes(partitioning) = verdict(PartitioningChanged, 14) else {
+                panic!("PartitioningChanged must exclude");
+            };
+            let Verdict::Excludes(version_gate) = verdict(RequiresPostgres15, 14) else {
+                panic!("RequiresPostgres15 must exclude on PostgreSQL 14");
+            };
+            assert_eq!(
+                unexcluded(&warnings, 14),
+                vec![
+                    format!("PartitioningChanged on app.orders: {partitioning}"),
+                    format!("RequiresPostgres15 on app.seq_like: {version_gate}"),
+                ]
+            );
+            assert_eq!(
+                unexcluded(&warnings, 17),
+                vec![format!("PartitioningChanged on app.orders: {partitioning}")],
+                "on PostgreSQL 17 the PostgreSQL 15 form holds and is left out"
+            );
+        }
+
+        #[test]
+        fn the_gate_leaves_out_every_holding_warning() {
+            let warnings = [
+                warning(ResolvedThroughSearchPath, "app", "a"),
+                warning(ExtensionOrderUnmodeled, "public", "citext"),
+                warning(RequiresPostgres15, "app", "b"),
+            ];
+            assert!(unexcluded(&warnings, 15).is_empty());
+        }
+
+        const MAJORS: [u32; 4] = [14, 15, 16, 17];
+
+        /// Every kind whose state breaks a family on every major.
+        const EXCLUDED_EVERYWHERE: [WarningKind; 32] = [
+            AssumedToExist,
+            DropAddAmbiguity,
+            IdentityReconciled,
+            IdentityMoved,
+            MatchPartial,
+            NotValidForeignKeyOnPartitionedTable,
+            OwnedByAcrossSchemas,
+            RoutineWithoutLibrary,
+            ProcedureTableArgumentDropped,
+            TriggerColumnsWithoutUpdate,
+            InsteadOfTriggerOnTable,
+            SqlBodySpelling,
+            TextEndsInLineComment,
+            InvalidRoutineCost,
+            Rebuild,
+            ColumnRetyped,
+            ColumnRetypedUnderView,
+            NotNullOnExistingRows,
+            SequenceBoundsAgainstCurrentValue,
+            EnumValueAdded,
+            TypeInUse,
+            PartitionNotNullDropped,
+            PartitioningChanged,
+            ColumnOrderDiffers,
+            GeneratedColumnBeforeAddedColumn,
+            IdentityOptionsUnstated,
+            IdentityPersistenceUnstated,
+            DeferredViewCollation,
+            PartitionParentOutsideModel,
+            PartitionIndexRenamed,
+            ClonedTriggerStateLost,
+            PartitionKeyInvalid,
+        ];
+
+        fn holds(kind: WarningKind, major: u32) -> bool {
+            matches!(verdict(kind, major), Verdict::Holds(_))
+        }
+
+        #[test]
+        fn a_postgres_15_form_is_version_gated_off_postgres_14_only() {
+            assert!(!holds(RequiresPostgres15, 14));
+            for major in [15, 16, 17] {
+                assert!(holds(RequiresPostgres15, major), "PostgreSQL {major}");
+            }
+        }
+
+        #[test]
+        fn a_bare_name_and_the_extension_order_hold_on_every_major() {
+            for major in MAJORS {
+                assert!(
+                    holds(ResolvedThroughSearchPath, major),
+                    "PostgreSQL {major}"
+                );
+                assert!(holds(ExtensionOrderUnmodeled, major), "PostgreSQL {major}");
+            }
+        }
+
+        #[test]
+        fn every_verdict_gives_its_reason() {
+            for kind in EXCLUDED_EVERYWHERE.into_iter().chain([
+                RequiresPostgres15,
+                ResolvedThroughSearchPath,
+                ExtensionOrderUnmodeled,
+            ]) {
+                for major in MAJORS {
+                    let (Verdict::Holds(reason) | Verdict::Excludes(reason)) = verdict(kind, major);
+                    assert!(!reason.trim().is_empty(), "{kind:?} on PostgreSQL {major}");
+                }
+            }
+        }
+
+        #[test]
+        fn every_other_kind_excludes_on_every_major() {
+            for kind in EXCLUDED_EVERYWHERE {
+                for major in MAJORS {
+                    assert!(!holds(kind, major), "{kind:?} on PostgreSQL {major}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_deferral_is_cited_by_its_entry() {
+            for (kind, entry) in [
+                (
+                    GeneratedColumnBeforeAddedColumn,
+                    "generated-column-forward-reference",
+                ),
+                (PartitioningChanged, "partitioning-change-not-rebuilt"),
+                (DeferredViewCollation, "deferred-view-column-collation"),
+                (
+                    PartitionParentOutsideModel,
+                    "partition-inherited-items-introspected",
+                ),
+                (
+                    PartitionIndexRenamed,
+                    "partition-inherited-items-introspected",
+                ),
+            ] {
+                match verdict(kind, 17) {
+                    Verdict::Excludes(reason) => {
+                        assert!(reason.contains(entry), "{kind:?}: {reason}")
+                    }
+                    other => panic!("{kind:?} must exclude, found {other:?}"),
+                }
+            }
+        }
+    }
+
+    mod statement_log {
+        use super::super::logged_statements;
+
+        /// A server log as `log_statement = 'mod'` writes it: a marker
+        /// before and after, two writes in between (one per protocol, the
+        /// first spanning two lines, the second with its parameters), and
+        /// messages that log no statement.
+        const LOG: &str = "\
+2026-01-01 00:00:00.000 UTC [10] LOG:  statement: CREATE TABLE early ()
+2026-01-01 00:00:00.001 UTC [11] LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 1 begins'
+2026-01-01 00:00:00.002 UTC [12] LOG:  statement: CREATE TABLE t (
+\ta integer)
+2026-01-01 00:00:00.003 UTC [12] LOG:  checkpoint starting: time
+2026-01-01 00:00:00.004 UTC [13] LOG:  execute s0: UPDATE t SET a = $1
+2026-01-01 00:00:00.004 UTC [13] DETAIL:  parameters: $1 = '2'
+2026-01-01 00:00:00.005 UTC [14] LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 1 ends'
+2026-01-01 00:00:00.006 UTC [15] LOG:  execute <unnamed>: DELETE FROM t
+";
+
+        #[test]
+        fn the_statements_between_the_markers_are_returned_one_line_each() {
+            assert_eq!(
+                logged_statements(LOG, "'segment 1 begins'", "'segment 1 ends'"),
+                vec![
+                    "2026-01-01 00:00:00.002 UTC [12] LOG:  statement: CREATE TABLE t (",
+                    "2026-01-01 00:00:00.004 UTC [13] LOG:  execute s0: UPDATE t SET a = $1",
+                ]
+            );
+        }
+
+        #[test]
+        fn an_extended_protocol_statement_is_returned() {
+            let log = LOG.replace("'segment 1 ends'", "'later'")
+                + "2026-01-01 00:00:00.007 UTC [16] LOG:  statement: \
+                   COMMENT ON DATABASE postgres IS 'segment 1 ends'\n";
+            let statements = logged_statements(&log, "'segment 1 begins'", "'segment 1 ends'");
+            assert_eq!(
+                statements.last().map(String::as_str),
+                Some("2026-01-01 00:00:00.006 UTC [15] LOG:  execute <unnamed>: DELETE FROM t")
+            );
+        }
+
+        #[test]
+        fn an_empty_segment_returns_no_statement() {
+            let log = "\
+x LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 2 begins'
+x LOG:  checkpoint complete: wrote 3 buffers
+x LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 2 ends'
+";
+            assert_eq!(
+                logged_statements(log, "'segment 2 begins'", "'segment 2 ends'"),
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "no end marker")]
+        fn a_missing_end_marker_panics() {
+            logged_statements(LOG, "'segment 1 begins'", "'segment 9 ends'");
+        }
+
+        #[test]
+        #[should_panic(expected = "no begin marker")]
+        fn a_missing_begin_marker_panics() {
+            logged_statements(LOG, "'segment 9 begins'", "'segment 1 ends'");
+        }
+
+        #[test]
+        #[should_panic(expected = "no end marker")]
+        fn an_end_marker_before_the_begin_marker_is_not_taken() {
+            let log = "\
+x LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 3 ends'
+x LOG:  statement: COMMENT ON DATABASE postgres IS 'segment 3 begins'
+";
+            logged_statements(log, "'segment 3 begins'", "'segment 3 ends'");
+        }
+    }
+
     #[test]
     fn a_nullable_list_left_null_stays_null() {
         let canonical_model = canonical(model());
@@ -505,13 +910,14 @@ mod tests {
 }
 
 #[cfg(feature = "postgres-integration-tests")]
-pub use self::docker::{Server, generate_full};
+pub use self::docker::{EXCLUSIONS, Fixture, Server, generate_diff, generate_full, prepare_source};
 
 #[cfg(feature = "postgres-integration-tests")]
 mod docker {
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use adapter_pg::{PgIntrospector, TokioPostgresDbGateway};
     use pg_schema_core::connection::{
@@ -527,25 +933,124 @@ mod docker {
     use testcontainers::runners::SyncRunner;
     use testcontainers_modules::postgres::Postgres;
 
+    use super::logged_statements;
+
     /// Bound for opening a session against a started container.
     const SESSION_BOUND: Duration = Duration::from_secs(60);
 
     /// Bound for one import, generous for the ~200-table `large` fixture.
     const IMPORT_BOUND: Duration = Duration::from_secs(180);
 
+    /// Bound for a logged statement to reach the container's log.
+    const LOG_BOUND: Duration = Duration::from_secs(30);
+
+    /// A reference fixture (AGENTS.md, `fixtures/`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Fixture {
+        Acme,
+        Medium,
+        RlsHeavy,
+        Large,
+    }
+
+    impl Fixture {
+        fn sql(self) -> &'static str {
+            match self {
+                Fixture::Acme => include_str!("../../../../fixtures/acme.sql"),
+                Fixture::Medium => include_str!("../../../../fixtures/medium.sql"),
+                Fixture::RlsHeavy => include_str!("../../../../fixtures/rls_heavy.sql"),
+                Fixture::Large => include_str!("../../../../fixtures/large.sql"),
+            }
+        }
+    }
+
+    /// A state of a fixture the families exclude, by removing it from the
+    /// source database after the fixture is applied.
+    pub struct Exclusion {
+        pub fixture: Fixture,
+        /// The statements that remove the state from the source database.
+        pub removal: &'static str,
+        /// Why the state breaks the families, citing the entry.
+        pub reason: &'static str,
+        /// The error the script fails with where the state is kept.
+        pub failure_where_kept: &'static str,
+    }
+
+    /// Every excluded state. Each is a dependency held only in expression or
+    /// view text, which the ordering does not see (`docs/decisions.md`,
+    /// `routine-text-dependencies-unordered`): the diff creates a schema's
+    /// routines after its relations, so the user is created before the
+    /// function it calls and the script fails. No warning names this state.
+    pub const EXCLUSIONS: [Exclusion; 4] = [
+        Exclusion {
+            fixture: Fixture::Acme,
+            removal: "DROP VIEW sales.v_customer_revenue; DROP VIEW sales.v_order_totals;",
+            reason: "the view sales.v_order_totals calls the function sales.order_total \
+                     (docs/decisions.md, routine-text-dependencies-unordered); the view \
+                     sales.v_customer_revenue reads it and goes with it",
+            failure_where_kept: "42883: function sales.order_total(bigint, date) does not exist",
+        },
+        Exclusion {
+            fixture: Fixture::Large,
+            removal: "DROP INDEX analytics.session_search_headline_norm_idx;",
+            reason: "the expression index analytics.session_search_headline_norm_idx calls the \
+                     function core.normalize_code, and the diff creates the schema analytics \
+                     before core (docs/decisions.md, routine-text-dependencies-unordered)",
+            failure_where_kept: "42883: function core.normalize_code(text) does not exist",
+        },
+        Exclusion {
+            fixture: Fixture::Large,
+            removal: "DROP INDEX billing.invoice_search_headline_norm_idx;",
+            reason: "the expression index billing.invoice_search_headline_norm_idx calls the \
+                     function core.normalize_code, and the diff creates the schema billing \
+                     before core (docs/decisions.md, routine-text-dependencies-unordered)",
+            failure_where_kept: "42883: function core.normalize_code(text) does not exist",
+        },
+        Exclusion {
+            fixture: Fixture::Large,
+            removal: "DROP INDEX catalog.listing_search_headline_norm_idx;",
+            reason: "the expression index catalog.listing_search_headline_norm_idx calls the \
+                     function core.normalize_code, and the diff creates the schema catalog \
+                     before core (docs/decisions.md, routine-text-dependencies-unordered)",
+            failure_where_kept: "42883: function core.normalize_code(text) does not exist",
+        },
+    ];
+
+    /// Applies `fixture` to the new database `database`, then the removal of
+    /// every exclusion of the fixture except the one at `kept`.
+    pub fn prepare_source(server: &Server, database: &str, fixture: Fixture, kept: Option<usize>) {
+        server.create_database(database);
+        server
+            .execute(database, fixture.sql())
+            .expect("the fixture applies to an empty database");
+        for (index, exclusion) in EXCLUSIONS.iter().enumerate() {
+            if exclusion.fixture == fixture && Some(index) != kept {
+                server
+                    .execute(database, exclusion.removal)
+                    .unwrap_or_else(|error| {
+                        panic!("{fixture:?}: removing an excluded state fails: {error}")
+                    });
+            }
+        }
+    }
+
     /// One disposable `postgres:<major>` container. Every database a family
     /// writes to lives in it and goes with it (docs/standards/TESTING.md,
-    /// destructive scenarios only on disposable databases).
+    /// destructive scenarios only on disposable databases). Its server logs
+    /// every write (module doc, The statement log).
     pub struct Server {
         host: String,
         port: u16,
-        _container: testcontainers::Container<Postgres>,
+        container: testcontainers::Container<Postgres>,
+        /// The number of the next [`Server::writes_during`] segment.
+        segments: Cell<u32>,
     }
 
     impl Server {
         pub fn start(major: &str) -> Self {
             let container = Postgres::default()
                 .with_tag(major)
+                .with_cmd(["-c", "fsync=off", "-c", "log_statement=mod"])
                 .start()
                 .expect("start the disposable postgres container");
             let host = container.get_host().unwrap().to_string();
@@ -553,7 +1058,8 @@ mod docker {
             Self {
                 host,
                 port,
-                _container: container,
+                container,
+                segments: Cell::new(0),
             }
         }
 
@@ -569,24 +1075,89 @@ mod docker {
         pub fn execute(&self, database: &str, sql: &str) -> Result<(), String> {
             let runtime = runtime();
             runtime.block_on(async {
-                let (client, connection) = tokio_postgres::Config::new()
-                    .host(&self.host)
-                    .port(self.port)
-                    .user("postgres")
-                    .password("postgres")
-                    .dbname(database)
-                    .connect(tokio_postgres::NoTls)
+                self.connect(database)
                     .await
-                    .expect("connect to the disposable container");
-                tokio::spawn(connection);
-                client
                     .batch_execute(sql)
                     .await
-                    .map_err(|error| match error.as_db_error() {
-                        Some(db) => format!("{}: {}", db.code().code(), db.message()),
-                        None => error.to_string(),
-                    })
+                    .map_err(server_error)
             })
+        }
+
+        /// Runs the one statement `statement` on `database` through the
+        /// extended query protocol, the protocol the introspection queries
+        /// use. The error carries the SQLSTATE and the server's message.
+        pub fn execute_extended(&self, database: &str, statement: &str) -> Result<(), String> {
+            let runtime = runtime();
+            runtime.block_on(async {
+                self.connect(database)
+                    .await
+                    .execute(statement, &[])
+                    .await
+                    .map(drop)
+                    .map_err(server_error)
+            })
+        }
+
+        /// Runs `body`, then returns the line that logs each write the
+        /// server logged while it ran, in log order. The segment is bounded
+        /// by two marker statements on the database `postgres`, each a
+        /// comment on that database, which the server logs as writes of its
+        /// own; neither is returned.
+        pub fn writes_during<T>(&self, body: impl FnOnce() -> T) -> (T, Vec<String>) {
+            let segment = self.segments.get();
+            self.segments.set(segment + 1);
+            let begin = format!("'ddl-harness segment {segment} begins'");
+            let end = format!("'ddl-harness segment {segment} ends'");
+            self.mark(&begin);
+            let value = body();
+            self.mark(&end);
+            let log = self.log_through(&end);
+            (value, logged_statements(&log, &begin, &end))
+        }
+
+        fn mark(&self, marker: &str) {
+            self.execute(
+                "postgres",
+                &format!("COMMENT ON DATABASE postgres IS {marker}"),
+            )
+            .expect("log a segment marker");
+        }
+
+        /// The container's log once it holds `marker`: a statement's log
+        /// line is written by the time the statement completes, but reaches
+        /// the container's log stream asynchronously.
+        fn log_through(&self, marker: &str) -> String {
+            let started = Instant::now();
+            loop {
+                let log = String::from_utf8(
+                    self.container
+                        .stderr_to_vec()
+                        .expect("read the container's log"),
+                )
+                .expect("the server logs UTF-8");
+                if log.contains(marker) {
+                    return log;
+                }
+                assert!(
+                    started.elapsed() < LOG_BOUND,
+                    "the server log never recorded the marker {marker}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        async fn connect(&self, database: &str) -> tokio_postgres::Client {
+            let (client, connection) = tokio_postgres::Config::new()
+                .host(&self.host)
+                .port(self.port)
+                .user("postgres")
+                .password("postgres")
+                .dbname(database)
+                .connect(tokio_postgres::NoTls)
+                .await
+                .expect("connect to the disposable container");
+            tokio::spawn(connection);
+            client
         }
 
         /// The schemas the application's schema listing offers in
@@ -595,17 +1166,8 @@ mod docker {
         fn selectable_schemas(&self, database: &str) -> Vec<ObjectName> {
             let runtime = runtime();
             runtime.block_on(async {
-                let (client, connection) = tokio_postgres::Config::new()
-                    .host(&self.host)
-                    .port(self.port)
-                    .user("postgres")
-                    .password("postgres")
-                    .dbname(database)
-                    .connect(tokio_postgres::NoTls)
+                self.connect(database)
                     .await
-                    .expect("connect to the disposable container");
-                tokio::spawn(connection);
-                client
                     .query(
                         "SELECT nspname FROM pg_namespace \
                          WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' \
@@ -676,15 +1238,52 @@ mod docker {
             .expect("build a throwaway runtime for one control statement")
     }
 
+    fn server_error(error: tokio_postgres::Error) -> String {
+        match error.as_db_error() {
+            Some(db) => format!("{}: {}", db.code().code(), db.message()),
+            None => error.to_string(),
+        }
+    }
+
     /// The full generation of a model (`specs/ddl-generation/spec.md`, Diff
     /// computation: "full generation is the diff between an empty state and
-    /// the model"): diff from the empty model, order, then assemble the
-    /// script with its warnings. An unbreakable cycle fails the test, naming
-    /// it.
+    /// the model").
     pub fn generate_full(schemas: &[SchemaModel], extensions: &[Extension]) -> GenerationResult {
-        let changes = diff(&[], &[], schemas, extensions);
-        let ordered = order(changes, &[], &[], schemas, extensions)
-            .unwrap_or_else(|error| panic!("the full generation must order: {:?}", error.cycle()));
-        assemble(&ordered, Vec::new(), &[], &[], schemas, extensions)
+        generate_diff(&[], &[], schemas, extensions)
+    }
+
+    /// The generation from the base model to the target model
+    /// (`specs/ddl-generation/spec.md`, Diff computation: "the diff script
+    /// is the diff between the introspected database model … and the
+    /// loaded model"): diff, order, then assemble the script with its
+    /// warnings. An unbreakable cycle fails the test, naming it.
+    pub fn generate_diff(
+        base_schemas: &[SchemaModel],
+        base_extensions: &[Extension],
+        target_schemas: &[SchemaModel],
+        target_extensions: &[Extension],
+    ) -> GenerationResult {
+        let changes = diff(
+            base_schemas,
+            base_extensions,
+            target_schemas,
+            target_extensions,
+        );
+        let ordered = order(
+            changes,
+            base_schemas,
+            base_extensions,
+            target_schemas,
+            target_extensions,
+        )
+        .unwrap_or_else(|error| panic!("the generation must order: {:?}", error.cycle()));
+        assemble(
+            &ordered,
+            Vec::new(),
+            base_schemas,
+            base_extensions,
+            target_schemas,
+            target_extensions,
+        )
     }
 }

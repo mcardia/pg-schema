@@ -1,0 +1,252 @@
+//! The ADR-009 idempotence family (`specs/ddl-generation/tasks.md` task 18;
+//! `docs/adr/adr-009-diff-ddl-engine-own.md`, Follow-ups: "the diff of a
+//! just-synced pair must be empty"; `specs/ddl-generation/spec.md`,
+//! Acceptance criteria 5 and 9; `specs/ddl-generation/plan.md`, Test
+//! strategy: "apply diff → diff again → empty script", and the cross-cutting
+//! "model never mutated; no DB writes ever (statement log inspection in
+//! integration runs)").
+//!
+//! For each reference fixture (AGENTS.md, `fixtures/`) on each supported
+//! major, in one disposable `postgres:<major>` container:
+//!
+//! 1. the fixture is applied to the database `source`, then the removals of
+//!    its excluded states (`ddl_harness::EXCLUSIONS`), and `source` is
+//!    imported through the real FR-002 pipeline: the model;
+//! 2. the diff flow runs against the empty database `synced`: its import,
+//!    then the diff script from that import to the model
+//!    (`ddl_harness::generate_diff`). A warning whose state breaks the
+//!    sync (`ddl_harness::verdict`) fails the test, naming the state; the
+//!    script must apply to `synced` without error;
+//! 3. the diff flow runs again against `synced`, now just synced: the change
+//!    set, the script and its warnings must all be empty (criterion 5).
+//!
+//! Each diff flow is a generation run, and criterion 9 is asserted on each:
+//! the model (and the base model it is diffed from) compares equal, field
+//! for field, before and after the run, and the server's statement log,
+//! which the harness container keeps at `log_statement = 'mod'`
+//! (`Server::writes_during`), records no write while the run's read-only
+//! introspection and pure generation execute. `a_write_during_a_segment_is_reported`
+//! is the statement log's positive control: a write in either protocol is
+//! reported, a read is not, so the empty result of a run is not vacuous.
+//! The generation reads both models through shared borrows and core's model
+//! has no interior mutability, so the model-equality checks are a tripwire
+//! for interior mutability introduced in the future.
+//!
+//! A full generation (`ddl_harness::generate_full`) contacts no database,
+//! and no container is needed to show it: it takes models only and holds no
+//! database handle, and core's dependency set has no database client. The
+//! pure-core guard (docs/standards/TESTING.md, Standing rules) is what keeps
+//! tokio, and with it any Rust PostgreSQL client, out of core.
+//!
+//! The base of the first diff is the model of an empty database, which holds
+//! only the server's stock objects: the diff creates every entity of the
+//! model, as a full generation does, and alters what the stock objects hold
+//! differently. The exclusions are the round-trip family's, for the same
+//! reason: each breaks the script that creates the model.
+//! `an_excluded_state_still_breaks_the_sync_where_it_is_kept` keeps each one,
+//! every other exclusion applied, and asserts the first diff's script still
+//! fails with the error the reason names, so an exclusion that is no longer
+//! needed fails the family instead of hiding coverage. The deferrals no
+//! fixture holds are listed in the round-trip family's module doc and raise
+//! their warning here too.
+//!
+//! Gated behind the `postgres-integration-tests` feature like every sibling
+//! integration file, except the hermetic tests of the shared harness. Select
+//! the family by its binary:
+//!
+//! ```sh
+//! cargo nextest run -p adapter-pg --features postgres-integration-tests \
+//!     -E 'binary(ddl_idempotence_integration)'
+//! ```
+
+#[allow(dead_code, unused_imports)] // each family binary uses its own part of the shared harness
+mod ddl_harness;
+
+#[cfg(feature = "postgres-integration-tests")]
+mod docker_gated {
+    use pg_schema_core::ddl::{GenerationResult, diff};
+    use pg_schema_core::reverse_engineering::ImportOutcome;
+    use rstest::rstest;
+
+    use super::ddl_harness::{
+        EXCLUSIONS, Fixture, Server, generate_diff, prepare_source, unexcluded,
+    };
+
+    /// One diff flow (`specs/ddl-generation/spec.md`, Diff computation):
+    /// `database` is imported read-only, then the diff script from that
+    /// import to `model` is generated. Asserts criterion 9 over the run: no
+    /// write is logged while it executes, and neither model it reads
+    /// changes.
+    fn diff_flow(
+        server: &Server,
+        database: &str,
+        model: &ImportOutcome,
+        context: &str,
+    ) -> (ImportOutcome, GenerationResult) {
+        let model_before = model.clone();
+        let ((base, base_before, result), writes) = server.writes_during(|| {
+            let base = server.import(database);
+            let base_before = base.clone();
+            let result = generate_diff(
+                base.schemas(),
+                base.extensions(),
+                model.schemas(),
+                model.extensions(),
+            );
+            (base, base_before, result)
+        });
+        assert!(
+            writes.is_empty(),
+            "{context}: the diff flow wrote to the database: {writes:#?}"
+        );
+        assert!(
+            *model == model_before,
+            "{context}: the generation mutated the model"
+        );
+        assert!(
+            base == base_before,
+            "{context}: the generation mutated the base model"
+        );
+        (base, result)
+    }
+
+    #[rstest]
+    fn a_just_synced_databases_diff_against_its_model_is_empty(
+        #[values(14, 15, 16, 17)] major: u32,
+        #[values(Fixture::Acme, Fixture::Medium, Fixture::RlsHeavy, Fixture::Large)]
+        fixture: Fixture,
+    ) {
+        let server = Server::start(&major.to_string());
+        prepare_source(&server, "source", fixture, None);
+        let model = server.import("source");
+        assert!(
+            model
+                .schemas()
+                .iter()
+                .any(|schema| !schema.tables().is_empty()),
+            "PG {major} {fixture:?}: the model must hold tables, not be vacuous"
+        );
+
+        server.create_database("synced");
+        let (_, sync) = diff_flow(
+            &server,
+            "synced",
+            &model,
+            &format!("PG {major} {fixture:?}, first diff"),
+        );
+        let unexcluded = unexcluded(sync.warnings(), major);
+        assert!(
+            unexcluded.is_empty(),
+            "PG {major} {fixture:?}: the script names states the sync cannot hold; \
+             exclude each explicitly: {unexcluded:#?}"
+        );
+        assert!(
+            !sync.is_empty(),
+            "PG {major} {fixture:?}: the first diff must create the model"
+        );
+        if let Err(error) = server.execute("synced", sync.script()) {
+            panic!("PG {major} {fixture:?}: the diff script fails on its database: {error}");
+        }
+
+        let (synced, again) = diff_flow(
+            &server,
+            "synced",
+            &model,
+            &format!("PG {major} {fixture:?}, second diff"),
+        );
+        let changes = diff(
+            synced.schemas(),
+            synced.extensions(),
+            model.schemas(),
+            model.extensions(),
+        );
+        assert!(
+            changes.is_empty(),
+            "PG {major} {fixture:?}: the just-synced pair must diff empty: {:#?}",
+            changes.changes()
+        );
+        assert_eq!(
+            again.script(),
+            "",
+            "PG {major} {fixture:?}: the just-synced pair's script must be empty"
+        );
+        assert_eq!(
+            again.warnings(),
+            &[],
+            "PG {major} {fixture:?}: the just-synced pair's script must carry no warning"
+        );
+        eprintln!(
+            "PG {major} {fixture:?}: first diff {} statements, {} warnings; second diff empty",
+            sync.script().matches(";\n").count(),
+            sync.warnings().len(),
+        );
+    }
+
+    /// Every entry of `EXCLUSIONS`, each kept in turn in a source database
+    /// of its own, every other exclusion of its fixture applied.
+    #[rstest]
+    fn an_excluded_state_still_breaks_the_sync_where_it_is_kept(
+        #[values(14, 15, 16, 17)] major: u32,
+    ) {
+        let server = Server::start(&major.to_string());
+        for (kept, exclusion) in EXCLUSIONS.iter().enumerate() {
+            let source_database = format!("source_{kept}");
+            let synced_database = format!("synced_{kept}");
+            prepare_source(&server, &source_database, exclusion.fixture, Some(kept));
+            let model = server.import(&source_database);
+            server.create_database(&synced_database);
+            let (_, sync) = diff_flow(
+                &server,
+                &synced_database,
+                &model,
+                &format!("PG {major} {:?}, exclusion {kept} kept", exclusion.fixture),
+            );
+            assert_eq!(
+                server.execute(&synced_database, sync.script()),
+                Err(exclusion.failure_where_kept.to_string()),
+                "PG {major} {:?}: kept, the excluded state must still break the script; \
+                 once it no longer does, drop the exclusion ({})",
+                exclusion.fixture,
+                exclusion.reason
+            );
+        }
+    }
+
+    #[rstest]
+    fn a_write_during_a_segment_is_reported(#[values(14, 15, 16, 17)] major: u32) {
+        let server = Server::start(&major.to_string());
+        server.create_database("probe");
+
+        let ((), writes) = server.writes_during(|| {
+            server
+                .execute("probe", "CREATE TABLE probe_rows (a integer)")
+                .unwrap();
+            server
+                .execute("probe", "INSERT INTO probe_rows VALUES (1)")
+                .unwrap();
+            server
+                .execute_extended("probe", "UPDATE probe_rows SET a = 2")
+                .unwrap();
+        });
+        assert_eq!(writes.len(), 3, "PG {major}: {writes:#?}");
+        for (write, statement) in writes.iter().zip([
+            "CREATE TABLE probe_rows (a integer)",
+            "INSERT INTO probe_rows VALUES (1)",
+            "UPDATE probe_rows SET a = 2",
+        ]) {
+            assert!(write.contains(statement), "PG {major}: {write}");
+        }
+
+        let ((), reads) = server.writes_during(|| {
+            server.execute("probe", "SELECT a FROM probe_rows").unwrap();
+            server
+                .execute_extended("probe", "SELECT a FROM probe_rows")
+                .unwrap();
+        });
+        assert_eq!(
+            reads,
+            Vec::<String>::new(),
+            "PG {major}: a read is no write"
+        );
+    }
+}
