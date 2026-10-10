@@ -17,7 +17,7 @@ Execute in order. Each task is one commit / one red-green-refactor cycle.
 - [x] 8. Core ordering: topological sort over the cross-reference graph
 - [x] 9. Core ordering: cycle-breaking (deferred closing statements) + unresolvable-conflict diagnostic
 - [x] 10. Core emitters (CREATE): schemas, tables, columns
-- [ ] 11. Core emitters (CREATE): constraints, indexes
+- [x] 11. Core emitters (CREATE): constraints, indexes
 - [ ] 12. Core emitters (CREATE): views, materialized views, functions, procedures, triggers
 - [ ] 13. Core emitters (CREATE): sequences, enums, domains, composites, extensions, partitions, RLS policies
 - [ ] 14. Core emitters: ALTER/DROP forms for diff scripts
