@@ -12,22 +12,43 @@ use crate::model::{
     ConstraintKind, DataType, EntityId, Extension, Index, ObjectName, Reference, SchemaModel, Table,
 };
 
-/// Changes whose dependencies form a cycle, so no order applies them all
-/// (C4 `OrderingError`).
+/// Changes whose dependencies form a cycle no deferred closing statement
+/// breaks, so no order applies them all (C4 `OrderingError`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{} changes cannot be ordered: their dependencies form a cycle", unordered.len())]
+#[error("{} changes cannot be ordered: their dependencies form a cycle", cycle.len())]
 pub struct OrderingError {
-    unordered: Vec<EntityIdentity>,
+    cycle: Vec<EntityIdentity>,
 }
 
 impl OrderingError {
-    /// The identities of the changes left unordered — the members of every
-    /// cycle and every change that waits on one — in the change set's
-    /// order. Breaking the cycles that a deferred statement can break, and
-    /// narrowing this list to the entities of the conflict itself, are
-    /// task 9's.
-    pub fn unordered(&self) -> &[EntityIdentity] {
-        &self.unordered
+    /// The identities of the changes of every cycle left ([`order`],
+    /// Errors), in the change set's order; a change that only waits on a
+    /// cycle is not among them.
+    pub fn cycle(&self) -> &[EntityIdentity] {
+        &self.cycle
+    }
+}
+
+/// A change emitted as two statements: its opening at its own position in
+/// [`ChangeSet::changes`] and its closing later ([`order`], Deferral).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredClosing {
+    change: usize,
+    after: usize,
+}
+
+impl DeferredClosing {
+    /// The position of the deferred change in [`ChangeSet::changes`].
+    pub fn change(&self) -> usize {
+        self.change
+    }
+
+    /// The position of the change its closing runs right after, at or
+    /// after [`DeferredClosing::change`] — never before what the closing
+    /// needs, never after what needs it. Closings after one change run in
+    /// [`ChangeSet::deferred_closings`]' order.
+    pub fn after(&self) -> usize {
+        self.after
     }
 }
 
@@ -35,7 +56,8 @@ impl OrderingError {
 /// so that applying them in turn never needs an object before it exists
 /// nor drops one something still uses (spec.md, Dependency-safe ordering).
 /// The result holds the same changes and the same warnings; only the
-/// order of the changes moves.
+/// order of the changes moves, and the closings it defers are listed in
+/// [`ChangeSet::deferred_closings`].
 ///
 /// The models are the input because a change carries only an identity:
 /// what an entity references is read from the target model for a create
@@ -127,21 +149,59 @@ impl OrderingError {
 /// dependency list for a routine to supply the missing edges
 /// (`docs/decisions.md`, `routine-text-dependencies-unordered`).
 ///
-/// An owned sequence's `OWNED BY` names its column, which the sequence
-/// precedes, so it is a closing statement that follows that column, as
-/// `ALTER TABLE … ADD CONSTRAINT` is (spec.md, Dependency-safe ordering;
-/// tasks 9 and 13). Dropping a column or table already drops the sequences
-/// it owns; whether the sequence's own drop is then rendered is task 14's.
+/// A sequence also needs, in the model that holds it, the column its
+/// `ownedBy` names, which needs the sequence in turn: `OWNED BY` is the
+/// sequence's closing statement (Deferral). An altered sequence therefore
+/// takes its new owner before the drop of the column it was owned by, which
+/// would otherwise drop it. A dropped sequence's base ownership adds no
+/// edge: dropping a column or table already drops the sequences it owns,
+/// and whether the sequence's own drop is then rendered is task 14's.
 ///
-/// Errors: a cycle among these edges — mutually reading views in a
-/// hand-edited model; an alter that must both precede the drop of what it
-/// read and follow the create of what replaces it under the same name; or
-/// an alter that must follow the alter of a column, key, routine, or view
-/// its target reads while preceding the drop of a reader of that same
-/// entity, which its base read, as a view altered to read `t` in place of a
-/// dropped view that read `t.c`, beside `t.c` retyped — is an
-/// [`OrderingError`] naming every change left unordered; a partial order
-/// is never returned.
+/// Deferral (`specs/ddl-generation/spec.md`, Dependency-safe ordering:
+/// cycles are broken by deferring the closing statement). Every
+/// constraint, index, trigger, policy, and column is already its own
+/// change, so a cycle of mutual foreign keys never forms: each key and
+/// each foreign key follows both tables. Where the edges above do form a
+/// cycle, every view and sequence change in it is emitted as two
+/// statements: an opening at its own position and a closing that runs
+/// later ([`ChangeSet::deferred_closings`]). What a view reads — its
+/// `dependencies` and their columns — and the column a sequence is owned
+/// by are, on the target side, needs of the closing; on the base side, what
+/// a view read is released at its opening and an altered sequence's owning
+/// column at its closing. Every other need is the opening's on the target
+/// side and the closing's on the base side. Readers of a view
+/// follow its closing; users of its row type and of a sequence follow its
+/// opening, and a reader's drop precedes the opening of an alter of what it
+/// read. A drop
+/// frees its names at its closing, a rename at its opening, and a creator
+/// takes its names at its opening. Per operation,
+/// the statements are task 12–14's to render, as `pg_dump` breaks view
+/// cycles:
+/// - a view's opening creates it, or replaces its query, with a query that
+///   reads nothing and yields its columns as typed placeholders; its
+///   closing gives the target query, or, for a drop, drops it. An alter
+///   that retypes, renames, drops or reorders the view's columns has no
+///   in-place opening, since `CREATE OR REPLACE VIEW` can do none of
+///   those; task 14 renders such an opening in the alter's
+///   rebuild-with-warning form;
+/// - a sequence's opening creates or alters it without `OWNED BY`; its
+///   closing sets `OWNED BY`.
+///
+/// The cycles are found again after each round of deferral, until none
+/// remains or every view and sequence in one is already deferred. Then
+/// each deferral is undone in turn, by position, wherever the changes still
+/// order without it, so every deferral left breaks a cycle — not
+/// necessarily with the fewest deferrals. This breaks the false cycles of
+/// the column superset above — a view reading a table one of whose columns
+/// is typed by the view's row type — and the cycles of a view altered to
+/// stop reading a dropped relation while it follows a column it reads
+/// that is retyped, or a new relation that takes the dropped one's name.
+///
+/// Errors: a cycle no deferral breaks — mutually reading views in a
+/// hand-edited model, or a materialized view, which has no `OR REPLACE`
+/// form, reading a table one of whose columns is typed by its row type —
+/// is an [`OrderingError`] naming the changes of every such cycle and no
+/// change that only waits on one; a partial order is never returned.
 pub fn order(
     changes: ChangeSet,
     base_schemas: &[SchemaModel],
@@ -152,34 +212,150 @@ pub fn order(
     let renames = Renames::of(changes.changes());
     let base = Side::of(base_schemas, base_extensions, &renames);
     let target = Side::of(target_schemas, target_extensions, &Renames::default());
-    let edges = edges(changes.changes(), &base, &target);
-    match topological(changes.changes().len(), &edges) {
-        Ok(positions) => Ok(changes.reordered(&positions)),
-        Err(left) => Err(OrderingError {
-            unordered: left
-                .into_iter()
-                .map(|position| changes.changes()[position].identity().clone())
-                .collect(),
-        }),
+    let dependencies = dependencies(changes.changes(), &base, &target);
+    let (positions, closings) = sequence(changes.changes(), &dependencies)?;
+    Ok(changes.reordered(&positions, closings))
+}
+
+/// The change positions in order and their deferred closings, deferring
+/// round by round ([`order`], Deferral).
+fn sequence(
+    changes: &[Change],
+    dependencies: &[Dependency],
+) -> Result<(Vec<usize>, Vec<DeferredClosing>), OrderingError> {
+    let mut deferred = vec![false; changes.len()];
+    let mut nodes = loop {
+        let edges = edges(dependencies, &deferred);
+        let left = match topological(&deferred, &edges) {
+            Ok(nodes) => break nodes,
+            Err(left) => left,
+        };
+        let cycle = cyclic(&left, &edges);
+        let mut deferring = false;
+        for &position in &cycle {
+            let kind = changes[position].identity().kind();
+            if matches!(kind, EntityKind::View | EntityKind::Sequence) && !deferred[position] {
+                deferred[position] = true;
+                deferring = true;
+            }
+        }
+        if !deferring {
+            return Err(OrderingError {
+                cycle: cycle
+                    .into_iter()
+                    .map(|position| changes[position].identity().clone())
+                    .collect(),
+            });
+        }
+    };
+    for position in 0..changes.len() {
+        if !deferred[position] {
+            continue;
+        }
+        deferred[position] = false;
+        match topological(&deferred, &edges(dependencies, &deferred)) {
+            Ok(fewer) => nodes = fewer,
+            Err(_) => deferred[position] = true,
+        }
+    }
+    Ok(emission(&nodes))
+}
+
+/// One of the two statements of a deferred change ([`order`], Deferral).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Opening,
+    Closing,
+}
+
+/// A statement of a change: its position and part.
+type Statement = (usize, Part);
+
+/// `(before, after)`: the first statement must run before the second.
+type Dependency = (Statement, Statement);
+
+/// The graph node of a statement: `2 × position` for the opening, and for
+/// a deferred change's closing the node after it; a change not deferred
+/// is one node.
+fn node(deferred: &[bool], (position, part): Statement) -> usize {
+    if part == Part::Closing && deferred[position] {
+        2 * position + 1
+    } else {
+        2 * position
     }
 }
 
-/// Kahn's algorithm over `count` changes, the earliest ready change first.
-/// `Err` holds the positions no order reaches, ascending.
-fn topological(count: usize, edges: &HashSet<(usize, usize)>) -> Result<Vec<usize>, Vec<usize>> {
+/// Every `(before, after)` pair of graph nodes ([`node`]) under the
+/// `deferred` changes: each dependency, and each deferred change's opening
+/// before its closing.
+fn edges(dependencies: &[Dependency], deferred: &[bool]) -> HashSet<(usize, usize)> {
+    let split = deferred
+        .iter()
+        .enumerate()
+        .filter(|&(_, &split)| split)
+        .map(|(position, _)| ((position, Part::Opening), (position, Part::Closing)));
+    dependencies
+        .iter()
+        .copied()
+        .chain(split)
+        .map(|(before, after)| (node(deferred, before), node(deferred, after)))
+        .filter(|(before, after)| before != after)
+        .collect()
+}
+
+/// Whether a need is read by a deferred change's closing ([`order`],
+/// Deferral): a view's `dependencies` and their columns, a sequence's
+/// owning column.
+fn read_by_closing(lookup: Lookup) -> bool {
+    matches!(lookup, Lookup::Relation | Lookup::Columns | Lookup::Column)
+}
+
+/// The positions of the changes in the order of `nodes`, and each
+/// deferred closing after the change it follows.
+fn emission(nodes: &[usize]) -> (Vec<usize>, Vec<DeferredClosing>) {
+    let mut positions = Vec::new();
+    let mut emitted_at = HashMap::new();
+    let mut closings = Vec::new();
+    for &node in nodes {
+        let position = node / 2;
+        if node % 2 == 0 {
+            emitted_at.insert(position, positions.len());
+            positions.push(position);
+        } else {
+            closings.push(DeferredClosing {
+                change: emitted_at[&position],
+                after: positions.len() - 1,
+            });
+        }
+    }
+    (positions, closings)
+}
+
+/// Kahn's algorithm over the nodes of the changes ([`node`]), the earliest
+/// ready node first. `Err` holds the nodes no order reaches.
+fn topological(
+    deferred: &[bool],
+    edges: &HashSet<(usize, usize)>,
+) -> Result<Vec<usize>, Vec<usize>> {
+    let count = 2 * deferred.len();
+    let live: Vec<usize> = (0..count)
+        .filter(|&node| node % 2 == 0 || deferred[node / 2])
+        .collect();
     let mut successors = vec![Vec::new(); count];
     let mut waiting = vec![0usize; count];
     for &(before, after) in edges {
         successors[before].push(after);
         waiting[after] += 1;
     }
-    let mut ready: BinaryHeap<Reverse<usize>> = (0..count)
-        .filter(|&position| waiting[position] == 0)
+    let mut ready: BinaryHeap<Reverse<usize>> = live
+        .iter()
+        .copied()
+        .filter(|&node| waiting[node] == 0)
         .map(Reverse)
         .collect();
-    let mut positions = Vec::with_capacity(count);
+    let mut nodes = Vec::with_capacity(live.len());
     while let Some(Reverse(next)) = ready.pop() {
-        positions.push(next);
+        nodes.push(next);
         for &after in &successors[next] {
             waiting[after] -= 1;
             if waiting[after] == 0 {
@@ -187,17 +363,77 @@ fn topological(count: usize, edges: &HashSet<(usize, usize)>) -> Result<Vec<usiz
             }
         }
     }
-    if positions.len() == count {
-        Ok(positions)
+    if nodes.len() == live.len() {
+        Ok(nodes)
     } else {
-        Err((0..count)
-            .filter(|&position| waiting[position] > 0)
-            .collect())
+        Err(live.into_iter().filter(|&node| waiting[node] > 0).collect())
     }
 }
 
-/// Every `(before, after)` pair of change positions ([`order`], Edges).
-fn edges(changes: &[Change], base: &Side, target: &Side) -> HashSet<(usize, usize)> {
+/// The positions, ascending, of the changes with a node in a cycle among
+/// the `left` nodes: Kosaraju's strongly connected components of the
+/// subgraph, those of more than one node. A node only waiting on a cycle
+/// is in none.
+fn cyclic(left: &[usize], edges: &HashSet<(usize, usize)>) -> Vec<usize> {
+    let inside: HashSet<usize> = left.iter().copied().collect();
+    let mut forward: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut backward: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(before, after) in edges {
+        if inside.contains(&before) && inside.contains(&after) {
+            forward.entry(before).or_default().push(after);
+            backward.entry(after).or_default().push(before);
+        }
+    }
+    let no_successors = Vec::new();
+    let mut visited = HashSet::new();
+    let mut finished = Vec::with_capacity(left.len());
+    for &start in left {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut stack = vec![(start, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let (node, next) = *top;
+            let successors = forward.get(&node).unwrap_or(&no_successors);
+            if let Some(&successor) = successors.get(next) {
+                top.1 += 1;
+                if visited.insert(successor) {
+                    stack.push((successor, 0));
+                }
+            } else {
+                finished.push(node);
+                stack.pop();
+            }
+        }
+    }
+    let mut assigned = HashSet::new();
+    let mut positions = Vec::new();
+    for &root in finished.iter().rev() {
+        if !assigned.insert(root) {
+            continue;
+        }
+        let mut component = vec![root];
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for &predecessor in backward.get(&node).unwrap_or(&no_successors) {
+                if assigned.insert(predecessor) {
+                    component.push(predecessor);
+                    stack.push(predecessor);
+                }
+            }
+        }
+        if component.len() > 1 {
+            positions.extend(component.into_iter().map(|node| node / 2));
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+/// Every `(before, after)` pair of change statements ([`order`], Edges and
+/// Deferral), whichever changes are deferred.
+fn dependencies(changes: &[Change], base: &Side, target: &Side) -> Vec<Dependency> {
     let targets: Vec<Vec<usize>> = changes
         .iter()
         .map(|change| match change.op() {
@@ -236,17 +472,23 @@ fn edges(changes: &[Change], base: &Side, target: &Side) -> HashSet<(usize, usiz
             }
         }
     }
-    let mut edges = HashSet::new();
-    let mut add = |before: usize, after: usize| {
-        if before != after {
-            edges.insert((before, after));
-        }
-    };
+    let mut dependencies = Vec::new();
+    let mut add = |before: Statement, after: Statement| dependencies.push((before, after));
     for (position, entities) in targets.iter().enumerate() {
         for &entity in entities {
-            for &needed in &target.needs[entity] {
+            for &(needed, lookup) in &target.needs[entity] {
+                let provided = if lookup == Lookup::Relation {
+                    Part::Closing
+                } else {
+                    Part::Opening
+                };
+                let needing = if read_by_closing(lookup) {
+                    Part::Closing
+                } else {
+                    Part::Opening
+                };
                 for &provider in &made[needed] {
-                    add(provider, position);
+                    add((provider, provided), (position, needing));
                 }
             }
         }
@@ -254,13 +496,20 @@ fn edges(changes: &[Change], base: &Side, target: &Side) -> HashSet<(usize, usiz
     for (position, entities) in bases.iter().enumerate() {
         let dropping = changes[position].op() == ChangeOp::Drop;
         for &entity in entities {
-            for &needed in &base.needs[entity] {
+            for &(needed, lookup) in &base.needs[entity] {
+                if lookup == Lookup::Column && dropping {
+                    continue;
+                }
+                let releasing = match lookup {
+                    Lookup::Relation | Lookup::Columns => Part::Opening,
+                    _ => Part::Closing,
+                };
                 for &provider in &dropped[needed] {
-                    add(position, provider);
+                    add((position, releasing), (provider, Part::Closing));
                 }
                 if dropping {
                     for &provider in &reshaped[needed] {
-                        add(position, provider);
+                        add((position, releasing), (provider, Part::Opening));
                     }
                 }
             }
@@ -275,15 +524,19 @@ fn edges(changes: &[Change], base: &Side, target: &Side) -> HashSet<(usize, usiz
         }
     }
     for (position, entities) in bases.iter().enumerate() {
+        let freeing = match changes[position].op() {
+            ChangeOp::Drop => Part::Closing,
+            ChangeOp::Create | ChangeOp::Alter => Part::Opening,
+        };
         for &entity in entities {
             for catalog_name in &base.entities[entity].names {
                 for &taker in takers.get(catalog_name).into_iter().flatten() {
-                    add(position, taker);
+                    add((position, freeing), (taker, Part::Opening));
                 }
             }
         }
     }
-    edges
+    dependencies
 }
 
 /// Whether an alter of an entity of `kind` can change what a reader of it
@@ -340,6 +593,8 @@ enum Lookup {
     Relation,
     /// Every column of a table, by `schema.table`.
     Columns,
+    /// One column, by `schema.table.column`.
+    Column,
     /// Every primary key, unique constraint, and unique index of a table,
     /// by `schema.table`.
     Key,
@@ -508,10 +763,11 @@ impl Renames {
     }
 }
 
-/// One model's entities, what each needs, and where each is addressed.
+/// One model's entities, what each needs and by which lookup, and where
+/// each is addressed.
 struct Side {
     entities: Vec<Entity>,
-    needs: Vec<Vec<usize>>,
+    needs: Vec<Vec<(usize, Lookup)>>,
     addresses: HashMap<Address, Vec<usize>>,
 }
 
@@ -546,7 +802,10 @@ impl Side {
                 entity
                     .needs
                     .iter()
-                    .flat_map(|need| providers.get(need).into_iter().flatten().copied())
+                    .flat_map(|need| {
+                        let providers = providers.get(need).into_iter().flatten();
+                        providers.map(move |&provider| (provider, need.0))
+                    })
                     .collect()
             })
             .collect();
@@ -612,7 +871,9 @@ fn collect_schema(entities: &mut Vec<Entity>, schema: &SchemaModel, renames: &Re
         let entity =
             member(EntityKind::Sequence, sequence.name(), sequence.id()).named(Catalog::Class);
         entities.push(match sequence.owned_by() {
-            Some(owner) => entity.provides(Lookup::Owned, owner.qualified_name()),
+            Some(owner) => entity
+                .provides(Lookup::Owned, owner.qualified_name())
+                .needs(Lookup::Column, owner.qualified_name()),
             None => entity,
         });
     }
@@ -715,13 +976,12 @@ fn collect_table_members(
             .needs(Lookup::Extension, "")
     };
     for column in table.columns() {
+        let column_name = format!("{qualified}.{}", column.name().as_str());
         entities.push(
             member(EntityKind::Column, column.name(), column.id())
                 .provides(Lookup::Columns, qualified)
-                .needs(
-                    Lookup::Owned,
-                    format!("{qualified}.{}", column.name().as_str()),
-                )
+                .provides(Lookup::Column, column_name.clone())
+                .needs(Lookup::Owned, column_name)
                 .needs_types([column.data_type()]),
         );
     }
@@ -1156,20 +1416,23 @@ mod tests {
         )
     }
 
-    /// `"<op> <kind> <schema>.[<table>.]<name>"`.
-    fn label(change: &Change) -> String {
-        let identity = change.identity();
+    /// `"<kind> <schema>.[<table>.]<name>"`.
+    fn identity_label(identity: &EntityIdentity) -> String {
         let table = identity
             .parent_table()
             .map(|table| format!("{}.", table.as_str()))
             .unwrap_or_default();
         format!(
-            "{:?} {:?} {}.{table}{}",
-            change.op(),
+            "{:?} {}.{table}{}",
             identity.kind(),
             identity.schema().as_str(),
             identity.name().as_str()
         )
+    }
+
+    /// `"<op> <kind> <schema>.[<table>.]<name>"`.
+    fn label(change: &Change) -> String {
+        format!("{:?} {}", change.op(), identity_label(change.identity()))
     }
 
     fn labels(change_set: &ChangeSet) -> Vec<String> {
@@ -2614,8 +2877,17 @@ mod tests {
         );
     }
 
+    /// `"<kind> <name>"` of each identity an [`OrderingError`] names.
+    fn named(error: &OrderingError) -> Vec<String> {
+        error
+            .cycle()
+            .iter()
+            .map(|identity| format!("{:?} {}", identity.kind(), identity.name().as_str()))
+            .collect()
+    }
+
     #[test]
-    fn a_dependency_cycle_is_an_error_naming_every_change_left_unordered() {
+    fn an_unbreakable_cycle_is_an_error_naming_only_its_members() {
         let model = vec![schema(
             "a",
             Parts {
@@ -2630,12 +2902,129 @@ mod tests {
         )];
         let error = order(diff(&[], &[], &model, &[]), &[], &[], &model, &[])
             .expect_err("mutually reading views cannot be ordered");
-        let unordered: Vec<&str> = error
-            .unordered()
+        assert_eq!(named(&error), ["View v1", "View v2"]);
+        let materialized = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[("id", "integer"), ("cx", "a.m")])],
+                materialized_views: vec![materialized_view("m", &["a.t"], &["integer"])],
+                views: vec![view("v_w", "w", &["a.m"], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let error = order(
+            diff(&[], &[], &materialized, &[]),
+            &[],
+            &[],
+            &materialized,
+            &[],
+        )
+        .expect_err("a materialized view has no closing statement to defer");
+        assert_eq!(named(&error), ["Column cx", "MaterializedView m"]);
+        // The drop direction is the same false cycle of the column superset
+        // (docs/decisions.md, `routine-text-dependencies-unordered`): `m`
+        // never reads `cx`, so PostgreSQL drops `cx` and then `m`, but the
+        // order refuses it. This pins the recorded limit, not an intent.
+        let error = order(
+            diff(&materialized, &[], &[], &[]),
+            &materialized,
+            &[],
+            &[],
+            &[],
+        )
+        .expect_err("the dropped false cycle has no closing statement to defer");
+        assert_eq!(named(&error), ["MaterializedView m", "Column cx"]);
+    }
+
+    /// The labels in emission order: a change whose closing statement is
+    /// deferred stands at its own position for its opening and again, as
+    /// `"Close <label>"`, right after the change its closing follows.
+    fn steps(change_set: &ChangeSet) -> Vec<String> {
+        let labels = labels(change_set);
+        let mut steps = Vec::new();
+        for (position, label) in labels.iter().enumerate() {
+            steps.push(label.clone());
+            for closing in change_set.deferred_closings() {
+                if closing.after() == position {
+                    steps.push(format!("Close {}", labels[closing.change()]));
+                }
+            }
+        }
+        steps
+    }
+
+    fn deferred(change_set: &ChangeSet) -> Vec<String> {
+        change_set
+            .deferred_closings()
             .iter()
-            .map(|identity| identity.name().as_str())
+            .map(|closing| label(&change_set.changes()[closing.change()]))
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_steps(change_set: &ChangeSet, in_order: &[&str]) {
+        let steps = steps(change_set);
+        let positions: Vec<usize> = in_order
+            .iter()
+            .map(|wanted| {
+                steps
+                    .iter()
+                    .position(|step| step == wanted)
+                    .unwrap_or_else(|| panic!("{wanted} is not in {steps:#?}"))
+            })
             .collect();
-        assert_eq!(unordered, ["v1", "v2", "v3"]);
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{in_order:#?} must run in this order: {steps:#?}"
+        );
+    }
+
+    #[test]
+    fn a_view_typing_a_column_of_a_table_it_reads_defers_its_query() {
+        let typed_by = |column_type: &str, composites: Vec<CompositeType>| {
+            vec![schema(
+                "a",
+                Parts {
+                    composites,
+                    tables: vec![plain_table("t", &[("id", "integer"), ("cx", column_type)])],
+                    views: vec![view("v_v", "v", &["a.t"], &["integer"])],
+                    ..Parts::default()
+                },
+            )]
+        };
+        for model in [
+            typed_by("a.v", vec![]),
+            typed_by("a.v[]", vec![]),
+            typed_by("a.x", vec![composite("cmp_x", "x", &["a.v"])]),
+        ] {
+            let full = created(&model);
+            assert_eq!(deferred(&full), ["Create View a.v"]);
+            assert_steps(
+                &full,
+                &[
+                    "Create View a.v",
+                    "Create Column a.t.cx",
+                    "Close Create View a.v",
+                ],
+            );
+            assert_steps(&full, &["Create Column a.t.id", "Close Create View a.v"]);
+            let removed = dropped(&model);
+            assert_eq!(deferred(&removed), ["Drop View a.v"]);
+            assert_steps(
+                &removed,
+                &[
+                    "Drop View a.v",
+                    "Drop Column a.t.cx",
+                    "Close Drop View a.v",
+                    "Drop Schema a.a",
+                ],
+            );
+            assert_steps(&removed, &["Drop View a.v", "Drop Column a.t.id"]);
+        }
+    }
+
+    #[test]
+    fn a_view_rewired_past_a_dropped_reader_of_a_retyped_column_defers_the_readers_drop() {
         let rewired = |column_type: &str, views: Vec<View>| {
             vec![schema(
                 "a",
@@ -2654,14 +3043,377 @@ mod tests {
             ],
         );
         let target = rewired("bigint", vec![view("v_2", "v2", &["a.t"], &["integer"])]);
-        let error = order(diff(&base, &[], &target, &[]), &base, &[], &target, &[])
-            .expect_err("a view rewired past a dropped reader of a retyped column cycles");
-        let unordered: Vec<String> = error
-            .unordered()
-            .iter()
-            .map(|identity| format!("{:?} {}", identity.kind(), identity.name().as_str()))
-            .collect();
-        assert_eq!(unordered, ["Column c", "View v2", "View r"]);
+        let changed = ordered(&base, &[], &target, &[]);
+        // Both v2 and r are deferred, and either alone breaks the cycle;
+        // the undo pass tries v2's alter first, by position, so r's drop is
+        // the deferral kept.
+        assert_eq!(deferred(&changed), ["Drop View a.r"]);
+        assert_steps(
+            &changed,
+            &[
+                "Drop View a.r",
+                "Alter Column a.t.c",
+                "Alter View a.v2",
+                "Close Drop View a.r",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_dropped_reader_precedes_the_opening_of_a_deferred_alter_of_what_it_read() {
+        let rewired = |column_type: &str, materialized: bool, views: Vec<View>| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", &[("c", column_type)])],
+                    materialized_views: materialized
+                        .then(|| materialized_view("r", &["a.t"], &["integer"]))
+                        .into_iter()
+                        .collect(),
+                    views,
+                    ..Parts::default()
+                },
+            )]
+        };
+        let base = rewired(
+            "integer",
+            true,
+            vec![
+                view("v_2", "v2", &["a.r"], &["integer"]),
+                view("v_w", "w", &["a.v2"], &["integer"]),
+            ],
+        );
+        let target = rewired(
+            "bigint",
+            false,
+            vec![view("v_2", "v2", &["a.t"], &["integer"])],
+        );
+        let changed = ordered(&base, &[], &target, &[]);
+        assert_eq!(deferred(&changed), ["Alter View a.v2"]);
+        assert_steps(&changed, &["Drop View a.w", "Alter View a.v2"]);
+        assert_steps(
+            &changed,
+            &[
+                "Alter View a.v2",
+                "Drop MaterializedView a.r",
+                "Alter Column a.t.c",
+                "Close Alter View a.v2",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_deferred_drop_frees_its_names_at_its_closing_and_a_create_takes_them_at_its_opening() {
+        let typed_by_v = |view_name: &str| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table(
+                        "t",
+                        &[("id", "integer"), ("cx", &format!("a.{view_name}"))],
+                    )],
+                    views: vec![view(
+                        &format!("v_{view_name}"),
+                        view_name,
+                        &["a.t"],
+                        &["integer"],
+                    )],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let base = typed_by_v("v");
+        let freed = vec![schema(
+            "a",
+            Parts {
+                enums: vec![enum_type("enm_v", "v")],
+                ..Parts::default()
+            },
+        )];
+        let replaced = ordered(&base, &[], &freed, &[]);
+        assert_eq!(deferred(&replaced), ["Drop View a.v"]);
+        assert_steps(
+            &replaced,
+            &[
+                "Drop View a.v",
+                "Drop Column a.t.cx",
+                "Close Drop View a.v",
+                "Create Enum a.v",
+            ],
+        );
+        let taken = vec![schema(
+            "a",
+            Parts {
+                materialized_views: vec![materialized_view("x", &[], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let taker = ordered(&taken, &[], &typed_by_v("x"), &[]);
+        assert_eq!(deferred(&taker), ["Create View a.x"]);
+        assert_steps(
+            &taker,
+            &[
+                "Drop MaterializedView a.x",
+                "Create View a.x",
+                "Create Column a.t.cx",
+                "Close Create View a.x",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_closing_never_runs_before_its_own_opening() {
+        let model = vec![schema(
+            "a",
+            Parts {
+                views: vec![
+                    view("v_x", "x", &["a.u"], &["integer"]),
+                    view("v_u", "u", &[], &["a.x"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        let full = created(&model);
+        assert_eq!(deferred(&full), ["Create View a.x"]);
+        assert_steps(
+            &full,
+            &[
+                "Create View a.x",
+                "Create View a.u",
+                "Close Create View a.x",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_deferred_rename_frees_its_old_name_at_its_opening() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[("id", "integer"), ("cx", "integer")])],
+                views: vec![view("v_1", "old", &["a.t"], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                tables: vec![
+                    plain_table("t", &[("id", "integer"), ("cx", "a.old")]),
+                    plain_table("old", &[]),
+                ],
+                views: vec![view("v_1", "new", &["a.t"], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let changed = ordered(&base, &[], &target, &[]);
+        assert_eq!(deferred(&changed), ["Alter View a.new"]);
+        assert_steps(
+            &changed,
+            &[
+                "Alter View a.new",
+                "Create Table a.old",
+                "Alter Column a.t.cx",
+                "Close Alter View a.new",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_view_rewired_onto_a_replacement_of_what_it_read_defers_only_its_own_query() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t", &[("id", "integer")])],
+                views: vec![view("v_v", "v", &["a.t"], &["integer"])],
+                ..Parts::default()
+            },
+        )];
+        let target = vec![schema(
+            "a",
+            Parts {
+                views: vec![
+                    view("v_t", "t", &[], &["integer"]),
+                    view("v_v", "v", &["a.t"], &["bigint"]),
+                ],
+                ..Parts::default()
+            },
+        )];
+        let changed = ordered(&base, &[], &target, &[]);
+        assert_eq!(deferred(&changed), ["Alter View a.v"]);
+        assert_steps(
+            &changed,
+            &[
+                "Alter View a.v",
+                "Drop Table a.t",
+                "Create View a.t",
+                "Close Alter View a.v",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_owned_sequence_takes_its_owner_after_the_owning_column_changes() {
+        let owned = |owner: &str| Parts {
+            sequences: vec![sequence("seq_s", "s", Some(owner))],
+            ..Parts::default()
+        };
+        let cross = vec![
+            schema(
+                "a",
+                Parts {
+                    tables: vec![serial_table(Some("b.s"))],
+                    ..Parts::default()
+                },
+            ),
+            schema("b", owned("a.t.id")),
+        ];
+        let full = created(&cross);
+        assert_eq!(deferred(&full), ["Create Sequence b.s"]);
+        assert_steps(
+            &full,
+            &[
+                "Create Sequence b.s",
+                "Create Column a.t.id",
+                "Close Create Sequence b.s",
+            ],
+        );
+        assert!(deferred(&dropped(&cross)).is_empty());
+        let with_table = |columns: &[(&str, &str)], parts: Parts| {
+            vec![schema(
+                "a",
+                Parts {
+                    tables: vec![plain_table("t", columns)],
+                    ..parts
+                },
+            )]
+        };
+        let kept_column = ordered(
+            &with_table(&[("id", "integer")], Parts::default()),
+            &[],
+            &with_table(&[("id", "integer")], owned("a.t.id")),
+            &[],
+        );
+        assert_eq!(labels(&kept_column), ["Create Sequence a.s"]);
+        assert!(deferred(&kept_column).is_empty());
+        let retyped_column = ordered(
+            &with_table(&[("id", "integer")], Parts::default()),
+            &[],
+            &with_table(&[("id", "bigint")], owned("a.t.id")),
+            &[],
+        );
+        assert_eq!(deferred(&retyped_column), ["Create Sequence a.s"]);
+        assert_steps(
+            &retyped_column,
+            &["Alter Column a.t.id", "Close Create Sequence a.s"],
+        );
+        let moved_owner = ordered(
+            &with_table(&[("id", "integer")], owned("a.t.id")),
+            &[],
+            &with_table(&[("id", "integer"), ("id2", "integer")], owned("a.t.id2")),
+            &[],
+        );
+        assert_eq!(deferred(&moved_owner), ["Alter Sequence a.s"]);
+        assert_steps(
+            &moved_owner,
+            &["Create Column a.t.id2", "Close Alter Sequence a.s"],
+        );
+    }
+
+    #[test]
+    fn a_surviving_sequence_takes_its_new_owner_before_its_old_owning_column_is_dropped() {
+        let base = vec![schema(
+            "a",
+            Parts {
+                tables: vec![plain_table("t1", &[("id", "integer")])],
+                sequences: vec![sequence("seq_s", "s", Some("a.t1.id"))],
+                ..Parts::default()
+            },
+        )];
+        // The new owning column is typed by a view, created after every
+        // table change, so only the ownership edge keeps the old owning
+        // column alive until the sequence has left it.
+        let moved_onto_t2 = |keep_t1: bool| {
+            let t2 = plain_table("t2", &[("n", "a.w")]);
+            vec![schema(
+                "a",
+                Parts {
+                    tables: if keep_t1 {
+                        vec![plain_table("t1", &[]), t2]
+                    } else {
+                        vec![t2]
+                    },
+                    views: vec![view("v_w", "w", &[], &["integer"])],
+                    sequences: vec![sequence("seq_s", "s", Some("a.t2.n"))],
+                    ..Parts::default()
+                },
+            )]
+        };
+        let column_dropped = ordered(&base, &[], &moved_onto_t2(true), &[]);
+        assert_steps(
+            &column_dropped,
+            &["Close Alter Sequence a.s", "Drop Column a.t1.id"],
+        );
+        let table_dropped = ordered(&base, &[], &moved_onto_t2(false), &[]);
+        assert_steps(
+            &table_dropped,
+            &[
+                "Create View a.w",
+                "Create Column a.t2.n",
+                "Close Alter Sequence a.s",
+                "Drop Column a.t1.id",
+                "Drop Table a.t1",
+            ],
+        );
+    }
+
+    #[test]
+    fn mutual_foreign_keys_follow_both_tables_and_keys_with_nothing_deferred() {
+        let keyed = |name_value: &str, referenced: &str| {
+            table(
+                &format!("tbl_{name_value}"),
+                name_value,
+                TableParts {
+                    columns: vec![column("id", "integer"), column("other", "integer")],
+                    constraints: vec![
+                        primary_key(&format!("{name_value}_pkey"), "id"),
+                        foreign_key(&format!("{name_value}_fk"), "other", referenced),
+                    ],
+                    ..TableParts::default()
+                },
+            )
+        };
+        let model = vec![schema(
+            "a",
+            Parts {
+                tables: vec![keyed("p", "a.q"), keyed("q", "a.p")],
+                ..Parts::default()
+            },
+        )];
+        let full = created(&model);
+        assert!(deferred(&full).is_empty());
+        let references = [("p_fk", "a.q.q_pkey"), ("q_fk", "a.p.p_pkey")];
+        for (fk, key) in references {
+            let table = &fk[..1];
+            let fk = format!("Constraint a.{table}.{fk}");
+            assert_before(
+                &full,
+                &format!("Create Constraint {key}"),
+                &format!("Create {fk}"),
+            );
+            assert_before(&full, "Create Table a.p", &format!("Create {fk}"));
+            assert_before(&full, "Create Table a.q", &format!("Create {fk}"));
+        }
+        let removed = dropped(&model);
+        assert!(deferred(&removed).is_empty());
+        for (fk, key) in references {
+            let table = &fk[..1];
+            assert_before(
+                &removed,
+                &format!("Drop Constraint a.{table}.{fk}"),
+                &format!("Drop Constraint {key}"),
+            );
+        }
     }
 
     #[test]
@@ -2774,6 +3526,8 @@ mod tests {
             Function,
             Procedure,
             Sequence,
+            /// Only injected ([`every_injected_cycle_is_broken_or_named`]).
+            MaterializedView,
         }
 
         const GENERATED: [Kind; 7] = [
@@ -2927,7 +3681,7 @@ mod tests {
                     altered: false,
                 };
                 match kind {
-                    Kind::Enum | Kind::Procedure => {}
+                    Kind::Enum | Kind::Procedure | Kind::MaterializedView => {}
                     Kind::Domain => {
                         spec.types =
                             type_uses(rng, &specs, &[Kind::Enum, Kind::Domain, Kind::Composite], 1);
@@ -3009,7 +3763,7 @@ mod tests {
                 Kind::Domain => Some(Kind::Composite),
                 Kind::Composite => Some(Kind::Enum),
                 Kind::Function if spec.types.is_empty() => Some(Kind::Procedure),
-                Kind::Function | Kind::Procedure => None,
+                Kind::Function | Kind::Procedure | Kind::MaterializedView => None,
             }
         }
 
@@ -3038,6 +3792,19 @@ mod tests {
                 Kind::Table => parts
                     .tables
                     .push(build_table(spec, specs, &entity_id, &types)),
+                Kind::MaterializedView => {
+                    let reads: Vec<String> = spec
+                        .reads
+                        .iter()
+                        .map(|&read| specs[read].qualified())
+                        .collect();
+                    let reads: Vec<&str> = reads.iter().map(String::as_str).collect();
+                    parts.materialized_views.push(materialized_view(
+                        &spec.name,
+                        &reads,
+                        &["integer"],
+                    ));
+                }
                 Kind::View => {
                     let reads: Vec<String> = spec
                         .reads
@@ -3233,6 +4000,7 @@ mod tests {
             change_sets: usize,
             changes: usize,
             moved: usize,
+            deferred: usize,
         }
 
         impl Tally {
@@ -3243,6 +4011,115 @@ mod tests {
             }
         }
 
+        /// Which statement of a change an obligation binds, when its
+        /// closing is deferred ([`order`], Deferral); both are its one
+        /// statement otherwise.
+        #[derive(Clone, Copy)]
+        enum Statement {
+            Opening,
+            Closing,
+        }
+
+        /// The obligation classes a reader meets with its closing on a
+        /// create (its query) and with its opening on a drop (its release).
+        const READS: [&str; 2] = ["reads", "view columns"];
+
+        /// Each step of `steps` with its index; a deferred change's closing
+        /// is the step `"Close <label>"`.
+        fn step_at(steps: &[String], label: &str, statement: Statement) -> Option<usize> {
+            let at = |wanted: &str| steps.iter().position(|step| step == wanted);
+            let opening = at(label)?;
+            match statement {
+                Statement::Opening => Some(opening),
+                Statement::Closing => Some(at(&format!("Close {label}")).unwrap_or(opening)),
+            }
+        }
+
+        /// Asserts every obligation and collision over the emission steps
+        /// of `ordered`, and that its deferred closings are exactly the
+        /// generator's `expected_deferred`: (deferred change, the change
+        /// its closing must follow).
+        #[track_caller]
+        fn verify_steps(
+            tally: &mut Tally,
+            raw: &[String],
+            ordered: &ChangeSet,
+            obligations: &[(String, String, &'static str)],
+            collisions: &[(String, String)],
+            expected_deferred: &[(String, String)],
+        ) {
+            let steps = steps(ordered);
+            let mut verify =
+                |first: (&str, Statement), then: (&str, Statement), class: &'static str| {
+                    if let (Some(first_at), Some(then_at)) = (
+                        step_at(&steps, first.0, first.1),
+                        step_at(&steps, then.0, then.1),
+                    ) {
+                        assert!(
+                            first_at < then_at,
+                            "{class}: {} must precede {}: {steps:#?}",
+                            first.0,
+                            then.0
+                        );
+                        let at = |wanted: &str| raw.iter().position(|label| label == wanted);
+                        tally.record(class, at(first.0) > at(then.0));
+                    }
+                };
+            for (provider, dependent, class) in obligations {
+                let read = READS.contains(class);
+                let (provided, needing, releasing) = if read {
+                    (Statement::Closing, Statement::Closing, Statement::Opening)
+                } else {
+                    (Statement::Opening, Statement::Opening, Statement::Closing)
+                };
+                verify(
+                    (&format!("Create {provider}"), provided),
+                    (&format!("Create {dependent}"), needing),
+                    class,
+                );
+                verify(
+                    (&format!("Drop {dependent}"), releasing),
+                    (&format!("Drop {provider}"), Statement::Closing),
+                    class,
+                );
+                if RESHAPED.iter().any(|kind| provider.starts_with(kind)) {
+                    verify(
+                        (&format!("Drop {dependent}"), releasing),
+                        (&format!("Alter {provider}"), Statement::Opening),
+                        "provider alters",
+                    );
+                }
+            }
+            for (dropped, created) in collisions {
+                verify(
+                    (&format!("Drop {dropped}"), Statement::Closing),
+                    (&format!("Create {created}"), Statement::Opening),
+                    "collision",
+                );
+            }
+            let mut actual = deferred(ordered);
+            let mut expected: Vec<String> = expected_deferred
+                .iter()
+                .map(|(change, _)| change.clone())
+                .collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "deferred closings: {steps:#?}");
+            for (change, followed) in expected_deferred {
+                verify(
+                    (followed, Statement::Opening),
+                    (change, Statement::Closing),
+                    "deferred closing",
+                );
+                verify(
+                    (change, Statement::Opening),
+                    (followed, Statement::Opening),
+                    "deferred opening",
+                );
+            }
+            tally.deferred += expected_deferred.len();
+        }
+
         #[track_caller]
         fn check(
             tally: &mut Tally,
@@ -3250,6 +4127,7 @@ mod tests {
             target: &[SchemaModel],
             obligations: &[(String, String, &'static str)],
             collisions: &[(String, String)],
+            expected_deferred: &[(String, String)],
         ) {
             let unordered = diff(base, &[], target, &[]);
             let ordered = order(unordered.clone(), base, &[], target, &[])
@@ -3261,46 +4139,45 @@ mod tests {
             actual.sort();
             assert_eq!(actual, expected, "ordering is a permutation");
             assert_eq!(ordered.warnings(), unordered.warnings());
-            let at = |list: &[String], wanted: &str| list.iter().position(|label| label == wanted);
-            let mut verify = |first: &str, then: &str, class: &'static str| {
-                if let (Some(first_at), Some(then_at)) = (at(&sorted, first), at(&sorted, then)) {
-                    assert!(
-                        first_at < then_at,
-                        "{class}: {first} must precede {then}: {sorted:#?}"
-                    );
-                    let violated = at(&raw, first) > at(&raw, then);
-                    tally.record(class, violated);
-                }
-            };
-            for (provider, dependent, class) in obligations {
-                verify(
-                    &format!("Create {provider}"),
-                    &format!("Create {dependent}"),
-                    class,
-                );
-                verify(
-                    &format!("Drop {dependent}"),
-                    &format!("Drop {provider}"),
-                    class,
-                );
-                if RESHAPED.iter().any(|kind| provider.starts_with(kind)) {
-                    verify(
-                        &format!("Drop {dependent}"),
-                        &format!("Alter {provider}"),
-                        "provider alters",
-                    );
-                }
-            }
-            for (dropped, created) in collisions {
-                verify(
-                    &format!("Drop {dropped}"),
-                    &format!("Create {created}"),
-                    "collision",
-                );
-            }
+            verify_steps(
+                tally,
+                &raw,
+                &ordered,
+                obligations,
+                collisions,
+                expected_deferred,
+            );
             tally.change_sets += 1;
             tally.changes += sorted.len();
             tally.moved += raw.iter().zip(&sorted).filter(|(a, b)| a != b).count();
+        }
+
+        /// The sequences whose `OWNED BY` follows their owning column: each
+        /// created sequence owned by the `id` column of a table that this
+        /// change set creates (`base` lacks it) or alters (retypes).
+        fn owned_deferrals(
+            specs: &[Spec],
+            base: Option<&[bool]>,
+            target: &[bool],
+        ) -> Vec<(String, String)> {
+            let in_base = |position: usize| base.is_some_and(|included| included[position]);
+            specs
+                .iter()
+                .enumerate()
+                .filter(|&(position, _)| target[position] && !in_base(position))
+                .filter_map(|(_, spec)| {
+                    let table = spec.owned_by?;
+                    let column = specs[table].member("Column", "id");
+                    let op = if !in_base(table) {
+                        "Create"
+                    } else if specs[table].altered {
+                        "Alter"
+                    } else {
+                        return None;
+                    };
+                    Some((format!("Create {}", spec.label()), format!("{op} {column}")))
+                })
+                .collect()
         }
 
         #[test]
@@ -3346,13 +4223,22 @@ mod tests {
                     .collect();
                 let base = model(&mut rng, &specs, &base_included, &[]);
                 let target = model(&mut rng, &altered, &target_included, &replaced);
-                check(&mut tally, &[], &target, &obligations, &[]);
-                check(&mut tally, &base, &[], &obligations, &[]);
-                check(&mut tally, &base, &target, &obligations, &collisions);
+                let created = owned_deferrals(&altered, None, &target_included);
+                let changed = owned_deferrals(&altered, Some(&base_included), &target_included);
+                check(&mut tally, &[], &target, &obligations, &[], &created);
+                check(&mut tally, &base, &[], &obligations, &[], &[]);
+                check(
+                    &mut tally,
+                    &base,
+                    &target,
+                    &obligations,
+                    &collisions,
+                    &changed,
+                );
             }
             println!(
-                "{} change sets, {} changes, {} moved; per class (checked, violated unordered): {:?}",
-                tally.change_sets, tally.changes, tally.moved, tally.classes
+                "{} change sets, {} changes, {} moved, {} deferred closings; per class (checked, violated unordered): {:?}",
+                tally.change_sets, tally.changes, tally.moved, tally.deferred, tally.classes
             );
             for class in [
                 "schema",
@@ -3367,6 +4253,8 @@ mod tests {
                 "trigger",
                 "collision",
                 "provider alters",
+                "deferred closing",
+                "deferred opening",
             ] {
                 let (checked, _) = tally.classes.get(class).copied().unwrap_or_default();
                 assert!(checked >= 100, "{class} checked only {checked} times");
@@ -3388,6 +4276,160 @@ mod tests {
                     "{class}: the diff order violated only {violated}"
                 );
             }
+        }
+
+        fn injected(kind: Kind, schema: usize, name: &str) -> Spec {
+            Spec {
+                kind,
+                schema,
+                name: name.to_string(),
+                types: Vec::new(),
+                returns: None,
+                reads: Vec::new(),
+                primary_key: false,
+                unique_index: None,
+                references: None,
+                partition_of: None,
+                trigger_function: None,
+                owned_by: None,
+                altered: false,
+            }
+        }
+
+        /// A cycle a deferred view query breaks: a view `x0` reads `table`,
+        /// whose new column is typed by `x0`, by an array of it, or by a
+        /// composite `x1` over it. Returns the view's position and the
+        /// column's label.
+        fn inject_breakable(rng: &mut Rng, specs: &mut Vec<Spec>, table: usize) -> (usize, String) {
+            let view_at = specs.len();
+            let mut reader = injected(Kind::View, rng.below(SCHEMAS), "x0");
+            reader.reads.push(table);
+            specs.push(reader);
+            let typed_by = match rng.below(3) {
+                0 => (view_at, false),
+                1 => (view_at, true),
+                _ => {
+                    let mut wrapper = injected(Kind::Composite, rng.below(SCHEMAS), "x1");
+                    wrapper.types.push((view_at, rng.chance(50)));
+                    specs.push(wrapper);
+                    (specs.len() - 1, false)
+                }
+            };
+            specs[table].types.push(typed_by);
+            let column =
+                specs[table].member("Column", &format!("c{}", specs[table].types.len() - 1));
+            (view_at, column)
+        }
+
+        /// A cycle no deferral breaks, with a view `x9` waiting on it:
+        /// either a materialized view `x2` reading `table`, whose new
+        /// column is typed by `x2`, or two views `x2` and `x3` reading each
+        /// other. Returns the labels of the cycle's members.
+        fn inject_unbreakable(rng: &mut Rng, specs: &mut Vec<Spec>, table: usize) -> Vec<String> {
+            let first = specs.len();
+            let members = if rng.chance(50) {
+                let mut reader = injected(Kind::MaterializedView, rng.below(SCHEMAS), "x2");
+                reader.reads.push(table);
+                specs.push(reader);
+                specs[table].types.push((first, false));
+                let column = format!("c{}", specs[table].types.len() - 1);
+                vec![specs[first].label(), specs[table].member("Column", &column)]
+            } else {
+                let mut one = injected(Kind::View, rng.below(SCHEMAS), "x2");
+                one.reads.extend([table, first + 1]);
+                let mut other = injected(Kind::View, rng.below(SCHEMAS), "x3");
+                other.reads.push(first);
+                specs.extend([one, other]);
+                vec![specs[first].label(), specs[first + 1].label()]
+            };
+            let mut waiter = injected(Kind::View, rng.below(SCHEMAS), "x9");
+            waiter.reads.push(first);
+            specs.push(waiter);
+            members
+        }
+
+        /// Worlds with injected cycles. A breakable one orders with exactly
+        /// the injected view's closing deferred past the column typed by
+        /// it, and with every generated obligation met; an unbreakable one
+        /// is an [`OrderingError`] naming exactly its members — never the
+        /// waiting view, nor a breakable cycle of the same world.
+        #[test]
+        fn every_injected_cycle_is_broken_or_named() {
+            let mut rng = Rng(0x0DD1_0009);
+            let mut tally = Tally::default();
+            let (mut broken, mut named_cycles) = (0, 0);
+            for _ in 0..CASES {
+                let mut specs = world(&mut rng);
+                let Some(table) = rng.pick(&earlier(&specs, &[Kind::Table])) else {
+                    continue;
+                };
+                let (view_at, column) = inject_breakable(&mut rng, &mut specs, table);
+                let unbreakable = rng
+                    .chance(40)
+                    .then(|| inject_unbreakable(&mut rng, &mut specs, table));
+                let all = vec![true; specs.len()];
+                let target = model(&mut rng, &specs, &all, &[]);
+                let unordered = diff(&[], &[], &target, &[]);
+                let result = order(unordered.clone(), &[], &[], &target, &[]);
+                if let Some(mut members) = unbreakable {
+                    let error = result.expect_err("an unbreakable cycle is an error");
+                    let mut actual: Vec<String> =
+                        error.cycle().iter().map(identity_label).collect();
+                    actual.sort();
+                    members.sort();
+                    assert_eq!(actual, members);
+                    named_cycles += 1;
+                    continue;
+                }
+                let ordered =
+                    result.unwrap_or_else(|error| panic!("a breakable cycle orders: {error:?}"));
+                let view = format!("Create {}", specs[view_at].label());
+                let mut expected = owned_deferrals(&specs, None, &all);
+                expected.push((view.clone(), format!("Create {column}")));
+                verify_steps(
+                    &mut tally,
+                    &labels(&unordered),
+                    &ordered,
+                    &obligations(&specs),
+                    &[],
+                    &expected,
+                );
+                let removed = ordered_or_panic(&target, &[]);
+                verify_steps(
+                    &mut tally,
+                    &labels(&diff(&target, &[], &[], &[])),
+                    &removed,
+                    &obligations(&specs),
+                    &[],
+                    &[(
+                        format!("Drop {}", specs[view_at].label()),
+                        format!("Drop {column}"),
+                    )],
+                );
+                broken += 1;
+            }
+            println!(
+                "{broken} breakable worlds ordered (created and dropped), {named_cycles} unbreakable named; per class (checked, violated unordered): {:?}",
+                tally.classes
+            );
+            assert!(broken >= 1000, "only {broken} breakable worlds");
+            assert!(
+                named_cycles >= 500,
+                "only {named_cycles} unbreakable worlds"
+            );
+            for class in ["reads", "view columns", "type", "deferred closing"] {
+                let (checked, violated) = tally.classes.get(class).copied().unwrap_or_default();
+                assert!(checked >= 1000, "{class} checked only {checked} times");
+                assert!(
+                    violated >= 100,
+                    "{class}: the diff order violated only {violated}"
+                );
+            }
+        }
+
+        fn ordered_or_panic(base: &[SchemaModel], target: &[SchemaModel]) -> ChangeSet {
+            order(diff(base, &[], target, &[]), base, &[], target, &[])
+                .unwrap_or_else(|error| panic!("a breakable cycle orders: {error:?}"))
         }
     }
 }

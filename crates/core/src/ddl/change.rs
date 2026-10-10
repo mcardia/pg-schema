@@ -30,6 +30,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+use super::order::DeferredClosing;
 use crate::editing::{EntityKind, EntityRef, EntityRefError, input_argument_types};
 use crate::model::{
     Column, CompositeType, Constraint, ConstraintKind, DeleteAction, DomainType, EntityId,
@@ -212,11 +213,14 @@ impl Warning {
 }
 
 /// Pairwise-diff result consumed later by emission and by FR-007
-/// (C4 `ChangeSet`), with the warnings the diff itself raises.
+/// (C4 `ChangeSet`), with the warnings the diff itself raises and, once
+/// [`super::order`](fn@super::order) has run, its deferred closing
+/// statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSet {
     changes: Vec<Change>,
     warnings: Vec<Warning>,
+    deferred_closings: Vec<DeferredClosing>,
 }
 
 impl ChangeSet {
@@ -224,6 +228,7 @@ impl ChangeSet {
         Self {
             changes,
             warnings: Vec::new(),
+            deferred_closings: Vec::new(),
         }
     }
 
@@ -243,6 +248,13 @@ impl ChangeSet {
         &self.warnings
     }
 
+    /// The changes [`super::order`](fn@super::order) emits as two
+    /// statements, in the order their closings run; empty for a [`diff`]
+    /// result and wherever no cycle needed breaking.
+    pub fn deferred_closings(&self) -> &[DeferredClosing] {
+        &self.deferred_closings
+    }
+
     /// No change. Every [`diff`] warning accompanies a change, so a change
     /// set with no change has none.
     pub fn is_empty(&self) -> bool {
@@ -250,8 +262,13 @@ impl ChangeSet {
     }
 
     /// The same changes and warnings, the changes taken in `positions`, a
-    /// permutation of their indexes ([`super::order`](fn@super::order)).
-    pub(super) fn reordered(self, positions: &[usize]) -> Self {
+    /// permutation of their indexes, with `deferred_closings` indexing the
+    /// reordered changes ([`super::order`](fn@super::order)).
+    pub(super) fn reordered(
+        self,
+        positions: &[usize],
+        deferred_closings: Vec<DeferredClosing>,
+    ) -> Self {
         let mut slots: Vec<Option<Change>> = self.changes.into_iter().map(Some).collect();
         let changes = positions
             .iter()
@@ -264,6 +281,7 @@ impl ChangeSet {
         Self {
             changes,
             warnings: self.warnings,
+            deferred_closings,
         }
     }
 

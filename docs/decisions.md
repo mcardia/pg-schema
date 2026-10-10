@@ -1894,11 +1894,11 @@ them is not a decision yet and does not belong here.
   table it reads, a superset of the columns it names, because view
   dependencies are recorded at relation level only
   (`docs/reference/model-files.md:911`). A valid diff can therefore raise an
-  `OrderingError` it does not need. The dropped view `d` that read `t` must
-  precede the retype of column `t.c` even when `d` never reads `t.c`; a view
-  `v` that read `d` and is altered to read `t` must precede the drop of `d`
-  and follow the retype of `t.c`, so the three form a false cycle. The
-  `order` doc comment states the text limit and the column superset.
+  `OrderingError` it does not need. A materialized view `m` that reads table
+  `t` must follow every column of `t`, including a column `t.cx` typed by
+  `m` that `m` never reads, while `t.cx` must follow `m`; the two form a
+  false cycle, and a materialized view has no closing statement to defer.
+  The `order` doc comment states the text limit and the column superset.
 - **Why they stand that way** — no edge source exists for text: the core
   holds no SQL parser and a pure-core parser is refused, and the model files
   carry no routine dependency list. `specs/ddl-generation/tasks.md` task 8
