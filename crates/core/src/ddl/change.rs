@@ -238,7 +238,10 @@ pub enum WarningKind {
     InvalidRoutineCost,
     /// The subject's alter has no in-place form and drops the entity, then
     /// creates it again, without `CASCADE`: it fails where another object
-    /// depends on the entity, and the entity's data and grants are lost.
+    /// depends on the entity, and the entity's data and grants are lost. A
+    /// rebuilt primary key, unique constraint, or unique index also drops
+    /// and adds back the foreign keys standing on it, which may be on other
+    /// tables and are added back under lock.
     Rebuild,
     /// The subject, a column, changes its type in place without `USING`:
     /// it fails where the old type has no implicit or assignment cast to

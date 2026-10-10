@@ -465,7 +465,19 @@ pub(super) use caveats::caveats;
 /// change, with each of its indexes, so that an index change of it emits
 /// nothing; a function whose return type or set flag, or a function or
 /// procedure whose arguments' modes, names, or types change, or that loses
-/// a default, none of which `CREATE OR REPLACE` accepts. A rebuild states
+/// a default, none of which `CREATE OR REPLACE` accepts. A rebuilt primary
+/// key, unique constraint, or unique index of columns alone drops first
+/// each foreign key that may stand on it, one referencing its table by
+/// those columns as a set, that the change set neither drops nor rebuilds,
+/// and adds each back after it, as the base model holds it and named as it
+/// reads at that point: PostgreSQL refuses to drop a key under a foreign
+/// key, and one rebuilt or dropped has gone before it
+/// ([`super::order`](fn@super::order), Edges). Those foreign keys may be on
+/// other tables and are added back under lock. A key the
+/// change set replaces by a drop and a create, under a new name or of a new
+/// kind, is not an alter: its `DROP` still fails under a foreign key that
+/// stands (`cannot drop constraint … because other objects depend on it`).
+/// A rebuild states
 /// no `CASCADE`, so it fails where another object depends on what it
 /// drops, and the rebuilt object's data and grants are lost
 /// ([`super::WarningKind::Rebuild`]). [`super::order`](fn@super::order) puts
@@ -605,6 +617,25 @@ pub(super) fn rebuilt_foreign_keys(
         (base_schemas, base_extensions),
         (target_schemas, target_extensions),
         alter::rebuilds_foreign_key,
+    )
+}
+
+/// For each change, whether it alters a constraint or an index into its
+/// rebuild ([`emit`], Rebuilds): a key so rebuilt
+/// [`super::order`](fn@super::order) puts after the `DROP CONSTRAINT` of
+/// each rebuilt foreign key that stood on it.
+pub(super) fn rebuilt_constraints_and_indexes(
+    changes: &[Change],
+    base_schemas: &[SchemaModel],
+    base_extensions: &[Extension],
+    target_schemas: &[SchemaModel],
+    target_extensions: &[Extension],
+) -> Vec<bool> {
+    each_change(
+        changes,
+        (base_schemas, base_extensions),
+        (target_schemas, target_extensions),
+        alter::rebuilds_constraint_or_index,
     )
 }
 

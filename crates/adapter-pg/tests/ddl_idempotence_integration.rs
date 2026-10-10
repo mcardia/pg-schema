@@ -299,6 +299,155 @@ mod docker_gated {
         assert_eq!(again.warnings(), &[], "{context}: no warning once synced");
     }
 
+    /// What backs the foreign key `app.child.child_fk` to `app.parent (id)`
+    /// in `a_key_rebuilt_under_a_foreign_key_syncs_and_then_diffs_empty`.
+    #[derive(Debug, Clone, Copy)]
+    enum Backing {
+        PrimaryKey,
+        Unique,
+        UniqueIndex,
+    }
+
+    impl Backing {
+        /// The key `app.parent.parent_key` on `id`, with `include`.
+        fn create(self, include: &str) -> String {
+            match self {
+                Self::PrimaryKey => format!(
+                    "ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id){include};"
+                ),
+                Self::Unique => {
+                    format!(
+                        "ALTER TABLE app.parent ADD CONSTRAINT parent_key UNIQUE (id){include};"
+                    )
+                }
+                Self::UniqueIndex => {
+                    format!("CREATE UNIQUE INDEX parent_key ON app.parent (id){include};")
+                }
+            }
+        }
+
+        fn drop(self) -> &'static str {
+            match self {
+                Self::PrimaryKey | Self::Unique => {
+                    "ALTER TABLE app.parent DROP CONSTRAINT parent_key;"
+                }
+                Self::UniqueIndex => "DROP INDEX app.parent_key;",
+            }
+        }
+    }
+
+    /// A key that a foreign key stands on, rebuilt for a new `INCLUDE`
+    /// list, while the foreign key stands unchanged or is rebuilt itself,
+    /// syncs and then diffs empty. The model is a copy of the synced
+    /// database (`CREATE DATABASE … TEMPLATE`) in which PostgreSQL itself
+    /// rebuilds the key, in the one order it accepts: the foreign key
+    /// dropped first and added back last. PostgreSQL is the oracle: the
+    /// script must apply, so it never drops the key under the foreign key.
+    #[rstest]
+    fn a_key_rebuilt_under_a_foreign_key_syncs_and_then_diffs_empty(
+        #[values(14, 15, 16, 17)] major: u32,
+    ) {
+        let server = Server::start(&major.to_string());
+        let backings = [Backing::PrimaryKey, Backing::Unique, Backing::UniqueIndex];
+        for (case, (backing, foreign_key_rebuilt)) in backings
+            .into_iter()
+            .flat_map(|backing| [(backing, false), (backing, true)])
+            .enumerate()
+        {
+            let context = format!(
+                "PG {major} {backing:?}, foreign key {}",
+                if foreign_key_rebuilt {
+                    "rebuilt"
+                } else {
+                    "unchanged"
+                }
+            );
+            let (synced, model_database) = (format!("synced_{case}"), format!("model_{case}"));
+            server.create_database(&synced);
+            server
+                .execute(
+                    &synced,
+                    &format!(
+                        "CREATE SCHEMA app;
+                         CREATE TABLE app.parent (id integer NOT NULL, a integer);
+                         {}
+                         CREATE TABLE app.child (pid integer);
+                         ALTER TABLE app.child ADD CONSTRAINT child_fk
+                             FOREIGN KEY (pid) REFERENCES app.parent (id);
+                         INSERT INTO app.parent VALUES (1, 10);
+                         INSERT INTO app.child VALUES (1);",
+                        backing.create("")
+                    ),
+                )
+                .unwrap_or_else(|error| panic!("{context}: the base fails: {error}"));
+            server
+                .execute(
+                    "postgres",
+                    &format!("CREATE DATABASE {model_database} TEMPLATE {synced}"),
+                )
+                .expect("copy a database");
+            let on_delete = if foreign_key_rebuilt {
+                " ON DELETE CASCADE"
+            } else {
+                ""
+            };
+            server
+                .execute(
+                    &model_database,
+                    &format!(
+                        "ALTER TABLE app.child DROP CONSTRAINT child_fk;
+                         {}
+                         {}
+                         ALTER TABLE app.child ADD CONSTRAINT child_fk
+                             FOREIGN KEY (pid) REFERENCES app.parent (id){on_delete};",
+                        backing.drop(),
+                        backing.create(" INCLUDE (a)")
+                    ),
+                )
+                .unwrap_or_else(|error| panic!("{context}: the control order fails: {error}"));
+            let model = server.import(&model_database);
+
+            let (_, rebuild) = diff_flow(&server, &synced, &model, &context);
+            server
+                .execute(&synced, rebuild.script())
+                .unwrap_or_else(|error| {
+                    panic!("{context}: the script fails: {error}\n{}", rebuild.script())
+                });
+            let lines: Vec<&str> = rebuild.script().lines().collect();
+            let at = |statement: &str| {
+                lines
+                    .iter()
+                    .position(|line| line.starts_with(statement))
+                    .unwrap_or_else(|| {
+                        panic!("{context}: no {statement:?} in\n{}", rebuild.script())
+                    })
+            };
+            let dropped = at("ALTER TABLE app.child DROP CONSTRAINT child_fk;");
+            let key_dropped = at(backing.drop());
+            let added = at("ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY");
+            assert!(
+                dropped < key_dropped && key_dropped < added,
+                "{context}: the foreign key must drop before the key and be added after it:\n{}",
+                rebuild.script()
+            );
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains(" DROP "))
+                    .all(|line| !line.contains("CASCADE")),
+                "{context}: a rebuild states no CASCADE:\n{}",
+                rebuild.script()
+            );
+            let (_, again) = diff_flow(&server, &synced, &model, &format!("{context}, again"));
+            assert_eq!(
+                again.script(),
+                "",
+                "{context}: the rebuilt pair must diff empty"
+            );
+            assert_eq!(again.warnings(), &[], "{context}: no warning once synced");
+        }
+    }
+
     /// Every entry of `EXCLUSIONS`, each kept in turn in a source database
     /// of its own, every other exclusion of its fixture applied.
     #[rstest]

@@ -7,7 +7,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use thiserror::Error;
 
 use super::change::{Change, ChangeOp, ChangeSet, EntityIdentity};
-use super::emit::{quote_identifier, rebuilt_foreign_keys, reshaped_types};
+use super::emit::{
+    quote_identifier, rebuilt_constraints_and_indexes, rebuilt_foreign_keys, reshaped_types,
+};
 use crate::editing::{EntityKind, input_argument_types};
 use crate::model::{
     ConstraintKind, DataType, EntityId, Extension, Index, ObjectName, Reference, SchemaModel, Table,
@@ -115,7 +117,12 @@ impl DeferredClosing {
 /// changed) and so fails while the reader stands; and when it is an enum,
 /// domain, or composite whose alter [`super::emit`](fn@super::emit) makes
 /// a rebuild, or a composite whose alter retypes an attribute, which
-/// PostgreSQL refuses while a column uses the type. No drop orders against
+/// PostgreSQL refuses while a column uses the type. A foreign key's alter
+/// that [`super::emit`](fn@super::emit) makes a rebuild likewise precedes
+/// the rebuild of a key of the table it referenced, since PostgreSQL drops
+/// no key a foreign key stands on; a foreign key that stands, unchanged or
+/// altered in place, is dropped and added back by the key's own rebuild
+/// ([`super::emit`](fn@super::emit), Rebuilds). No drop orders against
 /// any other alter of a schema, extension, table, sequence, enum, domain,
 /// or composite: there an edge would make a cycle of a schema comment, a
 /// table's row security, or an enum value added beside a view altered to
@@ -222,7 +229,8 @@ impl DeferredClosing {
 /// and the cycle of a foreign key rebuilt from a dropped table onto a
 /// created one whose key takes back the dropped key's name — a referenced
 /// table renamed under a new id — which drops before the old key and is
-/// added after the new one.
+/// added after the new one, as does a foreign key rebuilt together with a
+/// key it references.
 ///
 /// Errors: a cycle no deferral breaks — mutually reading views in a
 /// hand-edited model, or a materialized view, which has no `OR REPLACE`
@@ -246,13 +254,29 @@ pub fn order(
         target_schemas,
         target_extensions,
     );
-    let dependencies = dependencies(changes.changes(), &base, &target, &reshaped_types);
     let rebuilt_foreign_keys = rebuilt_foreign_keys(
         changes.changes(),
         base_schemas,
         base_extensions,
         target_schemas,
         target_extensions,
+    );
+    let rebuilt_members = rebuilt_constraints_and_indexes(
+        changes.changes(),
+        base_schemas,
+        base_extensions,
+        target_schemas,
+        target_extensions,
+    );
+    let dependencies = dependencies(
+        changes.changes(),
+        &base,
+        &target,
+        Rebuilds {
+            types: &reshaped_types,
+            foreign_keys: &rebuilt_foreign_keys,
+            members: &rebuilt_members,
+        },
     );
     let deferrable: Vec<bool> = changes
         .changes()
@@ -488,16 +512,30 @@ fn cyclic(left: &[usize], edges: &HashSet<(usize, usize)>) -> Vec<usize> {
     positions
 }
 
+/// For each change, what [`super::emit`](fn@super::emit) makes of it that
+/// [`dependencies`] reads.
+#[derive(Clone, Copy)]
+struct Rebuilds<'r> {
+    /// Whether it alters a type so that a column still using it makes it
+    /// fail.
+    types: &'r [bool],
+    /// Whether it rebuilds a foreign key.
+    foreign_keys: &'r [bool],
+    /// Whether it rebuilds a constraint or an index, a key among them: of
+    /// what a foreign key needs, only the keys it references are
+    /// constraints or indexes.
+    members: &'r [bool],
+}
+
 /// Every `(before, after)` pair of change statements ([`order`], Edges and
-/// Deferral), whichever changes are deferred; `reshaped_types` tells, for
-/// each change, whether it alters a type so that a column still using it
-/// makes it fail.
+/// Deferral), whichever changes are deferred.
 fn dependencies(
     changes: &[Change],
     base: &Side,
     target: &Side,
-    reshaped_types: &[bool],
+    rebuilds: Rebuilds,
 ) -> Vec<Dependency> {
+    let reshaped_types = rebuilds.types;
     let targets = target_entities(changes, target);
     let bases: Vec<Vec<usize>> = changes
         .iter()
@@ -572,8 +610,8 @@ fn dependencies(
                 for &provider in &dropped[needed] {
                     add((position, releasing), (provider, Part::Closing));
                 }
-                if dropping {
-                    for &provider in &reshaped[needed] {
+                for &provider in &reshaped[needed] {
+                    if dropping || (rebuilds.foreign_keys[position] && rebuilds.members[provider]) {
                         add((position, releasing), (provider, Part::Opening));
                     }
                 }

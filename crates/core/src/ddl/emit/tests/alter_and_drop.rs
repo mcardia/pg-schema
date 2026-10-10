@@ -1323,6 +1323,726 @@ fn a_foreign_key_rebuilt_around_a_key_recreated_under_its_name_drops_first_and_a
     ");
 }
 
+/// What backs a foreign key to `app.parent (id)` in [`referenced_key`].
+#[derive(Clone, Copy)]
+enum Backing {
+    PrimaryKey,
+    Unique,
+    UniqueIndex,
+}
+
+/// `app.parent (id, a)` keyed on `id` by `parent_key`, a `backing` holding
+/// `include`, and `app.child (pid)`, its table and column named `child`
+/// under the ids `tbl_child` and `col_pid`, whose `child_fk` references it,
+/// deleting as `on_delete`.
+fn referenced_key(
+    backing: Backing,
+    include: &[&str],
+    child: [&str; 2],
+    on_delete: DeleteAction,
+) -> Vec<SchemaModel> {
+    let [child_name, child_column] = child;
+    let (constraints, indexes) = match backing {
+        Backing::PrimaryKey => (
+            vec![constraint(
+                "parent_key",
+                ConstraintKind::PrimaryKey {
+                    columns: strings(&["id"]),
+                    include: strings(include),
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![],
+        ),
+        Backing::Unique => (
+            vec![constraint(
+                "parent_key",
+                ConstraintKind::Unique {
+                    columns: strings(&["id"]),
+                    include: strings(include),
+                    nulls_not_distinct: false,
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![],
+        ),
+        Backing::UniqueIndex => (
+            vec![],
+            vec![Index::new(
+                id("idx_parent_key"),
+                name("parent_key"),
+                true,
+                method("btree"),
+                vec![on("id")],
+                strings(include),
+                false,
+                None,
+            )],
+        ),
+    };
+    let parent = keyed_table(
+        "parent",
+        vec![column("id", "integer"), column("a", "integer")],
+        constraints,
+        indexes,
+    );
+    let child = table_with(
+        "tbl_child",
+        child_name,
+        vec![renamed_column("col_pid", child_column, "integer")],
+        vec![constraint(
+            "child_fk",
+            foreign_key(
+                &[child_column],
+                "app.parent",
+                &["id"],
+                on_delete,
+                ReferentialAction::NoAction,
+                MatchType::Simple,
+            ),
+        )],
+        vec![],
+        vec![],
+        vec![],
+    );
+    tables(vec![parent, child])
+}
+
+// A key rebuilt while a foreign key it backs stands unchanged: PostgreSQL
+// refuses to drop the key under it ("cannot drop constraint ... because
+// other objects depend on it"), so the key's rebuild drops the foreign key
+// first and adds it back last, never with CASCADE.
+#[test]
+fn a_key_rebuilt_under_a_standing_foreign_key_drops_it_first_and_adds_it_back_last() {
+    let rebuilt = |backing: Backing| {
+        script_between(
+            &referenced_key(backing, &[], ["child", "pid"], DeleteAction::NoAction),
+            &referenced_key(backing, &["a"], ["child", "pid"], DeleteAction::NoAction),
+        )
+    };
+    insta::assert_snapshot!(rebuilt(Backing::PrimaryKey), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ");
+    insta::assert_snapshot!(rebuilt(Backing::Unique), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key UNIQUE (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ");
+    insta::assert_snapshot!(rebuilt(Backing::UniqueIndex), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    DROP INDEX app.parent_key;
+    CREATE UNIQUE INDEX parent_key ON app.parent USING btree (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ");
+}
+
+// A key rebuilt while the foreign key it backs is rebuilt too: the foreign
+// key's rebuild is deferred around the key's, dropping before it and added
+// after it.
+#[test]
+fn a_key_rebuilt_under_a_rebuilt_foreign_key_follows_its_drop_and_precedes_its_add() {
+    let rebuilt = |backing: Backing| {
+        script_between(
+            &referenced_key(backing, &[], ["child", "pid"], DeleteAction::NoAction),
+            &referenced_key(backing, &["a"], ["child", "pid"], DeleteAction::Cascade),
+        )
+    };
+    insta::assert_snapshot!(rebuilt(Backing::PrimaryKey), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id) ON DELETE CASCADE;
+    ");
+    insta::assert_snapshot!(rebuilt(Backing::UniqueIndex), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    DROP INDEX app.parent_key;
+    CREATE UNIQUE INDEX parent_key ON app.parent USING btree (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id) ON DELETE CASCADE;
+    ");
+}
+
+// A foreign key altered in place follows the key it references, so the
+// key's rebuild finds it as the base model holds it: it is dropped and
+// added back under its old name, then renamed. A foreign key that no
+// rebuilt key may back is left standing: one referencing other columns,
+// or the same columns of another table; and a rebuilt index that is not
+// unique backs none.
+#[test]
+fn a_key_rebuilt_under_a_foreign_key_altered_in_place_re_adds_it_as_it_stands() {
+    let world = |include: &[&str], index_columns: &[&str], fk_name: &str| {
+        let parent = keyed_table(
+            "parent",
+            vec![column("id", "integer"), column("a", "integer")],
+            vec![
+                constraint(
+                    "parent_key",
+                    ConstraintKind::PrimaryKey {
+                        columns: strings(&["id"]),
+                        include: strings(include),
+                        deferrability: Deferrability::NotDeferrable,
+                    },
+                ),
+                constraint(
+                    "parent_a_key",
+                    ConstraintKind::Unique {
+                        columns: strings(&["a"]),
+                        include: vec![],
+                        nulls_not_distinct: false,
+                        deferrability: Deferrability::NotDeferrable,
+                    },
+                ),
+            ],
+            vec![index(
+                "parent_id_idx",
+                false,
+                "btree",
+                index_columns.iter().map(|c| on(c)).collect(),
+            )],
+        );
+        let other = keyed_table(
+            "other",
+            vec![column("id", "integer")],
+            vec![constraint(
+                "other_key",
+                ConstraintKind::PrimaryKey {
+                    columns: strings(&["id"]),
+                    include: vec![],
+                    deferrability: Deferrability::NotDeferrable,
+                },
+            )],
+            vec![],
+        );
+        let reference_to =
+            |constraint_name: &str, referenced: &str, column_name: &str, id_value: &str| {
+                named_constraint(
+                    id_value,
+                    constraint_name,
+                    foreign_key(
+                        &["pid"],
+                        referenced,
+                        &[column_name],
+                        DeleteAction::NoAction,
+                        ReferentialAction::NoAction,
+                        MatchType::Simple,
+                    ),
+                )
+            };
+        let child = keyed_table(
+            "child",
+            vec![column("pid", "integer")],
+            vec![
+                reference_to(fk_name, "app.parent", "id", "con_child_fk"),
+                reference_to("child_a_fk", "app.parent", "a", "con_child_a_fk"),
+                reference_to("child_other_fk", "app.other", "id", "con_child_other_fk"),
+            ],
+            vec![],
+        );
+        tables(vec![parent, other, child])
+    };
+    insta::assert_snapshot!(script_between(
+        &world(&[], &["id"], "child_fk"),
+        &world(&["a"], &["id", "a"], "child_fk2"),
+    ), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    DROP INDEX app.parent_id_idx;
+    CREATE INDEX parent_id_idx ON app.parent USING btree (id, a);
+    ALTER TABLE app.child RENAME CONSTRAINT child_fk TO child_fk2;
+    ");
+}
+
+// A foreign key the change set drops goes before the key's rebuild, which
+// then finds it gone and drops it no second time.
+#[test]
+fn a_key_rebuilt_under_a_dropped_foreign_key_leaves_it_to_its_drop() {
+    let base = referenced_key(
+        Backing::PrimaryKey,
+        &[],
+        ["child", "pid"],
+        DeleteAction::NoAction,
+    );
+    let rebuilt = referenced_key(
+        Backing::PrimaryKey,
+        &["a"],
+        ["child", "pid"],
+        DeleteAction::NoAction,
+    );
+    let without_foreign_key = tables(
+        rebuilt[0]
+            .tables()
+            .iter()
+            .map(|table| {
+                table_with(
+                    table.id().as_str(),
+                    table.name().as_str(),
+                    table.columns().to_vec(),
+                    table
+                        .constraints()
+                        .iter()
+                        .filter(|c| c.name().as_str() != "child_fk")
+                        .cloned()
+                        .collect(),
+                    table.indexes().to_vec(),
+                    vec![],
+                    vec![],
+                )
+            })
+            .collect(),
+    );
+    insta::assert_snapshot!(script_between(&base, &without_foreign_key), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ");
+}
+
+// A foreign key rebuilt beside a key altered in place, renamed, keeps the
+// change set's order: only a key's rebuild waits on the foreign key's drop.
+#[test]
+fn a_foreign_key_rebuilt_beside_a_key_renamed_in_place_is_not_deferred() {
+    let world = |backing: Backing, key_name: &str, on_delete: DeleteAction| {
+        let model = referenced_key(backing, &[], ["child", "pid"], on_delete);
+        let renamed = model[0]
+            .tables()
+            .iter()
+            .map(|table| {
+                let constraints = table
+                    .constraints()
+                    .iter()
+                    .map(|c| match c.name().as_str() {
+                        "parent_key" => {
+                            Constraint::new(c.id().clone(), name(key_name), c.kind().clone())
+                        }
+                        _ => c.clone(),
+                    })
+                    .collect();
+                let indexes = table
+                    .indexes()
+                    .iter()
+                    .map(|i| {
+                        Index::new(
+                            i.id().clone(),
+                            name(key_name),
+                            i.unique(),
+                            i.method().clone(),
+                            i.columns().to_vec(),
+                            i.include().to_vec(),
+                            i.nulls_not_distinct(),
+                            None,
+                        )
+                    })
+                    .collect();
+                table_with(
+                    table.id().as_str(),
+                    table.name().as_str(),
+                    table.columns().to_vec(),
+                    constraints,
+                    indexes,
+                    vec![],
+                    vec![],
+                )
+            })
+            .collect();
+        tables(renamed)
+    };
+    let renamed = |backing: Backing| {
+        script_between(
+            &world(backing, "parent_key", DeleteAction::NoAction),
+            &world(backing, "parent_key2", DeleteAction::Cascade),
+        )
+    };
+    insta::assert_snapshot!(renamed(Backing::PrimaryKey), @r"
+    ALTER TABLE app.parent RENAME CONSTRAINT parent_key TO parent_key2;
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id) ON DELETE CASCADE;
+    ");
+    insta::assert_snapshot!(renamed(Backing::UniqueIndex), @r"
+    ALTER INDEX app.parent_key RENAME TO parent_key2;
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id) ON DELETE CASCADE;
+    ");
+}
+
+// The standing foreign key is spelled as it reads where the key's rebuild
+// runs: under its table's and column's old names before their renames,
+// under the new ones after them.
+#[test]
+fn a_standing_foreign_key_is_spelled_as_it_reads_at_the_keys_rebuild() {
+    let (base, target) = (
+        referenced_key(
+            Backing::PrimaryKey,
+            &[],
+            ["child", "pid"],
+            DeleteAction::NoAction,
+        ),
+        referenced_key(
+            Backing::PrimaryKey,
+            &["a"],
+            ["kid", "parent_id"],
+            DeleteAction::NoAction,
+        ),
+    );
+    insta::assert_snapshot!(script_between(&base, &target), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ALTER TABLE app.child RENAME TO kid;
+    ALTER TABLE app.kid RENAME COLUMN pid TO parent_id;
+    ");
+    let child_first =
+        |model: &[SchemaModel]| tables(model[0].tables().iter().rev().cloned().collect());
+    insta::assert_snapshot!(script_between(&child_first(&base), &child_first(&target)), @r"
+    ALTER TABLE app.child RENAME TO kid;
+    ALTER TABLE app.kid RENAME COLUMN pid TO parent_id;
+    ALTER TABLE app.kid DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.kid ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES app.parent(id);
+    ");
+}
+
+/// A primary key `constraint_name` on `columns` holding `include`.
+fn primary_key_on(constraint_name: &str, columns: &[&str], include: &[&str]) -> Constraint {
+    constraint(
+        constraint_name,
+        ConstraintKind::PrimaryKey {
+            columns: strings(columns),
+            include: strings(include),
+            deferrability: Deferrability::NotDeferrable,
+        },
+    )
+}
+
+/// A foreign key `constraint_name` from `columns` to `referenced`'s
+/// `referenced_columns`, with every other part at its default.
+fn reference_on(
+    constraint_name: &str,
+    columns: &[&str],
+    referenced: &str,
+    referenced_columns: &[&str],
+) -> Constraint {
+    constraint(
+        constraint_name,
+        foreign_key(
+            columns,
+            referenced,
+            referenced_columns,
+            DeleteAction::NoAction,
+            ReferentialAction::NoAction,
+            MatchType::Simple,
+        ),
+    )
+}
+
+// A key is matched by schema and table: a foreign key to the table of the
+// same name in another schema stands, while a foreign key from another
+// schema to the rebuilt key is dropped and added back.
+#[test]
+fn a_key_rebuilt_under_foreign_keys_across_schemas_drops_only_its_own() {
+    let world = |include: &[&str]| {
+        let id_columns = || vec![column("id", "integer"), column("a", "integer")];
+        let app_tables = vec![
+            table_with(
+                "tbl_app_parent",
+                "parent",
+                id_columns(),
+                vec![primary_key_on("app_parent_key", &["id"], include)],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            table_with(
+                "tbl_app_child",
+                "child",
+                vec![column("pid", "integer")],
+                vec![reference_on(
+                    "app_child_fk",
+                    &["pid"],
+                    "other.parent",
+                    &["id"],
+                )],
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ];
+        let other_tables = vec![
+            table_with(
+                "tbl_other_parent",
+                "parent",
+                id_columns(),
+                vec![primary_key_on("other_parent_key", &["id"], &[])],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            table_with(
+                "tbl_other_child",
+                "child",
+                vec![column("pid", "integer")],
+                vec![reference_on(
+                    "other_child_fk",
+                    &["pid"],
+                    "app.parent",
+                    &["id"],
+                )],
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ];
+        vec![
+            schema_of(
+                "app",
+                Contents {
+                    tables: app_tables,
+                    ..Contents::default()
+                },
+            ),
+            schema_of(
+                "other",
+                Contents {
+                    tables: other_tables,
+                    ..Contents::default()
+                },
+            ),
+        ]
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["a"])), @r"
+    ALTER TABLE other.child DROP CONSTRAINT other_child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT app_parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT app_parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE other.child ADD CONSTRAINT other_child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ");
+}
+
+// A foreign key of the key's own table referencing it is dropped and added
+// back around the rebuild like any other.
+#[test]
+fn a_key_rebuilt_under_a_self_referencing_foreign_key_drops_and_re_adds_it() {
+    let world = |include: &[&str]| {
+        tables(vec![keyed_table(
+            "node",
+            vec![column("id", "integer"), column("parent_id", "integer")],
+            vec![
+                primary_key_on("node_key", &["id"], include),
+                reference_on("node_parent_fk", &["parent_id"], "app.node", &["id"]),
+            ],
+            vec![],
+        )])
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["parent_id"])), @r"
+    ALTER TABLE app.node DROP CONSTRAINT node_parent_fk;
+    ALTER TABLE app.node DROP CONSTRAINT node_key;
+    ALTER TABLE app.node ADD CONSTRAINT node_key PRIMARY KEY (id) INCLUDE (parent_id);
+    ALTER TABLE app.node ADD CONSTRAINT node_parent_fk FOREIGN KEY (parent_id) REFERENCES app.node(id);
+    ");
+}
+
+// Two foreign keys stand on one key: both drop before it, in the base
+// model's order, and both are added back after it, in the same order.
+#[test]
+fn a_key_rebuilt_under_two_standing_foreign_keys_drops_and_re_adds_both_in_order() {
+    let world = |include: &[&str]| {
+        tables(vec![
+            keyed_table(
+                "parent",
+                vec![column("id", "integer"), column("a", "integer")],
+                vec![primary_key_on("parent_key", &["id"], include)],
+                vec![],
+            ),
+            keyed_table(
+                "child",
+                vec![column("pid", "integer")],
+                vec![reference_on("child_fk", &["pid"], "app.parent", &["id"])],
+                vec![],
+            ),
+            keyed_table(
+                "grandchild",
+                vec![column("pid", "integer")],
+                vec![reference_on(
+                    "grandchild_fk",
+                    &["pid"],
+                    "app.parent",
+                    &["id"],
+                )],
+                vec![],
+            ),
+        ])
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["a"])), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.grandchild DROP CONSTRAINT grandchild_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ALTER TABLE app.grandchild ADD CONSTRAINT grandchild_fk FOREIGN KEY (pid) REFERENCES app.parent(id);
+    ");
+}
+
+// A compound key is matched by its columns as a set: a foreign key naming
+// them in another order stands on it.
+#[test]
+fn a_compound_key_rebuilt_drops_a_foreign_key_naming_its_columns_in_any_order() {
+    let world = |include: &[&str]| {
+        tables(vec![
+            keyed_table(
+                "parent",
+                vec![
+                    column("id", "integer"),
+                    column("a", "integer"),
+                    column("b", "integer"),
+                ],
+                vec![primary_key_on("parent_key", &["id", "a"], include)],
+                vec![],
+            ),
+            keyed_table(
+                "child",
+                vec![column("pa", "integer"), column("pid", "integer")],
+                vec![reference_on(
+                    "child_fk",
+                    &["pa", "pid"],
+                    "app.parent",
+                    &["a", "id"],
+                )],
+                vec![],
+            ),
+        ])
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["b"])), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id, a) INCLUDE (b);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pa, pid) REFERENCES app.parent(a, id);
+    ");
+}
+
+// A standing foreign key not yet valid and deferrable is added back as it
+// stood: still NOT VALID, still DEFERRABLE INITIALLY DEFERRED.
+#[test]
+fn a_standing_foreign_key_is_added_back_not_valid_and_deferrable_as_it_stood() {
+    let world = |include: &[&str]| {
+        tables(vec![
+            keyed_table(
+                "parent",
+                vec![column("id", "integer"), column("a", "integer")],
+                vec![primary_key_on("parent_key", &["id"], include)],
+                vec![],
+            ),
+            keyed_table(
+                "child",
+                vec![column("pid", "integer")],
+                vec![constraint(
+                    "child_fk",
+                    ConstraintKind::ForeignKey {
+                        columns: strings(&["pid"]),
+                        referenced_table: reference("app.parent"),
+                        referenced_columns: strings(&["id"]),
+                        on_delete: DeleteAction::NoAction,
+                        on_update: ReferentialAction::NoAction,
+                        match_type: MatchType::Simple,
+                        deferrability: Deferrability::Deferrable {
+                            initially_deferred: true,
+                        },
+                        not_valid: true,
+                    },
+                )],
+                vec![],
+            ),
+        ])
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["a"])), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    ALTER TABLE app.child ADD CONSTRAINT child_fk FOREIGN KEY (pid) REFERENCES app.parent(id) DEFERRABLE INITIALLY DEFERRED NOT VALID;
+    ");
+}
+
+// A table dropped while the key its foreign key referenced is rebuilt:
+// the foreign key's own drop goes first, and the rebuild drops it no
+// second time.
+#[test]
+fn a_key_rebuilt_while_its_referencing_table_is_dropped_leaves_the_foreign_key_to_its_drop() {
+    let base = referenced_key(
+        Backing::PrimaryKey,
+        &[],
+        ["child", "pid"],
+        DeleteAction::NoAction,
+    );
+    let rebuilt = referenced_key(
+        Backing::PrimaryKey,
+        &["a"],
+        ["child", "pid"],
+        DeleteAction::NoAction,
+    );
+    let without_child = tables(
+        rebuilt[0]
+            .tables()
+            .iter()
+            .filter(|table| table.name().as_str() != "child")
+            .cloned()
+            .collect(),
+    );
+    insta::assert_snapshot!(script_between(&base, &without_child), @r"
+    ALTER TABLE app.child DROP CONSTRAINT child_fk;
+    ALTER TABLE app.parent DROP CONSTRAINT parent_key;
+    ALTER TABLE app.parent ADD CONSTRAINT parent_key PRIMARY KEY (id) INCLUDE (a);
+    DROP TABLE app.child;
+    ");
+}
+
+// A unique index holding an expression backs no foreign key, even one
+// naming its column entries: its rebuild leaves the foreign key standing.
+#[test]
+fn a_unique_expression_index_rebuilt_leaves_a_foreign_key_on_its_columns_standing() {
+    let world = |include: &[&str]| {
+        tables(vec![
+            keyed_table(
+                "parent",
+                vec![column("id", "integer"), column("a", "integer")],
+                vec![primary_key_on("parent_key", &["id"], &[])],
+                vec![Index::new(
+                    id("idx_parent_expr_key"),
+                    name("parent_expr_key"),
+                    true,
+                    method("btree"),
+                    vec![
+                        on("id"),
+                        IndexColumn::new(
+                            ColumnOrExpression::Expression("a + 1".to_owned()),
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ],
+                    strings(include),
+                    false,
+                    None,
+                )],
+            ),
+            keyed_table(
+                "child",
+                vec![column("pid", "integer")],
+                vec![reference_on("child_fk", &["pid"], "app.parent", &["id"])],
+                vec![],
+            ),
+        ])
+    };
+    insta::assert_snapshot!(script_between(&world(&[]), &world(&["a"])), @r"
+    DROP INDEX app.parent_expr_key;
+    CREATE UNIQUE INDEX parent_expr_key ON app.parent USING btree (id, (a + 1)) INCLUDE (a);
+    ");
+}
+
 #[test]
 fn an_index_is_renamed_in_place_or_rebuilt_for_a_new_definition() {
     let of = |index_name: &str, column_name: &str| {

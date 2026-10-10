@@ -12,12 +12,12 @@ use super::caveats::{
     without_library,
 };
 use super::{
-    Part, Target, add_column, add_constraint, cloned_index, cloned_trigger, create_composite,
-    create_domain, create_enum, create_function, create_index, create_materialized_view,
-    create_policy, create_procedure, create_trigger, create_view, function_statement, generation,
-    identifier_list, inherited_check, owning_column, partition_parent, placeholder_view,
-    procedure_statement, qualified, quote_identifier, quote_literal, referenced_relation,
-    signature, view_statement,
+    Part, Target, add_column, add_constraint, cloned_index, cloned_trigger, constraint_definition,
+    create_composite, create_domain, create_enum, create_function, create_index,
+    create_materialized_view, create_policy, create_procedure, create_trigger, create_view,
+    function_statement, generation, identifier_list, inherited_check, owning_column,
+    partition_parent, placeholder_view, procedure_statement, qualified, quote_identifier,
+    quote_literal, referenced_relation, signature, view_statement,
 };
 use crate::ddl::change::{
     Change, ChangeOp, EntityIdentity, Warning, WarningKind, comparable_kind, same_members,
@@ -58,6 +58,10 @@ pub(super) struct Base<'m> {
     /// `(schema, name)` of each materialized view the change set rebuilds,
     /// as its alter addresses it.
     rebuilt_views: HashSet<(String, String)>,
+    /// `(schema, table, base name)` of each constraint the change set drops
+    /// or rebuilds as a foreign key, as its change addresses it: what a key
+    /// rebuilt under it no longer finds standing ([`Alter::standing_foreign_keys`]).
+    released_constraints: HashSet<(String, String, String)>,
 }
 
 impl<'m> Base<'m> {
@@ -77,6 +81,7 @@ impl<'m> Base<'m> {
             dropped_tables: HashSet::new(),
             dropped_views: HashSet::new(),
             rebuilt_views: HashSet::new(),
+            released_constraints: HashSet::new(),
         };
         for schema in schemas {
             let schema_name = schema.name().as_str();
@@ -162,6 +167,23 @@ impl<'m> Base<'m> {
                 _ => {}
             }
         }
+        let released: Vec<(String, String, String)> = changes
+            .iter()
+            .filter(|change| {
+                change.identity().kind() == EntityKind::Constraint
+                    && (change.op() == ChangeOp::Drop
+                        || rebuilds_foreign_key(change, target, &base))
+            })
+            .filter_map(|change| {
+                let identity = change.identity();
+                Some((
+                    identity.schema().as_str().to_owned(),
+                    identity.parent_table()?.as_str().to_owned(),
+                    base_name(change).as_str().to_owned(),
+                ))
+            })
+            .collect();
+        base.released_constraints.extend(released);
         base
     }
 
@@ -368,6 +390,58 @@ impl<'m> Base<'m> {
     /// A base column name of the table `table` of `schema`, renamed.
     fn column(&self, schema: &str, table: &str, column: &str) -> String {
         self.renames.column(schema, table, column, FINAL).to_owned()
+    }
+
+    /// A foreign key of the base table `table` of the base schema `schema`
+    /// with every name it holds — its columns, its `ON DELETE SET` columns,
+    /// and its referenced table and columns — as it reads once the renames
+    /// before `at` have run; any other kind as it is.
+    fn foreign_key_at(
+        &self,
+        schema: &str,
+        table: &str,
+        kind: &ConstraintKind,
+        at: usize,
+    ) -> ConstraintKind {
+        let own = |columns: &[String]| -> Vec<String> {
+            columns
+                .iter()
+                .map(|c| self.renames.column(schema, table, c, at).to_owned())
+                .collect()
+        };
+        let mut mapped = kind.clone();
+        if let ConstraintKind::ForeignKey {
+            columns,
+            referenced_table,
+            referenced_columns,
+            on_delete,
+            ..
+        } = &mut mapped
+        {
+            *columns = own(columns);
+            if let crate::model::DeleteAction::SetNull { columns: Some(set) }
+            | crate::model::DeleteAction::SetDefault { columns: Some(set) } = on_delete
+            {
+                *set = own(set);
+            }
+            if let Some((referenced_schema, rest)) =
+                self.split_schema(referenced_table.qualified_name())
+            {
+                let referenced_schema = referenced_schema.name().as_str();
+                *referenced_columns = referenced_columns
+                    .iter()
+                    .map(|c| {
+                        self.renames
+                            .column(referenced_schema, rest, c, at)
+                            .to_owned()
+                    })
+                    .collect();
+            }
+            let renamed = self.reference(referenced_table, at);
+            *referenced_table =
+                Reference::new(renamed, false).expect("a renamed qualified name is non-blank");
+        }
+        mapped
     }
 
     /// Whether a column of a base table that the change set does not drop
@@ -640,31 +714,14 @@ pub(super) fn reshapes_type(change: &Change, target: &Target, base: &Base) -> bo
 
 /// Whether `change` alters a constraint into a foreign key that is rebuilt,
 /// `DROP CONSTRAINT` then `ADD CONSTRAINT` ([`super::emit`], Rebuilds): the
-/// two statements [`super::order`](fn@super::order) may part as an opening
-/// and a closing.
+/// two statements [`crate::ddl::order`](fn@crate::ddl::order) may part as
+/// an opening and a closing.
 pub(super) fn rebuilds_foreign_key(change: &Change, target: &Target, base: &Base) -> bool {
-    let identity = change.identity();
-    if change.op() != ChangeOp::Alter || identity.kind() != EntityKind::Constraint {
+    if change.identity().kind() != EntityKind::Constraint {
         return false;
     }
-    let Some(schema) = target
-        .schemas
-        .iter()
-        .find(|schema| schema.name() == identity.schema())
-    else {
-        return false;
-    };
-    let alter = Alter {
-        change,
-        target,
-        base,
-        schema,
-        at: FINAL,
-    };
-    identity
-        .parent_table()
-        .and_then(|owner| schema.tables().iter().find(|table| table.name() == owner))
-        .and_then(|table| {
+    table_member_alter(change, target, base)
+        .and_then(|(alter, table)| {
             let (was, constraint) =
                 alter.member(table.constraints(), |t: &Table| t.constraints())?;
             Some(
@@ -673,6 +730,81 @@ pub(super) fn rebuilds_foreign_key(change: &Change, target: &Target, base: &Base
             )
         })
         .unwrap_or(false)
+}
+
+/// Whether `change` alters a constraint or an index of a table into its
+/// rebuild, `DROP` then `ADD CONSTRAINT` or `CREATE INDEX`
+/// ([`super::emit`], Rebuilds), rather than in place.
+pub(super) fn rebuilds_constraint_or_index(change: &Change, target: &Target, base: &Base) -> bool {
+    let Some((alter, table)) = table_member_alter(change, target, base) else {
+        return false;
+    };
+    match change.identity().kind() {
+        EntityKind::Constraint => alter
+            .member(table.constraints(), |t: &Table| t.constraints())
+            .is_some_and(|(was, constraint)| {
+                alter.in_place_constraint(table, was, constraint).is_none()
+            }),
+        EntityKind::Index => alter
+            .member(table.indexes(), |t: &Table| t.indexes())
+            .is_some_and(|(was, index)| !alter.same_index(table.name(), was, index)),
+        _ => false,
+    }
+}
+
+/// The alter of a member of a target table, read once every rename has
+/// run, and that table; none for any other change.
+fn table_member_alter<'a, 'm>(
+    change: &'a Change,
+    target: &'a Target<'m>,
+    base: &'a Base<'m>,
+) -> Option<(Alter<'a, 'm>, &'m Table)> {
+    let identity = change.identity();
+    if change.op() != ChangeOp::Alter {
+        return None;
+    }
+    let schema = target
+        .schemas
+        .iter()
+        .find(|schema| schema.name() == identity.schema())?;
+    let owner = identity.parent_table()?;
+    let table = schema.tables().iter().find(|table| table.name() == owner)?;
+    let alter = Alter {
+        change,
+        target,
+        base,
+        schema,
+        at: FINAL,
+    };
+    Some((alter, table))
+}
+
+/// The columns of a primary key or unique constraint, which a foreign key
+/// may stand on: PostgreSQL backs a foreign key with a unique index whose
+/// columns are, as a set, the ones it references.
+fn key_columns(constraint: &Constraint) -> Option<Vec<&str>> {
+    match constraint.kind() {
+        ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. } => {
+            Some(columns.iter().map(String::as_str).collect())
+        }
+        _ => None,
+    }
+}
+
+/// The columns of a unique index of columns alone, which a foreign key may
+/// stand on ([`key_columns`]).
+fn index_key_columns(index: &Index) -> Option<Vec<&str>> {
+    if !index.unique() {
+        return None;
+    }
+    index
+        .columns()
+        .iter()
+        .map(|column| match column.target() {
+            ColumnOrExpression::Column(name) => Some(name.as_str()),
+            ColumnOrExpression::Expression(_) => None,
+        })
+        .collect()
 }
 
 /// The statements of an alter, or of its `part`, written once the changes
@@ -1873,7 +2005,7 @@ impl<'m> Alter<'_, 'm> {
             return match part {
                 Part::Opening => vec![drop()],
                 Part::Closing => vec![add()],
-                Part::Whole => vec![drop(), add()],
+                Part::Whole => self.around_standing_foreign_keys(key_columns(was), [drop(), add()]),
             };
         };
         let mut statements = Vec::new();
@@ -1937,6 +2069,11 @@ impl<'m> Alter<'_, 'm> {
             .base
             .owner(self.change.identity(), |s: &SchemaModel| s.tables())
             .map_or(table, |(_, t)| t.name().as_str());
+        if matches!(kind, ConstraintKind::ForeignKey { .. }) {
+            return self
+                .base
+                .foreign_key_at(base_schema, base_table, kind, FINAL);
+        }
         let own = |columns: &[String]| -> Vec<String> {
             columns
                 .iter()
@@ -1956,32 +2093,6 @@ impl<'m> Alter<'_, 'm> {
             } => {
                 *columns = own(columns);
                 *include = own(include);
-            }
-            ConstraintKind::ForeignKey {
-                columns,
-                referenced_table,
-                referenced_columns,
-                on_delete,
-                ..
-            } => {
-                *columns = own(columns);
-                if let crate::model::DeleteAction::SetNull { columns: Some(set) }
-                | crate::model::DeleteAction::SetDefault { columns: Some(set) } = on_delete
-                {
-                    *set = own(set);
-                }
-                if let Some((referenced_schema, rest)) =
-                    self.base.split_schema(referenced_table.qualified_name())
-                {
-                    let referenced_schema = referenced_schema.name().as_str();
-                    *referenced_columns = referenced_columns
-                        .iter()
-                        .map(|c| self.base.column(referenced_schema, rest, c))
-                        .collect();
-                }
-                let renamed = self.base.reference(referenced_table, FINAL);
-                *referenced_table =
-                    Reference::new(renamed, false).expect("a renamed qualified name is non-blank");
             }
             ConstraintKind::Exclusion {
                 elements, include, ..
@@ -2009,7 +2120,7 @@ impl<'m> Alter<'_, 'm> {
                     })
                     .collect();
             }
-            ConstraintKind::Check(_) => {}
+            ConstraintKind::ForeignKey { .. } | ConstraintKind::Check(_) => {}
         }
         mapped
     }
@@ -2035,10 +2146,100 @@ impl<'m> Alter<'_, 'm> {
                 .into_iter()
                 .collect();
         }
-        vec![
-            format!("DROP INDEX {}", self.qualified(was.name())),
-            create_index(self.schema, owner, index),
-        ]
+        self.around_standing_foreign_keys(
+            index_key_columns(was),
+            [
+                format!("DROP INDEX {}", self.qualified(was.name())),
+                create_index(self.schema, owner, index),
+            ],
+        )
+    }
+
+    /// `rebuild`, the statements of a key's rebuild, between the drops and
+    /// the adds of the foreign keys standing on it, if it is a key one can
+    /// stand on, of `key` columns: PostgreSQL refuses to drop a key under a
+    /// foreign key ([`super::emit`], Rebuilds).
+    fn around_standing_foreign_keys(
+        &self,
+        key: Option<Vec<&str>>,
+        rebuild: [String; 2],
+    ) -> Vec<String> {
+        let (drops, adds) = key
+            .map(|columns| self.standing_foreign_keys(&columns))
+            .unwrap_or_default();
+        drops.into_iter().chain(rebuild).chain(adds).collect()
+    }
+
+    /// The `DROP CONSTRAINT` and the `ADD CONSTRAINT` of each foreign key
+    /// standing on the base key of this alter, of `key` columns: each base
+    /// foreign key referencing the alter's base table by those columns, as
+    /// a set, that the change set neither drops nor rebuilds, named and
+    /// defined as the base model holds it, as it reads at this alter's
+    /// position. A foreign key that the change set alters in place follows
+    /// the key it references ([`crate::ddl::order`](fn@crate::ddl::order),
+    /// Edges), so it is added back as it stands and its own alter runs after.
+    fn standing_foreign_keys(&self, key: &[&str]) -> (Vec<String>, Vec<String>) {
+        let Some((key_schema, key_table)) = self
+            .base
+            .owner(self.change.identity(), |s: &SchemaModel| s.tables())
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        let key: HashSet<&str> = key.iter().copied().collect();
+        let stands_on_key = |kind: &ConstraintKind| {
+            let ConstraintKind::ForeignKey {
+                referenced_table,
+                referenced_columns,
+                ..
+            } = kind
+            else {
+                return false;
+            };
+            let referenced: HashSet<&str> = referenced_columns.iter().map(String::as_str).collect();
+            referenced == key
+                && self
+                    .base
+                    .split_schema(referenced_table.qualified_name())
+                    .is_some_and(|(schema, table)| {
+                        schema.name() == key_schema.name() && table == key_table.name().as_str()
+                    })
+        };
+        let renames = &self.base.renames;
+        let (mut drops, mut adds) = (Vec::new(), Vec::new());
+        for schema in self.base.schemas {
+            let schema_name = schema.name().as_str();
+            for table in schema.tables() {
+                let table_name = table.name().as_str();
+                for foreign_key in table.constraints() {
+                    let released = (
+                        renames.schema(schema_name, FINAL).to_owned(),
+                        renames.relation(schema_name, table_name, FINAL).to_owned(),
+                        foreign_key.name().as_str().to_owned(),
+                    );
+                    if !stands_on_key(foreign_key.kind())
+                        || self.base.released_constraints.contains(&released)
+                    {
+                        continue;
+                    }
+                    let spelled_table = self.base.qualified_at(schema_name, table_name, self.at);
+                    let name = quote_identifier(foreign_key.name().as_str());
+                    let kind = self.base.foreign_key_at(
+                        schema_name,
+                        table_name,
+                        foreign_key.kind(),
+                        self.at,
+                    );
+                    drops.push(format!(
+                        "ALTER TABLE {spelled_table} DROP CONSTRAINT {name}"
+                    ));
+                    adds.push(format!(
+                        "ALTER TABLE {spelled_table} ADD CONSTRAINT {name} {}",
+                        constraint_definition(self.target.schemas, &kind)
+                    ));
+                }
+            }
+        }
+        (drops, adds)
     }
 
     /// Whether an index alter keeps the definition, its columns renamed, so
